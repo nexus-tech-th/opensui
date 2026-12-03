@@ -1,0 +1,18 @@
+# Temporary, line-exact suppressions for the pre-existing release workflow. The release
+# workflow is intentionally not reworked by the CI task; these known findings are reported
+# and removed when the release workflow is rebuilt in its follow-up task.
+rules:
+  artipacked:
+    ignore:
+      - release.yml:38:9
+      - release.yml:136:9
+      - release.yml:206:9
+      - release.yml:423:9
+  cache-poisoning:
+    ignore:
+      - release.yml:92:9
+      - release.yml:216:9
+      - release.yml:434:9
+  superfluous-actions:
+    ignore:
+      - release.yml:397:15

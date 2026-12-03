@@ -3582,9 +3582,12 @@ mod tests {
             )
             .await
             .unwrap();
-        let channel =
-            create_line_channel(&fixture.engine, Some(agent.id.clone()), "atomic-comp-secret")
-                .await;
+        let channel = create_line_channel(
+            &fixture.engine,
+            Some(agent.id.clone()),
+            "atomic-comp-secret",
+        )
+        .await;
         let body = serde_json::to_vec(&json!({
             "destination": "Ubot",
             "events": [{

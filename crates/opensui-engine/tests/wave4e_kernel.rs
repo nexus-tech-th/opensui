@@ -814,7 +814,10 @@ async fn teammate_chain_without_causation_id_still_halts_at_hop_four() {
                                 )
                                 .await
                                 .unwrap();
-                            nested.lock().unwrap().push((record.hop_count, record.status));
+                            nested
+                                .lock()
+                                .unwrap()
+                                .push((record.hop_count, record.status));
                         });
                     });
                 }
@@ -834,7 +837,12 @@ async fn teammate_chain_without_causation_id_still_halts_at_hop_four() {
 
     let (alpha, t_alpha) = agent_and_thread(&engine, &repo_path, "Alpha").await;
     let (beta, t_beta) = agent_and_thread(&engine, &repo_path, "Beta").await;
-    *ids_slot.lock().unwrap() = Some((alpha.id.clone(), beta.id.clone(), t_alpha.id.clone(), t_beta.id.clone()));
+    *ids_slot.lock().unwrap() = Some((
+        alpha.id.clone(),
+        beta.id.clone(),
+        t_alpha.id.clone(),
+        t_beta.id.clone(),
+    ));
 
     // Operator-level initiation: hop 0 wake queued into Beta's mailbox.
     let first = engine
@@ -880,7 +888,11 @@ async fn teammate_chain_without_causation_id_still_halts_at_hop_four() {
     // Exactly one halted message at hop 4, and hops monotonically increased despite
     // every reply omitting causation_id.
     let rejected: Vec<_> = halted.iter().filter(|(_, s)| s == "REJECTED").collect();
-    assert_eq!(rejected.len(), 1, "exactly one deterministic halt: {halted:?}");
+    assert_eq!(
+        rejected.len(),
+        1,
+        "exactly one deterministic halt: {halted:?}"
+    );
     assert_eq!(rejected[0].0, 4);
     let hops: Vec<i64> = halted.iter().map(|(h, _)| *h).collect();
     assert!(
@@ -890,7 +902,9 @@ async fn teammate_chain_without_causation_id_still_halts_at_hop_four() {
 
     // The halt surfaced a NeedsYou notice instead of queueing another wakeup.
     let attention = engine.db().list_open_attention_items().await.unwrap();
-    assert!(attention.iter().any(|item| item.title.contains("loop halted")));
+    assert!(attention
+        .iter()
+        .any(|item| item.title.contains("loop halted")));
 
     // Nested sends recorded the strictly increasing chain 1,2,3 and the halt at 4.
     let nested = nested_results.lock().unwrap().clone();
@@ -951,7 +965,10 @@ async fn forged_or_foreign_causation_id_is_rejected() {
         )
         .await;
     assert!(
-        matches!(forged, Err(opensui_engine::EngineError::PermissionDenied(_))),
+        matches!(
+            forged,
+            Err(opensui_engine::EngineError::PermissionDenied(_))
+        ),
         "foreign causation must be rejected: {forged:?}"
     );
     let forged_msg = forged.unwrap_err().to_string();
@@ -1007,7 +1024,10 @@ async fn forged_or_foreign_causation_id_is_rejected() {
         )
         .await;
     assert!(
-        matches!(missing, Err(opensui_engine::EngineError::PermissionDenied(_))),
+        matches!(
+            missing,
+            Err(opensui_engine::EngineError::PermissionDenied(_))
+        ),
         "nonexistent causation must return PermissionDenied: {missing:?}"
     );
     assert_eq!(missing.unwrap_err().to_string(), forged_msg);
@@ -1079,7 +1099,9 @@ async fn concurrent_memory_posts_and_patches_never_lose_updates_or_lock_index() 
         .unwrap();
     for i in 0..8usize {
         assert!(
-            notes.iter().any(|n| n.title == format!("concurrent note {i}")),
+            notes
+                .iter()
+                .any(|n| n.title == format!("concurrent note {i}")),
             "missing concurrent note {i}"
         );
     }
@@ -1100,15 +1122,18 @@ async fn short_secrets_are_rejected_at_fulfill() {
 
     let request = h
         .engine
-        .create_secret_request(&thread.id, &agent.id, "tiny-secret", "short secret test", None)
+        .create_secret_request(
+            &thread.id,
+            &agent.id,
+            "tiny-secret",
+            "short secret test",
+            None,
+        )
         .await
         .unwrap();
     // A 5-byte secret must be rejected: redaction protection cannot safely guard tiny
     // strings without false positives.
-    let err = h
-        .engine
-        .fulfill_secret_request(&request.id, "12345")
-        .await;
+    let err = h.engine.fulfill_secret_request(&request.id, "12345").await;
     assert!(err.is_err(), "5-byte secret must be rejected");
     assert!(
         err.unwrap_err().to_string().contains("at least 6 bytes"),
@@ -1116,10 +1141,7 @@ async fn short_secrets_are_rejected_at_fulfill() {
     );
     // Whitespace-padded short secrets (including interior whitespace) must not bypass the minimum.
     for padded in ["  123  ", "\t12345\n", "      ", "ab    cd", "a b c d e"] {
-        let padded_err = h
-            .engine
-            .fulfill_secret_request(&request.id, padded)
-            .await;
+        let padded_err = h.engine.fulfill_secret_request(&request.id, padded).await;
         assert!(
             padded_err.is_err(),
             "whitespace-padded secret {padded:?} must be rejected"
@@ -1157,7 +1179,13 @@ async fn expired_secret_requests_cannot_be_fulfilled_and_leave_no_orphan() {
 
     let request = h
         .engine
-        .create_secret_request(&thread.id, &agent.id, "expiring", "expiry race test", Some(60))
+        .create_secret_request(
+            &thread.id,
+            &agent.id,
+            "expiring",
+            "expiry race test",
+            Some(60),
+        )
         .await
         .unwrap();
     // Force expiry directly in SQL, simulating the race where the request expires
@@ -1219,7 +1247,12 @@ async fn fork_redacts_registered_secret_in_source_thread_title() {
         "forked thread title must not carry the registered secret: {}",
         forked.title
     );
-    let messages = h.engine.db().list_messages(&forked.id, 0, 10).await.unwrap();
+    let messages = h
+        .engine
+        .db()
+        .list_messages(&forked.id, 0, 10)
+        .await
+        .unwrap();
     let snapshot = &messages[0].content;
     assert!(
         !snapshot.contains(canary),
@@ -1521,10 +1554,18 @@ async fn mcp_send_teammate_message_with_recipient_thread_id_cannot_bypass_hop_li
     };
 
     let rejected: Vec<_> = halted.iter().filter(|(_, s)| s == "REJECTED").collect();
-    assert_eq!(rejected.len(), 1, "expected exactly one hop-4 halt: {halted:?}");
+    assert_eq!(
+        rejected.len(),
+        1,
+        "expected exactly one hop-4 halt: {halted:?}"
+    );
     assert_eq!(rejected[0].0, 4);
     let hops: Vec<i64> = halted.iter().map(|(h, _)| *h).collect();
-    assert_eq!(hops, vec![0, 1, 2, 3, 4], "hops must strictly increment: {hops:?}");
+    assert_eq!(
+        hops,
+        vec![0, 1, 2, 3, 4],
+        "hops must strictly increment: {hops:?}"
+    );
 
     let nested = nested_results.lock().unwrap().clone();
     assert_eq!(
@@ -1785,18 +1826,36 @@ async fn mcp_submit_output_ask_user_routine_no_update_and_child_failure_redact_s
 
     let updated_task = engine.db().get_delegated_task(&task.id).await.unwrap();
     let out_json = updated_task.output_json.unwrap().to_string();
-    assert!(!out_json.contains(ghp_secret), "raw ghp in output_json: {out_json}");
-    assert!(!out_json.contains(custom_secret), "raw vault secret in output_json: {out_json}");
+    assert!(
+        !out_json.contains(ghp_secret),
+        "raw ghp in output_json: {out_json}"
+    );
+    assert!(
+        !out_json.contains(custom_secret),
+        "raw vault secret in output_json: {out_json}"
+    );
     assert!(out_json.contains("[REDACTED"));
 
     let summary = updated_task.summary.unwrap_or_default();
-    assert!(!summary.contains(ghp_secret), "raw ghp in child summary: {summary}");
-    assert!(!summary.contains(custom_secret), "raw vault secret in child summary: {summary}");
+    assert!(
+        !summary.contains(ghp_secret),
+        "raw ghp in child summary: {summary}"
+    );
+    assert!(
+        !summary.contains(custom_secret),
+        "raw vault secret in child summary: {summary}"
+    );
 
     let attentions = engine.db().list_open_attention_items().await.unwrap();
     let att_json = serde_json::to_string(&attentions).unwrap();
-    assert!(!att_json.contains(ghp_secret), "raw ghp in attention_items: {att_json}");
-    assert!(!att_json.contains(custom_secret), "raw vault secret in attention_items: {att_json}");
+    assert!(
+        !att_json.contains(ghp_secret),
+        "raw ghp in attention_items: {att_json}"
+    );
+    assert!(
+        !att_json.contains(custom_secret),
+        "raw vault secret in attention_items: {att_json}"
+    );
 
     let events: Vec<String> = sqlx::query_scalar(
         "SELECT payload_json FROM orchestration_events WHERE event_type = 'routine.no_update'",
@@ -1811,8 +1870,14 @@ async fn mcp_submit_output_ask_user_routine_no_update_and_child_failure_redact_s
 
     while let Ok(evt) = ws_rx.try_recv() {
         let serialized = serde_json::to_string(&evt).unwrap();
-        assert!(!serialized.contains(ghp_secret), "raw ghp in WS event: {serialized}");
-        assert!(!serialized.contains(custom_secret), "raw vault secret in WS event: {serialized}");
+        assert!(
+            !serialized.contains(ghp_secret),
+            "raw ghp in WS event: {serialized}"
+        );
+        assert!(
+            !serialized.contains(custom_secret),
+            "raw vault secret in WS event: {serialized}"
+        );
     }
 }
 
@@ -1906,7 +1971,13 @@ async fn teammate_hop_count_persists_across_subagent_wakeup_turn_boundary() {
     assert_eq!(ping.hop_count, 0);
 
     // Pop and run the teammate wakeup on Alpha's thread.
-    let queued = h.engine.db().pop_next_mailbox(&t_alpha.id).await.unwrap().unwrap();
+    let queued = h
+        .engine
+        .db()
+        .pop_next_mailbox(&t_alpha.id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(queued.metadata["hop_count"], 0);
     h.engine.start_background_workers();
     // Re-enqueue so the background worker runs with teammate_wake binding.
@@ -1927,11 +1998,19 @@ async fn teammate_hop_count_persists_across_subagent_wakeup_turn_boundary() {
         .unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
-        let msgs = h.engine.db().list_latest_messages(&t_alpha.id, 10).await.unwrap();
+        let msgs = h
+            .engine
+            .db()
+            .list_latest_messages(&t_alpha.id, 10)
+            .await
+            .unwrap();
         if msgs.iter().any(|m| m.role == MessageRole::Assistant) {
             break;
         }
-        assert!(std::time::Instant::now() < deadline, "wakeup turn did not run");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "wakeup turn did not run"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 
@@ -2056,7 +2135,11 @@ async fn dropped_turn_future_revokes_mcp_token_and_recovers_thread_state() {
     });
 
     entered.notified().await;
-    let tok = captured_token.lock().unwrap().clone().expect("token issued");
+    let tok = captured_token
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("token issued");
     assert!(engine.mcp_sessions().resolve(&tok).is_some());
 
     // Abort/drop the turn future mid-flight (simulating dropped HTTP steer connection).
@@ -2090,7 +2173,9 @@ async fn fulfilled_secret_request_injects_scoped_env_into_turn_without_leaking()
     init_repo(&repo);
     let repo_path = repo.to_string_lossy().to_string();
 
-    let captured_secret_env = Arc::new(Mutex::new(std::collections::BTreeMap::<String, String>::new()));
+    let captured_secret_env = Arc::new(Mutex::new(
+        std::collections::BTreeMap::<String, String>::new(),
+    ));
     let captured_prompt = Arc::new(Mutex::new(String::new()));
     let cse = Arc::clone(&captured_secret_env);
     let cp = Arc::clone(&captured_prompt);
@@ -2139,12 +2224,19 @@ async fn fulfilled_secret_request_injects_scoped_env_into_turn_without_leaking()
 
     let env = captured_secret_env.lock().unwrap().clone();
     assert_eq!(
-        env.get("OPENSUI_SECRET_STAGING_DEPLOY_TOKEN").map(String::as_str),
+        env.get("OPENSUI_SECRET_STAGING_DEPLOY_TOKEN")
+            .map(String::as_str),
         Some(secret_value)
     );
     assert!(!captured_prompt.lock().unwrap().contains(secret_value));
-    let messages = engine.db().list_latest_messages(&thread.id, 20).await.unwrap();
-    assert!(!serde_json::to_string(&messages).unwrap().contains(secret_value));
+    let messages = engine
+        .db()
+        .list_latest_messages(&thread.id, 20)
+        .await
+        .unwrap();
+    assert!(!serde_json::to_string(&messages)
+        .unwrap()
+        .contains(secret_value));
 }
 
 #[tokio::test]
@@ -2180,11 +2272,19 @@ async fn teammate_hop_count_propagates_across_thread_send_and_fork() {
     h.engine.start_background_workers();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
-        let msgs = h.engine.db().list_latest_messages(&t_alpha.id, 10).await.unwrap();
+        let msgs = h
+            .engine
+            .db()
+            .list_latest_messages(&t_alpha.id, 10)
+            .await
+            .unwrap();
         if msgs.iter().any(|m| m.role == MessageRole::Assistant) {
             break;
         }
-        assert!(std::time::Instant::now() < deadline, "wakeup turn did not run");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "wakeup turn did not run"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 
@@ -2293,7 +2393,9 @@ async fn aborted_turn_guard_does_not_corrupt_replacement_turn_state() {
             &self,
             _req: opensui_acp::ProviderTurnRequest,
         ) -> Result<ProviderTurnResponse, opensui_acp::ProviderError> {
-            let n = self.call_num.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let n = self
+                .call_num
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if n == 0 {
                 self.first_entered.notify_waiters();
                 std::future::pending::<()>().await;

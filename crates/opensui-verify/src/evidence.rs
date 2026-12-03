@@ -25,10 +25,7 @@ impl VerificationIndependenceLevel {
     }
 
     pub fn can_mark_verified(&self) -> bool {
-        matches!(
-            self,
-            Self::ControlPlaneVerified | Self::ExternalCiVerified
-        )
+        matches!(self, Self::ControlPlaneVerified | Self::ExternalCiVerified)
     }
 
     pub fn trusted(&self) -> bool {
@@ -112,7 +109,6 @@ pub struct VerificationEvidence {
     started_at: DateTime<Utc>,
     finished_at: DateTime<Utc>,
 }
-
 
 impl<'de> Deserialize<'de> for VerificationEvidence {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -334,8 +330,9 @@ mod tests {
 
     #[test]
     fn evidence_enforces_independence_level_at_object_boundary() {
-        let worker = VerificationEvidence::new(parts(VerificationIndependenceLevel::WorkerSelfCheck))
-            .unwrap();
+        let worker =
+            VerificationEvidence::new(parts(VerificationIndependenceLevel::WorkerSelfCheck))
+                .unwrap();
         assert!(!worker.can_mark_verified());
         let control_plane =
             VerificationEvidence::new(parts(VerificationIndependenceLevel::ControlPlaneVerified))
@@ -357,7 +354,8 @@ mod tests {
             VerificationEvidence::new(parts(VerificationIndependenceLevel::ControlPlaneVerified))
                 .unwrap();
         let mut json = serde_json::to_value(&evidence).unwrap();
-        json["artifact_manifest_hash"] = serde_json::Value::String(format!("blake3:{}", "0".repeat(64)));
+        json["artifact_manifest_hash"] =
+            serde_json::Value::String(format!("blake3:{}", "0".repeat(64)));
         let err = serde_json::from_value::<VerificationEvidence>(json).unwrap_err();
         assert!(err.to_string().contains("manifest hash mismatch"));
     }

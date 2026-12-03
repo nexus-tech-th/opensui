@@ -283,13 +283,7 @@ impl WikiGenerator {
         let mut page_keys = Vec::with_capacity(plans.len());
 
         for plan in &plans {
-            let input = self.render_page(
-                repo_index_id,
-                &config,
-                plan,
-                snapshot,
-                redaction,
-            );
+            let input = self.render_page(repo_index_id, &config, plan, snapshot, redaction);
             let source_count = input.sources.len();
             let title = input.title.clone();
             let page_id = repository.upsert_wiki_page(repo_index_id, &input).await?;
@@ -377,7 +371,13 @@ impl WikiGenerator {
             b.importance_score
                 .partial_cmp(&a.importance_score)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| (&a.file_path, a.start_line, &a.name).cmp(&(&b.file_path, b.start_line, &b.name)))
+                .then_with(|| {
+                    (&a.file_path, a.start_line, &a.name).cmp(&(
+                        &b.file_path,
+                        b.start_line,
+                        &b.name,
+                    ))
+                })
         });
         symbols.truncate(self.max_symbols_per_page);
 
@@ -427,10 +427,7 @@ impl WikiGenerator {
 fn order_plans(plans: Vec<WikiPagePlan>) -> IndexResult<Vec<WikiPagePlan>> {
     let mut by_key = HashMap::new();
     for plan in &plans {
-        if by_key
-            .insert(plan.page_key.clone(), plan.clone())
-            .is_some()
-        {
+        if by_key.insert(plan.page_key.clone(), plan.clone()).is_some() {
             return Err(IndexError::InvalidInput(format!(
                 "duplicate wiki page key {}",
                 plan.page_key
@@ -483,9 +480,7 @@ fn resolve_plan_files<'a>(
             continue;
         }
         let glob = if selector.contains(['*', '?', '[']) {
-            Glob::new(selector)
-                .ok()
-                .map(|glob| glob.compile_matcher())
+            Glob::new(selector).ok().map(|glob| glob.compile_matcher())
         } else {
             None
         };
@@ -499,7 +494,10 @@ fn resolve_plan_files<'a>(
             } else {
                 file.path.starts_with(&format!("{selector}/"))
             };
-            let glob_match = glob.as_ref().map(|glob| glob.is_match(&file.path)).unwrap_or(false);
+            let glob_match = glob
+                .as_ref()
+                .map(|glob| glob.is_match(&file.path))
+                .unwrap_or(false);
             if exact || prefix || glob_match {
                 selected.insert(file.path.as_str(), file);
                 if selected.len() >= max_files {
@@ -592,7 +590,11 @@ fn render_markdown(
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let exported_count = evidence.symbols.iter().filter(|symbol| symbol.exported).count();
+    let exported_count = evidence
+        .symbols
+        .iter()
+        .filter(|symbol| symbol.exported)
+        .count();
     body.push_str(&format!(
         "- Indexed scope: {} files ({}).\n",
         evidence.files.len(),
@@ -696,11 +698,7 @@ fn render_markdown(
     body
 }
 
-fn build_mermaid(
-    plan: &WikiPagePlan,
-    evidence: &PageEvidence<'_>,
-    max_edges: usize,
-) -> String {
+fn build_mermaid(plan: &WikiPagePlan, evidence: &PageEvidence<'_>, max_edges: usize) -> String {
     let overview = plan.parent_page_key.is_none();
     let mut lines = vec!["flowchart TD".to_string()];
     let mut node_ids: BTreeMap<String, String> = BTreeMap::new();
@@ -787,9 +785,7 @@ fn line_citation(path: &str, start_line: usize, end_line: Option<usize>) -> Stri
 }
 
 fn md_escape(value: &str) -> String {
-    value
-        .replace('|', "\\|")
-        .replace(['\n', '\r'], " ")
+    value.replace('|', "\\|").replace(['\n', '\r'], " ")
 }
 
 fn build_globset(patterns: &[String]) -> Option<globset::GlobSet> {

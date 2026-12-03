@@ -317,6 +317,7 @@ path_contains_dir() {
 }
 
 escape_double_quoted_path() {
+    # shellcheck disable=SC2016  # the final sed pattern intentionally matches a literal backtick
     printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\$/\\$/g' -e 's/`/\\`/g'
 }
 

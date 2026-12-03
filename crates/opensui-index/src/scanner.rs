@@ -483,11 +483,19 @@ mod tests {
         fs::write(root.join("src/.gitignore"), "nested/\n").unwrap();
         fs::write(root.join("root-ignored.rs"), "pub fn ignored() {}\n").unwrap();
         fs::write(root.join("src/nested/ignored.rs"), "pub fn ignored() {}\n").unwrap();
-        fs::write(root.join("src/nested/deeper/also_ignored.rs"), "pub fn ignored() {}\n").unwrap();
+        fs::write(
+            root.join("src/nested/deeper/also_ignored.rs"),
+            "pub fn ignored() {}\n",
+        )
+        .unwrap();
         fs::write(root.join("src/kept.rs"), "pub fn kept() {}\n").unwrap();
 
         let scan = RepoScanner::default().scan(root).unwrap();
-        let paths = scan.files.iter().map(|file| file.path.as_str()).collect::<Vec<_>>();
+        let paths = scan
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect::<Vec<_>>();
         assert!(paths.contains(&"src/kept.rs"));
         assert!(!paths.contains(&"root-ignored.rs"));
         assert!(!paths.contains(&"src/nested/ignored.rs"));
@@ -508,7 +516,11 @@ mod tests {
         symlink(root.join("real"), root.join("linked-dir")).unwrap();
 
         let scan = RepoScanner::default().scan(root).unwrap();
-        let paths = scan.files.iter().map(|file| file.path.as_str()).collect::<Vec<_>>();
+        let paths = scan
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect::<Vec<_>>();
         assert!(paths.contains(&"real/kept.rs"));
         assert!(!paths.contains(&"linked.rs"));
         assert!(!paths.iter().any(|path| path.starts_with("linked-dir/")));

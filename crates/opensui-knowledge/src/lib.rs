@@ -26,12 +26,12 @@ pub use redaction::{
     ensure_no_secret_material, redact_and_classify, RedactionOutcome, RedactionStatus,
 };
 
+pub use store::{
+    DirectiveRecord, DirectiveUsageInput, KnowledgeRepository, LearningCandidateInsert,
+};
 pub use turn_injector::{
     CognitionOmission, CognitionTurnBundle, CognitionTurnInjector, CognitionTurnInput,
     InjectedFailureLearning, InjectedMemory,
-};
-pub use store::{
-    DirectiveRecord, DirectiveUsageInput, KnowledgeRepository, LearningCandidateInsert,
 };
 
 pub use retrieval::{

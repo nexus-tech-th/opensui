@@ -1,0 +1,7 @@
+# The Rust toolchain that CI, release builds and local development all use.
+# Bump it in its own pull request and fix any new lints there, so a new Rust release
+# never turns every open pull request red at once.
+[toolchain]
+channel = "1.97.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

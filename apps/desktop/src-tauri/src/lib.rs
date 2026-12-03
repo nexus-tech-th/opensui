@@ -241,7 +241,10 @@ fn get_desktop_status(state: tauri::State<'_, DesktopState>) -> DesktopStatus {
 }
 
 fn valid_internal_route(hash: &str) -> bool {
-    hash.starts_with("#/") && hash.chars().all(|ch| !ch.is_control() && !ch.is_whitespace())
+    hash.starts_with("#/")
+        && hash
+            .chars()
+            .all(|ch| !ch.is_control() && !ch.is_whitespace())
 }
 
 fn validated_internal_route(hash: Option<String>) -> Result<Option<String>, String> {

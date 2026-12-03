@@ -1,0 +1,7 @@
+# Commits that only reformat code. GitHub blame skips them automatically; locally run
+#   git config blame.ignoreRevsFile .git-blame-ignore-revs
+
+# style: apply rustfmt to the workspace
+af8a299cfd11de92a05e3b32669062d5692e39b4
+# style: apply rustfmt to the desktop shell
+971ebcb3653efb2075b8b966b2a6302a70e083d5

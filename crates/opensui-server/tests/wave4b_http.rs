@@ -513,7 +513,6 @@ async fn forge_webhook_rejects_missing_delivery_id_and_stale_timestamp() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
-
 // ---------- R3 remediation regression tests ----------
 
 /// Desktop adoption proof: unauthenticated loopback HMAC challenge, exact deterministic
@@ -563,7 +562,11 @@ async fn adoption_proof_is_loopback_hmac_challenge_without_token_echo() {
             Some(json!({ "nonce": bad })),
         )
         .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "nonce {bad:?} must be rejected");
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "nonce {bad:?} must be rejected"
+        );
     }
 }
 
@@ -682,7 +685,10 @@ async fn real_github_webhook_without_timestamp_succeeds_and_replays_cleanly() {
                 .unwrap();
             let status = response.status();
             let text = String::from_utf8(
-                to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec(),
+                to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap()
+                    .to_vec(),
             )
             .unwrap();
             (status, text)
@@ -690,7 +696,11 @@ async fn real_github_webhook_without_timestamp_succeeds_and_replays_cleanly() {
     };
 
     let (status, text) = send("delivery-real-1").await;
-    assert_eq!(status, StatusCode::OK, "real GitHub webhook without timestamp must succeed: {text}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "real GitHub webhook without timestamp must succeed: {text}"
+    );
 
     // Duplicate delivery: clean replay, never a 500.
     let (status, text) = send("delivery-real-1").await;
@@ -712,7 +722,6 @@ async fn real_github_webhook_without_timestamp_succeeds_and_replays_cleanly() {
     .unwrap();
     assert_eq!(event_type.as_deref(), Some("pull_request"));
 }
-
 
 // ---------- R3b server regression tests ----------
 
@@ -778,7 +787,11 @@ async fn local_tofu_enrollment_persists_local_tofu_provenance() {
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "local tofu completion failed: {text}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "local tofu completion failed: {text}"
+    );
     let body: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(body["verification_state"], "operator_tofu");
 
@@ -840,7 +853,10 @@ async fn regenerate_pr_guide_without_real_diff_is_degraded() {
     assert_eq!(regen2["has_diff_evidence"], true);
     assert_eq!(regen2["coverage_complete"], true);
     let guide2 = fixture.engine.read_pr_guide(&pr2.id).await.unwrap();
-    assert_eq!(guide2["status"], "ready", "real diff must produce ready: {guide2}");
+    assert_eq!(
+        guide2["status"], "ready",
+        "real diff must produce ready: {guide2}"
+    );
     assert_eq!(guide2["coverage_complete"], true);
     assert_eq!(guide2["evidence_state"], "diff_grounded");
     assert_eq!(guide2["head_sha"], "ready-head-1");
@@ -851,7 +867,9 @@ async fn regenerate_pr_guide_without_real_diff_is_degraded() {
         "expected production read_pr_guide to emit unified_diff: {guide2}"
     );
     assert!(
-        guide2["stops"].as_array().is_some_and(|stops| !stops.is_empty()),
+        guide2["stops"]
+            .as_array()
+            .is_some_and(|stops| !stops.is_empty()),
         "expected production read_pr_guide to emit stops: {guide2}"
     );
 }
@@ -894,7 +912,11 @@ async fn notification_webhook_fires_real_http_post_on_dispatch_and_attention() {
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "webhook create failed: {created}");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "webhook create failed: {created}"
+    );
 
     let item = fixture
         .engine
@@ -917,7 +939,10 @@ async fn notification_webhook_fires_real_http_post_on_dispatch_and_attention() {
         .dispatch_attention_notification(&item)
         .await
         .unwrap();
-    assert_eq!(dispatch["results"][0]["ok"], true, "dispatch failed: {dispatch}");
+    assert_eq!(
+        dispatch["results"][0]["ok"], true,
+        "dispatch failed: {dispatch}"
+    );
     assert_eq!(dispatch["results"][0]["status"], 200);
 
     // 2. Async queue_attention_notifications also delivers over HTTP.
@@ -995,7 +1020,12 @@ async fn cookie_authenticated_ws_rejects_cross_port_loopback_origin_and_allows_s
         .header("cookie", &cookie_pair)
         .body(axum::body::Body::empty())
         .unwrap();
-    let same_origin_resp = fixture.router.clone().oneshot(same_origin_req).await.unwrap();
+    let same_origin_resp = fixture
+        .router
+        .clone()
+        .oneshot(same_origin_req)
+        .await
+        .unwrap();
     assert_ne!(same_origin_resp.status(), StatusCode::FORBIDDEN);
     assert_ne!(same_origin_resp.status(), StatusCode::UNAUTHORIZED);
 }
@@ -1032,11 +1062,18 @@ async fn playbook_verify_redeems_opensui_secret_uri_into_redacted_env() {
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "create playbook failed: {pb_text}");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create playbook failed: {pb_text}"
+    );
     let pb: Value = serde_json::from_str(&pb_text).unwrap();
     let pb_id = pb["id"].as_str().unwrap();
 
-    for reference in [format!("opensui-secret://{secret_id}"), secret_id.to_string()] {
+    for reference in [
+        format!("opensui-secret://{secret_id}"),
+        secret_id.to_string(),
+    ] {
         let (status, run_text, _) = request(
             &fixture.router,
             Method::POST,
@@ -1088,7 +1125,11 @@ async fn playbook_run_rejects_raw_secret_inputs_over_http_without_echo() {
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "create playbook failed: {pb_text}");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create playbook failed: {pb_text}"
+    );
     let pb: Value = serde_json::from_str(&pb_text).unwrap();
     let pb_id = pb["id"].as_str().unwrap();
     let raw = "plain-http-secret-input-7788";
@@ -1117,9 +1158,16 @@ async fn playbook_run_rejects_raw_secret_inputs_over_http_without_echo() {
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "raw input must fail: {run_text}");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "raw input must fail: {run_text}"
+    );
     assert!(run_text.contains("vault secret references"));
-    assert!(!run_text.contains(raw), "error echoed raw input: {run_text}");
+    assert!(
+        !run_text.contains(raw),
+        "error echoed raw input: {run_text}"
+    );
 }
 
 #[tokio::test]
@@ -1137,7 +1185,11 @@ async fn playbook_run_rejects_secret_shaped_inline_ir_over_http_without_echo() {
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "create playbook failed: {pb_text}");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create playbook failed: {pb_text}"
+    );
     let pb: Value = serde_json::from_str(&pb_text).unwrap();
     let pb_id = pb["id"].as_str().unwrap();
 
@@ -1146,10 +1198,7 @@ async fn playbook_run_rejects_secret_shaped_inline_ir_over_http_without_echo() {
         "Bearer qzwfjrlpxvmc",
         "basic QZWFJRLPXVMC",
     ] {
-        for commands in [
-            json!([format!("true # {raw}")]),
-            json!(raw),
-        ] {
+        for commands in [json!([format!("true # {raw}")]), json!(raw)] {
             let (status, run_text, _) = request(
                 &fixture.router,
                 Method::POST,
@@ -1175,9 +1224,16 @@ async fn playbook_run_rejects_secret_shaped_inline_ir_over_http_without_echo() {
                 })),
             )
             .await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "inline secret must fail: {run_text}");
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "inline secret must fail: {run_text}"
+            );
             assert!(run_text.contains("vault secret references"));
-            assert!(!run_text.contains(raw), "error echoed inline secret: {run_text}");
+            assert!(
+                !run_text.contains(raw),
+                "error echoed inline secret: {run_text}"
+            );
         }
     }
     let run_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM playbook_runs")
@@ -1303,7 +1359,11 @@ async fn invalid_stored_playbook_run_is_a_validation_400_with_actionable_detail(
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "create playbook failed: {pb_text}");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create playbook failed: {pb_text}"
+    );
     let pb: Value = serde_json::from_str(&pb_text).unwrap();
     assert_eq!(pb["is_valid"], false);
     assert!(pb["validation_error"]
@@ -1320,8 +1380,15 @@ async fn invalid_stored_playbook_run_is_a_validation_400_with_actionable_detail(
         Some(json!({})),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "validation failure must be a 400: {run_text}");
-    assert!(run_text.contains("verification not configured"), "unactionable error: {run_text}");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "validation failure must be a 400: {run_text}"
+    );
+    assert!(
+        run_text.contains("verification not configured"),
+        "unactionable error: {run_text}"
+    );
 }
 
 #[tokio::test]
@@ -1337,7 +1404,11 @@ async fn short_secret_rejected_and_forged_system_thread_cannot_redeem_webhook_se
         Some(json!({ "name": "short_pin", "value": "12345" })),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "short secret must fail: {body}");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "short secret must fail: {body}"
+    );
 
     // 2. Notification webhook secret stored under ("system", "system") must NOT be redeemable
     // via a playbook run passing `"thread_id": "system"`.
@@ -1354,10 +1425,13 @@ async fn short_secret_rejected_and_forged_system_thread_cannot_redeem_webhook_se
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "webhook create failed: {wh_text}");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "webhook create failed: {wh_text}"
+    );
     let wh: Value = serde_json::from_str(&wh_text).unwrap();
-    let ref_json: Value =
-        serde_json::from_str(wh["url_secret_ref"].as_str().unwrap()).unwrap();
+    let ref_json: Value = serde_json::from_str(wh["url_secret_ref"].as_str().unwrap()).unwrap();
     let webhook_secret_id = ref_json["id"].as_str().unwrap();
 
     let (status, pb_text, _) = request(
@@ -1438,7 +1512,8 @@ async fn create_http_gate_run(fixture: &Fixture, slug: &str) -> (String, String)
         "/api/playbooks",
         &bearer(),
         Some(json!({"slug": slug, "title": slug, "markdown": "# gate\n"})),
-    ).await;
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let playbook: Value = serde_json::from_str(&body).unwrap();
     let playbook_id = playbook["id"].as_str().unwrap();
@@ -1452,7 +1527,8 @@ async fn create_http_gate_run(fixture: &Fixture, slug: &str) -> (String, String)
             "agent_id": fixture.agent_id,
             "repo_path": fixture.repo_path,
         })),
-    ).await;
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let run: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(run["status"], "WAITING_HUMAN");
@@ -1488,7 +1564,11 @@ async fn run_playbook_gate_continuation(fixture: &Fixture) {
             .await
             .unwrap()
             .unwrap();
-        fixture.engine.run_claimed_outbox_effect(&claim).await.unwrap();
+        fixture
+            .engine
+            .run_claimed_outbox_effect(&claim)
+            .await
+            .unwrap();
     }
 }
 
@@ -1501,12 +1581,30 @@ async fn http_playbook_gate_approve_continues_and_duplicate_resolution_conflicts
     let first_headers = bearer();
     let second_headers = bearer();
     let (first, second) = tokio::join!(
-        request(&fixture.router, Method::POST, &path, &first_headers, Some(payload.clone())),
-        request(&fixture.router, Method::POST, &path, &second_headers, Some(payload)),
+        request(
+            &fixture.router,
+            Method::POST,
+            &path,
+            &first_headers,
+            Some(payload.clone())
+        ),
+        request(
+            &fixture.router,
+            Method::POST,
+            &path,
+            &second_headers,
+            Some(payload)
+        ),
     );
     let statuses = [first.0, second.0];
-    assert!(statuses.contains(&StatusCode::OK), "first={first:?} second={second:?}");
-    assert!(statuses.contains(&StatusCode::CONFLICT), "first={first:?} second={second:?}");
+    assert!(
+        statuses.contains(&StatusCode::OK),
+        "first={first:?} second={second:?}"
+    );
+    assert!(
+        statuses.contains(&StatusCode::CONFLICT),
+        "first={first:?} second={second:?}"
+    );
     let applied: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM playbook_gate_instances WHERE run_id = ? AND status = 'APPLIED'",
     )
@@ -1514,7 +1612,10 @@ async fn http_playbook_gate_approve_continues_and_duplicate_resolution_conflicts
     .fetch_one(fixture.engine.db().pool())
     .await
     .unwrap();
-    assert_eq!(applied, 1, "duplicate HTTP resolution must not double-apply the gate");
+    assert_eq!(
+        applied, 1,
+        "duplicate HTTP resolution must not double-apply the gate"
+    );
 
     run_playbook_gate_continuation(&fixture).await;
     let status: String = sqlx::query_scalar("SELECT status FROM playbook_runs WHERE id = ?")
@@ -1535,7 +1636,8 @@ async fn http_playbook_gate_reject_fails_run() {
         &format!("/api/attention/{attention_id}/resolve"),
         &bearer(),
         Some(json!({"choice": "Reject"})),
-    ).await;
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let response: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(response["playbook_gate"]["decision"], "rejected");
@@ -1562,7 +1664,8 @@ async fn http_playbook_gate_resolution_on_cancelled_run_conflicts() {
         &format!("/api/attention/{attention_id}/resolve"),
         &bearer(),
         Some(json!({"choice": "Approve"})),
-    ).await;
+    )
+    .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert!(body.contains("terminal"));
     let run_status: String = sqlx::query_scalar("SELECT status FROM playbook_runs WHERE id = ?")

@@ -608,7 +608,8 @@ impl ConnectRepository {
             .collect::<Result<Vec<_>, _>>()?;
         let terminal_status = |item: &opensui_protocol::AttentionItem| {
             let payload = item.resolution_payload.as_ref()?;
-            let bool_key = |key: &str| payload.get(key).and_then(|value| value.as_bool()) == Some(true);
+            let bool_key =
+                |key: &str| payload.get(key).and_then(|value| value.as_bool()) == Some(true);
             let str_key = |key: &str| payload.get(key).and_then(|value| value.as_str());
             if bool_key("cancelled") || str_key("cause") == Some("cancelled") {
                 return Some(ConnectPairingCancellationStatus::AlreadyCancelled);
@@ -648,7 +649,9 @@ impl ConnectRepository {
                 terminal_items
                     .iter()
                     .filter_map(|item| terminal_status(item).map(|status| (item, status)))
-                    .find(|(_, status)| *status != ConnectPairingCancellationStatus::EnrollmentCommitted)
+                    .find(|(_, status)| {
+                        *status != ConnectPairingCancellationStatus::EnrollmentCommitted
+                    })
             });
         if let Some((item, status)) = existing_terminal {
             let outcome_device_id = item
@@ -668,13 +671,11 @@ impl ConnectRepository {
             });
         }
 
-        let session_expired: bool = sqlx::query_scalar(
-            "SELECT julianday(?) <= julianday(?)",
-        )
-        .bind(&expires_at)
-        .bind(&now)
-        .fetch_one(&mut *tx)
-        .await?;
+        let session_expired: bool = sqlx::query_scalar("SELECT julianday(?) <= julianday(?)")
+            .bind(&expires_at)
+            .bind(&now)
+            .fetch_one(&mut *tx)
+            .await?;
         if session_expired {
             // A daemon/session expiry is already the terminal truth. Cancellation must report that
             // truth, but it still owns cleanup of rows that were open when the operator pressed

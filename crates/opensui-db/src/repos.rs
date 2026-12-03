@@ -53,13 +53,7 @@ pub enum DevicePairingCommitFault {
 
 #[cfg(not(feature = "pairing-fault-injection"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DevicePairingCommitFault {
-    Rollback,
-    CommittedThenError,
-    AmbiguousRollback,
-    AmbiguousCommitted,
-    PendingCommit,
-}
+pub(crate) enum DevicePairingCommitFault {}
 
 fn no_pairing_claim_recovery() -> DevicePairingClaimRecovery {
     Box::new(|_| {})
@@ -2746,7 +2740,11 @@ impl Database {
             tx.commit().await?;
             return Ok(None);
         };
-        let bare = current.payload.get("prompt").and_then(|v| v.as_str()).is_none()
+        let bare = current
+            .payload
+            .get("prompt")
+            .and_then(|v| v.as_str())
+            .is_none()
             && current
                 .payload
                 .get("input_message_id")
@@ -2876,7 +2874,11 @@ impl Database {
         };
         let causal_rowid: i64 = row.try_get("causal_rowid")?;
         let mut effect = row_to_outbox(row)?;
-        if effect.payload.get("input_message_id").is_some_and(|v| v.is_string()) {
+        if effect
+            .payload
+            .get("input_message_id")
+            .is_some_and(|v| v.is_string())
+        {
             return Ok(None);
         }
         // Folding rewrites history at the completion wake's rowid. If any later wake for
@@ -2902,9 +2904,8 @@ impl Database {
             return Ok(None);
         };
         let mut payload = effect.payload.clone();
-        payload["prompt"] = serde_json::Value::String(format!(
-            "{base_prompt}\n\n{followup_prompt}"
-        ));
+        payload["prompt"] =
+            serde_json::Value::String(format!("{base_prompt}\n\n{followup_prompt}"));
         if !payload.get("followups").is_some_and(|v| v.is_array()) {
             payload["followups"] = serde_json::json!([]);
         }
@@ -3141,9 +3142,15 @@ impl Database {
                         WHERE member.effect_id = outbox_effects.id AND task.delivered_at IS NULL
                     ))",
         )
-            .bind(status).bind(error).bind(retry.unwrap_or(now).to_rfc3339()).bind(now.to_rfc3339()).bind(&effect.id).bind(effect.attempts)
-            .bind(status)
-            .execute(self.pool()).await?;
+        .bind(status)
+        .bind(error)
+        .bind(retry.unwrap_or(now).to_rfc3339())
+        .bind(now.to_rfc3339())
+        .bind(&effect.id)
+        .bind(effect.attempts)
+        .bind(status)
+        .execute(self.pool())
+        .await?;
         // Claim loss is a normal control-flow outcome, never an error: zero rows means
         // the exact claim (id + attempts + RUNNING) no longer belongs to this delivery —
         // the row was reaped and reclaimed by a newer generation, already settled, or
@@ -3164,7 +3171,6 @@ impl Database {
             .await?;
         Ok(())
     }
-
 
     // =========================== RUNTIME SESSIONS & LOOP SAFETY ===========================
 
@@ -3787,7 +3793,6 @@ impl Database {
         row_to_attention(row)
     }
 
-
     /// Atomically resolve a live device pairing only while its daemon deadline is still in
     /// the future. The deadline check is part of the same conditional write, so a reaper and a
     /// human approval cannot both win across a TOCTOU precheck.
@@ -3796,11 +3801,9 @@ impl Database {
         attention_id: &str,
         resolution: serde_json::Value,
     ) -> DbResult<(AttentionItem, Vec<AttentionItem>)> {
-        self.resolve_device_pairing_attention_item_with_claim_hook(
-            attention_id,
-            resolution,
-            |_| Ok(no_pairing_claim_recovery()),
-        )
+        self.resolve_device_pairing_attention_item_with_claim_hook(attention_id, resolution, |_| {
+            Ok(no_pairing_claim_recovery())
+        })
         .await
     }
 
@@ -3914,7 +3917,10 @@ impl Database {
             .bind(item.context.as_ref().map(|c| c.to_string()).unwrap_or_else(|| "null".into()))
             .fetch_all(&mut *tx)
             .await?;
-            siblings = rows.into_iter().map(row_to_attention).collect::<DbResult<Vec<_>>>()?;
+            siblings = rows
+                .into_iter()
+                .map(row_to_attention)
+                .collect::<DbResult<Vec<_>>>()?;
         }
         let mut claim_recovery = None;
         if resolution.get("choice").and_then(|v| v.as_str()) == Some("Approve pairing") {
@@ -3922,39 +3928,57 @@ impl Database {
         }
         let commit_result = match commit_fault {
             None => tx.commit().await,
+            #[cfg(feature = "pairing-fault-injection")]
             Some(DevicePairingCommitFault::Rollback) => {
                 drop(tx);
-                Err(sqlx::Error::Protocol("injected pairing commit rollback".into()))
+                Err(sqlx::Error::Protocol(
+                    "injected pairing commit rollback".into(),
+                ))
             }
+            #[cfg(feature = "pairing-fault-injection")]
             Some(DevicePairingCommitFault::AmbiguousRollback) => {
                 drop(tx);
-                Err(sqlx::Error::Protocol("injected ambiguous pairing commit".into()))
+                Err(sqlx::Error::Protocol(
+                    "injected ambiguous pairing commit".into(),
+                ))
             }
+            #[cfg(feature = "pairing-fault-injection")]
             Some(DevicePairingCommitFault::CommittedThenError) => {
                 let result = tx.commit().await;
                 if result.is_ok() {
-                    Err(sqlx::Error::Protocol("injected committed pairing commit error".into()))
+                    Err(sqlx::Error::Protocol(
+                        "injected committed pairing commit error".into(),
+                    ))
                 } else {
                     result
                 }
             }
+            #[cfg(feature = "pairing-fault-injection")]
             Some(DevicePairingCommitFault::AmbiguousCommitted) => {
                 let result = tx.commit().await;
                 if result.is_ok() {
-                    Err(sqlx::Error::Protocol("injected ambiguous pairing commit".into()))
+                    Err(sqlx::Error::Protocol(
+                        "injected ambiguous pairing commit".into(),
+                    ))
                 } else {
                     result
                 }
             }
+            #[cfg(feature = "pairing-fault-injection")]
             Some(DevicePairingCommitFault::PendingCommit) => std::future::pending().await,
+            #[cfg(not(feature = "pairing-fault-injection"))]
+            Some(fault) => match fault {},
         };
         if let Err(error) = commit_result {
             if let Some(recover) = claim_recovery {
-                let ambiguous_fault = matches!(
-                    commit_fault,
+                let ambiguous_fault = match commit_fault {
+                    #[cfg(feature = "pairing-fault-injection")]
                     Some(DevicePairingCommitFault::AmbiguousRollback)
-                        | Some(DevicePairingCommitFault::AmbiguousCommitted)
-                );
+                    | Some(DevicePairingCommitFault::AmbiguousCommitted) => true,
+                    #[cfg(not(feature = "pairing-fault-injection"))]
+                    Some(fault) => match fault {},
+                    _ => false,
+                };
                 let commit_state = if ambiguous_fault {
                     DevicePairingClaimCommitState::Indeterminate
                 } else {
@@ -4124,11 +4148,27 @@ impl Database {
         .bind(session_id)
         .fetch_all(self.pool())
         .await?;
-        let items = rows.into_iter().map(row_to_attention).collect::<DbResult<Vec<_>>>()?;
+        let items = rows
+            .into_iter()
+            .map(row_to_attention)
+            .collect::<DbResult<Vec<_>>>()?;
         Ok(items
             .iter()
-            .find(|item| item.resolution_payload.as_ref().and_then(|p| p.get("enrolled")).is_some())
-            .or_else(|| items.iter().find(|item| item.resolution_payload.as_ref().and_then(|p| p.get("sibling")).and_then(|v| v.as_bool()) != Some(true)))
+            .find(|item| {
+                item.resolution_payload
+                    .as_ref()
+                    .and_then(|p| p.get("enrolled"))
+                    .is_some()
+            })
+            .or_else(|| {
+                items.iter().find(|item| {
+                    item.resolution_payload
+                        .as_ref()
+                        .and_then(|p| p.get("sibling"))
+                        .and_then(|v| v.as_bool())
+                        != Some(true)
+                })
+            })
             .or_else(|| items.first())
             .cloned())
     }
@@ -4168,7 +4208,10 @@ impl Database {
         .bind(serde_json::to_string(&ids)?)
         .fetch_all(&mut *tx)
         .await?;
-        let items = rows.into_iter().map(row_to_attention).collect::<DbResult<Vec<_>>>()?;
+        let items = rows
+            .into_iter()
+            .map(row_to_attention)
+            .collect::<DbResult<Vec<_>>>()?;
         tx.commit().await?;
         Ok(items)
     }
@@ -5495,7 +5538,9 @@ mod tests {
         assert_eq!(status, "PENDING");
         assert_eq!(attempts, 0);
 
-        db.finish_outbox_claim(&claimed[0], None, None).await.unwrap();
+        db.finish_outbox_claim(&claimed[0], None, None)
+            .await
+            .unwrap();
         let claimed = db.claim_due_outbox(16).await.unwrap();
         assert_eq!(claimed.len(), 1);
         assert_eq!(claimed[0].id, later.id);
@@ -5577,10 +5622,7 @@ mod tests {
         }
 
         db.finish_outbox_claim(
-            claimed
-                .iter()
-                .find(|effect| effect.id == first.id)
-                .unwrap(),
+            claimed.iter().find(|effect| effect.id == first.id).unwrap(),
             None,
             None,
         )
@@ -5588,9 +5630,7 @@ mod tests {
         .unwrap();
         let claimed = db.claim_due_outbox(16).await.unwrap();
         assert!(
-            claimed
-                .iter()
-                .any(|effect| effect.id == blocked_ids[0]),
+            claimed.iter().any(|effect| effect.id == blocked_ids[0]),
             "the first successor becomes claimable once the predecessor finishes"
         );
         assert!(
@@ -5608,7 +5648,10 @@ mod tests {
         .fetch_one(db.pool())
         .await
         .unwrap();
-        assert_eq!(index_exists, 1, "migration 0026 must create the partial index");
+        assert_eq!(
+            index_exists, 1,
+            "migration 0026 must create the partial index"
+        );
 
         let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
             "EXPLAIN QUERY PLAN
@@ -5632,8 +5675,10 @@ mod tests {
             .iter()
             .map(|row| row.3.as_str())
             .collect::<Vec<_>>()
-            .join("
-");
+            .join(
+                "
+",
+            );
         assert!(
             detail.contains("idx_outbox_active_wake_parent"),
             "the correlated causal scan must use the partial expression index, plan was:
@@ -5770,10 +5815,14 @@ mod tests {
         let persisted_context = persisted.context.clone().unwrap();
         assert_eq!(persisted_context["device_id"], "dev_context");
         assert_eq!(persisted_context["sas"], "AAAA-BBBB-CCCC");
-        let expires = DateTime::parse_from_rfc3339(persisted_context["expires_at"].as_str().unwrap())
-            .unwrap()
-            .with_timezone(&Utc);
-        assert_eq!(expires, persisted.created_at + chrono::Duration::seconds(90));
+        let expires =
+            DateTime::parse_from_rfc3339(persisted_context["expires_at"].as_str().unwrap())
+                .unwrap()
+                .with_timezone(&Utc);
+        assert_eq!(
+            expires,
+            persisted.created_at + chrono::Duration::seconds(90)
+        );
 
         let (first, second) = tokio::join!(
             db.resolve_attention_item(&item.id, serde_json::json!({"choice":"Approve pairing"})),
@@ -5843,7 +5892,11 @@ mod tests {
             .is_err());
     }
 
-    async fn create_pairing_approval_item(db: &Database, agent_id: &str, session_id: &str) -> AttentionItem {
+    async fn create_pairing_approval_item(
+        db: &Database,
+        agent_id: &str,
+        session_id: &str,
+    ) -> AttentionItem {
         db.create_attention_item_with_context(
             agent_id,
             None,
@@ -5875,7 +5928,10 @@ mod tests {
         let second = create_pairing_approval_item(&db, &agent.id, "sess_atomic").await;
 
         let (claimed, siblings) = db
-            .resolve_device_pairing_attention_item(&first.id, serde_json::json!({"choice":"Approve pairing"}))
+            .resolve_device_pairing_attention_item(
+                &first.id,
+                serde_json::json!({"choice":"Approve pairing"}),
+            )
             .await
             .unwrap();
         assert_eq!(claimed.id, first.id);
@@ -5885,7 +5941,10 @@ mod tests {
         assert_eq!(sibling_payload["sibling"], true);
         assert_eq!(sibling_payload["cause"], "paired_elsewhere");
         assert!(db
-            .resolve_device_pairing_attention_item(&second.id, serde_json::json!({"choice":"Approve pairing"}))
+            .resolve_device_pairing_attention_item(
+                &second.id,
+                serde_json::json!({"choice":"Approve pairing"})
+            )
             .await
             .is_err());
     }
@@ -5902,7 +5961,11 @@ mod tests {
         );
         let a = a.unwrap();
         let b = b.unwrap();
-        let mut ids = a.iter().chain(&b).map(|item| item.id.as_str()).collect::<Vec<_>>();
+        let mut ids = a
+            .iter()
+            .chain(&b)
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>();
         ids.sort();
         ids.dedup();
         assert_eq!(ids, vec![sibling.id.as_str()]);
@@ -5921,23 +5984,35 @@ mod tests {
         let causal = create_pairing_approval_item(&db, &agent.id, "sess_recover").await;
         let sibling = create_pairing_approval_item(&db, &agent.id, "sess_recover").await;
         let (causal, siblings) = db
-            .resolve_device_pairing_attention_item(&causal.id, serde_json::json!({"choice":"Approve pairing"}))
+            .resolve_device_pairing_attention_item(
+                &causal.id,
+                serde_json::json!({"choice":"Approve pairing"}),
+            )
             .await
             .unwrap();
         assert_eq!(siblings[0].id, sibling.id);
         let enrolled = db
-            .commit_device_pairing_enrollment_outcome(&causal.id, true, "device enrollment committed")
+            .commit_device_pairing_enrollment_outcome(
+                &causal.id,
+                true,
+                "device enrollment committed",
+            )
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(enrolled.resolution_payload.as_ref().unwrap()["enrolled"], true);
+        assert_eq!(
+            enrolled.resolution_payload.as_ref().unwrap()["enrolled"],
+            true
+        );
         let recovered = db
             .get_device_pairing_terminal_outcome("sess_recover")
             .await
             .unwrap()
             .unwrap();
         assert_eq!(recovered.id, causal.id);
-        assert_eq!(recovered.resolution_payload.as_ref().unwrap()["enrolled"], true);
+        assert_eq!(
+            recovered.resolution_payload.as_ref().unwrap()["enrolled"],
+            true
+        );
     }
-
 }

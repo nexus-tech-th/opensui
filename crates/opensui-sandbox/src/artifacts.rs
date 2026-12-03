@@ -298,12 +298,18 @@ mod tests {
             .unwrap();
 
         let hex = artifact.artifact_hash.strip_prefix("blake3:").unwrap();
-        assert_eq!(artifact.storage_path, tmp.path().join("artifacts").join(&hex[..2]).join(hex));
+        assert_eq!(
+            artifact.storage_path,
+            tmp.path().join("artifacts").join(&hex[..2]).join(hex)
+        );
         let bytes = store.read(&artifact.artifact_hash).await.unwrap();
         let text = String::from_utf8(bytes).unwrap();
         assert!(!text.contains(canary));
         assert!(text.contains("[REDACTED_SECRET]"));
-        assert!(!artifact.metadata["secret"].as_str().unwrap().contains(canary));
+        assert!(!artifact.metadata["secret"]
+            .as_str()
+            .unwrap()
+            .contains(canary));
         assert_eq!(artifact.byte_size as usize, text.len());
     }
 
@@ -341,7 +347,6 @@ mod tests {
         assert_eq!(first, second);
         assert!(first.starts_with("blake3:"));
     }
-
 
     #[tokio::test]
     async fn read_detects_content_addressed_store_corruption() {

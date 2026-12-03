@@ -130,7 +130,12 @@ impl CredentialRateLimiter {
         }
     }
 
-    pub fn admit(&self, key: &RateLimitKey, class: RequestClass, now: DateTime<Utc>) -> RateLimitAdmission {
+    pub fn admit(
+        &self,
+        key: &RateLimitKey,
+        class: RequestClass,
+        now: DateTime<Utc>,
+    ) -> RateLimitAdmission {
         self.clear_expired_cooldown(key, now);
         let states = self.states.lock().expect("rate limiter lock");
         let Some(entry) = states.get(key) else {

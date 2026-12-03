@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -37,8 +37,8 @@ use tokio::sync::broadcast;
 use crate::error::{EngineError, EngineResult};
 use crate::forge_review_posting::ForgeReviewClientFactory;
 use crate::prompts::{
-    McpCallerProfile, PromptCompileInput, PromptCompiler, TurnContextInput,
-    prompt_profile_for_execution,
+    prompt_profile_for_execution, McpCallerProfile, PromptCompileInput, PromptCompiler,
+    TurnContextInput,
 };
 use crate::provider_control::{
     ProviderExecutionEvidence, ProviderExecutionOutcome, ReserveAccount,
@@ -85,7 +85,10 @@ struct SafePairingMetadata {
 /// across fields. Arbitrary reversible covert encodings by a peer that already knows the PSK
 /// cannot be prevented in free text and are explicitly out of scope.
 fn canonical_pairing_metadata(value: &str) -> String {
-    value.chars().filter(|ch| ch.is_ascii_alphanumeric()).collect()
+    value
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect()
 }
 
 fn pairing_psk_variants(encoded_psk: &str) -> Vec<String> {
@@ -113,11 +116,14 @@ fn validate_pairing_request_metadata(
     request: &opensui_connect::RemotePairingApprovalRequest,
     encoded_psk: &str,
 ) -> opensui_connect::ConnectResult<SafePairingMetadata> {
-    let invalid = || opensui_connect::ConnectError::InvalidInput("remote pairing metadata is invalid".into());
+    let invalid =
+        || opensui_connect::ConnectError::InvalidInput("remote pairing metadata is invalid".into());
     let device_id = request.device.device_id.trim();
     if device_id.is_empty()
         || device_id.len() > 128
-        || !device_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.'))
+        || !device_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.'))
     {
         return Err(invalid());
     }
@@ -235,13 +241,14 @@ async fn raise_pairing_attention(
     engine: &Arc<OrchestratorEngine>,
     request: &opensui_connect::RemotePairingApprovalRequest,
 ) -> opensui_connect::ConnectResult<Option<AttentionItem>> {
-    let visible_agent = engine.oldest_visible_agent_id().await.map_err(|error| {
-        match error {
+    let visible_agent = engine
+        .oldest_visible_agent_id()
+        .await
+        .map_err(|error| match error {
             EngineError::Sqlx(error) => opensui_connect::ConnectError::Sqlx(error),
             EngineError::Db(error) => opensui_connect::ConnectError::Database(error),
             other => opensui_connect::ConnectError::InvalidInput(other.to_string()),
-        }
-    })?;
+        })?;
     let Some(agent_id) = visible_agent else {
         return Ok(None);
     };
@@ -382,9 +389,15 @@ async fn pairing_waiter_decision(
                 attempt_id: Some(item.id.clone()),
             };
         }
-    } else if pairing_resolution_is_causal_rejection(item) || pairing_resolution_is_causal_expiry(item) {
+    } else if pairing_resolution_is_causal_rejection(item)
+        || pairing_resolution_is_causal_expiry(item)
+    {
         engine.pairing_engine.invalidate_session(pairing_session_id);
-        let cause = if pairing_resolution_is_causal_expiry(item) { "expired" } else { "rejected" };
+        let cause = if pairing_resolution_is_causal_expiry(item) {
+            "expired"
+        } else {
+            "rejected"
+        };
         engine
             .end_open_pairing_siblings(pairing_session_id, Some(&item.id), cause)
             .await;
@@ -405,7 +418,9 @@ fn pairing_attention_deadline(item: &AttentionItem) -> Option<DateTime<Utc>> {
 }
 
 fn pairing_attention_deadline_passed(item: &AttentionItem, now: DateTime<Utc>) -> bool {
-    pairing_attention_deadline(item).map(|deadline| deadline <= now).unwrap_or(true)
+    pairing_attention_deadline(item)
+        .map(|deadline| deadline <= now)
+        .unwrap_or(true)
 }
 
 async fn reconcile_pairing_waiter_drop(
@@ -602,11 +617,7 @@ pub(crate) struct PathLockGuard {
 }
 
 impl PathLockGuard {
-    pub(crate) fn arm(
-        registry: TargetPathLockRegistry,
-        repo_key: String,
-        holder: String,
-    ) -> Self {
+    pub(crate) fn arm(registry: TargetPathLockRegistry, repo_key: String, holder: String) -> Self {
         Self {
             registry,
             repo_key,
@@ -663,11 +674,7 @@ impl PlaybookStepCommitTestHook {
             + 1;
         loop {
             let notified = self.release_changed.notified();
-            if self
-                .released
-                .load(std::sync::atomic::Ordering::SeqCst)
-                >= ticket
-            {
+            if self.released.load(std::sync::atomic::Ordering::SeqCst) >= ticket {
                 return;
             }
             notified.await;
@@ -845,11 +852,13 @@ pub struct OrchestratorEngine {
     /// In-process registry of claim tokens whose executor is provably live in this
     /// boot. A same-boot token absent from this set is dead: no commit can ever
     /// arrive for it, so the driver must fail it closed rather than strand the run.
-    pub(crate) live_claim_tokens: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    pub(crate) live_claim_tokens:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     /// In-process per-run driver ownership: a run id is present exactly while one
     /// driver delivery owns it. Separate from every gate/cancellation lock so human
     /// approvals are never blocked by a running command.
-    pub(crate) driver_ownership: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    pub(crate) driver_ownership:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     pub(crate) turn_slots: std::sync::Mutex<HashMap<String, Arc<TurnSlot>>>,
     pub(crate) mission_tick_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) playbook_run_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -1446,8 +1455,12 @@ impl OrchestratorEngine {
                 })
                 .unwrap_or_else(generate_daemon_token),
             boot_id: format!("boot_{}", uuid::Uuid::new_v4().simple()),
-            live_claim_tokens: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
-            driver_ownership: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            live_claim_tokens: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashSet::new(),
+            )),
+            driver_ownership: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashSet::new(),
+            )),
             db,
             providers,
             worktrees: WorktreeManager::new(worktrees_dir),
@@ -1998,23 +2011,19 @@ impl OrchestratorEngine {
         delegated_driver: Option<DelegatedAttempt<'_>>,
     ) -> EngineResult<(TurnDelegationBaseline, Option<DelegatedTask>)> {
         let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
-        let current_state: String = sqlx::query_scalar(
-            "SELECT work_state FROM threads WHERE id = ?",
-        )
-        .bind(thread_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| EngineError::NotFound(format!("thread {thread_id}")))?;
+        let current_state: String =
+            sqlx::query_scalar("SELECT work_state FROM threads WHERE id = ?")
+                .bind(thread_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| EngineError::NotFound(format!("thread {thread_id}")))?;
         let current_state = WorkState::from_db(&current_state);
         let child_task = self
             .db
             .find_delegated_task_by_child_thread_in_transaction(&mut tx, thread_id)
             .await?;
         if let Some(driver) = delegated_driver {
-            let Some(owning) = child_task
-                .as_ref()
-                .filter(|task| task.id == driver.task_id)
-            else {
+            let Some(owning) = child_task.as_ref().filter(|task| task.id == driver.task_id) else {
                 return Err(EngineError::InvalidState(
                     "delegated driver no longer owns the child thread".into(),
                 ));
@@ -2033,11 +2042,8 @@ impl OrchestratorEngine {
                 )));
             }
         }
-        let baseline = TurnDelegationBaseline::capture(
-            current_state,
-            child_task.as_ref(),
-            delegated_driver,
-        );
+        let baseline =
+            TurnDelegationBaseline::capture(current_state, child_task.as_ref(), delegated_driver);
         self.db
             .update_thread_state_in_transaction(&mut tx, thread_id, WorkState::Working)
             .await?;
@@ -2848,7 +2854,10 @@ impl OrchestratorEngine {
     }
 
     #[cfg(test)]
-    pub(crate) fn pairing_cancel_test_hook(&self, session_id: &str) -> Option<PairingCancelTestHook> {
+    pub(crate) fn pairing_cancel_test_hook(
+        &self,
+        session_id: &str,
+    ) -> Option<PairingCancelTestHook> {
         self.pairing_cancel_test_hooks
             .lock()
             .expect("pairing cancel test hooks lock")
@@ -2906,7 +2915,12 @@ impl OrchestratorEngine {
         let now = Utc::now();
         let mut expired = 0;
         for item in items {
-            if pairing_attention_deadline_passed(&item, now) && self.expire_pairing_attention(&item.id).await.unwrap_or(false) {
+            if pairing_attention_deadline_passed(&item, now)
+                && self
+                    .expire_pairing_attention(&item.id)
+                    .await
+                    .unwrap_or(false)
+            {
                 expired += 1;
             }
         }
@@ -2953,7 +2967,10 @@ impl OrchestratorEngine {
     /// Record the exact causal winner observed by the atomic HTTP approval claim. This is kept
     /// in the pairing engine's synchronous session state so a sibling waiter abort immediately
     /// after the claim cannot be mistaken for the causal stream disappearing.
-    pub fn record_pairing_approval_winner(&self, item: &AttentionItem) -> opensui_connect::ConnectResult<()> {
+    pub fn record_pairing_approval_winner(
+        &self,
+        item: &AttentionItem,
+    ) -> opensui_connect::ConnectResult<()> {
         if item.kind != AttentionKind::DevicePairing || !pairing_resolution_is_approved(item) {
             return Ok(());
         }
@@ -3025,7 +3042,12 @@ impl OrchestratorEngine {
     /// Clear only the exact winner whose approval transaction is known not to have committed.
     /// Ambiguous commit outcomes use `invalidate_pairing_session` instead because clearing on an
     /// uncertain outcome could revive a claim whose durable state is unknown.
-    pub fn clear_pairing_winner_if_exact(&self, session_id: &str, attention_id: &str, generation: u64) -> bool {
+    pub fn clear_pairing_winner_if_exact(
+        &self,
+        session_id: &str,
+        attention_id: &str,
+        generation: u64,
+    ) -> bool {
         self.pairing_engine
             .clear_pairing_winner_if_exact(session_id, attention_id, generation)
     }
@@ -3433,10 +3455,8 @@ impl OrchestratorEngine {
             .bind(&thread_id)
             .execute(&mut *tx)
             .await?;
-            self.reconcile_agent_status_after_thread_in_transaction(
-                &mut tx, &agent_id, &thread_id,
-            )
-            .await?;
+            self.reconcile_agent_status_after_thread_in_transaction(&mut tx, &agent_id, &thread_id)
+                .await?;
             sqlx::query(
                 "INSERT INTO orchestration_events (thread_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?)",
             )
@@ -3460,23 +3480,21 @@ impl OrchestratorEngine {
         &self,
         thread_id: &str,
     ) -> EngineResult<Option<(String, Option<String>)>> {
-        let thread_agent: Option<String> = sqlx::query_scalar(
-            "SELECT agent_id FROM threads WHERE id = ?",
-        )
-        .bind(thread_id)
-        .fetch_optional(self.db.pool())
-        .await?;
+        let thread_agent: Option<String> =
+            sqlx::query_scalar("SELECT agent_id FROM threads WHERE id = ?")
+                .bind(thread_id)
+                .fetch_optional(self.db.pool())
+                .await?;
         if let Some(agent_id) = thread_agent {
             return Ok(Some((agent_id, Some(thread_id.to_string()))));
         }
         if let Some(agent_id) = self.oldest_visible_agent_id().await? {
             return Ok(Some((agent_id, None)));
         }
-        let oldest_any: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM agents ORDER BY created_at ASC LIMIT 1",
-        )
-        .fetch_optional(self.db.pool())
-        .await?;
+        let oldest_any: Option<String> =
+            sqlx::query_scalar("SELECT id FROM agents ORDER BY created_at ASC LIMIT 1")
+                .fetch_optional(self.db.pool())
+                .await?;
         Ok(oldest_any.map(|agent_id| (agent_id, None)))
     }
 
@@ -3486,9 +3504,8 @@ impl OrchestratorEngine {
         reason: &str,
         check_name: Option<&str>,
     ) -> EngineResult<Option<AttentionItem>> {
-        let Some((agent_id, valid_thread_id)) = self
-            .resolve_forge_escalation_recipient(thread_id)
-            .await?
+        let Some((agent_id, valid_thread_id)) =
+            self.resolve_forge_escalation_recipient(thread_id).await?
         else {
             tracing::warn!(
                 thread_id = %thread_id,
@@ -3498,7 +3515,9 @@ impl OrchestratorEngine {
         };
         let summary = format!(
             "{}{}",
-            check_name.map(|name| format!("{name}: ")).unwrap_or_default(),
+            check_name
+                .map(|name| format!("{name}: "))
+                .unwrap_or_default(),
             reason
         );
         let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
@@ -3543,7 +3562,10 @@ impl OrchestratorEngine {
 
         let playbook_gate_engine = Arc::clone(self);
         tokio::spawn(async move {
-            if let Err(err) = playbook_gate_engine.reconcile_playbook_crash_recovery().await {
+            if let Err(err) = playbook_gate_engine
+                .reconcile_playbook_crash_recovery()
+                .await
+            {
                 tracing::error!(error = %playbook_gate_engine.redaction().redact_text(&err.to_string()), "startup playbook crash recovery failed; the periodic pass retries it");
             }
             let _ = playbook_gate_engine.reconcile_playbook_human_gates().await;
@@ -3558,7 +3580,10 @@ impl OrchestratorEngine {
                 crash_recovery_ticks += 1;
                 if crash_recovery_ticks >= 300 {
                     crash_recovery_ticks = 0;
-                    if let Err(err) = playbook_gate_engine.reconcile_playbook_crash_recovery().await {
+                    if let Err(err) = playbook_gate_engine
+                        .reconcile_playbook_crash_recovery()
+                        .await
+                    {
                         tracing::error!(error = %playbook_gate_engine.redaction().redact_text(&err.to_string()), "periodic playbook crash recovery failed");
                     }
                 }
@@ -3664,7 +3689,9 @@ impl OrchestratorEngine {
             match engine.reconcile_orphaned_active_turns().await {
                 Ok(0) => {}
                 Ok(count) => tracing::info!(count, "orphaned active turns reconciled at startup"),
-                Err(err) => tracing::warn!(error = %engine.redaction().redact_text(&err.to_string()), "orphaned active turn reconciliation failed"),
+                Err(err) => {
+                    tracing::warn!(error = %engine.redaction().redact_text(&err.to_string()), "orphaned active turn reconciliation failed")
+                }
             }
             let _ = engine.db.requeue_stale_running_outbox(0).await;
             let _ = tokio::task::spawn_blocking(opensui_acp::sweep_stale_sandbox_homes).await;
@@ -3777,7 +3804,8 @@ impl OrchestratorEngine {
                                     item.id.clone(),
                                     request.pairing_session_id.clone(),
                                 );
-                                let deadline = pairing_attention_deadline(&item).unwrap_or_else(|| item.created_at + Duration::seconds(90));
+                                let deadline = pairing_attention_deadline(&item)
+                                    .unwrap_or_else(|| item.created_at + Duration::seconds(90));
                                 while Utc::now() < deadline {
                                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                                     let current =
@@ -3871,7 +3899,10 @@ impl OrchestratorEngine {
                         identity: relay_engine.connect_identity.clone(),
                         pairing_engine: Arc::clone(&relay_engine.pairing_engine),
                         repository: relay_engine.connect_repo.clone(),
-                        parent_scopes: CONNECT_PARENT_SCOPES.iter().map(|scope| scope.to_string()).collect(),
+                        parent_scopes: CONNECT_PARENT_SCOPES
+                            .iter()
+                            .map(|scope| scope.to_string())
+                            .collect(),
                         rpc_handler,
                         pairing_approver,
                         pairing_enrollment_outcome: Some(pairing_enrollment_outcome),
@@ -4354,7 +4385,8 @@ impl OrchestratorEngine {
                                 error = %self.redaction().redact_text(&settle_error.to_string()),
                                 "playbook advance exhaustion settlement failed; backing off"
                             );
-                            let settlement = self.db
+                            let settlement = self
+                                .db
                                 .finish_outbox_claim(
                                     effect,
                                     Some(&safe),
@@ -4387,7 +4419,8 @@ impl OrchestratorEngine {
                 } else {
                     (effect.attempts <= 5).then(|| Utc::now() + Duration::seconds(15))
                 };
-                let settlement = self.db
+                let settlement = self
+                    .db
                     .finish_outbox_claim(effect, Some(&safe), retry)
                     .await?;
                 if settlement == opensui_db::ClaimSettlement::ClaimLost {
@@ -5846,10 +5879,11 @@ impl OrchestratorEngine {
                     .db
                     .get_delegated_task_in_transaction(tx, &existing_id)
                     .await?;
-                let agent_id: String = sqlx::query_scalar("SELECT agent_id FROM threads WHERE id=?")
-                    .bind(parent_thread_id)
-                    .fetch_one(&mut **tx)
-                    .await?;
+                let agent_id: String =
+                    sqlx::query_scalar("SELECT agent_id FROM threads WHERE id=?")
+                        .bind(parent_thread_id)
+                        .fetch_one(&mut **tx)
+                        .await?;
                 return Ok(DelegationSpawnTxOutcome {
                     task,
                     child_thread_id: String::new(),
@@ -5861,8 +5895,14 @@ impl OrchestratorEngine {
             }
         }
 
-        let parent = self.db.get_thread_in_transaction(tx, parent_thread_id).await?;
-        let agent = self.db.get_agent_in_transaction(tx, &parent.agent_id).await?;
+        let parent = self
+            .db
+            .get_thread_in_transaction(tx, parent_thread_id)
+            .await?;
+        let agent = self
+            .db
+            .get_agent_in_transaction(tx, &parent.agent_id)
+            .await?;
 
         if let Some(target_req) = &req.target {
             if !agent.delegation_policy.allowed_providers.is_empty()
@@ -6071,7 +6111,12 @@ impl OrchestratorEngine {
     ) -> EngineResult<DelegatedTask> {
         let Some(client_request_id) = req.client_request_id.clone() else {
             return self
-                .spawn_delegated_task_with_claim_fence_inner(parent_thread_id, req, claim_fence, None)
+                .spawn_delegated_task_with_claim_fence_inner(
+                    parent_thread_id,
+                    req,
+                    claim_fence,
+                    None,
+                )
                 .await;
         };
         let key_lock = self.delegated_spawn_key_lock(parent_thread_id, &client_request_id);
@@ -6170,10 +6215,7 @@ impl OrchestratorEngine {
             .clone()
             .unwrap_or_else(|| agent.workspace_path.clone());
         let request_key = req.client_request_id.as_deref().unwrap_or("anonymous");
-        let lock_holder = format!(
-            "tmp:{request_key}:{}",
-            uuid::Uuid::new_v4().simple()
-        );
+        let lock_holder = format!("tmp:{request_key}:{}", uuid::Uuid::new_v4().simple());
         let normalized_lock_paths =
             opensui_missions::driver::normalize_target_lock_paths(&req.target_paths);
         self.path_locks
@@ -6260,8 +6302,14 @@ impl OrchestratorEngine {
         }
         let task = outcome.task.clone();
 
-        self.finalize_delegation_spawn_projections(&outcome, &req, child_ceiling, worktree_path.as_deref(), true)
-            .await?;
+        self.finalize_delegation_spawn_projections(
+            &outcome,
+            &req,
+            child_ceiling,
+            worktree_path.as_deref(),
+            true,
+        )
+        .await?;
 
         // ---- Remaining post-commit actions (in-memory or external) ----
 
@@ -9741,10 +9789,22 @@ mod turn_guard_tests {
         (db, engine, thread)
     }
 
-    async fn persist_pairing_session_row(db: &Database, environment_id: &str, offer: &opensui_connect::PairingOffer) {
-        let normalized: String = offer.short_code.chars().filter(|c| *c != '-' && !c.is_whitespace()).map(|c| c.to_ascii_uppercase()).collect();
+    async fn persist_pairing_session_row(
+        db: &Database,
+        environment_id: &str,
+        offer: &opensui_connect::PairingOffer,
+    ) {
+        let normalized: String = offer
+            .short_code
+            .chars()
+            .filter(|c| *c != '-' && !c.is_whitespace())
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
         let code_hash = blake3::hash(normalized.as_bytes()).to_hex().to_string();
-        let psk_ref = format!("memory://pairing-psk/{}", blake3::hash(offer.session_id.as_bytes()).to_hex());
+        let psk_ref = format!(
+            "memory://pairing-psk/{}",
+            blake3::hash(offer.session_id.as_bytes()).to_hex()
+        );
         sqlx::query(
             "INSERT INTO connect_pairing_sessions (id, environment_id, code_hash, lookup_key_hash, psk_secret_ref, routes_json, scopes_json, requires_approval, remaining_uses, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
         )
@@ -9754,7 +9814,11 @@ mod turn_guard_tests {
         .execute(db.pool()).await.unwrap();
     }
 
-    fn remote_pairing_request(engine: &OrchestratorEngine, pairing_session_id: &str, device_id: &str) -> opensui_connect::RemotePairingApprovalRequest {
+    fn remote_pairing_request(
+        engine: &OrchestratorEngine,
+        pairing_session_id: &str,
+        device_id: &str,
+    ) -> opensui_connect::RemotePairingApprovalRequest {
         opensui_connect::RemotePairingApprovalRequest {
             pairing_session_id: pairing_session_id.to_string(),
             environment_id: engine.environment_id.clone(),
@@ -9773,7 +9837,6 @@ mod turn_guard_tests {
         }
     }
 
-
     #[test]
     fn pairing_summary_is_structurally_safe_when_label_contains_injection() {
         let request = opensui_connect::RemotePairingApprovalRequest {
@@ -9782,7 +9845,8 @@ mod turn_guard_tests {
             client_instance_id: "client".into(),
             device: opensui_connect::DeviceIdentityV1 {
                 device_id: "dev_real".into(),
-                label: "Phone` (dev_fake) requests scopes admin. Compare SAS `FAKE`\ncontrolled".into(),
+                label: "Phone` (dev_fake) requests scopes admin. Compare SAS `FAKE`\ncontrolled"
+                    .into(),
                 platform: opensui_connect::DevicePlatform::Android,
                 app_version: "1".into(),
                 noise_public_key: "noise".into(),
@@ -9795,16 +9859,17 @@ mod turn_guard_tests {
         let metadata = validate_pairing_request_metadata(&request, &"A".repeat(43)).unwrap();
         let summary = pairing_attention_summary(&request, &metadata);
         assert_eq!(summary.matches('`').count(), 4);
-        assert!(summary.starts_with("Remote device `Phone (dev_fake) requests scopes admin. Compare SAS"));
+        assert!(summary
+            .starts_with("Remote device `Phone (dev_fake) requests scopes admin. Compare SAS"));
         assert!(!summary.contains('\n'));
         assert!(summary.ends_with("Compare SAS `REAL-SAS` on both devices before approving."));
-        let context = pairing_attention_context(&request, &metadata, Utc::now() + Duration::seconds(90));
+        let context =
+            pairing_attention_context(&request, &metadata, Utc::now() + Duration::seconds(90));
         assert_eq!(context["type"], "device_pairing");
         assert_eq!(context["pairing_session_id"], "sess");
         assert_eq!(context["device_id"], "dev_real");
         assert_eq!(context["sas"], "REAL-SAS");
     }
-
 
     #[test]
     fn pairing_metadata_validation_strips_visual_controls_and_rejects_unknown_scopes() {
@@ -9835,7 +9900,12 @@ mod turn_guard_tests {
         let family = validate_pairing_request_metadata(&request, &"B".repeat(43)).unwrap();
         assert!(family.device_label.contains('\u{200d}'));
         request.device.platform = opensui_connect::DevicePlatform::Unknown("Wear OS".into());
-        assert_eq!(validate_pairing_request_metadata(&request, &"B".repeat(43)).unwrap().platform, "wear os");
+        assert_eq!(
+            validate_pairing_request_metadata(&request, &"B".repeat(43))
+                .unwrap()
+                .platform,
+            "wear os"
+        );
         request.device.platform = opensui_connect::DevicePlatform::Android;
         request.requested_scopes = vec!["admin:all".into()];
         assert!(validate_pairing_request_metadata(&request, &"B".repeat(43)).is_err());
@@ -9921,9 +9991,16 @@ mod turn_guard_tests {
         };
         assert!(raise_pairing_attention(&engine, &cross).await.is_err());
         cross.device.device_id = "dev_hostile".into();
-        cross.device.label = format!("phone {}", base64::engine::general_purpose::STANDARD.encode(offer.psk.as_bytes()));
+        cross.device.label = format!(
+            "phone {}",
+            base64::engine::general_purpose::STANDARD.encode(offer.psk.as_bytes())
+        );
         assert!(raise_pairing_attention(&engine, &cross).await.is_err());
-        assert!(db.list_open_device_pairing_attention_items().await.unwrap().is_empty());
+        assert!(db
+            .list_open_device_pairing_attention_items()
+            .await
+            .unwrap()
+            .is_empty());
         assert!(receiver.try_recv().is_err());
     }
 
@@ -9957,7 +10034,10 @@ mod turn_guard_tests {
         assert_eq!(engine.reap_expired_device_pairing_attention().await, 1);
         let stored = db.get_attention_item(&item.id).await.unwrap();
         assert!(stored.resolved_at.is_some());
-        assert_eq!(stored.resolution_payload.unwrap(), json!({"expired":true,"approved":false}));
+        assert_eq!(
+            stored.resolution_payload.unwrap(),
+            json!({"expired":true,"approved":false})
+        );
         assert!(matches!(
             receiver.try_recv(),
             Ok(WsServerEvent::AttentionResolved { attention_id, .. }) if attention_id == item.id
@@ -9990,11 +10070,18 @@ mod turn_guard_tests {
             .execute(db.pool())
             .await
             .unwrap();
-        engine.live_pairing_waiters.lock().expect("pairing waiters lock").insert(item.id.clone());
+        engine
+            .live_pairing_waiters
+            .lock()
+            .expect("pairing waiters lock")
+            .insert(item.id.clone());
         assert!(engine.device_pairing_waiter_gone(&item.id).await.unwrap());
         let stored = db.get_attention_item(&item.id).await.unwrap();
         assert!(stored.resolved_at.is_some());
-        assert_eq!(stored.resolution_payload.unwrap(), json!({"expired":true,"approved":false}));
+        assert_eq!(
+            stored.resolution_payload.unwrap(),
+            json!({"expired":true,"approved":false})
+        );
         let late = db
             .resolve_attention_item(&item.id, json!({"choice":"Approve pairing"}))
             .await;
@@ -10022,7 +10109,10 @@ mod turn_guard_tests {
         assert!(engine.device_pairing_waiter_gone(&item.id).await.unwrap());
         let stored = db.get_attention_item(&item.id).await.unwrap();
         assert!(stored.resolved_at.is_some());
-        assert_eq!(stored.resolution_payload.unwrap(), json!({"expired":true,"approved":false}));
+        assert_eq!(
+            stored.resolution_payload.unwrap(),
+            json!({"expired":true,"approved":false})
+        );
         let late = db
             .resolve_attention_item(&item.id, json!({"choice":"Approve pairing"}))
             .await;
@@ -10191,9 +10281,15 @@ mod turn_guard_tests {
             &["Approve pairing".into(), "Reject pairing".into()],
             Some(json!({"type":"device_pairing","pairing_session_id":offer.session_id,"device_id":"dev_rejected","device_label":"Phone","platform":"android","requested_scopes":["read-only"],"sas":"SAS"})),
         ).await.unwrap();
-        let resolved = db.resolve_attention_item(&item.id, json!({"choice":"Reject pairing"})).await.unwrap();
+        let resolved = db
+            .resolve_attention_item(&item.id, json!({"choice":"Reject pairing"}))
+            .await
+            .unwrap();
         engine.invalidate_pairing_session_if_rejected(&resolved);
-        assert_eq!(engine.pairing_engine.status(&offer.session_id).unwrap(), opensui_connect::PairingSessionStatus::Consumed);
+        assert_eq!(
+            engine.pairing_engine.status(&offer.session_id).unwrap(),
+            opensui_connect::PairingSessionStatus::Consumed
+        );
         let request = opensui_connect::RemotePairingApprovalRequest {
             pairing_session_id: offer.session_id.clone(),
             environment_id: engine.environment_id.clone(),
@@ -10316,7 +10412,10 @@ mod turn_guard_tests {
             .unwrap();
         assert_eq!(siblings.len(), 1);
         assert_eq!(siblings[0].id, loser.id);
-        assert_eq!(siblings[0].resolution_payload.as_ref().unwrap()["cause"], "paired_elsewhere");
+        assert_eq!(
+            siblings[0].resolution_payload.as_ref().unwrap()["cause"],
+            "paired_elsewhere"
+        );
 
         let decision = pairing_waiter_decision(&engine, &siblings[0], &offer.session_id).await;
         assert!(!decision.approved);
@@ -10324,7 +10423,10 @@ mod turn_guard_tests {
             engine.pairing_engine.status(&offer.session_id).unwrap(),
             opensui_connect::PairingSessionStatus::Pending
         );
-        engine.pairing_engine.approve_on_host(&offer.session_id).unwrap();
+        engine
+            .pairing_engine
+            .approve_on_host(&offer.session_id)
+            .unwrap();
         engine.pairing_engine.consume(&offer.session_id).unwrap();
         assert_eq!(
             engine.pairing_engine.status(&offer.session_id).unwrap(),
@@ -10361,7 +10463,10 @@ mod turn_guard_tests {
         assert_eq!(siblings.len(), 1);
         assert_eq!(siblings[0].id, loser.id);
         assert_eq!(
-            engine.pairing_engine.pairing_winner(&offer.session_id).as_deref(),
+            engine
+                .pairing_engine
+                .pairing_winner(&offer.session_id)
+                .as_deref(),
             Some(winner.id.as_str())
         );
 
@@ -10378,14 +10483,21 @@ mod turn_guard_tests {
             engine.pairing_engine.status(&offer.session_id).unwrap(),
             opensui_connect::PairingSessionStatus::Pending
         );
-        engine.pairing_engine.approve_on_host(&offer.session_id).unwrap();
+        engine
+            .pairing_engine
+            .approve_on_host(&offer.session_id)
+            .unwrap();
         engine.pairing_engine.consume(&offer.session_id).unwrap();
         assert_eq!(
             engine.pairing_engine.status(&offer.session_id).unwrap(),
             opensui_connect::PairingSessionStatus::Consumed
         );
         assert!(db
-            .commit_device_pairing_enrollment_outcome(&winner.id, true, "device enrollment committed")
+            .commit_device_pairing_enrollment_outcome(
+                &winner.id,
+                true,
+                "device enrollment committed"
+            )
             .await
             .unwrap()
             .is_some());
@@ -10455,8 +10567,14 @@ mod turn_guard_tests {
         );
         assert!(error.to_string().contains("already consumed"));
         let row = db.get_attention_item(&winner.id).await.unwrap();
-        assert!(row.resolved_at.is_none(), "rejected claim must not commit its resolution");
-        assert_eq!(engine.pairing_engine.pairing_winner(&offer.session_id), None);
+        assert!(
+            row.resolved_at.is_none(),
+            "rejected claim must not commit its resolution"
+        );
+        assert_eq!(
+            engine.pairing_engine.pairing_winner(&offer.session_id),
+            None
+        );
     }
 
     #[tokio::test]
@@ -10492,7 +10610,9 @@ mod turn_guard_tests {
             )
             .await;
         let error = result.expect_err("injected commit rollback must surface as an error");
-        assert!(error.to_string().contains("injected pairing commit rollback"));
+        assert!(error
+            .to_string()
+            .contains("injected pairing commit rollback"));
         assert_eq!(
             engine.pairing_engine.pairing_winner(&offer.session_id),
             None,
@@ -10514,7 +10634,10 @@ mod turn_guard_tests {
         .await
         .expect("same unresolved approval item remains retryable after exact phantom cleanup");
         assert_eq!(
-            engine.pairing_engine.pairing_winner(&offer.session_id).as_deref(),
+            engine
+                .pairing_engine
+                .pairing_winner(&offer.session_id)
+                .as_deref(),
             Some(winner.id.as_str())
         );
     }
@@ -10526,16 +10649,17 @@ mod turn_guard_tests {
         let (db, engine, thread) = turn_fixture(&tmp, providers).await;
         let offer = engine
             .pairing_engine
-            .create_session(opensui_connect::PairingSessionConfig::new(&engine.environment_id, "fp-cancel-claim"))
+            .create_session(opensui_connect::PairingSessionConfig::new(
+                &engine.environment_id,
+                "fp-cancel-claim",
+            ))
             .unwrap();
         let item = db.create_attention_item_with_context(
             &thread.agent_id,None,None,AttentionKind::DevicePairing,"Approve remote device pairing","summary",
             &["Approve pairing".into(), "Reject pairing".into()],
             Some(json!({"type":"device_pairing","pairing_session_id":offer.session_id,"device_id":"dev","device_label":"Phone","platform":"android","requested_scopes":["read-only"],"sas":"SAS"})),
         ).await.unwrap();
-        let recovery = engine
-            .pairing_approval_claim_hook()(&item)
-            .expect("claim should be armed");
+        let recovery = engine.pairing_approval_claim_hook()(&item).expect("claim should be armed");
         drop(recovery);
         assert_eq!(
             engine.pairing_engine.status(&offer.session_id).unwrap(),
@@ -10549,28 +10673,44 @@ mod turn_guard_tests {
         let tmp = tempfile::tempdir().unwrap();
         let providers = ProviderRegistry::new();
         let (db, engine, thread) = turn_fixture(&tmp, providers).await;
-        let offer = engine.pairing_engine.create_session(opensui_connect::PairingSessionConfig::new(&engine.environment_id, "fp-abort-commit")).unwrap();
+        let offer = engine
+            .pairing_engine
+            .create_session(opensui_connect::PairingSessionConfig::new(
+                &engine.environment_id,
+                "fp-abort-commit",
+            ))
+            .unwrap();
         let item = db.create_attention_item_with_context(&thread.agent_id,None,None,AttentionKind::DevicePairing,"Approve remote device pairing","summary",&["Approve pairing".into(), "Reject pairing".into()],Some(json!({"type":"device_pairing","pairing_session_id":offer.session_id,"device_id":"dev","device_label":"Phone","platform":"android","requested_scopes":["read-only"],"sas":"SAS"}))).await.unwrap();
         let task_db = db.clone();
         let task_engine = Arc::clone(&engine);
         let item_id = item.id.clone();
         let session_id = offer.session_id.clone();
         let task = tokio::spawn(async move {
-            task_db.resolve_device_pairing_attention_item_with_claim_hook_and_commit_fault(
-                &item_id,
-                json!({"choice":"Approve pairing"}),
-                task_engine.pairing_approval_claim_hook(),
-                opensui_db::DevicePairingCommitFault::PendingCommit,
-            ).await
+            task_db
+                .resolve_device_pairing_attention_item_with_claim_hook_and_commit_fault(
+                    &item_id,
+                    json!({"choice":"Approve pairing"}),
+                    task_engine.pairing_approval_claim_hook(),
+                    opensui_db::DevicePairingCommitFault::PendingCommit,
+                )
+                .await
         });
         for _ in 0..100 {
-            if engine.pairing_engine.pairing_winner(&session_id).is_some() { break; }
+            if engine.pairing_engine.pairing_winner(&session_id).is_some() {
+                break;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         }
-        assert!(engine.pairing_engine.pairing_winner(&session_id).is_some(), "commit did not reach the armed hook");
+        assert!(
+            engine.pairing_engine.pairing_winner(&session_id).is_some(),
+            "commit did not reach the armed hook"
+        );
         task.abort();
         let _ = task.await;
-        assert_eq!(engine.pairing_engine.status(&session_id).unwrap(), opensui_connect::PairingSessionStatus::Consumed);
+        assert_eq!(
+            engine.pairing_engine.status(&session_id).unwrap(),
+            opensui_connect::PairingSessionStatus::Consumed
+        );
     }
 
     #[tokio::test]
@@ -10606,9 +10746,14 @@ mod turn_guard_tests {
             )
             .await;
         let error = result.expect_err("injected post-commit error must surface as an error");
-        assert!(error.to_string().contains("injected committed pairing commit error"));
+        assert!(error
+            .to_string()
+            .contains("injected committed pairing commit error"));
         assert_eq!(
-            engine.pairing_engine.pairing_winner(&offer.session_id).as_deref(),
+            engine
+                .pairing_engine
+                .pairing_winner(&offer.session_id)
+                .as_deref(),
             Some(winner.id.as_str()),
             "a winner whose transaction is committed must be kept"
         );
@@ -10618,7 +10763,10 @@ mod turn_guard_tests {
         );
         let row = db.get_attention_item(&winner.id).await.unwrap();
         assert_eq!(row.resolution_payload.unwrap()["choice"], "Approve pairing");
-        engine.pairing_engine.approve_on_host(&offer.session_id).unwrap();
+        engine
+            .pairing_engine
+            .approve_on_host(&offer.session_id)
+            .unwrap();
         engine.pairing_engine.consume(&offer.session_id).unwrap();
     }
 
@@ -10650,20 +10798,27 @@ mod turn_guard_tests {
             )
             .await;
         let error = result.expect_err("injected ambiguous commit must surface as an error");
-        assert!(error.to_string().contains("injected ambiguous pairing commit"));
+        assert!(error
+            .to_string()
+            .contains("injected ambiguous pairing commit"));
         assert_eq!(
             engine.pairing_engine.status(&offer.session_id).unwrap(),
             opensui_connect::PairingSessionStatus::Consumed,
             "an indeterminate commit must invalidate the one-time session"
         );
         assert_eq!(
-            engine.pairing_engine.pairing_winner(&offer.session_id).as_deref(),
+            engine
+                .pairing_engine
+                .pairing_winner(&offer.session_id)
+                .as_deref(),
             Some(winner.id.as_str()),
             "ambiguous commit recovery must not blindly clear winner state"
         );
         for row_id in [&winner.id, &loser.id] {
             let row = db.get_attention_item(row_id).await.unwrap();
-            let payload = row.resolution_payload.expect("affected row should be settled");
+            let payload = row
+                .resolution_payload
+                .expect("affected row should be settled");
             assert_eq!(payload["expired"], true);
             assert_eq!(payload["approved"], false);
             assert_eq!(payload["reason"], "pairing outcome could not be confirmed");
@@ -10698,7 +10853,9 @@ mod turn_guard_tests {
             )
             .await;
         let error = result.expect_err("injected ambiguous commit must surface as an error");
-        assert!(error.to_string().contains("injected ambiguous pairing commit"));
+        assert!(error
+            .to_string()
+            .contains("injected ambiguous pairing commit"));
         assert_eq!(
             engine.pairing_engine.status(&offer.session_id).unwrap(),
             opensui_connect::PairingSessionStatus::Consumed,
@@ -10708,7 +10865,10 @@ mod turn_guard_tests {
         let winner_payload = winner_row.resolution_payload.unwrap();
         assert_eq!(winner_payload["choice"], "Approve pairing");
         assert_eq!(winner_payload["enrolled"], false);
-        assert_eq!(winner_payload["reason"], "pairing outcome could not be confirmed");
+        assert_eq!(
+            winner_payload["reason"],
+            "pairing outcome could not be confirmed"
+        );
         let loser_row = db.get_attention_item(&loser.id).await.unwrap();
         assert_eq!(
             loser_row.resolution_payload.unwrap()["cause"],
@@ -10758,7 +10918,10 @@ mod turn_guard_tests {
         .await
         .unwrap();
         assert_eq!(
-            engine.pairing_engine.pairing_winner(&offer.session_id).as_deref(),
+            engine
+                .pairing_engine
+                .pairing_winner(&offer.session_id)
+                .as_deref(),
             Some(winner.id.as_str())
         );
 
@@ -10804,7 +10967,10 @@ mod turn_guard_tests {
                 break;
             }
         }
-        assert!(honest, "dropped winning waiter did not record disconnected enrollment");
+        assert!(
+            honest,
+            "dropped winning waiter did not record disconnected enrollment"
+        );
         assert!(engine.pairing_engine.consume(&offer.session_id).is_err());
     }
 
@@ -10861,8 +11027,12 @@ mod turn_guard_tests {
         .fetch_one(db.pool())
         .await
         .unwrap();
-        let error = raise_pairing_attention(&engine, &request).await.unwrap_err();
-        assert!(error.to_string().contains("pairing session is no longer usable"));
+        let error = raise_pairing_attention(&engine, &request)
+            .await
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("pairing session is no longer usable"));
         let after: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM attention_items WHERE kind = 'DEVICE_PAIRING' AND json_extract(context_json, '$.pairing_session_id') = ?",
         )
@@ -10896,12 +11066,20 @@ mod turn_guard_tests {
             .unwrap();
         assert_eq!(siblings.len(), 1);
         assert_eq!(siblings[0].id, second.id);
-        assert_eq!(siblings[0].resolution_payload.as_ref().unwrap()["cause"], "paired_elsewhere");
+        assert_eq!(
+            siblings[0].resolution_payload.as_ref().unwrap()["cause"],
+            "paired_elsewhere"
+        );
         let err = db
             .resolve_device_pairing_attention_item(&second.id, json!({"choice":"Approve pairing"}))
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("already resolved") || err.to_string().contains("another request for this session was approved"));
+        assert!(
+            err.to_string().contains("already resolved")
+                || err
+                    .to_string()
+                    .contains("another request for this session was approved")
+        );
     }
 
     #[tokio::test]
@@ -11021,13 +11199,16 @@ mod turn_guard_tests {
         let hook = engine.install_pairing_scan_test_hook(&session_id);
         let request = remote_pairing_request(&engine, &session_id, "dev_cancel_before_insert");
         let scan_engine = Arc::clone(&engine);
-        let scan = tokio::spawn(async move { raise_pairing_attention(&scan_engine, &request).await });
+        let scan =
+            tokio::spawn(async move { raise_pairing_attention(&scan_engine, &request).await });
         hook.before_insert_enter.wait().await;
         let cancellation = engine.cancel_connect_pairing(&session_id).await.unwrap();
         assert_eq!(cancellation["status"], "cancelled");
         hook.before_insert_resume.wait().await;
         let error = scan.await.unwrap().unwrap_err();
-        assert!(error.to_string().contains("pairing session is no longer usable"));
+        assert!(error
+            .to_string()
+            .contains("pairing session is no longer usable"));
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM attention_items WHERE kind='DEVICE_PAIRING' AND json_extract(context_json, '$.pairing_session_id')=?",
         ).bind(&session_id).fetch_one(db.pool()).await.unwrap();
@@ -11046,14 +11227,17 @@ mod turn_guard_tests {
         let request = remote_pairing_request(&engine, &session_id, "dev_cancel_after_insert");
         let mut events = engine.subscribe_ws();
         let scan_engine = Arc::clone(&engine);
-        let scan = tokio::spawn(async move { raise_pairing_attention(&scan_engine, &request).await });
+        let scan =
+            tokio::spawn(async move { raise_pairing_attention(&scan_engine, &request).await });
         hook.before_insert_enter.wait().await;
         hook.before_insert_resume.wait().await;
         hook.after_insert_enter.wait().await;
         let cancel_engine = Arc::clone(&engine);
         let cancel_session_id = session_id.clone();
         let cancellation_task = tokio::spawn(async move {
-            cancel_engine.cancel_connect_pairing(&cancel_session_id).await
+            cancel_engine
+                .cancel_connect_pairing(&cancel_session_id)
+                .await
         });
         cancel_hook.after_memory_enter.wait().await;
         hook.after_insert_resume.wait().await;
@@ -11062,18 +11246,29 @@ mod turn_guard_tests {
         let cancellation = cancellation_task.await.unwrap().unwrap();
         assert_eq!(cancellation["status"], "cancelled");
         let error = scan.await.unwrap().unwrap_err();
-        assert!(error.to_string().contains("pairing session is no longer usable"));
+        assert!(error
+            .to_string()
+            .contains("pairing session is no longer usable"));
         let rows: Vec<AttentionItem> = sqlx::query(
             "SELECT * FROM attention_items WHERE kind='DEVICE_PAIRING' AND json_extract(context_json, '$.pairing_session_id')=?",
         ).bind(&session_id).fetch_all(db.pool()).await.unwrap()
             .into_iter().map(opensui_db::attention_item_from_row).collect::<Result<_, _>>().unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].resolution_payload.as_ref().unwrap()["cause"], "cancelled");
+        assert_eq!(
+            rows[0].resolution_payload.as_ref().unwrap()["cause"],
+            "cancelled"
+        );
         let mut saw_resolved = false;
         while let Ok(event) = events.try_recv() {
             match event {
-                WsServerEvent::AttentionResolved { attention_id, .. } if attention_id == rows[0].id => saw_resolved = true,
-                WsServerEvent::AttentionRaised { item } if item.id == rows[0].id => panic!("stale AttentionRaised emitted for a cancelled row"),
+                WsServerEvent::AttentionResolved { attention_id, .. }
+                    if attention_id == rows[0].id =>
+                {
+                    saw_resolved = true
+                }
+                WsServerEvent::AttentionRaised { item } if item.id == rows[0].id => {
+                    panic!("stale AttentionRaised emitted for a cancelled row")
+                }
                 _ => {}
             }
         }
@@ -11086,15 +11281,28 @@ mod turn_guard_tests {
         let providers = ProviderRegistry::new();
         let (db, engine, _thread) = turn_fixture(&tmp, providers).await;
         let dto = engine.start_connect_pairing(None, None).await.unwrap();
-        let first = engine.cancel_connect_pairing(&dto.session_id).await.unwrap();
+        let first = engine
+            .cancel_connect_pairing(&dto.session_id)
+            .await
+            .unwrap();
         assert_eq!(first["status"], "cancelled");
         let restarted = OrchestratorEngine::new(
-            db.clone(), ProviderRegistry::new(), tmp.path().join("restart-worktrees"), RedactionRegistry::new(), None,
+            db.clone(),
+            ProviderRegistry::new(),
+            tmp.path().join("restart-worktrees"),
+            RedactionRegistry::new(),
+            None,
         );
-        let second = restarted.cancel_connect_pairing(&dto.session_id).await.unwrap();
+        let second = restarted
+            .cancel_connect_pairing(&dto.session_id)
+            .await
+            .unwrap();
         assert_eq!(second["status"], "cancelled");
         assert_eq!(second["already_cancelled"], true);
-        assert!(restarted.pairing_engine.noise_psk_for_session(&dto.session_id).is_err());
+        assert!(restarted
+            .pairing_engine
+            .noise_psk_for_session(&dto.session_id)
+            .is_err());
     }
 
     #[tokio::test]
@@ -11107,10 +11315,17 @@ mod turn_guard_tests {
         let offer = engine.pairing_engine.create_session(config).unwrap();
         persist_pairing_session_row(&_db, &engine.environment_id, &offer).await;
         let request = remote_pairing_request(&engine, &offer.session_id, "dev_near_expiry");
-        let item = raise_pairing_attention(&engine, &request).await.unwrap().unwrap();
+        let item = raise_pairing_attention(&engine, &request)
+            .await
+            .unwrap()
+            .unwrap();
         let deadline = pairing_attention_deadline(&item).unwrap();
         let delta = (offer.expires_at - deadline).num_milliseconds().abs();
-        assert!(delta < 1000, "attention deadline {deadline} was not clamped to session expiry {}", offer.expires_at);
+        assert!(
+            delta < 1000,
+            "attention deadline {deadline} was not clamped to session expiry {}",
+            offer.expires_at
+        );
     }
 
     #[tokio::test]
@@ -11135,7 +11350,10 @@ mod turn_guard_tests {
         assert!(engine.expire_pairing_attention(&item.id).await.unwrap());
         let stored = db.get_attention_item(&item.id).await.unwrap();
         assert!(stored.resolved_at.is_some());
-        assert_eq!(stored.resolution_payload.unwrap(), json!({"expired":true,"approved":false}));
+        assert_eq!(
+            stored.resolution_payload.unwrap(),
+            json!({"expired":true,"approved":false})
+        );
         assert!(matches!(
             receiver.try_recv(),
             Ok(WsServerEvent::AttentionResolved { attention_id, .. }) if attention_id == item.id
@@ -11815,13 +12033,12 @@ mod turn_guard_tests {
         );
         assert!(wake_messages[0].contains(&task.id));
         assert!(wake_messages[0].contains("[cancelled]"));
-        assert!(
-            db.get_delegated_task(&task.id)
-                .await
-                .unwrap()
-                .delivered_at
-                .is_some()
-        );
+        assert!(db
+            .get_delegated_task(&task.id)
+            .await
+            .unwrap()
+            .delivered_at
+            .is_some());
 
         assert_eq!(
             db.get_thread(&task.child_thread_id)
@@ -12410,13 +12627,12 @@ mod turn_guard_tests {
             .unwrap();
         let child_slot = engine.turn_slot(&task.child_thread_id);
         let child_lease = child_slot.lease.clone().lock_owned().await;
-        let start_id: String = sqlx::query_scalar(
-            "SELECT id FROM outbox_effects WHERE idempotency_key = ?",
-        )
-        .bind(format!("delegated-start:{}", task.id))
-        .fetch_one(db.pool())
-        .await
-        .unwrap();
+        let start_id: String =
+            sqlx::query_scalar("SELECT id FROM outbox_effects WHERE idempotency_key = ?")
+                .bind(format!("delegated-start:{}", task.id))
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
         let claim = db
             .claim_due_outbox_by_id(&start_id)
             .await
@@ -12631,10 +12847,7 @@ mod turn_guard_tests {
         let parent_slot = engine.turn_slot(&parent.id);
         let _parent_lease = parent_slot.lease.clone().lock_owned().await;
         let task = engine
-            .spawn_delegated_task(
-                &parent.id,
-                controlled_delegate_request("wake-causal-order"),
-            )
+            .spawn_delegated_task(&parent.id, controlled_delegate_request("wake-causal-order"))
             .await
             .unwrap();
         complete_controlled_delegation(&db, &controlled, &mut started_rx, &task).await;
@@ -12649,7 +12862,12 @@ mod turn_guard_tests {
         let child_id = task.child_thread_id.clone();
         let follow_handle = tokio::spawn(async move {
             follow_engine
-                .execute_turn(&child_id, "ordered post-terminal follow-up", CreatedBy::User, false)
+                .execute_turn(
+                    &child_id,
+                    "ordered post-terminal follow-up",
+                    CreatedBy::User,
+                    false,
+                )
                 .await
         });
         tokio::time::timeout(std::time::Duration::from_secs(2), started_rx.recv())
@@ -12769,11 +12987,9 @@ mod turn_guard_tests {
         .unwrap();
         assert_eq!(wake_rows.len(), 2);
         assert_eq!(wake_rows[0].1, marker.id);
-        assert!(
-            wake_rows[1]
-                .2
-                .contains("follow-up committed before marker execution")
-        );
+        assert!(wake_rows[1]
+            .2
+            .contains("follow-up committed before marker execution"));
         let followup_wake_id = wake_rows[1].1.clone();
         assert!(
             db.claim_due_outbox_by_id(&followup_wake_id)
@@ -12968,20 +13184,21 @@ mod turn_guard_tests {
             .run_claimed_outbox_effect(&marker_claim)
             .await
             .unwrap();
-        let materialized: (i64, String, String) = sqlx::query_as(
-            "SELECT rowid, status, payload_json FROM outbox_effects WHERE id = ?",
-        )
-        .bind(&marker.id)
-        .fetch_one(db.pool())
-        .await
-        .unwrap();
+        let materialized: (i64, String, String) =
+            sqlx::query_as("SELECT rowid, status, payload_json FROM outbox_effects WHERE id = ?")
+                .bind(&marker.id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
         assert_eq!(materialized.1, "PENDING");
         assert!(
             materialized.2.contains("legacy completion result"),
             "active siblings must not empty the legacy batch"
         );
         assert!(
-            !materialized.2.contains("follow-up committed while sibling active"),
+            !materialized
+                .2
+                .contains("follow-up committed while sibling active"),
             "materialization must not absorb the detached follow-up"
         );
         let member_effect: String =
@@ -13041,12 +13258,11 @@ mod turn_guard_tests {
             )
             .await
             .unwrap();
-        let marker_rowid: i64 =
-            sqlx::query_scalar("SELECT rowid FROM outbox_effects WHERE id = ?")
-                .bind(&marker.id)
-                .fetch_one(db.pool())
-                .await
-                .unwrap();
+        let marker_rowid: i64 = sqlx::query_scalar("SELECT rowid FROM outbox_effects WHERE id = ?")
+            .bind(&marker.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
 
         let parent_slot = engine.turn_slot(&parent.id);
         let parent_lease = parent_slot.lease.clone().lock_owned().await;
@@ -13091,12 +13307,13 @@ mod turn_guard_tests {
         assert!(rows[0].2.contains("legacy completion result"));
         assert!(rows[0].2.contains("sibling d result"));
         for task in [&task_c, &task_d] {
-            let member_effect: String =
-                sqlx::query_scalar("SELECT effect_id FROM delegated_wake_members WHERE task_id = ?")
-                    .bind(&task.id)
-                    .fetch_one(db.pool())
-                    .await
-                    .unwrap();
+            let member_effect: String = sqlx::query_scalar(
+                "SELECT effect_id FROM delegated_wake_members WHERE task_id = ?",
+            )
+            .bind(&task.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
             assert_eq!(member_effect, marker.id);
         }
 
@@ -13149,12 +13366,11 @@ mod turn_guard_tests {
             .run_claimed_outbox_effect(&marker_claim)
             .await
             .unwrap();
-        let status: String =
-            sqlx::query_scalar("SELECT status FROM outbox_effects WHERE id = ?")
-                .bind(&marker.id)
-                .fetch_one(db.pool())
-                .await
-                .unwrap();
+        let status: String = sqlx::query_scalar("SELECT status FROM outbox_effects WHERE id = ?")
+            .bind(&marker.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
         assert_eq!(status, "PENDING");
 
         commit_controlled_followup(
@@ -13255,22 +13471,20 @@ mod turn_guard_tests {
             reserved.id, marker.id,
             "the retired marker cannot be reused once the empty scan settled atomically"
         );
-        let (marker_status, marker_payload): (String, String) = sqlx::query_as(
-            "SELECT status, payload_json FROM outbox_effects WHERE id = ?",
-        )
-        .bind(&marker.id)
-        .fetch_one(db.pool())
-        .await
-        .unwrap();
+        let (marker_status, marker_payload): (String, String) =
+            sqlx::query_as("SELECT status, payload_json FROM outbox_effects WHERE id = ?")
+                .bind(&marker.id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
         assert_eq!(marker_status, "DONE");
         assert!(!marker_payload.contains("sibling d result"));
-        let member_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM delegated_wake_members WHERE effect_id = ?",
-        )
-        .bind(&marker.id)
-        .fetch_one(db.pool())
-        .await
-        .unwrap();
+        let member_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM delegated_wake_members WHERE effect_id = ?")
+                .bind(&marker.id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
         assert_eq!(member_count, 0);
         let lost: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM delegated_wake_members AS member
@@ -13347,13 +13561,16 @@ mod turn_guard_tests {
         engine.run_claimed_outbox_effect(&claim).await.unwrap();
 
         let rows = wake_rows(&db).await;
-        assert_eq!(rows.len(), 1, "exactly one wake row may ever carry this batch");
-        let (status,): (String,) =
-            sqlx::query_as("SELECT status FROM outbox_effects WHERE id = ?")
-                .bind(&marker.id)
-                .fetch_one(db.pool())
-                .await
-                .unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "exactly one wake row may ever carry this batch"
+        );
+        let (status,): (String,) = sqlx::query_as("SELECT status FROM outbox_effects WHERE id = ?")
+            .bind(&marker.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
         assert_eq!(status, "DONE");
         for task in [&task_c, &task_d] {
             assert!(
@@ -13424,7 +13641,10 @@ mod turn_guard_tests {
             RedactionRegistry::new(),
             None,
         );
-        assert_eq!(restarted.reconcile_orphaned_active_turns().await.unwrap(), 1);
+        assert_eq!(
+            restarted.reconcile_orphaned_active_turns().await.unwrap(),
+            1
+        );
         assert_eq!(
             db.get_thread(&orphan.id).await.unwrap().work_state,
             WorkState::Idle
@@ -13442,5 +13662,4 @@ mod turn_guard_tests {
             "sibling settlement must be able to idle the agent after orphan reconciliation"
         );
     }
-
 }

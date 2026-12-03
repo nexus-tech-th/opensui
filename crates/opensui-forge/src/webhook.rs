@@ -65,7 +65,10 @@ impl WebhookVerifier {
                 "webhook signing secret must be at least 8 characters".into(),
             ));
         }
-        let standard_secret = if matches!(scheme, SignatureScheme::StandardWebhooks | SignatureScheme::Auto) {
+        let standard_secret = if matches!(
+            scheme,
+            SignatureScheme::StandardWebhooks | SignatureScheme::Auto
+        ) {
             Some(decode_standard_secret(secret)?)
         } else {
             None
@@ -107,7 +110,11 @@ impl WebhookVerifier {
         self
     }
 
-    pub fn verify(&self, request: &WebhookRequest<'_>, now: DateTime<Utc>) -> ForgeResult<VerifiedWebhook> {
+    pub fn verify(
+        &self,
+        request: &WebhookRequest<'_>,
+        now: DateTime<Utc>,
+    ) -> ForgeResult<VerifiedWebhook> {
         validate_delivery_id(request.delivery_id)?;
         if request.body.len() > self.body_limit_bytes {
             return Err(ForgeError::WebhookRejected {
@@ -129,12 +136,16 @@ impl WebhookVerifier {
             None => None,
         };
 
-        let signature = request.signature.ok_or_else(|| ForgeError::WebhookRejected {
-            reason: "missing webhook signature".into(),
-        })?;
+        let signature = request
+            .signature
+            .ok_or_else(|| ForgeError::WebhookRejected {
+                reason: "missing webhook signature".into(),
+            })?;
 
         let verified = match self.scheme {
-            SignatureScheme::GitHubSha256 => verify_github_signature(&self.secret, request.body, signature)?,
+            SignatureScheme::GitHubSha256 => {
+                verify_github_signature(&self.secret, request.body, signature)?
+            }
             SignatureScheme::StandardWebhooks => {
                 if timestamp.is_none() {
                     return Err(ForgeError::WebhookRejected {
@@ -155,9 +166,13 @@ impl WebhookVerifier {
                 if verify_github_signature(&self.secret, request.body, signature).is_ok() {
                     VerifiedScheme::GitHubSha256
                 } else {
-                    let ts_seconds = request.timestamp.ok_or_else(|| ForgeError::WebhookRejected {
-                        reason: "standard webhooks verification requires a timestamp".into(),
-                    })?;
+                    let ts_seconds =
+                        request
+                            .timestamp
+                            .ok_or_else(|| ForgeError::WebhookRejected {
+                                reason: "standard webhooks verification requires a timestamp"
+                                    .into(),
+                            })?;
                     verify_standard_signature(
                         self.standard_secret.as_deref().unwrap_or(&self.secret),
                         request.delivery_id,
@@ -213,7 +228,12 @@ impl<'a> WebhookRequest<'a> {
         timestamp: Option<&'a str>,
         body: &'a [u8],
     ) -> ForgeResult<Self> {
-        Ok(Self::new(require_delivery_id(delivery_id)?, signature, timestamp, body))
+        Ok(Self::new(
+            require_delivery_id(delivery_id)?,
+            signature,
+            timestamp,
+            body,
+        ))
     }
 
     pub fn new(
@@ -262,9 +282,11 @@ pub fn validate_timestamp(
     clock_skew: Duration,
 ) -> ForgeResult<DateTime<Utc>> {
     let parsed = if raw.bytes().all(|b| b.is_ascii_digit()) {
-        let seconds = raw.parse::<i64>().map_err(|_| ForgeError::WebhookRejected {
-            reason: "invalid unix webhook timestamp".into(),
-        })?;
+        let seconds = raw
+            .parse::<i64>()
+            .map_err(|_| ForgeError::WebhookRejected {
+                reason: "invalid unix webhook timestamp".into(),
+            })?;
         DateTime::from_timestamp(seconds, 0).ok_or_else(|| ForgeError::WebhookRejected {
             reason: "webhook timestamp out of range".into(),
         })?
@@ -276,7 +298,11 @@ pub fn validate_timestamp(
             })?
     };
 
-    let skew = if parsed > now { parsed - now } else { now - parsed };
+    let skew = if parsed > now {
+        parsed - now
+    } else {
+        now - parsed
+    };
     if skew > clock_skew {
         return Err(ForgeError::WebhookRejected {
             reason: format!(
@@ -289,14 +315,20 @@ pub fn validate_timestamp(
 }
 
 pub fn github_signature_hex(secret: &[u8], body: &[u8]) -> ForgeResult<String> {
-    let mut mac = HmacSha256::new_from_slice(secret).map_err(|_| ForgeError::InvalidInput(
-        "invalid webhook HMAC key".into(),
-    ))?;
+    let mut mac = HmacSha256::new_from_slice(secret)
+        .map_err(|_| ForgeError::InvalidInput("invalid webhook HMAC key".into()))?;
     mac.update(body);
-    Ok(format!("sha256={}", hex_encode(&mac.finalize().into_bytes())))
+    Ok(format!(
+        "sha256={}",
+        hex_encode(&mac.finalize().into_bytes())
+    ))
 }
 
-fn verify_github_signature(secret: &[u8], body: &[u8], provided: &str) -> ForgeResult<VerifiedScheme> {
+fn verify_github_signature(
+    secret: &[u8],
+    body: &[u8],
+    provided: &str,
+) -> ForgeResult<VerifiedScheme> {
     let expected = github_signature_hex(secret, body)?;
     if constant_time_eq(expected.as_bytes(), provided.trim().as_bytes()) {
         Ok(VerifiedScheme::GitHubSha256)
@@ -312,9 +344,11 @@ fn decode_standard_secret(secret: &str) -> ForgeResult<Vec<u8>> {
     if secret.starts_with("whsec_") {
         base64::engine::general_purpose::STANDARD
             .decode(stripped)
-            .map_err(|_| ForgeError::InvalidInput(
-                "standard webhook whsec_ secret is not valid base64".into(),
-            ))
+            .map_err(|_| {
+                ForgeError::InvalidInput(
+                    "standard webhook whsec_ secret is not valid base64".into(),
+                )
+            })
     } else {
         Ok(secret.as_bytes().to_vec())
     }
@@ -334,9 +368,8 @@ fn verify_standard_signature(
     signed.push(b'.');
     signed.extend_from_slice(body);
 
-    let mut mac = HmacSha256::new_from_slice(secret).map_err(|_| ForgeError::InvalidInput(
-        "invalid webhook HMAC key".into(),
-    ))?;
+    let mut mac = HmacSha256::new_from_slice(secret)
+        .map_err(|_| ForgeError::InvalidInput("invalid webhook HMAC key".into()))?;
     mac.update(&signed);
     let expected = mac.finalize().into_bytes();
 
@@ -470,7 +503,10 @@ mod tests {
         let sig = github_signature_hex(b"test-secret-123", body).unwrap();
         let stale = (now() - Duration::seconds(301)).timestamp().to_string();
         assert!(verifier
-            .verify(&WebhookRequest::new("delivery-1", Some(&sig), Some(&stale), body), now())
+            .verify(
+                &WebhookRequest::new("delivery-1", Some(&sig), Some(&stale), body),
+                now()
+            )
             .is_err());
 
         let limited = WebhookVerifier::github("test-secret-123")
@@ -478,7 +514,12 @@ mod tests {
             .with_body_limit_bytes(1);
         assert!(limited
             .verify(
-                &WebhookRequest::new("delivery-1", Some(&sig), Some(&now().timestamp().to_string()), body),
+                &WebhookRequest::new(
+                    "delivery-1",
+                    Some(&sig),
+                    Some(&now().timestamp().to_string()),
+                    body
+                ),
                 now(),
             )
             .is_err());
@@ -498,7 +539,10 @@ mod tests {
         let sig = github_signature_hex(b"test-secret-123", body).unwrap();
         let stale = (now() - Duration::seconds(31)).timestamp().to_string();
         assert!(verifier
-            .verify(&WebhookRequest::new("delivery-1", Some(&sig), Some(&stale), body), now())
+            .verify(
+                &WebhookRequest::new("delivery-1", Some(&sig), Some(&stale), body),
+                now()
+            )
             .is_err());
     }
 

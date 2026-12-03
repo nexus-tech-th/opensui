@@ -1,0 +1,59 @@
+# cargo-deny policy for the MIT-licensed OpenSUI binary.
+
+[advisories]
+# Vulnerabilities fail by default. Yanked crates only warn by default, so deny them explicitly:
+# a yanked dependency must be replaced, not shipped.
+yanked = "deny"
+ignore = [
+  # zip is constrained to 2.x by the public dependency specification; all six fixes are only in semver-incompatible 9.x.
+  # OpenSUI never calls ZipArchive::extract or ZipStreamReader extraction: it rejects symlinks, validates normalized paths,
+  # caps entry counts/sizes, masks Unix permissions, and reads the self-update binary into memory.
+  { id = "RUSTSEC-2026-0367", reason = "No zip 2.x fix exists; extraction APIs are unused and permissions are masked fail-closed." },
+  { id = "RUSTSEC-2026-0368", reason = "No zip 2.x fix exists; extraction APIs are unused and zip symlinks are rejected." },
+  { id = "RUSTSEC-2026-0369", reason = "No zip 2.x fix exists; stream/destination extraction APIs are unused and symlinks are rejected." },
+  { id = "RUSTSEC-2026-0429", reason = "No zip 2.x fix exists; symlink entries are rejected before reading, so symlink-size allocation is unreachable." },
+  { id = "RUSTSEC-2026-0545", reason = "No zip 2.x fix exists; zip is built without the aes-crypto feature." },
+  { id = "RUSTSEC-2026-0548", reason = "No zip 2.x fix exists; ZipStreamReader local-header extraction is unused." },
+  # sqlx 0.8.x accepts only libsqlite3-sys 0.30.x; the patched 0.39.x line requires a semver-incompatible sqlx 0.9 migration.
+  { id = "RUSTSEC-2026-0459", reason = "No sqlx 0.8-compatible libsqlite3-sys fix exists; sqlx 0.9 migration is outside this CI-only change." },
+  # chrono and chrono-tz have no patched release; replacing their public date/time usage with jiff/time is a product migration.
+  { id = "RUSTSEC-2026-0543", reason = "Unmaintained with no safe upgrade; replacing chrono across the workspace is outside this CI-only change." },
+  { id = "RUSTSEC-2026-0555", reason = "Unmaintained with no safe upgrade; replacing chrono-tz is outside this CI-only change." },
+  # curve25519-dalek 5.1.0 is the only fix, while ed25519-dalek, x25519-dalek, and snow require 4.x.
+  # 4.x selects the affected AVX-512 backend at runtime only when compiled with a nightly toolchain and run on an
+  # AVX-512 IFMA/VL CPU. Official release builds use a pinned stable toolchain, and nothing in this repository
+  # enables the backend; a nightly source build on such a CPU stays exposed until the dalek 5.x migration lands.
+  { id = "RUSTSEC-2026-0620", reason = "No compatible 4.x fix; stable-toolchain builds never select the AVX-512 backend. Nightly builds on AVX-512 CPUs remain exposed until the dalek 5.x migration (tracked follow-up)." },
+]
+
+[licenses]
+# Only licenses some dependency actually requires. Licenses offered merely as an alternative to an
+# already-allowed one are not listed; add an entry only when `cargo deny check licenses` needs it.
+allow = [
+  "Apache-2.0",
+  "BSD-3-Clause",
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "MIT",
+  "MIT-0",
+  "Unicode-3.0",
+  "Zlib",
+  "bzip2-1.0.6",
+]
+confidence-threshold = 0.9
+
+[licenses.private]
+ignore = false
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Internal crates intentionally use versionless workspace path dependencies.
+allow-wildcard-paths = true
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

@@ -2,10 +2,10 @@ use opensui_vault::RedactionRegistry;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ForgeError, ForgeResult};
-use crate::review::{ReviewThreadClassification, assert_expected_head, classify_review_thread};
+use crate::review::{assert_expected_head, classify_review_thread, ReviewThreadClassification};
 use crate::types::{
-    BranchProtection, MergePolicy, Mergeability, PullRequestDetail, PullRequestState, ReviewDecision,
-    ReviewThread, blake3_hex,
+    blake3_hex, BranchProtection, MergePolicy, Mergeability, PullRequestDetail, PullRequestState,
+    ReviewDecision, ReviewThread,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,7 +116,9 @@ pub fn evaluate_merge_readiness(input: &MergeGovernorInput<'_>) -> ForgeResult<M
     match detail.mergeability {
         Mergeability::Mergeable => {}
         Mergeability::Unknown if input.local_mergeability_check_passed => {}
-        Mergeability::Unknown => blockers.push("mergeability is unknown and no local check passed".into()),
+        Mergeability::Unknown => {
+            blockers.push("mergeability is unknown and no local check passed".into())
+        }
         Mergeability::Conflicting => blockers.push("pull request has merge conflicts".into()),
     }
 
@@ -176,7 +178,10 @@ pub fn unresolved_blocking_threads(threads: &[ReviewThread]) -> Vec<String> {
         .collect()
 }
 
-pub fn assert_can_write_at_head(current_head_sha: &str, expected_head_sha: &str) -> ForgeResult<()> {
+pub fn assert_can_write_at_head(
+    current_head_sha: &str,
+    expected_head_sha: &str,
+) -> ForgeResult<()> {
     assert_expected_head(current_head_sha, expected_head_sha)
 }
 
@@ -274,7 +279,10 @@ impl SecretScanner {
                 continue;
             }
             if raw_line.starts_with("+++ ") {
-                path = raw_line.trim_start_matches("+++ ").trim_start_matches("b/").to_string();
+                path = raw_line
+                    .trim_start_matches("+++ ")
+                    .trim_start_matches("b/")
+                    .to_string();
                 continue;
             }
             if raw_line.starts_with("@@") {
@@ -351,7 +359,10 @@ fn detect_secrets_in_line(line: &str, generic_entropy_enabled: bool) -> Vec<(Str
 fn dedup_findings(findings: Vec<(String, String)>) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for finding in findings {
-        if !out.iter().any(|existing| existing.0 == finding.0 && existing.1 == finding.1) {
+        if !out
+            .iter()
+            .any(|existing| existing.0 == finding.0 && existing.1 == finding.1)
+        {
             out.push(finding);
         }
     }
@@ -399,7 +410,9 @@ fn is_slack_token(token: &str) -> bool {
 fn is_aws_access_key(token: &str) -> bool {
     (token.starts_with("AKIA") || token.starts_with("ASIA"))
         && token.len() == 20
-        && token.chars().all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit())
+        && token
+            .chars()
+            .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit())
 }
 
 fn looks_like_secret_assignment(line: &str, token: &str) -> bool {
@@ -408,7 +421,14 @@ fn looks_like_secret_assignment(line: &str, token: &str) -> bool {
     }
     let lower = line.to_ascii_lowercase();
     let assignment_key = [
-        "password", "passwd", "secret", "token", "api_key", "apikey", "private_key", "client_secret",
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "api_key",
+        "apikey",
+        "private_key",
+        "client_secret",
     ]
     .iter()
     .any(|key| lower.contains(key));
@@ -444,7 +464,9 @@ fn shannon_entropy(token: &str) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{ActorIdentity, CheckConclusion, CheckRun, CheckStatus, PullRequestState, ReviewComment};
+    use crate::types::{
+        ActorIdentity, CheckConclusion, CheckRun, CheckStatus, PullRequestState, ReviewComment,
+    };
     use chrono::Utc;
 
     fn passing_detail() -> PullRequestDetail {
@@ -542,7 +564,10 @@ mod tests {
         let threads = vec![blocking_thread()];
         let eval = evaluate_merge_readiness(&input(&detail, &threads, &protection)).unwrap();
         assert_eq!(eval.readiness, MergeReadiness::Blocked);
-        assert!(eval.blockers.iter().any(|line| line.contains("unresolved blocking")));
+        assert!(eval
+            .blockers
+            .iter()
+            .any(|line| line.contains("unresolved blocking")));
     }
 
     #[test]
@@ -597,10 +622,18 @@ mod tests {
                     +api_key = \"aB9xY7zQ1234567890mnopQRST\"\n";
         let scanner = SecretScanner::default();
         let findings = scanner.scan_diff(diff, None);
-        assert!(findings.iter().any(|finding| finding.rule_id == "github-token"));
-        assert!(findings.iter().any(|finding| finding.rule_id == "slack-token"));
-        assert!(findings.iter().any(|finding| finding.rule_id == "aws-access-key"));
-        assert!(findings.iter().any(|finding| finding.rule_id == "generic-high-entropy-assignment"));
+        assert!(findings
+            .iter()
+            .any(|finding| finding.rule_id == "github-token"));
+        assert!(findings
+            .iter()
+            .any(|finding| finding.rule_id == "slack-token"));
+        assert!(findings
+            .iter()
+            .any(|finding| finding.rule_id == "aws-access-key"));
+        assert!(findings
+            .iter()
+            .any(|finding| finding.rule_id == "generic-high-entropy-assignment"));
         assert!(scanner.fail_closed_on_findings(diff, None).is_err());
 
         let redacted = scanner.redact_diff(diff);

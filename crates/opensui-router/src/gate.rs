@@ -43,10 +43,20 @@ impl UsageLimitKey {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum GateState {
     Open,
-    UsageLimited { until: DateTime<Utc> },
-    ProviderFailureHold { until: DateTime<Utc> },
-    CredentialRefusalHold { until: DateTime<Utc>, refusal_count: u32 },
-    SharedQuotaLimited { until: DateTime<Utc>, limited_model: String },
+    UsageLimited {
+        until: DateTime<Utc>,
+    },
+    ProviderFailureHold {
+        until: DateTime<Utc>,
+    },
+    CredentialRefusalHold {
+        until: DateTime<Utc>,
+        refusal_count: u32,
+    },
+    SharedQuotaLimited {
+        until: DateTime<Utc>,
+        limited_model: String,
+    },
 }
 
 impl GateState {
@@ -100,14 +110,16 @@ impl UsageLimitGate {
     }
 
     pub fn record_provider_failure(&mut self, key: UsageLimitKey, now: DateTime<Utc>) {
-        self.failure_holds.insert(
-            key,
-            now + Duration::minutes(PROVIDER_FAILURE_HOLD_MINUTES),
-        );
+        self.failure_holds
+            .insert(key, now + Duration::minutes(PROVIDER_FAILURE_HOLD_MINUTES));
     }
 
     /// Credential refusals use exponential holds: 10m, 20m, 40m, then capped at 60m.
-    pub fn record_credential_refusal(&mut self, key: UsageLimitKey, now: DateTime<Utc>) -> DateTime<Utc> {
+    pub fn record_credential_refusal(
+        &mut self,
+        key: UsageLimitKey,
+        now: DateTime<Utc>,
+    ) -> DateTime<Utc> {
         let prior = self.credential_holds.get(&key);
         let count = prior.map(|state| state.refusal_count).unwrap_or(0) + 1;
         let minutes = (CREDENTIAL_REFUSAL_BASE_MINUTES * 2i64.saturating_pow(count - 1))
@@ -163,7 +175,9 @@ impl UsageLimitGate {
                 }
                 self.usage_limits.remove(key);
             } else {
-                return GateState::UsageLimited { until: now + Duration::minutes(RECHECK_INTERVAL_MINUTES) };
+                return GateState::UsageLimited {
+                    until: now + Duration::minutes(RECHECK_INTERVAL_MINUTES),
+                };
             }
         }
 
@@ -184,7 +198,10 @@ impl UsageLimitGate {
                 }
             }
             if let Some((until, limited_model)) = found {
-                return GateState::SharedQuotaLimited { until, limited_model };
+                return GateState::SharedQuotaLimited {
+                    until,
+                    limited_model,
+                };
             }
         }
 

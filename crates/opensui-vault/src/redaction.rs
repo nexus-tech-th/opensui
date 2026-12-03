@@ -2791,9 +2791,7 @@ fn is_google_api_key_charset(byte: u8) -> bool {
 
 fn google_api_key_candidate_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"AIza[0-9A-Za-z_-]{35}").expect("google api key candidate regex")
-    })
+    RE.get_or_init(|| Regex::new(r"AIza[0-9A-Za-z_-]{35}").expect("google api key candidate regex"))
 }
 
 /// Exact Google API key spans with credential-charset boundaries. Rust's `\b` is
@@ -5572,8 +5570,7 @@ SECRETKEYMATERIAL123456
             "streaming dense transcript output copying was not linear in input bytes: {work:?}"
         );
         assert!(
-            work.reference_scan_bytes <= input.len() * 32
-                && work.total() <= input.len() * 48,
+            work.reference_scan_bytes <= input.len() * 32 && work.total() <= input.len() * 48,
             "streaming dense transcript total work was not linear: {work:?} for {} bytes",
             input.len()
         );

@@ -63,7 +63,10 @@ impl ResetAwareScheduler {
                         deferred: true,
                         concurrency: 0,
                         coalesce_key: request.coalesce_key.clone(),
-                        reason: format!("quota guard {} is active; retry after reset grace", guard.state.as_db_str()),
+                        reason: format!(
+                            "quota guard {} is active; retry after reset grace",
+                            guard.state.as_db_str()
+                        ),
                     };
                 }
             }
@@ -72,7 +75,10 @@ impl ResetAwareScheduler {
                 deferred: false,
                 concurrency: 0,
                 coalesce_key: request.coalesce_key.clone(),
-                reason: format!("quota guard {} blocks admission with no known reset", guard.state.as_db_str()),
+                reason: format!(
+                    "quota guard {} blocks admission with no known reset",
+                    guard.state.as_db_str()
+                ),
             };
         }
 

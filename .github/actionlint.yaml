@@ -1,0 +1,6 @@
+# actionlint configuration. Keep every ignore narrow and explain it.
+paths:
+  .github/workflows/release.yml:
+    ignore:
+      # Intentional single-quoted Node one-liners; remove when release.yml is reworked.
+      - 'shellcheck reported issue in this script: SC2016:'

@@ -16,7 +16,11 @@ impl GitHubCredential {
         }
     }
 
-    pub fn app_installation(token: impl Into<String>, actor_login: impl Into<String>, fingerprint: impl Into<String>) -> Self {
+    pub fn app_installation(
+        token: impl Into<String>,
+        actor_login: impl Into<String>,
+        fingerprint: impl Into<String>,
+    ) -> Self {
         Self::new(
             token,
             CredentialReference {
@@ -29,7 +33,11 @@ impl GitHubCredential {
         )
     }
 
-    pub fn oauth_user(token: impl Into<String>, actor_login: impl Into<String>, fingerprint: impl Into<String>) -> Self {
+    pub fn oauth_user(
+        token: impl Into<String>,
+        actor_login: impl Into<String>,
+        fingerprint: impl Into<String>,
+    ) -> Self {
         Self::new(
             token,
             CredentialReference {

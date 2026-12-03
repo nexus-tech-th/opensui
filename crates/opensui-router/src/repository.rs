@@ -4,7 +4,9 @@ use sqlx::Row;
 
 use crate::error::RouterResult;
 use crate::router::SmartModelRouter;
-use crate::types::{GuardState, PriorityClass, RouteCandidate, RouteDecision, RouteRequest, TaskRole};
+use crate::types::{
+    GuardState, PriorityClass, RouteCandidate, RouteDecision, RouteRequest, TaskRole,
+};
 
 #[derive(Debug, Clone)]
 pub struct RouterRepository {
@@ -77,7 +79,8 @@ impl RouterRepository {
         .fetch_optional(self.db.pool())
         .await?;
         row.map(|row| {
-            let priority = PriorityClass::from_db_str(row.try_get::<String, _>("priority_class")?.as_str());
+            let priority =
+                PriorityClass::from_db_str(row.try_get::<String, _>("priority_class")?.as_str());
             let role = TaskRole::from_db_str(row.try_get::<String, _>("task_role")?.as_str());
             let provider: String = row.try_get("chosen_provider")?;
             let model: String = row.try_get("chosen_model")?;

@@ -308,7 +308,10 @@ mod tests {
         let policy = BudgetPolicy::default();
         let mut account = account();
         account.interactive_reserve_percent = 0.0;
-        assert_eq!(effective_interactive_reserve_percent(&policy, &account), 20.0);
+        assert_eq!(
+            effective_interactive_reserve_percent(&policy, &account),
+            20.0
+        );
         let decision = BudgetGuardEvaluator.evaluate(
             PriorityClass::BackgroundRoutine,
             &policy,
@@ -320,7 +323,10 @@ mod tests {
         assert_eq!(decision.effective_ceiling_percent, 80.0);
 
         account.interactive_reserve_percent = 10.0;
-        assert_eq!(effective_interactive_reserve_percent(&policy, &account), 10.0);
+        assert_eq!(
+            effective_interactive_reserve_percent(&policy, &account),
+            10.0
+        );
     }
 
     #[test]

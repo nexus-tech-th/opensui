@@ -60,7 +60,13 @@ fn snapshot(account_id: &str, windows: Vec<QuotaWindow>) -> QuotaSnapshot {
     }
 }
 
-fn candidate(provider: &str, account_id: &str, model: &str, quota: QuotaSnapshot, quality: f64) -> RouteCandidate {
+fn candidate(
+    provider: &str,
+    account_id: &str,
+    model: &str,
+    quota: QuotaSnapshot,
+    quality: f64,
+) -> RouteCandidate {
     RouteCandidate {
         provider: provider.into(),
         account: account(account_id, provider),
@@ -85,7 +91,10 @@ fn candidate(provider: &str, account_id: &str, model: &str, quota: QuotaSnapshot
 async fn claude_five_hour_exhausted_weekly_partial_routes_to_backup_and_persists_explanation() {
     let db = Database::connect_in_memory().await.unwrap();
     let quota_repo = QuotaRepository::new(db.clone());
-    for acct in [account("claude-acct", "claude-code"), account("codex-acct", "codex")] {
+    for acct in [
+        account("claude-acct", "claude-code"),
+        account("codex-acct", "codex"),
+    ] {
         quota_repo.upsert_provider_account(&acct).await.unwrap();
     }
 
@@ -96,12 +105,15 @@ async fn claude_five_hour_exhausted_weekly_partial_routes_to_backup_and_persists
             window("seven_day", "Weekly", 42.0, 10_080),
         ],
     );
-    let codex_quota = snapshot(
-        "codex-acct",
-        vec![window("primary", "Primary", 25.0, 300)],
-    );
+    let codex_quota = snapshot("codex-acct", vec![window("primary", "Primary", 25.0, 300)]);
     let candidates = vec![
-        candidate("claude-code", "claude-acct", "claude-opus", claude_quota, 1.0),
+        candidate(
+            "claude-code",
+            "claude-acct",
+            "claude-opus",
+            claude_quota,
+            1.0,
+        ),
         candidate("codex", "codex-acct", "gpt-5-codex", codex_quota, 0.8),
     ];
 
@@ -134,6 +146,10 @@ async fn claude_five_hour_exhausted_weekly_partial_routes_to_backup_and_persists
         .iter()
         .any(|reason| reason.contains("exhausted")));
     // The 42% weekly window is retained in the explanation inputs but is not itself treated as exhausted.
-    let stored = router_repo.latest_decision_summary().await.unwrap().unwrap();
+    let stored = router_repo
+        .latest_decision_summary()
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(stored.1, "codex/gpt-5-codex");
 }

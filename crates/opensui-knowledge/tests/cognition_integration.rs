@@ -234,7 +234,6 @@ async fn memory_drive_learning_pipeline_and_sqlite_sync_reject_or_redact_secrets
     assert!(!secret_err.to_string().contains("sk-1234567890abcdefgh"));
 }
 
-
 #[test]
 fn memory_writes_and_dreaming_consolidation_create_secret_free_git_commits() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -263,7 +262,10 @@ fn memory_writes_and_dreaming_consolidation_create_secret_free_git_commits() {
             &registry,
         )
         .expect("duplicate write");
-    assert_eq!(duplicate.commit_sha, None, "idempotent duplicate must not commit");
+    assert_eq!(
+        duplicate.commit_sha, None,
+        "idempotent duplicate must not commit"
+    );
 
     let log = std::process::Command::new("git")
         .arg("-C")
@@ -364,11 +366,7 @@ async fn cognition_turn_bundle_combines_sources_and_enforces_hard_budget() {
         .unwrap();
 
     let registry = RedactionRegistry::new();
-    let injector = CognitionTurnInjector::new(
-        repository.clone(),
-        Some(drive),
-        registry,
-    );
+    let injector = CognitionTurnInjector::new(repository.clone(), Some(drive), registry);
     let mut retrieval = RetrievalContext::for_repo("example/repo", ConsumerRole::Worker);
     retrieval.query = "SQLite WAL streamed output batching".to_string();
     let mut input = CognitionTurnInput::new(retrieval.clone());
@@ -382,9 +380,17 @@ async fn cognition_turn_bundle_combines_sources_and_enforces_hard_budget() {
     assert!(bundle.total_tokens <= ConsumerRole::Worker.token_budget());
     assert!(bundle.rendered_markdown.contains("Do not expose secrets"));
     assert!(bundle.directives.iter().any(|d| d.name == "sqlite-streams"));
-    assert!(bundle.failure_learnings.iter().any(|f| f.summary.contains("cached index")));
-    assert!(bundle.memory_entries.iter().any(|m| m.body.contains("write amplification")));
-    assert!(bundle.rendered_markdown.contains("## 2. Scoped SKILL.md directives"));
+    assert!(bundle
+        .failure_learnings
+        .iter()
+        .any(|f| f.summary.contains("cached index")));
+    assert!(bundle
+        .memory_entries
+        .iter()
+        .any(|m| m.body.contains("write amplification")));
+    assert!(bundle
+        .rendered_markdown
+        .contains("## 2. Scoped SKILL.md directives"));
     let usage_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM directive_usage")
         .fetch_one(db.pool())
         .await
@@ -392,15 +398,30 @@ async fn cognition_turn_bundle_combines_sources_and_enforces_hard_budget() {
     assert_eq!(usage_count, 1);
 
     let mut tight_input = CognitionTurnInput::new(retrieval);
-    tight_input.constraints = vec!["Keep all output inside the approved repository boundary.".to_string()];
+    tight_input.constraints =
+        vec!["Keep all output inside the approved repository boundary.".to_string()];
     tight_input.mission_id = Some("mission_turn".to_string());
     tight_input.token_budget = Some(220);
     tight_input.record_usage = false;
     let tight = injector.build(tight_input).await.expect("tight bundle");
-    assert!(tight.total_tokens <= 220, "rendered bundle exceeded hard budget: {}", tight.total_tokens);
-    assert!(tight.rendered_markdown.contains("approved repository boundary"));
+    assert!(
+        tight.total_tokens <= 220,
+        "rendered bundle exceeded hard budget: {}",
+        tight.total_tokens
+    );
+    assert!(tight
+        .rendered_markdown
+        .contains("approved repository boundary"));
     assert!(tight.memory_entries.is_empty());
     assert!(tight.failure_learnings.is_empty());
     assert!(!tight.directives.is_empty());
-    assert!(!tight.truncated_directive_ids.is_empty() || tight.directives.iter().map(|d| d.token_count).sum::<usize>() <= 100);
+    assert!(
+        !tight.truncated_directive_ids.is_empty()
+            || tight
+                .directives
+                .iter()
+                .map(|d| d.token_count)
+                .sum::<usize>()
+                <= 100
+    );
 }

@@ -2255,10 +2255,12 @@ impl OrchestratorEngine {
             }
             let status = status.unwrap_or_else(|| "not_posted".into());
             let head_missing = verifiable_reviewed_head(reviewed_head).is_none();
-            let forge_supported = crate::forge_review_posting::is_github_dot_com_posting_target(
-                &provider, &host,
-            );
-            if !matches!(status.as_str(), "failed" | "local_only") || head_missing || !forge_supported {
+            let forge_supported =
+                crate::forge_review_posting::is_github_dot_com_posting_target(&provider, &host);
+            if !matches!(status.as_str(), "failed" | "local_only")
+                || head_missing
+                || !forge_supported
+            {
                 return Err(EngineError::ForgePrReviewPostConflict {
                     reason: "not_postable",
                     generation: Some(generation),
@@ -2291,7 +2293,8 @@ impl OrchestratorEngine {
             .await?;
 
             let key = format!("forge-submit-review:{pr_id}:{generation}:{dispatch_seq}");
-            let payload = json!({"pr_id": pr_id, "generation": generation, "dispatch_seq": dispatch_seq});
+            let payload =
+                json!({"pr_id": pr_id, "generation": generation, "dispatch_seq": dispatch_seq});
             self.db()
                 .enqueue_outbox_idempotent_in_transaction(
                     &mut tx,

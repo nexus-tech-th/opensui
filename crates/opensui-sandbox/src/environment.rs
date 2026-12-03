@@ -55,7 +55,8 @@ impl EnvironmentBlueprint {
                 || secret.scope.trim().is_empty()
             {
                 return Err(SandboxError::InvalidSpec(
-                    "environment secret references require non-empty name, inject_as, and scope".to_string(),
+                    "environment secret references require non-empty name, inject_as, and scope"
+                        .to_string(),
                 ));
             }
         }
@@ -311,7 +312,9 @@ platforms:
         tokio::fs::write(dir.join("environment.yaml"), VALID)
             .await
             .unwrap();
-        let blueprint = EnvironmentBlueprint::from_repo_path(tmp.path()).await.unwrap();
+        let blueprint = EnvironmentBlueprint::from_repo_path(tmp.path())
+            .await
+            .unwrap();
         assert_eq!(blueprint.name, "android-ci");
     }
 }

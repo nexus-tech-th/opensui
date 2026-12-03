@@ -15,7 +15,9 @@ pub fn string_field(value: &serde_json::Value, key: &str) -> Option<String> {
 
 pub fn required_string(value: &serde_json::Value, key: &str, context: &str) -> ForgeResult<String> {
     string_field(value, key).ok_or_else(|| {
-        ForgeError::MalformedData(format!("github {context} response missing string field `{key}`"))
+        ForgeError::MalformedData(format!(
+            "github {context} response missing string field `{key}`"
+        ))
     })
 }
 
@@ -37,23 +39,32 @@ pub fn parse_datetime(raw: Option<&str>) -> Option<DateTime<Utc>> {
 
 pub fn parse_required_datetime(raw: Option<&str>, context: &str) -> ForgeResult<DateTime<Utc>> {
     parse_datetime(raw).ok_or_else(|| {
-        ForgeError::MalformedData(format!("github {context} response missing/invalid timestamp"))
+        ForgeError::MalformedData(format!(
+            "github {context} response missing/invalid timestamp"
+        ))
     })
 }
 
-pub fn actor(value: Option<&serde_json::Value>, association: Option<&str>) -> Option<ActorIdentity> {
+pub fn actor(
+    value: Option<&serde_json::Value>,
+    association: Option<&str>,
+) -> Option<ActorIdentity> {
     let value = value?;
     let login = str_field(value, "login")?;
     let actor_type = str_field(value, "type").unwrap_or_default();
     Some(ActorIdentity {
         login: login.to_string(),
         is_bot: actor_type.eq_ignore_ascii_case("bot") || login.ends_with("[bot]"),
-        association: association.map(AuthorAssociation::from_provider_str).unwrap_or(AuthorAssociation::Unknown),
+        association: association
+            .map(AuthorAssociation::from_provider_str)
+            .unwrap_or(AuthorAssociation::Unknown),
     })
 }
 
 pub fn parse_pr_state(value: &serde_json::Value) -> PullRequestState {
-    if bool_field(value, "merged") == Some(true) || value.get("merged_at").is_some_and(|v| !v.is_null()) {
+    if bool_field(value, "merged") == Some(true)
+        || value.get("merged_at").is_some_and(|v| !v.is_null())
+    {
         PullRequestState::Merged
     } else if str_field(value, "state").is_some_and(|state| state.eq_ignore_ascii_case("closed")) {
         PullRequestState::Closed
@@ -63,7 +74,8 @@ pub fn parse_pr_state(value: &serde_json::Value) -> PullRequestState {
 }
 
 pub fn parse_mergeability(value: &serde_json::Value) -> Mergeability {
-    if str_field(value, "mergeable_state").is_some_and(|state| state.eq_ignore_ascii_case("dirty")) {
+    if str_field(value, "mergeable_state").is_some_and(|state| state.eq_ignore_ascii_case("dirty"))
+    {
         return Mergeability::Conflicting;
     }
     match bool_field(value, "mergeable") {
@@ -96,21 +108,33 @@ pub fn parse_check_conclusion(value: Option<&str>) -> Option<CheckConclusion> {
     }
 }
 
-pub fn parse_check_run(value: &serde_json::Value, required_check_names: &[String]) -> ForgeResult<CheckRun> {
+pub fn parse_check_run(
+    value: &serde_json::Value,
+    required_check_names: &[String],
+) -> ForgeResult<CheckRun> {
     let name = required_string(value, "name", "check_run")?;
     let external_id = value
         .get("id")
-        .and_then(|id| id.as_u64().map(|n| n.to_string()).or_else(|| id.as_str().map(str::to_string)))
+        .and_then(|id| {
+            id.as_u64()
+                .map(|n| n.to_string())
+                .or_else(|| id.as_str().map(str::to_string))
+        })
         .or_else(|| string_field(value, "node_id"))
         .unwrap_or_else(|| name.clone());
     Ok(CheckRun {
         external_id,
         name: name.clone(),
-        workflow_name: string_field(value, "workflow_name")
-            .or_else(|| value.get("workflow").and_then(|workflow| string_field(workflow, "name"))),
+        workflow_name: string_field(value, "workflow_name").or_else(|| {
+            value
+                .get("workflow")
+                .and_then(|workflow| string_field(workflow, "name"))
+        }),
         status: parse_check_status(str_field(value, "status")),
         conclusion: parse_check_conclusion(str_field(value, "conclusion")),
-        required: required_check_names.iter().any(|required| required == &name),
+        required: required_check_names
+            .iter()
+            .any(|required| required == &name),
         url: string_field(value, "html_url").or_else(|| string_field(value, "url")),
         details_url: string_field(value, "details_url"),
         started_at: parse_datetime(str_field(value, "started_at")),
@@ -128,8 +152,14 @@ fn parse_annotations(output: Option<&serde_json::Value>) -> Vec<CheckAnnotation>
         for item in array {
             annotations.push(CheckAnnotation {
                 path: string_field(item, "path"),
-                line: item.get("start_line").and_then(|value| value.as_u64()).map(|v| v as u32),
-                end_line: item.get("end_line").and_then(|value| value.as_u64()).map(|v| v as u32),
+                line: item
+                    .get("start_line")
+                    .and_then(|value| value.as_u64())
+                    .map(|v| v as u32),
+                end_line: item
+                    .get("end_line")
+                    .and_then(|value| value.as_u64())
+                    .map(|v| v as u32),
                 level: string_field(item, "annotation_level"),
                 message: string_field(item, "message").unwrap_or_default(),
             });
@@ -181,7 +211,9 @@ pub fn parse_pull_request_json(
                 .and_then(|head| head.get("repo"))
                 .and_then(|repo| string_field(repo, "full_name"))
         })
-        .ok_or_else(|| ForgeError::MalformedData("github pull request missing repository".into()))?;
+        .ok_or_else(|| {
+            ForgeError::MalformedData("github pull request missing repository".into())
+        })?;
     let number = u64_field(value, "number")
         .ok_or_else(|| ForgeError::MalformedData("github pull request missing number".into()))?;
     let head_sha = value
@@ -257,7 +289,7 @@ pub fn parse_pull_request_json(
         merge_commit_sha: string_field(value, "merge_commit_sha"),
         merge_queue_removal_id: value
             .get("merge_queue_removal")
-            .and_then(| removal | string_field(removal, "id")),
+            .and_then(|removal| string_field(removal, "id")),
         raw: value.clone(),
     })
 }

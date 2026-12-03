@@ -104,7 +104,6 @@ struct PostingAuditRecord<'a> {
     error_detail: Option<&'a str>,
 }
 
-
 async fn posting_io<T>(
     operation: &str,
     future: impl std::future::Future<Output = ForgeResult<T>>,
@@ -151,9 +150,7 @@ fn adoptable_review_event(
     let desired_body = normalize_adoption_body(desired_body);
     let fallback_body = normalize_adoption_body(fallback_body);
     match review.state {
-        PullRequestReviewState::Approved
-            if work.decision == "approve" && body == desired_body =>
-        {
+        PullRequestReviewState::Approved if work.decision == "approve" && body == desired_body => {
             Some(ReviewEvent::Approve)
         }
         PullRequestReviewState::ChangesRequested
@@ -292,7 +289,6 @@ fn event_as_posted(event: ReviewEvent) -> &'static str {
         ReviewEvent::Comment => "COMMENT",
     }
 }
-
 
 impl OrchestratorEngine {
     pub fn install_forge_review_client_factory(&self, factory: Arc<dyn ForgeReviewClientFactory>) {
@@ -514,7 +510,11 @@ impl OrchestratorEngine {
             &mut tx,
             work,
             PostingAuditRecord {
-                outcome: if adopted { "adopted_existing_review" } else { "posted" },
+                outcome: if adopted {
+                    "adopted_existing_review"
+                } else {
+                    "posted"
+                },
                 status: Some(status),
                 reason,
                 posted_event: Some(posted_event),
@@ -704,12 +704,8 @@ impl OrchestratorEngine {
             }
 
             let body = review_body(&work.decision, &work.body, &marker);
-            let fallback_body = comment_fallback_body(
-                &work.decision,
-                &work.reviewed_head_sha,
-                &work.body,
-                &marker,
-            );
+            let fallback_body =
+                comment_fallback_body(&work.decision, &work.reviewed_head_sha, &work.body, &marker);
             // Crash-after-POST recovery happens before submission, but the predictable marker
             // is only corroborating evidence. Identity, reviewed commit, exact raw state,
             // exact deterministic body, and a complete scan are all mandatory.
@@ -728,14 +724,8 @@ impl OrchestratorEngine {
             if listing.complete {
                 if let Some(posting_login) = posting_login.as_deref() {
                     if let Some((event, review)) = listing.reviews.iter().find_map(|review| {
-                        adoptable_review_event(
-                            review,
-                            posting_login,
-                            work,
-                            &body,
-                            &fallback_body,
-                        )
-                        .map(|event| (event, review))
+                        adoptable_review_event(review, posting_login, work, &body, &fallback_body)
+                            .map(|event| (event, review))
                     }) {
                         return Ok((event, review.id.clone(), review.html_url.clone(), true));
                     }
@@ -789,27 +779,25 @@ impl OrchestratorEngine {
                 self.finish_posting_success(work, event, &review_id, review_url.as_deref(), adopted)
                     .await
             }
-            Err(err) => {
-                match classify_posting_error(&err, posting_attempt, self.redaction()) {
-                    PostingFailure::Terminal { reason, detail } => {
-                        self.finish_posting_terminal_failure(work, reason, &detail)
-                            .await
-                    }
-                    PostingFailure::Retry { retry_at, detail } => {
-                        if self
-                            .finish_posting_retry_state(work, &detail, retry_at)
-                            .await?
-                        {
-                            Err(EngineError::ForgeReviewPostRetry {
-                                message: detail,
-                                retry_at,
-                            })
-                        } else {
-                            Ok(())
-                        }
+            Err(err) => match classify_posting_error(&err, posting_attempt, self.redaction()) {
+                PostingFailure::Terminal { reason, detail } => {
+                    self.finish_posting_terminal_failure(work, reason, &detail)
+                        .await
+                }
+                PostingFailure::Retry { retry_at, detail } => {
+                    if self
+                        .finish_posting_retry_state(work, &detail, retry_at)
+                        .await?
+                    {
+                        Err(EngineError::ForgeReviewPostRetry {
+                            message: detail,
+                            retry_at,
+                        })
+                    } else {
+                        Ok(())
                     }
                 }
-            }
+            },
         }
     }
 

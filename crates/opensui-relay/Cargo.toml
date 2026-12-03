@@ -3,6 +3,7 @@ name = "opensui-relay"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 [dependencies]
 async-trait.workspace = true

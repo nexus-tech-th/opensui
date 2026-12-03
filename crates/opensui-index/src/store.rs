@@ -428,7 +428,10 @@ impl IndexRepository {
         for row in chunk_rows {
             let file_path: String = row.try_get("file_path")?;
             let symbol_id: Option<String> = row.try_get("symbol_id")?;
-            let symbol_key = symbol_id.as_ref().and_then(|id| symbol_keys.get(id)).cloned();
+            let symbol_key = symbol_id
+                .as_ref()
+                .and_then(|id| symbol_keys.get(id))
+                .cloned();
             let text: String = row.try_get("text")?;
             chunks.push(RepoChunk {
                 file_path,
@@ -491,10 +494,7 @@ impl IndexRepository {
         })
     }
 
-    pub async fn list_wiki_pages(
-        &self,
-        repo_index_id: &str,
-    ) -> IndexResult<Vec<WikiPageSummary>> {
+    pub async fn list_wiki_pages(&self, repo_index_id: &str) -> IndexResult<Vec<WikiPageSummary>> {
         let rows = sqlx::query(
             r#"
             SELECT p.id, p.repo_index_id, p.page_key, p.title, p.purpose,
@@ -1170,7 +1170,8 @@ fn row_to_stored_repo_index(row: sqlx::sqlite::SqliteRow) -> IndexResult<StoredR
         status: row.try_get("status")?,
         effort_level: row.try_get("effort_level")?,
         indexing_version: row.try_get("indexing_version")?,
-        coverage_json: serde_json::from_str(&coverage_text).unwrap_or_else(|_| serde_json::json!({})),
+        coverage_json: serde_json::from_str(&coverage_text)
+            .unwrap_or_else(|_| serde_json::json!({})),
     })
 }
 

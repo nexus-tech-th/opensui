@@ -36,7 +36,10 @@ pub fn derive_stacked_prs(
 ) -> ForgeResult<Vec<DerivedStack>> {
     let mut by_head: HashMap<&str, Vec<usize>> = HashMap::new();
     for (index, pr) in pull_requests.iter().enumerate() {
-        by_head.entry(pr.head_branch.as_str()).or_default().push(index);
+        by_head
+            .entry(pr.head_branch.as_str())
+            .or_default()
+            .push(index);
     }
 
     let mut parent: HashMap<usize, usize> = HashMap::new();
@@ -45,7 +48,10 @@ pub fn derive_stacked_prs(
             continue;
         }
         if let Some(candidates) = by_head.get(pr.base_branch.as_str()) {
-            let mut in_set = candidates.iter().copied().filter(|candidate| *candidate != index);
+            let mut in_set = candidates
+                .iter()
+                .copied()
+                .filter(|candidate| *candidate != index);
             if let Some(found) = in_set.next() {
                 if in_set.next().is_some() {
                     return Err(ForgeError::InvalidInput(format!(
@@ -100,7 +106,10 @@ pub fn derive_stacked_prs(
             }
             globally_visited.insert(index);
             chain.push(index);
-            cursor = children.get(&index).and_then(|child| child.first()).copied();
+            cursor = children
+                .get(&index)
+                .and_then(|child| child.first())
+                .copied();
         }
         if chain.len() < 2 {
             continue;
@@ -116,9 +125,8 @@ pub fn derive_stacked_prs(
                 position: (offset + 1) as u32,
                 size,
                 pull_request: pull_requests[*index].clone(),
-                base_layer_pull_request_id: (offset > 0).then(|| {
-                    pull_requests[chain[offset - 1]].pull_request_id.clone()
-                }),
+                base_layer_pull_request_id: (offset > 0)
+                    .then(|| pull_requests[chain[offset - 1]].pull_request_id.clone()),
             })
             .collect();
         stacks.push(DerivedStack {

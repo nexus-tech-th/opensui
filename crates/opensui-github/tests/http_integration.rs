@@ -1,6 +1,6 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::collections::HashMap;
 use std::sync::Mutex;
 
 use axum::body::Body;
@@ -211,7 +211,10 @@ async fn list_reviews_handler(
     if end < reviews.len() {
         builder = builder.header(
             "link",
-            format!("</repos/org/repo/pulls/42/reviews?per_page=100&page={}>; rel=\"next\"", page + 1),
+            format!(
+                "</repos/org/repo/pulls/42/reviews?per_page=100&page={}>; rel=\"next\"",
+                page + 1
+            ),
         );
     }
     builder
@@ -413,7 +416,10 @@ async fn review_listing_exposes_marker_body_state_commit_and_link() {
         listing.reviews[0].state,
         opensui_forge::PullRequestReviewState::Approved
     );
-    assert_eq!(listing.reviews[0].commit_id.as_deref(), Some("canonical-head"));
+    assert_eq!(
+        listing.reviews[0].commit_id.as_deref(),
+        Some("canonical-head")
+    );
     assert_eq!(
         listing.reviews[0].html_url.as_deref(),
         Some("https://github.test/review/991")
@@ -454,7 +460,11 @@ async fn review_listing_paginates_to_a_marker_on_a_later_page_and_resolves_user_
         Some("octo-owner")
     );
     assert_eq!(
-        adapter.authenticated_review_login().await.unwrap().as_deref(),
+        adapter
+            .authenticated_review_login()
+            .await
+            .unwrap()
+            .as_deref(),
         Some("octo-owner")
     );
 }

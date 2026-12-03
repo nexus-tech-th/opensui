@@ -48,7 +48,10 @@ pub fn verify_github_webhook_allowing_missing_timestamp(
 ) -> ForgeResult<VerifiedWebhook> {
     WebhookVerifier::github(secret)?
         .allow_missing_timestamp()
-        .verify(&WebhookRequest::new(delivery_id, signature, timestamp, body), now)
+        .verify(
+            &WebhookRequest::new(delivery_id, signature, timestamp, body),
+            now,
+        )
 }
 
 /// Normalize GitHub webhook JSON into provider-neutral facts. The payload is preserved as
@@ -63,12 +66,15 @@ pub fn normalize_github_webhook(
         .get("repository")
         .and_then(|repo| string_field(repo, "full_name"));
     let action = string_field(&payload, "action");
-    let sender_association = first_string(&payload, &[
-        "/comment/author_association",
-        "/issue/author_association",
-        "/pull_request/author_association",
-        "/review/author_association",
-    ]);
+    let sender_association = first_string(
+        &payload,
+        &[
+            "/comment/author_association",
+            "/issue/author_association",
+            "/pull_request/author_association",
+            "/review/author_association",
+        ],
+    );
     let sender = actor(payload.get("sender"), sender_association.as_deref());
     let occurred_at = first_present_string(&[
         payload.get("updated_at"),
@@ -97,8 +103,14 @@ pub fn normalize_github_webhook(
             object_kind = ForgeObjectKind::Comment;
             if let Some(issue) = payload.get("issue") {
                 object_key = issue_object_key(repository.as_deref(), issue);
-                if let (Some(repo), Some(number)) = (repository.as_deref(), u64_field(issue, "number")) {
-                    let kind = if issue.get("pull_request").is_some() { "pr" } else { "issue" };
+                if let (Some(repo), Some(number)) =
+                    (repository.as_deref(), u64_field(issue, "number"))
+                {
+                    let kind = if issue.get("pull_request").is_some() {
+                        "pr"
+                    } else {
+                        "issue"
+                    };
                     coalesce_key = Some(format!("github:{repo}:{kind}:{number}:comments"));
                 }
             }
@@ -111,7 +123,8 @@ pub fn normalize_github_webhook(
             if let Some(pr) = payload.get("pull_request") {
                 object_key = pr_object_key(repository.as_deref(), pr);
                 push_object_ids(&mut caused_object_ids, pr);
-                if let (Some(repo), Some(number)) = (repository.as_deref(), u64_field(pr, "number")) {
+                if let (Some(repo), Some(number)) = (repository.as_deref(), u64_field(pr, "number"))
+                {
                     coalesce_key = Some(format!("github:{repo}:pr:{number}:lifecycle"));
                 }
             }
@@ -120,7 +133,8 @@ pub fn normalize_github_webhook(
             object_kind = ForgeObjectKind::Review;
             if let Some(pr) = payload.get("pull_request") {
                 object_key = pr_object_key(repository.as_deref(), pr);
-                if let (Some(repo), Some(number)) = (repository.as_deref(), u64_field(pr, "number")) {
+                if let (Some(repo), Some(number)) = (repository.as_deref(), u64_field(pr, "number"))
+                {
                     coalesce_key = Some(format!("github:{repo}:pr:{number}:reviews"));
                 }
             }
@@ -132,7 +146,8 @@ pub fn normalize_github_webhook(
             object_kind = ForgeObjectKind::ReviewThread;
             if let Some(pr) = payload.get("pull_request") {
                 object_key = pr_object_key(repository.as_deref(), pr);
-                if let (Some(repo), Some(number)) = (repository.as_deref(), u64_field(pr, "number")) {
+                if let (Some(repo), Some(number)) = (repository.as_deref(), u64_field(pr, "number"))
+                {
                     coalesce_key = Some(format!("github:{repo}:pr:{number}:review-comments"));
                 }
             }
@@ -179,9 +194,9 @@ pub fn normalize_github_webhook(
         }
         "push" => {
             object_kind = ForgeObjectKind::Push;
-            object_key = repository
-                .as_ref()
-                .and_then(|repo| string_field(&payload, "after").map(|sha| format!("{repo}@{sha}")));
+            object_key = repository.as_ref().and_then(|repo| {
+                string_field(&payload, "after").map(|sha| format!("{repo}@{sha}"))
+            });
             if let Some(head) = payload.get("head_commit") {
                 push_object_ids(&mut caused_object_ids, head);
             }
@@ -205,7 +220,9 @@ pub fn normalize_github_webhook(
         event_type: event_type.into(),
         delivery_id: delivery_id.into(),
         action,
-        host: host.map(str::to_string).or_else(|| Some("github.com".into())),
+        host: host
+            .map(str::to_string)
+            .or_else(|| Some("github.com".into())),
         repository,
         object_kind,
         object_key,
@@ -244,7 +261,10 @@ fn pr_object_key(repository: Option<&str>, pr: &serde_json::Value) -> Option<Str
     Some(format!("{}#{}", repository.unwrap_or("unknown"), number))
 }
 
-fn first_pr_key(repository: Option<&str>, pull_requests: Option<&serde_json::Value>) -> Option<String> {
+fn first_pr_key(
+    repository: Option<&str>,
+    pull_requests: Option<&serde_json::Value>,
+) -> Option<String> {
     pull_requests?
         .as_array()?
         .first()
@@ -285,7 +305,10 @@ mod tests {
         let facts = normalize_github_webhook("issue_comment", "delivery-1", payload, None).unwrap();
         assert_eq!(facts.object_kind, ForgeObjectKind::Comment);
         assert_eq!(facts.object_key.as_deref(), Some("org/repo#42"));
-        assert_eq!(facts.coalesce_key.as_deref(), Some("github:org/repo:pr:42:comments"));
+        assert_eq!(
+            facts.coalesce_key.as_deref(),
+            Some("github:org/repo:pr:42:comments")
+        );
         assert!(facts.caused_object_ids.contains(&"200".to_string()));
         assert!(facts.caused_object_ids.contains(&"C_1".to_string()));
         assert_eq!(facts.actor.unwrap().login, "octocat");
@@ -302,7 +325,10 @@ mod tests {
         let facts = normalize_github_webhook("check_run", "delivery-2", payload, None).unwrap();
         assert_eq!(facts.object_kind, ForgeObjectKind::CheckRun);
         assert_eq!(facts.object_key.as_deref(), Some("org/repo#42"));
-        assert_eq!(facts.coalesce_key.as_deref(), Some("github:org/repo:pr:42:ci"));
+        assert_eq!(
+            facts.coalesce_key.as_deref(),
+            Some("github:org/repo:pr:42:ci")
+        );
         assert!(facts.actor.unwrap().is_bot);
     }
 

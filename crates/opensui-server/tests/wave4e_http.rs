@@ -589,7 +589,11 @@ async fn channels_mailbox_anti_loop_and_memory_http_endpoints() {
 
 // ---------- R7 remediation + Wave 5A alignment endpoint tests ----------
 
-fn cookie_request_builder(method: Method, path: &str, cookie: &str) -> axum::http::Request<axum::body::Body> {
+fn cookie_request_builder(
+    method: Method,
+    path: &str,
+    cookie: &str,
+) -> axum::http::Request<axum::body::Body> {
     axum::http::Request::builder()
         .method(method)
         .uri(path)
@@ -620,13 +624,21 @@ async fn auth_session_recovers_csrf_across_reloads_and_secure_cookie_is_conditio
         let status = response.status();
         let headers = response.headers().clone();
         let text = String::from_utf8(
-            to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec(),
+            to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
         )
         .unwrap();
         (status, text, headers)
     };
     assert_eq!(status, StatusCode::OK, "{body}");
-    let set_cookie = headers.get("set-cookie").unwrap().to_str().unwrap().to_string();
+    let set_cookie = headers
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
     assert!(set_cookie.contains("opensui_browser_session="));
     assert!(
         !set_cookie.contains("Secure"),
@@ -640,12 +652,19 @@ async fn auth_session_recovers_csrf_across_reloads_and_secure_cookie_is_conditio
     let response = fx
         .router
         .clone()
-        .oneshot(cookie_request_builder(Method::GET, "/api/auth/session", &session_cookie))
+        .oneshot(cookie_request_builder(
+            Method::GET,
+            "/api/auth/session",
+            &session_cookie,
+        ))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let text = String::from_utf8(
-        to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec(),
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
     )
     .unwrap();
     let recovered: Value = serde_json::from_str(&text).unwrap();
@@ -718,7 +737,13 @@ async fn takeovers_list_and_release_alias_work() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body.contains(&takeover_id));
-    let (status, body) = request(r, Method::GET, "/api/takeovers?thread_id=thr_nonexistent", None).await;
+    let (status, body) = request(
+        r,
+        Method::GET,
+        "/api/takeovers?thread_id=thr_nonexistent",
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(!body.contains(&takeover_id));
 
@@ -762,7 +787,10 @@ async fn routine_tokens_listing_never_echoes_raw_token() {
     let listed: Value = serde_json::from_str(&body).unwrap();
     let tokens = listed["tokens"].as_array().unwrap();
     assert!(!tokens.is_empty());
-    let entry = tokens.iter().find(|t| t["label"] == "nightly-feed").unwrap();
+    let entry = tokens
+        .iter()
+        .find(|t| t["label"] == "nightly-feed")
+        .unwrap();
     assert!(entry["id"].is_string());
     assert!(entry["created_at"].is_string());
     // The raw token is never echoed anywhere in the listing response.
@@ -799,7 +827,11 @@ async fn short_secret_fulfill_returns_400() {
         Some(json!({"value": "12345"})),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "5-byte secret must be 400: {body}");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "5-byte secret must be 400: {body}"
+    );
     assert!(body.contains("at least 6 bytes"));
 
     // Whitespace-padded short secrets must also be rejected with HTTP 400.
@@ -863,7 +895,8 @@ async fn channel_creation_redacts_secret_shaped_description() {
 }
 
 #[tokio::test]
-async fn routine_tokens_can_be_revoked_by_listing_fingerprint_id_and_idempotency_key_deduplicates_mutations() {
+async fn routine_tokens_can_be_revoked_by_listing_fingerprint_id_and_idempotency_key_deduplicates_mutations(
+) {
     let fx = fixture().await;
     let r = &fx.router;
 
@@ -878,7 +911,10 @@ async fn routine_tokens_can_be_revoked_by_listing_fingerprint_id_and_idempotency
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let minted: Value = serde_json::from_str(&body).unwrap();
     let id = minted["id"].as_str().expect("minted id").to_string();
-    let raw = minted["token"].as_str().expect("minted raw token").to_string();
+    let raw = minted["token"]
+        .as_str()
+        .expect("minted raw token")
+        .to_string();
 
     let (status, list_body) = request(r, Method::GET, "/api/routines/tokens", None).await;
     assert_eq!(status, StatusCode::OK, "{list_body}");
@@ -892,7 +928,11 @@ async fn routine_tokens_can_be_revoked_by_listing_fingerprint_id_and_idempotency
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "revoke by fingerprint id must work: {revoke_body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "revoke by fingerprint id must work: {revoke_body}"
+    );
 
     // 2. X-Idempotency-Key deduplicates mutating POSTs and returns cached body + replay header.
     let send_with_key = |key: &str, title: &str| {
@@ -926,7 +966,10 @@ async fn routine_tokens_can_be_revoked_by_listing_fingerprint_id_and_idempotency
             let status = response.status();
             let replayed = response.headers().contains_key("x-idempotency-replayed");
             let text = String::from_utf8(
-                to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec(),
+                to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap()
+                    .to_vec(),
             )
             .unwrap();
             (status, replayed, text)
@@ -987,7 +1030,10 @@ async fn concurrent_same_idempotency_key_executes_once_and_oversized_response_ne
             let status = response.status();
             let replayed = response.headers().contains_key("x-idempotency-replayed");
             let text = String::from_utf8(
-                to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec(),
+                to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap()
+                    .to_vec(),
             )
             .unwrap();
             (status, replayed, text)
@@ -1010,7 +1056,8 @@ async fn concurrent_same_idempotency_key_executes_once_and_oversized_response_ne
         "all 6 overlapping calls must receive identical bodies"
     );
 
-    let (status, list_body) = request(r, Method::GET, "/api/memory?q=atomic%20inflight", None).await;
+    let (status, list_body) =
+        request(r, Method::GET, "/api/memory?q=atomic%20inflight", None).await;
     assert_eq!(status, StatusCode::OK, "{list_body}");
     let listed: Value = serde_json::from_str(&list_body).unwrap();
     assert_eq!(

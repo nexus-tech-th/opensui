@@ -9,16 +9,14 @@ use opensui_missions::{
     drivers::greenfield::{GreenfieldMilestoneSpec, GreenfieldSliceSpec},
     CrossPlatformParityDriver, ExecutionTelemetry, GreenfieldBuildDriver, LockMode, Mission,
     MissionAttempt, MissionItemStatus, MissionKind, MissionPlan, MissionPlanStatus, MissionStatus,
-    ParityLayer, ParityModuleSpec, PlannedMissionItem, PlaybookIr, PlaybookNodeKind,
-    PlaybookInvocationContext, PlaybookNodeStatus, PlaybookRun, PlaybookRunStatus,
-    PlaybookStepIntent, PortValue, ProviderCapacitySnapshot,
-    StructuredMissionPlan, StuckDetector, TakeoverDelta, TakeoverLeaseStateMachine, TakeoverStatus,
-    ZeroLlmGitWatcher,
+    ParityLayer, ParityModuleSpec, PlannedMissionItem, PlaybookInvocationContext, PlaybookIr,
+    PlaybookNodeKind, PlaybookNodeStatus, PlaybookRun, PlaybookRunStatus, PlaybookStepIntent,
+    PortValue, ProviderCapacitySnapshot, StructuredMissionPlan, StuckDetector, TakeoverDelta,
+    TakeoverLeaseStateMachine, TakeoverStatus, ZeroLlmGitWatcher,
 };
 use opensui_protocol::{
     AttentionItem, AttentionKind, CreatedBy, DelegateTaskRequest, DelegationMode, DelegationRole,
-    IsolationMode,
-    QueueMode, Thread, WsServerEvent,
+    IsolationMode, QueueMode, Thread, WsServerEvent,
 };
 use opensui_worktree::{CheckpointManager, WorktreeCleanupMode, WorktreeHandle};
 use serde_json::{json, Value};
@@ -335,13 +333,12 @@ impl OrchestratorEngine {
         // P1-4: attempts are pre-created before spawn with the deterministic client
         // request id as a placeholder linkage, so a fast child can finish before the
         // re-link UPDATE lands. Match either the real task id or the placeholder.
-        let task_request_id: Option<String> = sqlx::query_scalar(
-            "SELECT client_request_id FROM delegated_tasks WHERE id = ?",
-        )
-        .bind(delegated_task_id)
-        .fetch_optional(self.db().pool())
-        .await?
-        .flatten();
+        let task_request_id: Option<String> =
+            sqlx::query_scalar("SELECT client_request_id FROM delegated_tasks WHERE id = ?")
+                .bind(delegated_task_id)
+                .fetch_optional(self.db().pool())
+                .await?
+                .flatten();
         let now = Utc::now();
         let now_s = now.to_rfc3339();
         let safe_summary = self.redaction().redact_text(summary);
@@ -687,7 +684,12 @@ impl OrchestratorEngine {
             if !claimed {
                 continue;
             }
-            let request_id = format!("mission:{}:{}:{}", mission.id, item.item_key, item.retry_count + 1);
+            let request_id = format!(
+                "mission:{}:{}:{}",
+                mission.id,
+                item.item_key,
+                item.retry_count + 1
+            );
 
             // P1-4: lock paths are normalized ONCE through the shared conservative
             // helper — empty target scopes become the repo-wide `.` lock (never a silent
@@ -722,8 +724,12 @@ impl OrchestratorEngine {
                 finished_at: None,
             };
             if let Err(err) = self.mission_repo.insert_mission_attempt(&pre_attempt).await {
-                let _ = self.mission_repo.release_locks_for_attempt(&attempt_id, now).await;
-                let _ = self.mission_repo
+                let _ = self
+                    .mission_repo
+                    .release_locks_for_attempt(&attempt_id, now)
+                    .await;
+                let _ = self
+                    .mission_repo
                     .update_mission_item_status(&item.id, MissionItemStatus::Ready, now)
                     .await;
                 dispatch_errors.push(json!({"item_key": item.item_key, "error": self.redaction().redact_text(&err.to_string())}));
@@ -800,9 +806,18 @@ impl OrchestratorEngine {
                     .await
                     {
                         let safe = self.redaction().redact_text(&err.to_string());
-                        let _ = self.cancel_delegated_task_cascade(&task.id, Some("mission attempt linkage failed")).await;
-                        let _ = self.mission_repo.release_locks_for_attempt(&attempt_id, now).await;
-                        let _ = self.mission_repo
+                        let _ = self
+                            .cancel_delegated_task_cascade(
+                                &task.id,
+                                Some("mission attempt linkage failed"),
+                            )
+                            .await;
+                        let _ = self
+                            .mission_repo
+                            .release_locks_for_attempt(&attempt_id, now)
+                            .await;
+                        let _ = self
+                            .mission_repo
                             .update_mission_item_status(&item.id, MissionItemStatus::Ready, now)
                             .await;
                         dispatch_errors.push(json!({"item_key": item.item_key, "error": safe}));
@@ -813,7 +828,11 @@ impl OrchestratorEngine {
                     // transition can never overwrite DONE/FAILED/CANCELLED back to
                     // DELEGATED; the same guard covers the assigned-thread backfill.
                     self.mission_repo
-                        .update_mission_item_status_if_not_terminal(&item.id, MissionItemStatus::Delegated, now)
+                        .update_mission_item_status_if_not_terminal(
+                            &item.id,
+                            MissionItemStatus::Delegated,
+                            now,
+                        )
                         .await?;
                     sqlx::query("UPDATE mission_items SET assigned_thread_id = ?, updated_at = ? WHERE id = ? AND status NOT IN ('DONE', 'FAILED', 'CANCELLED', 'BLOCKED_NEEDS_HUMAN')")
                         .bind(&task.child_thread_id)
@@ -937,7 +956,8 @@ impl OrchestratorEngine {
         // either. Even if takeover creation later fails, cancelling active agent work is
         // the safe fail-closed interpretation of an explicit takeover request.
         let slot = self.turn_slot(thread_id);
-        slot.takeover_intent.store(true, std::sync::atomic::Ordering::SeqCst);
+        slot.takeover_intent
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let cancelled = self.cancel_active_turn(thread_id);
         let thread = self.db().get_thread(thread_id).await?;
         let now = Utc::now();
@@ -1243,7 +1263,8 @@ impl OrchestratorEngine {
             None
         } else {
             let ir = if let Some(ir_value) = body.get("ir") {
-                serde_path_to_error::deserialize::<_, PlaybookIr>(ir_value.clone()).map_err(|error| {
+                serde_path_to_error::deserialize::<_, PlaybookIr>(ir_value.clone()).map_err(
+                    |error| {
                         let path = error.path().to_string();
                         let path = if path.is_empty() {
                             "ir".to_string()
@@ -1254,7 +1275,8 @@ impl OrchestratorEngine {
                             "invalid playbook IR at `{}`",
                             redaction.redact_text(&path)
                         ))
-                })?
+                    },
+                )?
             } else {
                 PlaybookIr::from_markdown(&markdown).map_err(EngineError::Mission)?
             };
@@ -1377,9 +1399,13 @@ impl OrchestratorEngine {
                         // The candidate list was captured before this write transaction.
                         // Re-filter on the durable row so a continuation that committed
                         // meanwhile is never downgraded from COMPLETED to FAILED.
-                        let still_uncertain = durable.node_states.get(node_id).is_some_and(|state| {
-                            matches!(state.status, PlaybookNodeStatus::Ready | PlaybookNodeStatus::Running)
-                        });
+                        let still_uncertain =
+                            durable.node_states.get(node_id).is_some_and(|state| {
+                                matches!(
+                                    state.status,
+                                    PlaybookNodeStatus::Ready | PlaybookNodeStatus::Running
+                                )
+                            });
                         if still_uncertain {
                             durable
                                 .fail_node_terminal(node_id, *error, now)
@@ -1505,8 +1531,8 @@ impl OrchestratorEngine {
                     "playbook verification requires an explicit repo_path; refusing the daemon working directory".into(),
                 ));
             }
-            let (run, steps) = PlaybookRun::start(playbook_ir, inputs, now)
-                .map_err(EngineError::Mission)?;
+            let (run, steps) =
+                PlaybookRun::start(playbook_ir, inputs, now).map_err(EngineError::Mission)?;
             let has_human_gates = run
                 .ir
                 .nodes
@@ -1514,7 +1540,10 @@ impl OrchestratorEngine {
                 .any(|node| matches!(node.kind, PlaybookNodeKind::HumanGate(_)));
             let initial_scope = if has_human_gates {
                 if let Some(agent_id) = validated_agent_id.as_deref() {
-                    Some((agent_id.to_string(), validated_thread.as_ref().map(|thread| thread.id.clone())))
+                    Some((
+                        agent_id.to_string(),
+                        validated_thread.as_ref().map(|thread| thread.id.clone()),
+                    ))
                 } else if let Some(thread) = validated_thread.as_ref() {
                     Some((thread.agent_id.clone(), Some(thread.id.clone())))
                 } else {
@@ -1731,9 +1760,10 @@ impl OrchestratorEngine {
         run.checkpoint_version = version;
         let mut created_items = Vec::new();
         for step in &steps {
-            let node = run.ir.nodes.get(&step.node_id).ok_or_else(|| {
-                EngineError::InvalidState("playbook emitted node missing".into())
-            })?;
+            let node =
+                run.ir.nodes.get(&step.node_id).ok_or_else(|| {
+                    EngineError::InvalidState("playbook emitted node missing".into())
+                })?;
             let PlaybookNodeKind::HumanGate(config) = &node.kind else {
                 continue;
             };
@@ -1825,7 +1855,9 @@ impl OrchestratorEngine {
             // that loses this transaction never executes the command. The transaction is
             // committed before the side effect begins, so no lock or DB transaction is
             // held across subprocess I/O.
-            let claim = self.claim_playbook_step(&step, claimant, outbox_effect).await?;
+            let claim = self
+                .claim_playbook_step(&step, claimant, outbox_effect)
+                .await?;
             if matches!(
                 claim.run.status,
                 PlaybookRunStatus::Completed
@@ -1859,7 +1891,8 @@ impl OrchestratorEngine {
                 token: claim_token.clone(),
             };
 
-            let mut step_evidence: Vec<(opensui_verify::VerificationEvidence, Option<String>)> = Vec::new();
+            let mut step_evidence: Vec<(opensui_verify::VerificationEvidence, Option<String>)> =
+                Vec::new();
             let mut delegated_spawn_plan: Option<DelegatedNodeSpawn> = None;
             let outcome_result: EngineResult<(PlaybookStepOutcome, bool, Option<EngineError>)> = async {
             let mut outcome_success = false;
@@ -2173,7 +2206,11 @@ impl OrchestratorEngine {
                     gate_scope.as_ref(),
                     outbox_effect,
                     &step_evidence,
-                    if outcome_success { delegated_spawn_plan.as_ref() } else { None },
+                    if outcome_success {
+                        delegated_spawn_plan.as_ref()
+                    } else {
+                        None
+                    },
                 )
                 .await
             {
@@ -2204,78 +2241,78 @@ impl OrchestratorEngine {
                 .as_mut()
                 .and_then(|sp| sp.lock_guard.take());
             if let Some(outcome) = &commit.spawned_delegation {
-            if let Some(spawn) = delegated_spawn_plan.as_ref() {
-                if let Err(error) = self
-                    .finalize_delegation_spawn_projections(
-                        outcome,
-                        &spawn.request,
-                        outcome.child_ceiling,
-                        None,
-                        false,
-                    )
-                    .await
-                {
-                    tracing::warn!(
-                        run_id = %step.run_id,
-                        error = %self.redaction().redact_text(&error.to_string()),
-                        "playbook delegated waiting projection incomplete; the child terminal wake rewrites the parent state"
-                    );
-                }
-                // Teammate lineage propagation (in-memory anti-loop causation).
-                let parent_lineage = {
-                    self.active_teammate_context
-                        .lock()
-                        .expect("teammate context lock")
-                        .get(&outcome.parent_thread_id)
-                        .cloned()
-                };
-                if let Some(lineage) = parent_lineage {
-                    self.active_teammate_context
-                        .lock()
-                        .expect("teammate context lock")
-                        .insert(outcome.child_thread_id.clone(), lineage);
-                }
-                // Re-key the target-path lock from the temporary holder to the durable
-                // task id atomically; the outbox-driven child's terminal finalizer owns
-                // release. The RAII guard stays armed unless ownership transfers.
-                #[cfg(feature = "test-hooks")]
-                let rekey_hook = spawn
-                    .request
-                    .client_request_id
-                    .as_deref()
-                    .and_then(|request_id| self.delegated_spawn_rekey_test_hook(request_id));
-                #[cfg(feature = "test-hooks")]
-                if let Some(hook) = &rekey_hook {
-                    hook.entered.notify_one();
-                    hook.release.notified().await;
-                }
-                match self.path_locks().rekey(
-                    &spawn.repo_key,
-                    &spawn.lock_holder,
-                    &outcome.task.id,
-                    &spawn.normalized_lock_paths,
-                ) {
-                    Ok(()) => {
-                        if let Some(guard) = temp_lock_guard {
-                            guard.disarm();
-                        }
-                        #[cfg(feature = "test-hooks")]
-                        if let Some(hook) = &rekey_hook {
-                            hook.finished.notify_one();
-                        }
-                    }
-                    Err(error) => {
+                if let Some(spawn) = delegated_spawn_plan.as_ref() {
+                    if let Err(error) = self
+                        .finalize_delegation_spawn_projections(
+                            outcome,
+                            &spawn.request,
+                            outcome.child_ceiling,
+                            None,
+                            false,
+                        )
+                        .await
+                    {
                         tracing::warn!(
                             run_id = %step.run_id,
                             error = %self.redaction().redact_text(&error.to_string()),
-                            "playbook delegated path-lock rekey failed; continuing without the lock"
+                            "playbook delegated waiting projection incomplete; the child terminal wake rewrites the parent state"
                         );
                     }
+                    // Teammate lineage propagation (in-memory anti-loop causation).
+                    let parent_lineage = {
+                        self.active_teammate_context
+                            .lock()
+                            .expect("teammate context lock")
+                            .get(&outcome.parent_thread_id)
+                            .cloned()
+                    };
+                    if let Some(lineage) = parent_lineage {
+                        self.active_teammate_context
+                            .lock()
+                            .expect("teammate context lock")
+                            .insert(outcome.child_thread_id.clone(), lineage);
+                    }
+                    // Re-key the target-path lock from the temporary holder to the durable
+                    // task id atomically; the outbox-driven child's terminal finalizer owns
+                    // release. The RAII guard stays armed unless ownership transfers.
+                    #[cfg(feature = "test-hooks")]
+                    let rekey_hook = spawn
+                        .request
+                        .client_request_id
+                        .as_deref()
+                        .and_then(|request_id| self.delegated_spawn_rekey_test_hook(request_id));
+                    #[cfg(feature = "test-hooks")]
+                    if let Some(hook) = &rekey_hook {
+                        hook.entered.notify_one();
+                        hook.release.notified().await;
+                    }
+                    match self.path_locks().rekey(
+                        &spawn.repo_key,
+                        &spawn.lock_holder,
+                        &outcome.task.id,
+                        &spawn.normalized_lock_paths,
+                    ) {
+                        Ok(()) => {
+                            if let Some(guard) = temp_lock_guard {
+                                guard.disarm();
+                            }
+                            #[cfg(feature = "test-hooks")]
+                            if let Some(hook) = &rekey_hook {
+                                hook.finished.notify_one();
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                run_id = %step.run_id,
+                                error = %self.redaction().redact_text(&error.to_string()),
+                                "playbook delegated path-lock rekey failed; continuing without the lock"
+                            );
+                        }
+                    }
+                    self.broadcast_ws(WsServerEvent::DelegationUpdated {
+                        task: outcome.task.clone(),
+                    });
                 }
-                self.broadcast_ws(WsServerEvent::DelegationUpdated {
-                    task: outcome.task.clone(),
-                });
-            }
             }
             drop(setup_guard);
             #[cfg(feature = "test-hooks")]
@@ -2343,23 +2380,37 @@ impl OrchestratorEngine {
             PlaybookRunStatus::Completed | PlaybookRunStatus::Failed | PlaybookRunStatus::Cancelled
         ) {
             tx.commit().await?;
-            return Ok(PlaybookStepClaim { claimed: false, token: String::new(), run });
+            return Ok(PlaybookStepClaim {
+                claimed: false,
+                token: String::new(),
+                run,
+            });
         }
         let state = run.node_states.get(&step.node_id).ok_or_else(|| {
             EngineError::InvalidState(format!("playbook node state {} is missing", step.node_id))
         })?;
         let already_finished = state.attempts == attempt
-            && matches!(state.status, PlaybookNodeStatus::Completed | PlaybookNodeStatus::Failed);
+            && matches!(
+                state.status,
+                PlaybookNodeStatus::Completed | PlaybookNodeStatus::Failed
+            );
         let claimable = state.status == PlaybookNodeStatus::Ready && state.attempts + 1 == attempt;
         if already_finished || !claimable {
             tx.commit().await?;
-            return Ok(PlaybookStepClaim { claimed: false, token: String::new(), run });
+            return Ok(PlaybookStepClaim {
+                claimed: false,
+                token: String::new(),
+                run,
+            });
         }
-        run.mark_started(&step.node_id, now).map_err(EngineError::Mission)?;
+        run.mark_started(&step.node_id, now)
+            .map_err(EngineError::Mission)?;
         let token = format!("pbc:{claimant}:{}", uuid::Uuid::new_v4().simple());
         run.node_states
             .get_mut(&step.node_id)
-            .ok_or_else(|| EngineError::InvalidState("playbook node state missing after claim".into()))?
+            .ok_or_else(|| {
+                EngineError::InvalidState("playbook node state missing after claim".into())
+            })?
             .claim_token = Some(token.clone());
         let version = self
             .mission_repo
@@ -2381,7 +2432,11 @@ impl OrchestratorEngine {
                 .remove(&token);
             return Err(err.into());
         }
-        Ok(PlaybookStepClaim { claimed: true, token, run })
+        Ok(PlaybookStepClaim {
+            claimed: true,
+            token,
+            run,
+        })
     }
 
     /// Apply exactly one finished step to the freshest durable checkpoint in a single
@@ -2591,10 +2646,9 @@ impl OrchestratorEngine {
         // settlement transaction, so a crash after commit cannot lose the retry.
         let mut retry_enqueued = false;
         if outcome_at_commit == Some(false) {
-            let rearmed = run
-                .node_states
-                .get(&step.node_id)
-                .is_some_and(|state| state.status == PlaybookNodeStatus::Ready && state.started_at.is_none());
+            let rearmed = run.node_states.get(&step.node_id).is_some_and(|state| {
+                state.status == PlaybookNodeStatus::Ready && state.started_at.is_none()
+            });
             if rearmed {
                 let backoff = run
                     .ir
@@ -2673,9 +2727,6 @@ impl OrchestratorEngine {
         })
     }
 
-
-
-
     /// The single in-transaction alert-recipient resolver used by every alert path
     /// (full settlement, minimal escalation, crash recovery, malformed context). The
     /// context thread is validated exactly once — a dangling thread becomes NULL and
@@ -2708,38 +2759,51 @@ impl OrchestratorEngine {
             .and_then(Value::as_str)
             .map(str::to_string);
         // Validate the context thread exactly once: dangling becomes NULL.
-        let valid_thread: Option<String> = match context_thread.as_deref().filter(|v| !v.trim().is_empty()) {
-            Some(thread_id) => {
-                let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM threads WHERE id = ?)")
-                    .bind(thread_id)
-                    .fetch_one(&mut **tx)
-                    .await?;
-                if exists { Some(thread_id.to_string()) } else { None }
-            }
-            None => None,
-        };
-        let thread_agent: Option<String> = match context_thread.as_deref().filter(|v| !v.trim().is_empty()) {
-            Some(thread_id) => sqlx::query_scalar("SELECT agent_id FROM threads WHERE id = ?")
-                .bind(thread_id)
-                .fetch_optional(&mut **tx)
-                .await?,
-            None => None,
-        };
+        let valid_thread: Option<String> =
+            match context_thread.as_deref().filter(|v| !v.trim().is_empty()) {
+                Some(thread_id) => {
+                    let exists: bool =
+                        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM threads WHERE id = ?)")
+                            .bind(thread_id)
+                            .fetch_one(&mut **tx)
+                            .await?;
+                    if exists {
+                        Some(thread_id.to_string())
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            };
+        let thread_agent: Option<String> =
+            match context_thread.as_deref().filter(|v| !v.trim().is_empty()) {
+                Some(thread_id) => {
+                    sqlx::query_scalar("SELECT agent_id FROM threads WHERE id = ?")
+                        .bind(thread_id)
+                        .fetch_optional(&mut **tx)
+                        .await?
+                }
+                None => None,
+            };
         // Visible chain.
         if let Some(agent_id) = context_agent.clone() {
-            let is_visible: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM agents WHERE id = ? AND hidden_at IS NULL)")
-                .bind(&agent_id)
-                .fetch_one(&mut **tx)
-                .await?;
+            let is_visible: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM agents WHERE id = ? AND hidden_at IS NULL)",
+            )
+            .bind(&agent_id)
+            .fetch_one(&mut **tx)
+            .await?;
             if is_visible {
                 return Ok(Some((agent_id, valid_thread)));
             }
         }
         if let Some(agent_id) = thread_agent.clone() {
-            let is_visible: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM agents WHERE id = ? AND hidden_at IS NULL)")
-                .bind(&agent_id)
-                .fetch_one(&mut **tx)
-                .await?;
+            let is_visible: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM agents WHERE id = ? AND hidden_at IS NULL)",
+            )
+            .bind(&agent_id)
+            .fetch_one(&mut **tx)
+            .await?;
             if is_visible {
                 return Ok(Some((agent_id, valid_thread)));
             }
@@ -2754,28 +2818,29 @@ impl OrchestratorEngine {
         }
         // Archived chain: open attention is listed regardless of agent visibility.
         if let Some(agent_id) = context_agent {
-            let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM agents WHERE id = ?)")
-                .bind(&agent_id)
-                .fetch_one(&mut **tx)
-                .await?;
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM agents WHERE id = ?)")
+                    .bind(&agent_id)
+                    .fetch_one(&mut **tx)
+                    .await?;
             if exists {
                 return Ok(Some((agent_id, valid_thread)));
             }
         }
         if let Some(agent_id) = thread_agent {
-            let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM agents WHERE id = ?)")
-                .bind(&agent_id)
-                .fetch_one(&mut **tx)
-                .await?;
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM agents WHERE id = ?)")
+                    .bind(&agent_id)
+                    .fetch_one(&mut **tx)
+                    .await?;
             if exists {
                 return Ok(Some((agent_id, valid_thread)));
             }
         }
-        let oldest_any: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM agents ORDER BY created_at ASC LIMIT 1",
-        )
-        .fetch_optional(&mut **tx)
-        .await?;
+        let oldest_any: Option<String> =
+            sqlx::query_scalar("SELECT id FROM agents ORDER BY created_at ASC LIMIT 1")
+                .fetch_optional(&mut **tx)
+                .await?;
         Ok(oldest_any.map(|agent| (agent, None)))
     }
 
@@ -2794,7 +2859,8 @@ impl OrchestratorEngine {
         now: DateTime<Utc>,
     ) -> EngineResult<Vec<opensui_protocol::AttentionItem>> {
         let error = "interrupted before completion; it may have partially run — check its effects and start a new run";
-        self.fail_dead_claims_with_alert_and_reason_in_tx(tx, run, dead, now, error).await
+        self.fail_dead_claims_with_alert_and_reason_in_tx(tx, run, dead, now, error)
+            .await
     }
 
     /// As above, with an explicit honest reason: permanent precondition failures
@@ -2939,7 +3005,6 @@ impl OrchestratorEngine {
         Ok(items)
     }
 
-
     /// Invariant: a PLAYBOOK_ADVANCE row is never FAILED while its run is nonterminal.
     /// Retry exhaustion is a targeted terminal settlement, not a recovery scan: in one
     /// immediate transaction the outbox row is marked FAILED, the run and its
@@ -2952,7 +3017,9 @@ impl OrchestratorEngine {
         effect: &opensui_protocol::OutboxEffect,
     ) -> EngineResult<()> {
         let Some(run_id) = effect.payload["run_id"].as_str().map(str::to_string) else {
-            return Err(EngineError::InvalidState("playbook advance effect is missing run_id".into()));
+            return Err(EngineError::InvalidState(
+                "playbook advance effect is missing run_id".into(),
+            ));
         };
         let lock = self.playbook_run_lock(&run_id);
         let _guard = lock.lock().await;
@@ -2984,7 +3051,8 @@ impl OrchestratorEngine {
         .await?;
         if claimed.rows_affected() != 1 {
             return Err(EngineError::Conflict(
-                "playbook advance claim is no longer owned by this delivery; settlement aborted".into(),
+                "playbook advance claim is no longer owned by this delivery; settlement aborted"
+                    .into(),
             ));
         }
         let run = self
@@ -2996,7 +3064,9 @@ impl OrchestratorEngine {
             Ok(mut run) => {
                 if matches!(
                     run.status,
-                    PlaybookRunStatus::Completed | PlaybookRunStatus::Failed | PlaybookRunStatus::Cancelled
+                    PlaybookRunStatus::Completed
+                        | PlaybookRunStatus::Failed
+                        | PlaybookRunStatus::Cancelled
                 ) {
                     tx.commit().await?;
                     return Ok(());
@@ -3010,13 +3080,18 @@ impl OrchestratorEngine {
                     .filter(|(_, state)| {
                         matches!(
                             state.status,
-                            PlaybookNodeStatus::Ready | PlaybookNodeStatus::Running | PlaybookNodeStatus::Pending | PlaybookNodeStatus::WaitingHuman
+                            PlaybookNodeStatus::Ready
+                                | PlaybookNodeStatus::Running
+                                | PlaybookNodeStatus::Pending
+                                | PlaybookNodeStatus::WaitingHuman
                         )
                     })
                     .map(|(node_id, state)| (node_id.clone(), state.attempts))
                     .collect();
                 let alert_items = self
-                    .fail_dead_claims_with_alert_and_reason_in_tx(&mut tx, &mut run, &dead, now, &reason)
+                    .fail_dead_claims_with_alert_and_reason_in_tx(
+                        &mut tx, &mut run, &dead, now, &reason,
+                    )
                     .await?;
                 tx.commit().await?;
                 for item in alert_items {
@@ -3143,7 +3218,10 @@ impl OrchestratorEngine {
             }
         }
         let acquired = {
-            let mut registry = self.driver_ownership.lock().expect("driver ownership poisoned");
+            let mut registry = self
+                .driver_ownership
+                .lock()
+                .expect("driver ownership poisoned");
             if registry.contains(&run_id) {
                 false
             } else {
@@ -3211,7 +3289,10 @@ impl OrchestratorEngine {
         // pre-command fence, or a step commit — is a normal control-flow outcome: the
         // newer generation owns the row and classifies durable state. It is never an
         // error, never a step outcome, and never a settlement failure.
-        match self.drive_playbook_advance(effect, &run_id, lease_lost).await {
+        match self
+            .drive_playbook_advance(effect, &run_id, lease_lost)
+            .await
+        {
             Err(EngineError::DriverLeaseLost) => Ok(()),
             other => other,
         }
@@ -3252,7 +3333,11 @@ impl OrchestratorEngine {
                     return Ok(());
                 }
                 AdvanceDecision::Execute(execution) => {
-                    let AdvanceExecution { run, steps, context } = *execution;
+                    let AdvanceExecution {
+                        run,
+                        steps,
+                        context,
+                    } = *execution;
                     tx.commit().await?;
                     let thread = match context.thread_id.as_deref() {
                         Some(thread_id) => Some(self.db().get_thread(thread_id).await?),
@@ -3339,13 +3424,14 @@ impl OrchestratorEngine {
                 return false;
             }
             let token = state.claim_token.as_deref();
-            token.and_then(parse_claim_token).is_some_and(|(claim_boot, _)| {
-                claim_boot == boot
-            }) && self
-                .live_claim_tokens
-                .lock()
-                .expect("claim registry poisoned")
-                .contains(token.unwrap_or_default())
+            token
+                .and_then(parse_claim_token)
+                .is_some_and(|(claim_boot, _)| claim_boot == boot)
+                && self
+                    .live_claim_tokens
+                    .lock()
+                    .expect("claim registry poisoned")
+                    .contains(token.unwrap_or_default())
         });
         if live_same_boot {
             // A live same-boot owner is still executing work for this run. Never scan
@@ -3367,12 +3453,13 @@ impl OrchestratorEngine {
             })
             .collect();
         if !steps.is_empty() {
-            let raw_context: Option<String> =
-                sqlx::query_scalar("SELECT invocation_context_json FROM playbook_runs WHERE id = ?")
-                    .bind(run_id)
-                    .fetch_optional(&mut **tx)
-                    .await?
-                    .flatten();
+            let raw_context: Option<String> = sqlx::query_scalar(
+                "SELECT invocation_context_json FROM playbook_runs WHERE id = ?",
+            )
+            .bind(run_id)
+            .fetch_optional(&mut **tx)
+            .await?
+            .flatten();
             // Malformed or missing invocation context is a permanent condition: no
             // amount of retrying repairs it, so the run fails closed immediately with
             // the honest reason and the deduplicated owner alert instead of burning
@@ -3391,7 +3478,10 @@ impl OrchestratorEngine {
                     .map(|step| {
                         (
                             step.node_id.clone(),
-                            run.node_states.get(&step.node_id).map(|state| state.attempts).unwrap_or(0),
+                            run.node_states
+                                .get(&step.node_id)
+                                .map(|state| state.attempts)
+                                .unwrap_or(0),
                         )
                     })
                     .collect();
@@ -3403,7 +3493,11 @@ impl OrchestratorEngine {
                 self.settle_advance_row_in_tx(tx, effect, None).await?;
                 return Ok(AdvanceDecision::SettledWithAlerts(alert_items));
             };
-            return Ok(AdvanceDecision::Execute(Box::new(AdvanceExecution { run, steps, context })));
+            return Ok(AdvanceDecision::Execute(Box::new(AdvanceExecution {
+                run,
+                steps,
+                context,
+            })));
         }
         // Nothing due right now. Reschedule for the earliest future retry, or briefly
         // while a same-boot owner is live; otherwise this run is genuinely settled.
@@ -3582,8 +3676,6 @@ fn port_outputs(
         .collect()
 }
 
-
-
 fn absolute_repo_path(requested: Option<&str>) -> EngineResult<String> {
     let cwd = std::env::current_dir()?;
     let raw = requested
@@ -3604,7 +3696,6 @@ fn absolute_repo_path(requested: Option<&str>) -> EngineResult<String> {
     Ok(resolved.to_string_lossy().to_string())
 }
 
-
 fn invocation_body(context: &PlaybookInvocationContext) -> Value {
     json!({
         "repo_path": context.repo_path,
@@ -3619,7 +3710,6 @@ fn required_string<'a>(body: &'a Value, key: &str) -> EngineResult<&'a str> {
         .filter(|v| !v.trim().is_empty())
         .ok_or_else(|| EngineError::InvalidState(format!("{key} is required")))
 }
-
 
 fn redact_json_value(redaction: &opensui_vault::RedactionRegistry, value: &Value) -> Value {
     match value {
@@ -3708,7 +3798,16 @@ mod tests {
         std::fs::create_dir_all(&repo).unwrap();
         for args in [
             vec!["init"],
-            vec!["-c", "user.email=t@t", "-c", "user.name=t", "commit", "--allow-empty", "-m", "init"],
+            vec![
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
         ] {
             let out = std::process::Command::new("git")
                 .args(&args)
@@ -3828,7 +3927,11 @@ mod tests {
         // First reconciliation: retry budget remains (2 < 3) so the item returns to
         // READY and the retry counter increments to 3.
         engine
-            .reconcile_mission_for_task(&task.id, opensui_missions::AttemptStatus::Failed, "first failure")
+            .reconcile_mission_for_task(
+                &task.id,
+                opensui_missions::AttemptStatus::Failed,
+                "first failure",
+            )
             .await
             .unwrap();
         let (status, retries): (String, i64) =
@@ -3836,7 +3939,10 @@ mod tests {
                 .fetch_one(db.pool())
                 .await
                 .unwrap();
-        assert_eq!(status, "READY", "first reconcile must retry to READY, got {status}");
+        assert_eq!(
+            status, "READY",
+            "first reconcile must retry to READY, got {status}"
+        );
         assert_eq!(retries, 3, "retry counter must increment exactly once");
 
         // Duplicate reconciliation (e.g. cascade cancellation racing the terminal
@@ -3844,7 +3950,11 @@ mod tests {
         // incremented retry_count would derive FAILED — the guarded repair must NOT
         // overwrite the valid READY state.
         engine
-            .reconcile_mission_for_task(&task.id, opensui_missions::AttemptStatus::Failed, "duplicate failure")
+            .reconcile_mission_for_task(
+                &task.id,
+                opensui_missions::AttemptStatus::Failed,
+                "duplicate failure",
+            )
             .await
             .unwrap();
         let (status, retries): (String, i64) =
@@ -3856,7 +3966,10 @@ mod tests {
             status, "READY",
             "duplicate reconciliation overwrote READY with a recomputed outcome: {status}"
         );
-        assert_eq!(retries, 3, "duplicate reconciliation double-incremented the retry counter");
+        assert_eq!(
+            retries, 3,
+            "duplicate reconciliation double-incremented the retry counter"
+        );
 
         // Terminal-event rows: exactly one, never duplicated by the second racer.
         let events: i64 = sqlx::query_scalar(
@@ -3879,7 +3992,16 @@ mod tests {
         std::fs::create_dir_all(&repo).unwrap();
         for args in [
             vec!["init"],
-            vec!["-c", "user.email=t@t", "-c", "user.name=t", "commit", "--allow-empty", "-m", "init"],
+            vec![
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
         ] {
             let out = std::process::Command::new("git")
                 .args(&args)
@@ -4016,22 +4138,32 @@ mod tests {
 
         // Attempt #1 fails terminally: item returns to READY (retry budget 2 < 3).
         engine
-            .reconcile_mission_for_task(&task1.id, opensui_missions::AttemptStatus::Failed, "attempt one failed")
+            .reconcile_mission_for_task(
+                &task1.id,
+                opensui_missions::AttemptStatus::Failed,
+                "attempt one failed",
+            )
             .await
             .unwrap();
-        let status: String = sqlx::query_scalar("SELECT status FROM mission_items WHERE id = 'itm_gen'")
-            .fetch_one(db.pool())
-            .await
-            .unwrap();
-        assert_eq!(status, "READY", "first failure must retry to READY, got {status}");
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM mission_items WHERE id = 'itm_gen'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            status, "READY",
+            "first failure must retry to READY, got {status}"
+        );
 
         // The retry redispatches: attempt #2 claims the item into DELEGATED with its own
         // durable lock, started strictly after attempt #1.
-        sqlx::query("UPDATE mission_items SET status = 'DELEGATED', updated_at = ? WHERE id = 'itm_gen'")
-            .bind(t2)
-            .execute(db.pool())
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE mission_items SET status = 'DELEGATED', updated_at = ? WHERE id = 'itm_gen'",
+        )
+        .bind(t2)
+        .execute(db.pool())
+        .await
+        .unwrap();
         sqlx::query(
             "INSERT INTO mission_attempts (id, mission_item_id, delegated_task_id, provider, model, role, status, started_at) VALUES ('att_two', 'itm_gen', ?, 'mock', 'mock-model', 'implementation', 'WORKING', ?)",
         )
@@ -4052,26 +4184,36 @@ mod tests {
         // The LATE duplicate reconcile for attempt #1 arrives (e.g. cascade cancellation
         // racing the original finalizer). It must not overwrite attempt #2's claim.
         engine
-            .reconcile_mission_for_task(&task1.id, opensui_missions::AttemptStatus::Failed, "late duplicate failure")
+            .reconcile_mission_for_task(
+                &task1.id,
+                opensui_missions::AttemptStatus::Failed,
+                "late duplicate failure",
+            )
             .await
             .unwrap();
-        let status: String = sqlx::query_scalar("SELECT status FROM mission_items WHERE id = 'itm_gen'")
-            .fetch_one(db.pool())
-            .await
-            .unwrap();
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM mission_items WHERE id = 'itm_gen'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
         assert_eq!(
             status, "DELEGATED",
             "late duplicate reconcile overwrote the newer attempt's DELEGATED state: {status}"
         );
-        let lock_two: String = sqlx::query_scalar("SELECT status FROM target_path_locks WHERE id = 'lck_two'")
-            .fetch_one(db.pool())
-            .await
-            .unwrap();
-        assert_eq!(lock_two, "ACTIVE", "attempt #2's durable lock was disturbed: {lock_two}");
-        let lock_one: String = sqlx::query_scalar("SELECT status FROM target_path_locks WHERE id = 'lck_one'")
-            .fetch_one(db.pool())
-            .await
-            .unwrap();
+        let lock_two: String =
+            sqlx::query_scalar("SELECT status FROM target_path_locks WHERE id = 'lck_two'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            lock_two, "ACTIVE",
+            "attempt #2's durable lock was disturbed: {lock_two}"
+        );
+        let lock_one: String =
+            sqlx::query_scalar("SELECT status FROM target_path_locks WHERE id = 'lck_one'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
         assert_eq!(
             lock_one, "RELEASED",
             "attempt #1's lingering lock must still be released idempotently: {lock_one}"
@@ -4140,11 +4282,14 @@ mod tests {
             "edges": [{ "from_node": "gate", "from_port": "decision", "to_node": "verify", "to_port": "decision" }]
         });
         let run = engine
-            .run_playbook(&playbook.id, &json!({
-                "ir": ir,
-                "agent_id": agent.id,
-                "repo_path": tmp.path(),
-            }))
+            .run_playbook(
+                &playbook.id,
+                &json!({
+                    "ir": ir,
+                    "agent_id": agent.id,
+                    "repo_path": tmp.path(),
+                }),
+            )
             .await
             .unwrap();
         let run_id = run["run_id"].as_str().unwrap().to_string();
@@ -4196,7 +4341,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(status, "READY", "the refused claim must not write RUNNING");
-        assert!(token.is_none(), "the refused claim must not write a claim token");
+        assert!(
+            token.is_none(),
+            "the refused claim must not write a claim token"
+        );
 
         // A live exact claim still claims normally.
         sqlx::query(
@@ -4218,5 +4366,4 @@ mod tests {
         assert!(claimed.claimed, "a live exact claim must claim the node");
         assert!(!claimed.token.is_empty());
     }
-
 }

@@ -53,9 +53,16 @@ async fn concurrent_reservations_are_unique_and_monotonic_on_a_file_backed_db() 
 
     let mut handles = vec![];
     for index in 0..32 {
-        let db = if index % 2 == 0 { db_a.clone() } else { db_b.clone() };
+        let db = if index % 2 == 0 {
+            db_a.clone()
+        } else {
+            db_b.clone()
+        };
         handles.push(tokio::spawn(async move {
-            ForgeRepository::new(&db).reserve_guide_generation_seq("pr_conc").await.unwrap()
+            ForgeRepository::new(&db)
+                .reserve_guide_generation_seq("pr_conc")
+                .await
+                .unwrap()
         }));
     }
     let mut seqs = vec![];
@@ -64,8 +71,16 @@ async fn concurrent_reservations_are_unique_and_monotonic_on_a_file_backed_db() 
     }
     seqs.sort_unstable();
     seqs.dedup();
-    assert_eq!(seqs.len(), 32, "every reservation is unique across connections");
-    assert_eq!(seqs, (1..=32).collect::<Vec<i64>>(), "reservations are contiguous and monotonic");
+    assert_eq!(
+        seqs.len(),
+        32,
+        "every reservation is unique across connections"
+    );
+    assert_eq!(
+        seqs,
+        (1..=32).collect::<Vec<i64>>(),
+        "reservations are contiguous and monotonic"
+    );
 }
 
 #[tokio::test]
@@ -76,8 +91,14 @@ async fn an_older_generation_committing_after_a_newer_one_does_not_rewind_the_ro
     let repo = ForgeRepository::new(&db);
 
     // Generations reserve in start order: 1 (older) then 2 (newer).
-    let older_seq = repo.reserve_guide_generation_seq("pr_rewind").await.unwrap();
-    let newer_seq = repo.reserve_guide_generation_seq("pr_rewind").await.unwrap();
+    let older_seq = repo
+        .reserve_guide_generation_seq("pr_rewind")
+        .await
+        .unwrap();
+    let newer_seq = repo
+        .reserve_guide_generation_seq("pr_rewind")
+        .await
+        .unwrap();
     assert!(older_seq < newer_seq);
 
     // The NEWER generation commits first…
@@ -95,7 +116,10 @@ async fn an_older_generation_committing_after_a_newer_one_does_not_rewind_the_ro
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_eq!(stored, newer_seq, "the late older write never rewinds the stored row");
+    assert_eq!(
+        stored, newer_seq,
+        "the late older write never rewinds the stored row"
+    );
 }
 
 #[tokio::test]
@@ -176,6 +200,9 @@ async fn migration_0029_backfills_legacy_rows_deterministically_and_seeds_counte
     let db = file_db(&tmp, "post-migration.sqlite").await;
     insert_pr(&db, "pr_legacy", "head-1").await;
     let repo = ForgeRepository::new(&db);
-    let first = repo.reserve_guide_generation_seq("pr_legacy").await.unwrap();
+    let first = repo
+        .reserve_guide_generation_seq("pr_legacy")
+        .await
+        .unwrap();
     assert_eq!(first, 1, "a fresh PR starts at generation one");
 }
