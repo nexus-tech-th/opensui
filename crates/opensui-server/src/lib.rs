@@ -1567,9 +1567,7 @@ async fn queue_forge_pr_review_post(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> ApiResult<impl IntoResponse> {
-    let raw_generation = body
-        .get("expected_generation")
-        .or_else(|| body.get("generation"));
+    let raw_generation = body.get("expected_generation");
     let Some(generation) = raw_generation.and_then(Value::as_i64) else {
         return Err(api_err(
             &state,

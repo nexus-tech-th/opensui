@@ -57,6 +57,8 @@ function postingReasonText(reason: string | null | undefined): string {
       return 'GitHub did not accept the post after several tries';
     case 'rejected':
       return 'GitHub rejected the review';
+    case 'review_listing_incomplete':
+      return 'GitHub has too many reviews to check safely';
     default:
       return reason?.replaceAll('_', ' ') || 'an unknown error';
   }

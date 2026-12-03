@@ -866,8 +866,8 @@ export function createFakeDaemon() {
       if (!posting) {
         return json({ error: 'forge_pr_review_post_conflict', reason: 'no_review_decision', generation: null, posting_status: null, posting_reason: null, message: 'No owner review decision is available to post.' }, 409);
       }
-      const body = (call.body ?? {}) as { expected_generation?: number; generation?: number };
-      const expected = body.expected_generation ?? body.generation;
+      const body = (call.body ?? {}) as { expected_generation?: number };
+      const expected = body.expected_generation;
       if (typeof expected !== 'number' || !Number.isInteger(expected)) {
         return json('expected_generation must be the current posting generation integer', 400);
       }
