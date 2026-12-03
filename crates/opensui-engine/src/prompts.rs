@@ -439,11 +439,11 @@ pub fn is_delegated_profile(profile: PromptProfile) -> bool {
 }
 
 pub const MAX_TURN_DELTA_BYTES: usize = opensui_acp::instructions::MAX_TURN_DELTA_BYTES;
-pub const MAX_TOTAL_TURN_DELTAS_BYTES: usize = opensui_acp::instructions::MAX_TOTAL_TURN_DELTAS_BYTES;
+pub const MAX_TOTAL_TURN_DELTAS_BYTES: usize =
+    opensui_acp::instructions::MAX_TOTAL_TURN_DELTAS_BYTES;
 
 pub fn wrap_untrusted_webhook_payload(payload: &str) -> String {
-    wrap_untrusted_webhook_frame(payload, MAX_TURN_DELTA_BYTES, "")
-        .unwrap_or_default()
+    wrap_untrusted_webhook_frame(payload, MAX_TURN_DELTA_BYTES, "").unwrap_or_default()
 }
 
 fn wrap_untrusted_webhook_delta_capped(payload: &str, max_bytes: usize) -> Option<String> {

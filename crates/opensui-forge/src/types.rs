@@ -97,10 +97,7 @@ pub enum AuthorAssociation {
 
 impl AuthorAssociation {
     pub fn has_write_authority(self) -> bool {
-        matches!(
-            self,
-            Self::Owner | Self::Member | Self::Collaborator
-        )
+        matches!(self, Self::Owner | Self::Member | Self::Collaborator)
     }
 
     pub fn from_provider_str(value: &str) -> Self {
@@ -281,11 +278,16 @@ impl CheckRun {
     }
 
     pub fn is_failure(&self) -> bool {
-        self.conclusion.map(CheckConclusion::is_failure).unwrap_or(false)
+        self.conclusion
+            .map(CheckConclusion::is_failure)
+            .unwrap_or(false)
     }
 
     pub fn is_success(&self) -> bool {
-        matches!(self.conclusion, Some(CheckConclusion::Success | CheckConclusion::Neutral | CheckConclusion::Skipped))
+        matches!(
+            self.conclusion,
+            Some(CheckConclusion::Success | CheckConclusion::Neutral | CheckConclusion::Skipped)
+        )
     }
 
     pub fn is_awaiting_approval(&self) -> bool {
@@ -401,11 +403,15 @@ pub struct ReviewThread {
 
 impl ReviewThread {
     pub fn latest_comment(&self) -> Option<&ReviewComment> {
-        self.comments.iter().max_by_key(|comment| comment.created_at)
+        self.comments
+            .iter()
+            .max_by_key(|comment| comment.created_at)
     }
 
     pub fn first_comment(&self) -> Option<&ReviewComment> {
-        self.comments.iter().min_by_key(|comment| comment.created_at)
+        self.comments
+            .iter()
+            .min_by_key(|comment| comment.created_at)
     }
 }
 
@@ -522,14 +528,14 @@ pub struct ForgeEventFacts {
 
 impl ForgeEventFacts {
     pub fn stable_object_key(&self) -> Option<String> {
-        self.object_key.clone().or_else(|| {
-            match (&self.repository, &self.object_kind) {
+        self.object_key
+            .clone()
+            .or_else(|| match (&self.repository, &self.object_kind) {
                 (Some(repo), kind) if *kind != ForgeObjectKind::Unknown => {
                     Some(format!("{repo}:{}", self.delivery_id))
                 }
                 _ => None,
-            }
-        })
+            })
     }
 }
 

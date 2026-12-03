@@ -8,11 +8,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use opensui_protocol::{AccessPolicy, SandboxTier};
 use opensui_sandbox::{
-    ExecSpec, ExtraBindMount, NetworkPolicy, SandboxBackend, SandboxError, SandboxSpec,
-    SandboxStream, Tier0LocalBackend, Tier1LinuxBwrapBackend, Tier2RootlessContainerBackend,
-    validate_extra_mount,
+    validate_extra_mount, ExecSpec, ExtraBindMount, NetworkPolicy, SandboxBackend, SandboxError,
+    SandboxSpec, SandboxStream, Tier0LocalBackend, Tier1LinuxBwrapBackend,
+    Tier2RootlessContainerBackend,
 };
-use opensui_vault::{RedactionRegistry, StreamingRedactor, has_minimum_secret_entropy};
+use opensui_vault::{has_minimum_secret_entropy, RedactionRegistry, StreamingRedactor};
 use opensui_worktree::SharedToolchainCachePool;
 use uuid::Uuid;
 
@@ -3362,13 +3362,11 @@ mod tests {
             let ask = config["permissions"]["ask"].as_array().unwrap();
             assert!(ask.iter().any(|v| v == "Write(**)"));
             assert!(ask.iter().any(|v| v == "Fetch(**)"));
-            assert!(
-                config["disabled_tools"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|v| v == "webfetch")
-            );
+            assert!(config["disabled_tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "webfetch"));
         }
         assert_eq!(devin_permission_mode(AccessPolicy::AutonomousPr), "smart");
         assert_eq!(

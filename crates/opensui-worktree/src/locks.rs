@@ -93,16 +93,14 @@ impl TargetPathLockRegistry {
         requested_set.sort();
         requested_set.dedup();
         let mut guard = self.locks.write().expect("lock registry");
-        let repo_locks = guard.get_mut(repo_key).ok_or_else(|| {
-            LockRekeyError::HolderDoesNotHold {
-                repo: repo_key.to_string(),
-                holder_id: from_holder.to_string(),
-            }
-        })?;
-        let Some(source) = repo_locks
-            .iter()
-            .find(|held| held.holder_id == from_holder)
-        else {
+        let repo_locks =
+            guard
+                .get_mut(repo_key)
+                .ok_or_else(|| LockRekeyError::HolderDoesNotHold {
+                    repo: repo_key.to_string(),
+                    holder_id: from_holder.to_string(),
+                })?;
+        let Some(source) = repo_locks.iter().find(|held| held.holder_id == from_holder) else {
             return Err(LockRekeyError::HolderDoesNotHold {
                 repo: repo_key.to_string(),
                 holder_id: from_holder.to_string(),
@@ -249,7 +247,10 @@ mod tests {
                 &["src/other/**".to_string()],
             )
             .unwrap_err();
-        assert!(matches!(wrong_paths, LockRekeyError::HolderDoesNotHold { .. }));
+        assert!(matches!(
+            wrong_paths,
+            LockRekeyError::HolderDoesNotHold { .. }
+        ));
 
         let err = reg
             .acquire("repo1", "task_probe", &["src/auth/login.rs".into()])
@@ -286,7 +287,9 @@ mod tests {
         assert_eq!(repo_locks.len(), 2);
         assert!(repo_locks.iter().any(|held| held.holder_id == "hold_temp"));
         assert!(repo_locks.iter().any(|held| held.holder_id == "task_other"));
-        assert!(!repo_locks.iter().any(|held| held.holder_id == "task_durable"));
+        assert!(!repo_locks
+            .iter()
+            .any(|held| held.holder_id == "task_durable"));
     }
 
     #[test]
@@ -326,8 +329,12 @@ mod tests {
         std::thread::scope(|scope| {
             scope.spawn(move || {
                 for _ in 0..512 {
-                    reg_ref.rekey("repo1", "holder_a", "holder_b", paths_ref).unwrap();
-                    reg_ref.rekey("repo1", "holder_b", "holder_a", paths_ref).unwrap();
+                    reg_ref
+                        .rekey("repo1", "holder_a", "holder_b", paths_ref)
+                        .unwrap();
+                    reg_ref
+                        .rekey("repo1", "holder_b", "holder_a", paths_ref)
+                        .unwrap();
                 }
             });
             for attacker in 0..3 {

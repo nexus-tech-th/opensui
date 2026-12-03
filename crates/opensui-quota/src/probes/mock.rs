@@ -50,19 +50,31 @@ impl MockQuotaProbe {
 
     pub fn set_snapshot(&self, snapshot: QuotaSnapshot) {
         *self.snapshot.lock().expect("mock snapshot mutex poisoned") = Some(snapshot);
-        *self.failure_message.lock().expect("mock failure mutex poisoned") = None;
+        *self
+            .failure_message
+            .lock()
+            .expect("mock failure mutex poisoned") = None;
     }
 
     pub fn set_failure(&self, message: impl Into<String>) {
-        *self.failure_message.lock().expect("mock failure mutex poisoned") = Some(message.into());
+        *self
+            .failure_message
+            .lock()
+            .expect("mock failure mutex poisoned") = Some(message.into());
     }
 
     pub fn set_stream_update(&self, update: QuotaWindowUpdate) {
-        *self.stream_update.lock().expect("mock stream mutex poisoned") = Some(update);
+        *self
+            .stream_update
+            .lock()
+            .expect("mock stream mutex poisoned") = Some(update);
     }
 
     pub fn set_classification(&self, classification: FailureClassification) {
-        *self.classification.lock().expect("mock classification mutex poisoned") = Some(classification);
+        *self
+            .classification
+            .lock()
+            .expect("mock classification mutex poisoned") = Some(classification);
     }
 }
 

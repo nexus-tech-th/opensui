@@ -97,8 +97,9 @@ impl TrustedRepositoryPolicy {
                 trust_state,
                 requested_tier: SandboxTier::Tier3MicroVm,
                 required_tier: SandboxTier::Tier3MicroVm,
-                reason: "repository is quarantined; execution is blocked until owner or security review"
-                    .to_string(),
+                reason:
+                    "repository is quarantined; execution is blocked until owner or security review"
+                        .to_string(),
             }),
         }
     }
@@ -145,14 +146,18 @@ mod tests {
             SandboxTier::Tier1OsSandbox
         );
         assert_eq!(
-            TrustedRepositoryPolicy::minimum_sandbox_tier(RepoTrustState::UnverifiedPublic).unwrap(),
+            TrustedRepositoryPolicy::minimum_sandbox_tier(RepoTrustState::UnverifiedPublic)
+                .unwrap(),
             SandboxTier::Tier2RootlessContainer
         );
         assert_eq!(
-            TrustedRepositoryPolicy::minimum_sandbox_tier(RepoTrustState::HostileOrUnknown).unwrap(),
+            TrustedRepositoryPolicy::minimum_sandbox_tier(RepoTrustState::HostileOrUnknown)
+                .unwrap(),
             SandboxTier::Tier3MicroVm
         );
-        assert!(TrustedRepositoryPolicy::minimum_sandbox_tier(RepoTrustState::Quarantined).is_err());
+        assert!(
+            TrustedRepositoryPolicy::minimum_sandbox_tier(RepoTrustState::Quarantined).is_err()
+        );
     }
 
     #[test]

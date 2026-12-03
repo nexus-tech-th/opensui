@@ -137,10 +137,9 @@ impl RepoIndexer {
                     raw_symbols.extend(extracted.symbols);
                     file_texts.insert(file.path.clone(), text);
                 }
-                Err(err) => errors.push(redaction.redact_text(&format!(
-                    "{}: read utf-8 error: {err}",
-                    file.path
-                ))),
+                Err(err) => errors.push(
+                    redaction.redact_text(&format!("{}: read utf-8 error: {err}", file.path)),
+                ),
             }
         }
 
@@ -180,13 +179,8 @@ impl RepoIndexer {
         root: impl AsRef<Path>,
         repo_url: Option<&str>,
     ) -> IndexResult<IndexRunReport> {
-        self.index_repository_redacted(
-            repository,
-            root,
-            repo_url,
-            &RedactionRegistry::new(),
-        )
-        .await
+        self.index_repository_redacted(repository, root, repo_url, &RedactionRegistry::new())
+            .await
     }
 
     pub async fn index_repository_redacted(
@@ -354,10 +348,7 @@ fn snapshot_from_persisted(persisted: PersistedIndexSnapshot) -> IndexSnapshot {
     }
 }
 
-fn redact_recipes(
-    recipes: Vec<Recipe>,
-    redaction: &RedactionRegistry,
-) -> (Vec<Recipe>, usize) {
+fn redact_recipes(recipes: Vec<Recipe>, redaction: &RedactionRegistry) -> (Vec<Recipe>, usize) {
     let mut skipped = 0usize;
     let mut out = Vec::with_capacity(recipes.len());
     for mut recipe in recipes {

@@ -10,9 +10,7 @@ pub struct PullRequestBatchRequest {
 /// Build a deterministic aliased GraphQL batch query for multiple PR summaries. Inputs are
 /// validated and JSON string-escaped; aliases are generated locally (`pr0`, `pr1`, ...),
 /// so owner/repo/number text can never alter query structure.
-pub fn build_pull_request_batch_query(
-    requests: &[PullRequestBatchRequest],
-) -> ForgeResult<String> {
+pub fn build_pull_request_batch_query(requests: &[PullRequestBatchRequest]) -> ForgeResult<String> {
     if requests.is_empty() {
         return Err(ForgeError::InvalidInput(
             "pull request GraphQL batch must contain at least one request".into(),

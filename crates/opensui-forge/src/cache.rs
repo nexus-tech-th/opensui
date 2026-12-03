@@ -80,10 +80,7 @@ impl ETagCache {
     }
 
     pub fn invalidate(&self, key: &str) {
-        self.entries
-            .lock()
-            .expect("etag cache lock")
-            .remove(key);
+        self.entries.lock().expect("etag cache lock").remove(key);
     }
 
     /// Coalesce concurrent reads for the same cache key. The first caller performs the
@@ -120,9 +117,11 @@ impl ETagCache {
                 Ok(CacheRead::Fresh(entry.body))
             }
             CacheFetch::NotModified => {
-                let entry = prior.ok_or_else(|| ForgeError::MalformedData(
-                    "provider returned 304 for a key with no cached response".into(),
-                ))?;
+                let entry = prior.ok_or_else(|| {
+                    ForgeError::MalformedData(
+                        "provider returned 304 for a key with no cached response".into(),
+                    )
+                })?;
                 Ok(CacheRead::Revalidated(entry))
             }
         }
@@ -142,7 +141,10 @@ mod tests {
             200,
             serde_json::json!({"head":"abc"}),
         );
-        assert_eq!(cache.etag_for("github:core:org/repo:pr:42"), Some("W/\"v1\"".into()));
+        assert_eq!(
+            cache.etag_for("github:core:org/repo:pr:42"),
+            Some("W/\"v1\"".into())
+        );
 
         let cached = cache.get("github:core:org/repo:pr:42").unwrap();
         assert_eq!(cached.body["head"], "abc");

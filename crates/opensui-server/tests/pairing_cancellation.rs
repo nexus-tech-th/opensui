@@ -4,7 +4,9 @@ use std::sync::Arc;
 use axum::body::to_bytes;
 use axum::http::{Method, StatusCode};
 use opensui_acp::{AcpRegistryManager, MockProviderAdapter, ProviderRegistry};
-use opensui_connect::{ConnectPairingCancellationStatus, ConnectRepository, IdentityKeypair, NewConnectDevice};
+use opensui_connect::{
+    ConnectPairingCancellationStatus, ConnectRepository, IdentityKeypair, NewConnectDevice,
+};
 use opensui_db::Database;
 use opensui_engine::OrchestratorEngine;
 use opensui_protocol::*;
@@ -197,7 +199,10 @@ async fn outcome_once(router: &axum::Router, session_id: &str) -> Value {
     body
 }
 
-fn remote_enrollment_inputs(session_id: &str, device_id: &str) -> (NewConnectDevice, opensui_connect::repo::NewConnectSession) {
+fn remote_enrollment_inputs(
+    session_id: &str,
+    device_id: &str,
+) -> (NewConnectDevice, opensui_connect::repo::NewConnectSession) {
     let keys = IdentityKeypair::generate();
     (
         NewConnectDevice {
@@ -564,7 +569,6 @@ async fn legacy_device_rows_expose_null_provenance_as_unknown_data() {
     assert!(legacy["pairing_session_id"].is_null());
 }
 
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expired_session_cancel_resolves_open_attention_rows_and_emits_events() {
     let (tmp, engine, router) = fixture().await;
@@ -584,7 +588,10 @@ async fn expired_session_cancel_resolves_open_attention_rows_and_emits_events() 
     assert_eq!(cancel["status"], "expired");
     assert_eq!(cancel["cancelled"], false);
     assert_eq!(cancel["preexisting_terminal"], true);
-    assert!(cancel["resolved_attention_ids"].as_array().unwrap().contains(&json!(item.id)));
+    assert!(cancel["resolved_attention_ids"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(item.id)));
 
     let row = engine.db().get_attention_item(&item.id).await.unwrap();
     assert!(row.resolved_at.is_some());
@@ -595,8 +602,13 @@ async fn expired_session_cancel_resolves_open_attention_rows_and_emits_events() 
         .await
         .unwrap()
         .unwrap();
-    assert!(matches!(event, WsServerEvent::AttentionResolved { attention_id, .. } if attention_id == item.id));
-    assert_eq!(outcome_once(&router, &session_id).await["status"], "expired");
+    assert!(
+        matches!(event, WsServerEvent::AttentionResolved { attention_id, .. } if attention_id == item.id)
+    );
+    assert_eq!(
+        outcome_once(&router, &session_id).await["status"],
+        "expired"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -607,11 +619,7 @@ async fn terminal_expiry_rejection_and_failure_keep_precedence_over_cancel() {
             json!({"expired":true,"approved":false}),
             "expired",
         ),
-        (
-            "rejected",
-            json!({"choice":"Reject pairing"}),
-            "rejected",
-        ),
+        ("rejected", json!({"choice":"Reject pairing"}), "rejected"),
         (
             "failed",
             json!({"choice":"Approve pairing","approved":true,"enrolled":false,"reason":"pairing could not be completed","cause":"enrollment_failed"}),
@@ -622,7 +630,8 @@ async fn terminal_expiry_rejection_and_failure_keep_precedence_over_cancel() {
         let offer = start_pairing(&router).await;
         let session_id = offer["session_id"].as_str().unwrap().to_string();
         let agent_id = create_pairing_agent(&engine, &tmp).await;
-        let item = create_pairing_attention(&engine, &agent_id, &session_id, &format!("dev_{name}")).await;
+        let item =
+            create_pairing_attention(&engine, &agent_id, &session_id, &format!("dev_{name}")).await;
         engine
             .db()
             .resolve_device_pairing_attention_item(&item.id, payload)
@@ -633,13 +642,23 @@ async fn terminal_expiry_rejection_and_failure_keep_precedence_over_cancel() {
         assert_eq!(cancel["status"], expected, "{name}: {cancel}");
         assert_eq!(cancel["cancelled"], false);
         assert_eq!(cancel["preexisting_terminal"], true);
-        let session_row = sqlx::query("SELECT cancelled_at FROM connect_pairing_sessions WHERE id=?")
-            .bind(&session_id)
-            .fetch_one(engine.db().pool())
-            .await
-            .unwrap();
-        assert!(session_row.get::<Option<String>, _>("cancelled_at").is_none(), "{name} cancel rewrote terminal history");
-        assert_eq!(outcome_once(&router, &session_id).await["status"], expected, "{name}");
+        let session_row =
+            sqlx::query("SELECT cancelled_at FROM connect_pairing_sessions WHERE id=?")
+                .bind(&session_id)
+                .fetch_one(engine.db().pool())
+                .await
+                .unwrap();
+        assert!(
+            session_row
+                .get::<Option<String>, _>("cancelled_at")
+                .is_none(),
+            "{name} cancel rewrote terminal history"
+        );
+        assert_eq!(
+            outcome_once(&router, &session_id).await["status"],
+            expected,
+            "{name}"
+        );
     }
 }
 
@@ -674,7 +693,10 @@ async fn approval_transaction_in_flight_vs_cancel_never_leaves_bare_approval() {
     let db = engine.db().clone();
     let attention_id = item.id.clone();
     let (approval, cancel) = tokio::join!(
-        db.resolve_device_pairing_attention_item(&attention_id, json!({"choice":"Approve pairing"})),
+        db.resolve_device_pairing_attention_item(
+            &attention_id,
+            json!({"choice":"Approve pairing"})
+        ),
         repo.cancel_pairing_session(&session_id),
     );
     // Either the approval transaction briefly wins and cancellation terminally rewrites it, or
@@ -687,7 +709,10 @@ async fn approval_transaction_in_flight_vs_cancel_never_leaves_bare_approval() {
     let payload = row.resolution_payload.unwrap();
     assert_eq!(payload["cause"], "cancelled");
     assert!(payload.get("enrolled").is_none() || payload["enrolled"] == false);
-    assert_eq!(outcome_once(&router, &session_id).await["status"], "cancelled");
+    assert_eq!(
+        outcome_once(&router, &session_id).await["status"],
+        "cancelled"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -720,21 +745,31 @@ async fn cancel_vs_remote_enrollment_commit_is_transactionally_exclusive() {
     match enrollment {
         Ok(persisted) => {
             assert_eq!(persisted.device.id, device_id);
-            assert_eq!(cancel.status, ConnectPairingCancellationStatus::EnrollmentCommitted);
+            assert_eq!(
+                cancel.status,
+                ConnectPairingCancellationStatus::EnrollmentCommitted
+            );
             assert!(cancel.enrollment_committed);
-            assert_eq!(outcome_once(&router, &session_id).await["status"], "enrolled");
+            assert_eq!(
+                outcome_once(&router, &session_id).await["status"],
+                "enrolled"
+            );
         }
         Err(_) => {
             assert_eq!(cancel.status, ConnectPairingCancellationStatus::Cancelled);
-            let device_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM connect_devices WHERE id=?")
-                .bind(device_id)
-                .fetch_one(engine.db().pool())
-                .await
-                .unwrap();
+            let device_count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM connect_devices WHERE id=?")
+                    .bind(device_id)
+                    .fetch_one(engine.db().pool())
+                    .await
+                    .unwrap();
             assert_eq!(device_count, 0);
             let row = engine.db().get_attention_item(&item.id).await.unwrap();
             assert_eq!(row.resolution_payload.unwrap()["cause"], "cancelled");
-            assert_eq!(outcome_once(&router, &session_id).await["status"], "cancelled");
+            assert_eq!(
+                outcome_once(&router, &session_id).await["status"],
+                "cancelled"
+            );
         }
     }
 }

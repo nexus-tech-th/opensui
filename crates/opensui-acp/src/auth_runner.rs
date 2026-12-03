@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
-use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
+use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
 use uuid::Uuid;
 
 const SESSION_TTL: Duration = Duration::from_secs(10 * 60);

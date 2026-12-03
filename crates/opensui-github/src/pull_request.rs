@@ -2,17 +2,18 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use opensui_forge::{
-    CapabilitySet, CheckRun, ForgeError, ForgeResult, IssueComment, Mergeability, MergeMethod,
-    MergePullRequestRequest, MergePullRequestResult, Page, PullRequestDetail, PullRequestProvider,
-    PullRequestRemark, PullRequestReview, PullRequestReviewListing, PullRequestReviewState,
-    PullRequestState, RemarkKind, RequestClass, ReviewDecision, ReviewThread, SubmitReviewRequest,
-    SubmittedReview, assert_expected_head,
+    assert_expected_head, CapabilitySet, CheckRun, ForgeError, ForgeResult, IssueComment,
+    MergeMethod, MergePullRequestRequest, MergePullRequestResult, Mergeability, Page,
+    PullRequestDetail, PullRequestProvider, PullRequestRemark, PullRequestReview,
+    PullRequestReviewListing, PullRequestReviewState, PullRequestState, RemarkKind, RequestClass,
+    ReviewDecision, ReviewThread, SubmitReviewRequest, SubmittedReview,
 };
 use serde_json::json;
 
 use crate::graphql::{
-    build_enable_auto_merge_mutation, build_pull_request_batch_query, build_resolve_review_thread_mutation,
-    build_review_threads_query, split_repository, PullRequestBatchRequest,
+    build_enable_auto_merge_mutation, build_pull_request_batch_query,
+    build_resolve_review_thread_mutation, build_review_threads_query, split_repository,
+    PullRequestBatchRequest,
 };
 use crate::parse::{
     actor, parse_check_run, parse_datetime, parse_pull_request_files, parse_pull_request_json,
@@ -40,7 +41,11 @@ impl GitHubPullRequestProvider {
         &self.rest
     }
 
-    async fn canonical_detail(&self, repository: &str, number: u64) -> ForgeResult<PullRequestDetail> {
+    async fn canonical_detail(
+        &self,
+        repository: &str,
+        number: u64,
+    ) -> ForgeResult<PullRequestDetail> {
         validate_repository(repository)?;
         let path = format!("/repos/{repository}/pulls/{number}");
         let pr_json = self.rest.get_json(&path, RequestClass::Critical).await?;
@@ -117,7 +122,11 @@ impl GitHubPullRequestProvider {
         }
     }
 
-    async fn fetch_required_check_names(&self, repository: &str, base_branch: &str) -> ForgeResult<Vec<String>> {
+    async fn fetch_required_check_names(
+        &self,
+        repository: &str,
+        base_branch: &str,
+    ) -> ForgeResult<Vec<String>> {
         let encoded_branch = url_path_segment(base_branch);
         let value = self
             .rest
@@ -159,7 +168,9 @@ impl GitHubPullRequestProvider {
         let runs = value
             .get("check_runs")
             .and_then(|runs| runs.as_array())
-            .ok_or_else(|| ForgeError::MalformedData("github check-runs response missing check_runs".into()))?;
+            .ok_or_else(|| {
+                ForgeError::MalformedData("github check-runs response missing check_runs".into())
+            })?;
         runs.iter()
             .map(|run| parse_check_run(run, required_check_names))
             .collect()
@@ -204,7 +215,9 @@ impl PullRequestProvider for GitHubPullRequestProvider {
             )
             .await?;
         let Some(array) = values.as_array() else {
-            return Err(ForgeError::MalformedData("github pull request list was not an array".into()));
+            return Err(ForgeError::MalformedData(
+                "github pull request list was not an array".into(),
+            ));
         };
         let mut items = Vec::new();
         for value in array {
@@ -249,7 +262,10 @@ impl PullRequestProvider for GitHubPullRequestProvider {
             .rest
             .get_paginated(
                 &format!("/repos/{repository}/issues/{number}/comments"),
-                &format!("github:{}:{}:pr:{}:issue-comments", self.host, repository, number),
+                &format!(
+                    "github:{}:{}:pr:{}:issue-comments",
+                    self.host, repository, number
+                ),
                 RequestClass::Critical,
                 10,
             )
@@ -267,15 +283,30 @@ impl PullRequestProvider for GitHubPullRequestProvider {
             .rest
             .get_paginated(
                 &format!("/repos/{repository}/pulls/{number}/comments"),
-                &format!("github:{}:{}:pr:{}:review-comments", self.host, repository, number),
+                &format!(
+                    "github:{}:{}:pr:{}:review-comments",
+                    self.host, repository, number
+                ),
                 RequestClass::Critical,
                 10,
             )
             .await?;
         let mut remarks = Vec::new();
-        remarks.extend(issue_comments.iter().filter_map(|v| parse_remark(v, RemarkKind::IssueComment)));
-        remarks.extend(reviews.iter().filter_map(|v| parse_remark(v, RemarkKind::Review)));
-        remarks.extend(review_comments.iter().filter_map(|v| parse_remark(v, RemarkKind::ReviewComment)));
+        remarks.extend(
+            issue_comments
+                .iter()
+                .filter_map(|v| parse_remark(v, RemarkKind::IssueComment)),
+        );
+        remarks.extend(
+            reviews
+                .iter()
+                .filter_map(|v| parse_remark(v, RemarkKind::Review)),
+        );
+        remarks.extend(
+            review_comments
+                .iter()
+                .filter_map(|v| parse_remark(v, RemarkKind::ReviewComment)),
+        );
         remarks.sort_by_key(|remark| remark.created_at);
         Ok(remarks)
     }
@@ -296,7 +327,11 @@ impl PullRequestProvider for GitHubPullRequestProvider {
             .await?;
         response
             .get("id")
-            .and_then(|id| id.as_u64().map(|n| n.to_string()).or_else(|| id.as_str().map(str::to_string)))
+            .and_then(|id| {
+                id.as_u64()
+                    .map(|n| n.to_string())
+                    .or_else(|| id.as_str().map(str::to_string))
+            })
             .ok_or_else(|| ForgeError::MalformedData("github comment response missing id".into()))
     }
 
@@ -312,9 +347,12 @@ impl PullRequestProvider for GitHubPullRequestProvider {
             .latest_comment()
             .or_else(|| thread.first_comment())
             .and_then(|comment| comment.external_id.parse::<u64>().ok())
-            .ok_or_else(|| ForgeError::MalformedData(
-                "review thread does not contain a numeric GitHub comment id for in_reply_to".into(),
-            ))?;
+            .ok_or_else(|| {
+                ForgeError::MalformedData(
+                    "review thread does not contain a numeric GitHub comment id for in_reply_to"
+                        .into(),
+                )
+            })?;
         let response = self
             .rest
             .post_json(
@@ -324,8 +362,14 @@ impl PullRequestProvider for GitHubPullRequestProvider {
             .await?;
         response
             .get("id")
-            .and_then(|id| id.as_u64().map(|n| n.to_string()).or_else(|| id.as_str().map(str::to_string)))
-            .ok_or_else(|| ForgeError::MalformedData("github review reply response missing id".into()))
+            .and_then(|id| {
+                id.as_u64()
+                    .map(|n| n.to_string())
+                    .or_else(|| id.as_str().map(str::to_string))
+            })
+            .ok_or_else(|| {
+                ForgeError::MalformedData("github review reply response missing id".into())
+            })
     }
 
     async fn resolve_review_thread(
@@ -399,7 +443,11 @@ impl PullRequestProvider for GitHubPullRequestProvider {
             .await?;
         let id = response
             .get("id")
-            .and_then(|id| id.as_u64().map(|n| n.to_string()).or_else(|| id.as_str().map(str::to_string)))
+            .and_then(|id| {
+                id.as_u64()
+                    .map(|n| n.to_string())
+                    .or_else(|| id.as_str().map(str::to_string))
+            })
             .ok_or_else(|| ForgeError::MalformedData("github review response missing id".into()))?;
         Ok(SubmittedReview {
             id,
@@ -419,7 +467,8 @@ impl PullRequestProvider for GitHubPullRequestProvider {
         loop {
             let separator = if repository.contains('?') { '&' } else { '?' };
             let _ = separator;
-            let path = format!("/repos/{repository}/pulls/{number}/reviews?per_page=100&page={page}");
+            let path =
+                format!("/repos/{repository}/pulls/{number}/reviews?per_page=100&page={page}");
             let (body, headers) = self
                 .rest
                 .get_json_uncached_with_headers(&path, RequestClass::Critical)
@@ -434,7 +483,9 @@ impl PullRequestProvider for GitHubPullRequestProvider {
                 let id = str_field(value, "id")
                     .map(str::to_string)
                     .or_else(|| u64_field(value, "id").map(|id| id.to_string()))
-                    .ok_or_else(|| ForgeError::MalformedData("github review listing entry missing id".into()))?;
+                    .ok_or_else(|| {
+                        ForgeError::MalformedData("github review listing entry missing id".into())
+                    })?;
                 let state = match str_field(value, "state").unwrap_or_default() {
                     "APPROVED" => PullRequestReviewState::Approved,
                     "CHANGES_REQUESTED" => PullRequestReviewState::ChangesRequested,
@@ -481,7 +532,11 @@ impl PullRequestProvider for GitHubPullRequestProvider {
         let login = self
             .authenticated_login
             .get_or_init(|| async {
-                match self.rest.get_json_uncached("/user", RequestClass::Critical).await {
+                match self
+                    .rest
+                    .get_json_uncached("/user", RequestClass::Critical)
+                    .await
+                {
                     Ok(value) => str_field(&value, "login").map(str::to_string),
                     Err(_) => None,
                 }
@@ -501,7 +556,9 @@ impl PullRequestProvider for GitHubPullRequestProvider {
 
         if request.use_host_auto_merge {
             let node_id = string_field(&detail.raw, "node_id").ok_or_else(|| {
-                ForgeError::MalformedData("github pull request projection missing node_id for auto-merge".into())
+                ForgeError::MalformedData(
+                    "github pull request projection missing node_id for auto-merge".into(),
+                )
             })?;
             let merge_method = match request.method {
                 MergeMethod::Merge => "MERGE",
@@ -539,7 +596,10 @@ impl PullRequestProvider for GitHubPullRequestProvider {
             )
             .await?;
         Ok(MergePullRequestResult {
-            merged: response.get("merged").and_then(|v| v.as_bool()).unwrap_or(false),
+            merged: response
+                .get("merged")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
             auto_merge_armed: false,
             sha: string_field(&response, "sha"),
             message: string_field(&response, "message").unwrap_or_else(|| "merge completed".into()),
@@ -551,7 +611,8 @@ impl PullRequestProvider for GitHubPullRequestProvider {
         repository: &str,
         head_sha: &str,
     ) -> ForgeResult<Vec<CheckRun>> {
-        self.list_check_runs_with_required(repository, head_sha, &[]).await
+        self.list_check_runs_with_required(repository, head_sha, &[])
+            .await
     }
 
     async fn fetch_ci_log_tail(
@@ -615,7 +676,9 @@ impl PullRequestProvider for GitHubPullRequestProvider {
         let mut check_names = Vec::new();
         for (run_id, checks) in groups {
             self.rest
-                .post_empty(&format!("/repos/{repository}/actions/runs/{run_id}/rerun-failed-jobs"))
+                .post_empty(&format!(
+                    "/repos/{repository}/actions/runs/{run_id}/rerun-failed-jobs"
+                ))
                 .await?;
             run_ids.push(run_id);
             check_names.extend(checks.iter().map(|check| check.name.clone()));
@@ -634,7 +697,9 @@ pub fn parse_review_threads_graphql(data: &serde_json::Value) -> ForgeResult<Vec
         .and_then(|pr| pr.get("reviewThreads"))
         .and_then(|threads| threads.get("nodes"))
         .and_then(|nodes| nodes.as_array())
-        .ok_or_else(|| ForgeError::MalformedData("github graphql review threads missing nodes".into()))?;
+        .ok_or_else(|| {
+            ForgeError::MalformedData("github graphql review threads missing nodes".into())
+        })?;
     let mut out = Vec::new();
     for node in nodes {
         let comments = node
@@ -645,14 +710,19 @@ pub fn parse_review_threads_graphql(data: &serde_json::Value) -> ForgeResult<Vec
                 nodes
                     .iter()
                     .filter_map(|comment| {
-                        let database_id = comment
-                            .get("databaseId")
-                            .and_then(|id| id.as_u64().map(|n| n.to_string()).or_else(|| id.as_str().map(str::to_string)))?;
+                        let database_id = comment.get("databaseId").and_then(|id| {
+                            id.as_u64()
+                                .map(|n| n.to_string())
+                                .or_else(|| id.as_str().map(str::to_string))
+                        })?;
                         let created_at = parse_datetime(str_field(comment, "createdAt"))?;
                         Some(opensui_forge::ReviewComment {
                             external_id: database_id,
-                            author: actor(comment.get("author"), str_field(comment, "authorAssociation"))
-                                .unwrap_or_else(|| opensui_forge::ActorIdentity::new("unknown")),
+                            author: actor(
+                                comment.get("author"),
+                                str_field(comment, "authorAssociation"),
+                            )
+                            .unwrap_or_else(|| opensui_forge::ActorIdentity::new("unknown")),
                             body: string_field(comment, "body").unwrap_or_default(),
                             created_at,
                             updated_at: parse_datetime(str_field(comment, "updatedAt")),
@@ -665,10 +735,19 @@ pub fn parse_review_threads_graphql(data: &serde_json::Value) -> ForgeResult<Vec
         out.push(ReviewThread {
             external_id: string_field(node, "id").unwrap_or_default(),
             path: string_field(node, "path"),
-            line: node.get("line").and_then(|line| line.as_u64()).map(|v| v as u32),
+            line: node
+                .get("line")
+                .and_then(|line| line.as_u64())
+                .map(|v| v as u32),
             side: string_field(node, "side"),
-            is_resolved: node.get("isResolved").and_then(|v| v.as_bool()).unwrap_or(false),
-            is_outdated: node.get("isOutdated").and_then(|v| v.as_bool()).unwrap_or(false),
+            is_resolved: node
+                .get("isResolved")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            is_outdated: node
+                .get("isOutdated")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
             comments,
         });
     }
@@ -676,22 +755,32 @@ pub fn parse_review_threads_graphql(data: &serde_json::Value) -> ForgeResult<Vec
 }
 
 fn parse_remark(value: &serde_json::Value, kind: RemarkKind) -> Option<PullRequestRemark> {
-    let id = value
-        .get("id")
-        .and_then(|id| id.as_u64().map(|n| n.to_string()).or_else(|| id.as_str().map(str::to_string)))?;
-    let created_at = parse_datetime(str_field(value, "created_at").or_else(|| str_field(value, "createdAt")))?;
+    let id = value.get("id").and_then(|id| {
+        id.as_u64()
+            .map(|n| n.to_string())
+            .or_else(|| id.as_str().map(str::to_string))
+    })?;
+    let created_at =
+        parse_datetime(str_field(value, "created_at").or_else(|| str_field(value, "createdAt")))?;
     Some(PullRequestRemark {
         external_id: id,
         kind,
-        author: actor(value.get("user").or_else(|| value.get("author")), str_field(value, "author_association"))
-            .unwrap_or_else(|| opensui_forge::ActorIdentity::new("unknown")),
+        author: actor(
+            value.get("user").or_else(|| value.get("author")),
+            str_field(value, "author_association"),
+        )
+        .unwrap_or_else(|| opensui_forge::ActorIdentity::new("unknown")),
         body: string_field(value, "body").unwrap_or_default(),
         created_at,
-        updated_at: parse_datetime(str_field(value, "updated_at").or_else(|| str_field(value, "updatedAt"))),
+        updated_at: parse_datetime(
+            str_field(value, "updated_at").or_else(|| str_field(value, "updatedAt")),
+        ),
         thread_id: string_field(value, "pull_request_review_thread_id"),
-        in_reply_to_id: value
-            .get("in_reply_to_id")
-            .and_then(|id| id.as_u64().map(|n| n.to_string()).or_else(|| id.as_str().map(str::to_string))),
+        in_reply_to_id: value.get("in_reply_to_id").and_then(|id| {
+            id.as_u64()
+                .map(|n| n.to_string())
+                .or_else(|| id.as_str().map(str::to_string))
+        }),
     })
 }
 
@@ -743,7 +832,9 @@ fn url_path_segment(value: &str) -> String {
     value
         .bytes()
         .map(|byte| match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (byte as char).to_string(),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
+                (byte as char).to_string()
+            }
             _ => format!("%{byte:02X}"),
         })
         .collect()

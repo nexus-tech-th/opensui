@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex};
 use opensui_acp::{MockProviderAdapter, ProviderRegistry, ProviderTurnResponse, TokenUsage};
 use opensui_db::Database;
 use opensui_engine::{EngineError, OrchestratorEngine, ReviewHeadExpectation};
-use opensui_forge::{ForgeRepository, Mergeability, PullRequestDetail, PullRequestState, ReviewDecision};
+use opensui_forge::{
+    ForgeRepository, Mergeability, PullRequestDetail, PullRequestState, ReviewDecision,
+};
 use opensui_protocol::*;
 use opensui_quota::{ProbeEvidence, QuotaSnapshot, QuotaUnit, QuotaWindow, QuotaWindowKind};
 use opensui_vault::RedactionRegistry;
@@ -436,10 +438,16 @@ async fn forge_pr_listing_exposes_stored_owner_review_decision() {
         .await
         .unwrap();
     let wire = serde_json::to_value(&pr).unwrap();
-    assert_eq!(wire.get("head_sha").and_then(|v| v.as_str()), Some("head-before-owner-review"));
+    assert_eq!(
+        wire.get("head_sha").and_then(|v| v.as_str()),
+        Some("head-before-owner-review")
+    );
     assert!(
-        wire.get("owner_review_decision").is_some_and(|v| v.is_null())
-            && wire.get("owner_reviewed_head_sha").is_some_and(|v| v.is_null())
+        wire.get("owner_review_decision")
+            .is_some_and(|v| v.is_null())
+            && wire
+                .get("owner_reviewed_head_sha")
+                .is_some_and(|v| v.is_null())
             && wire.get("owner_reviewed_at").is_some_and(|v| v.is_null()),
         "absent owner fields must be explicit nulls to match the TypeScript contract"
     );
@@ -450,11 +458,15 @@ async fn forge_pr_listing_exposes_stored_owner_review_decision() {
             "request_changes",
             Some("Please cover the edge case."),
             ReviewHeadExpectation::Observed(Some("head-before-owner-review".into())),
-            None, None)
+            None,
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(
-        review.get("owner_reviewed_head_sha").and_then(|v| v.as_str()),
+        review
+            .get("owner_reviewed_head_sha")
+            .and_then(|v| v.as_str()),
         Some("head-before-owner-review")
     );
     let audit_payload: String = sqlx::query_scalar(
@@ -489,7 +501,9 @@ async fn forge_pr_listing_exposes_stored_owner_review_decision() {
             "approve",
             None,
             ReviewHeadExpectation::Observed(Some("head-before-owner-review".into())),
-            None, None)
+            None,
+            None,
+        )
         .await
         .unwrap();
     let listed = engine.list_forge_prs().await.unwrap();
@@ -525,17 +539,25 @@ async fn owner_review_survives_same_head_provider_resync_and_remain_scoped_to_th
             "approve",
             None,
             ReviewHeadExpectation::Observed(Some("head-a".into())),
-            None, None)
+            None,
+            None,
+        )
         .await
         .unwrap();
 
     let forge = ForgeRepository::new(engine.db());
     forge
-        .upsert_pull_request(&provider_pr_detail("head-a", ReviewDecision::ReviewRequired))
+        .upsert_pull_request(&provider_pr_detail(
+            "head-a",
+            ReviewDecision::ReviewRequired,
+        ))
         .await
         .unwrap();
     let listed = engine.list_forge_prs().await.unwrap();
-    assert_eq!(listed[0].review_decision.as_deref(), Some("review_required"));
+    assert_eq!(
+        listed[0].review_decision.as_deref(),
+        Some("review_required")
+    );
     assert_eq!(listed[0].owner_review_decision.as_deref(), Some("approved"));
     assert_eq!(listed[0].owner_reviewed_head_sha.as_deref(), Some("head-a"));
     assert_eq!(listed[0].head_sha.as_deref(), Some("head-a"));
@@ -583,7 +605,9 @@ async fn review_conflicts_when_provider_moved_before_click_and_writes_nothing() 
             "approve",
             None,
             ReviewHeadExpectation::Observed(Some("head-a".into())),
-            None, None)
+            None,
+            None,
+        )
         .await
         .unwrap_err();
     match err {
@@ -638,12 +662,23 @@ async fn review_caller_without_observed_head_is_recorded_unscoped() {
         .unwrap();
 
     let review = engine
-        .review_forge_pr(&pr.id, "approve", None, ReviewHeadExpectation::Unspecified,
-            None, None)
+        .review_forge_pr(
+            &pr.id,
+            "approve",
+            None,
+            ReviewHeadExpectation::Unspecified,
+            None,
+            None,
+        )
         .await
         .unwrap();
-    assert_eq!(review.get("owner_review_decision").and_then(|v| v.as_str()), Some("approved"));
-    assert!(review.get("owner_reviewed_head_sha").is_some_and(|v| v.is_null()));
+    assert_eq!(
+        review.get("owner_review_decision").and_then(|v| v.as_str()),
+        Some("approved")
+    );
+    assert!(review
+        .get("owner_reviewed_head_sha")
+        .is_some_and(|v| v.is_null()));
     let listed = engine.list_forge_prs().await.unwrap();
     assert_eq!(listed[0].owner_review_decision.as_deref(), Some("approved"));
     assert_eq!(listed[0].owner_reviewed_head_sha, None);
@@ -678,10 +713,14 @@ async fn review_of_unknown_placeholder_head_is_recorded_unscoped() {
             "approve",
             None,
             ReviewHeadExpectation::Observed(Some("unknown".into())),
-            None, None)
+            None,
+            None,
+        )
         .await
         .unwrap();
-    assert!(review.get("owner_reviewed_head_sha").is_some_and(|v| v.is_null()));
+    assert!(review
+        .get("owner_reviewed_head_sha")
+        .is_some_and(|v| v.is_null()));
     let listed = engine.list_forge_prs().await.unwrap();
     assert_eq!(listed[0].owner_reviewed_head_sha, None);
 }
@@ -4817,7 +4856,11 @@ async fn terminal_handoff_survives_post_result_error_and_approval_cancellation_w
 // Generation-ordered evidence and decision binding (server enforcement)
 // ---------------------------------------------------------------------------
 
-async fn track_seq_pr(engine: &Arc<OrchestratorEngine>, repo: &str, number: u64) -> opensui_engine::ForgePrDto {
+async fn track_seq_pr(
+    engine: &Arc<OrchestratorEngine>,
+    repo: &str,
+    number: u64,
+) -> opensui_engine::ForgePrDto {
     engine
         .track_forge_pr(&json!({
             "repo": repo,
@@ -4870,19 +4913,35 @@ async fn decision_bound_to_a_generation_of_the_wrong_head_is_rejected_without_wr
     .await
     .unwrap();
     let err = engine
-        .review_forge_pr(&pr.id, "approve", None, ReviewHeadExpectation::Unspecified, Some(seq), Some(guide_id.as_str()))
+        .review_forge_pr(
+            &pr.id,
+            "approve",
+            None,
+            ReviewHeadExpectation::Unspecified,
+            Some(seq),
+            Some(guide_id.as_str()),
+        )
         .await
         .expect_err("a generation bound to the wrong head must be rejected");
     assert!(
-        matches!(err, EngineError::ForgePrReviewEvidenceConflict { reason: "guide_generation_mismatch" }),
+        matches!(
+            err,
+            EngineError::ForgePrReviewEvidenceConflict {
+                reason: "guide_generation_mismatch"
+            }
+        ),
         "the guide row's head no longer matches the stored current head: {err:?}"
     );
-    let review: Option<String> = sqlx::query_scalar("SELECT owner_review_decision FROM pull_requests WHERE id = ?")
-        .bind(&pr.id)
-        .fetch_one(engine.db().pool())
-        .await
-        .unwrap();
-    assert!(review.is_none(), "nothing is written when the binding is rejected");
+    let review: Option<String> =
+        sqlx::query_scalar("SELECT owner_review_decision FROM pull_requests WHERE id = ?")
+            .bind(&pr.id)
+            .fetch_one(engine.db().pool())
+            .await
+            .unwrap();
+    assert!(
+        review.is_none(),
+        "nothing is written when the binding is rejected"
+    );
 }
 
 #[tokio::test]
@@ -4915,15 +4974,24 @@ async fn decision_with_a_foreign_guide_id_is_rejected_even_when_pr_seq_and_head_
         .await
         .expect_err("a matching triple with a foreign guide row id must be rejected");
     assert!(
-        matches!(err, EngineError::ForgePrReviewEvidenceConflict { reason: "guide_id_mismatch" }),
+        matches!(
+            err,
+            EngineError::ForgePrReviewEvidenceConflict {
+                reason: "guide_id_mismatch"
+            }
+        ),
         "the row identity itself is foreign: {err:?}"
     );
-    let review: Option<String> = sqlx::query_scalar("SELECT owner_review_decision FROM pull_requests WHERE id = ?")
-        .bind(&pr.id)
-        .fetch_one(engine.db().pool())
-        .await
-        .unwrap();
-    assert!(review.is_none(), "nothing is written when the row identity is foreign");
+    let review: Option<String> =
+        sqlx::query_scalar("SELECT owner_review_decision FROM pull_requests WHERE id = ?")
+            .bind(&pr.id)
+            .fetch_one(engine.db().pool())
+            .await
+            .unwrap();
+    assert!(
+        review.is_none(),
+        "nothing is written when the row identity is foreign"
+    );
 
     // The genuine row id for the same triple is accepted: binding is exact, not obstructive.
     let real_id = sqlx::query_scalar::<_, String>(
@@ -4964,15 +5032,31 @@ async fn decision_with_seq_only_evidence_is_rejected_even_when_the_triple_matche
     .await
     .unwrap();
     let err = engine
-        .review_forge_pr(&pr.id, "approve", None, ReviewHeadExpectation::Unspecified, Some(seq), None)
+        .review_forge_pr(
+            &pr.id,
+            "approve",
+            None,
+            ReviewHeadExpectation::Unspecified,
+            Some(seq),
+            None,
+        )
         .await
         .expect_err("seq without guide_id is half-evidence and must be rejected");
-    assert!(matches!(err, EngineError::ForgePrReviewEvidenceConflict { reason: "guide_evidence_incomplete" }), "{err:?}");
-    let review: Option<String> = sqlx::query_scalar("SELECT owner_review_decision FROM pull_requests WHERE id = ?")
-        .bind(&pr.id)
-        .fetch_one(engine.db().pool())
-        .await
-        .unwrap();
+    assert!(
+        matches!(
+            err,
+            EngineError::ForgePrReviewEvidenceConflict {
+                reason: "guide_evidence_incomplete"
+            }
+        ),
+        "{err:?}"
+    );
+    let review: Option<String> =
+        sqlx::query_scalar("SELECT owner_review_decision FROM pull_requests WHERE id = ?")
+            .bind(&pr.id)
+            .fetch_one(engine.db().pool())
+            .await
+            .unwrap();
     assert!(review.is_none(), "zero rows changed on rejection");
 }
 
@@ -4990,15 +5074,31 @@ async fn decision_with_guide_id_only_evidence_is_rejected() {
     .await
     .unwrap();
     let err = engine
-        .review_forge_pr(&pr.id, "approve", None, ReviewHeadExpectation::Unspecified, None, Some(guide_id.as_str()))
+        .review_forge_pr(
+            &pr.id,
+            "approve",
+            None,
+            ReviewHeadExpectation::Unspecified,
+            None,
+            Some(guide_id.as_str()),
+        )
         .await
         .expect_err("guide_id without seq is half-evidence and must be rejected");
-    assert!(matches!(err, EngineError::ForgePrReviewEvidenceConflict { reason: "guide_evidence_incomplete" }), "{err:?}");
-    let review: Option<String> = sqlx::query_scalar("SELECT owner_review_decision FROM pull_requests WHERE id = ?")
-        .bind(&pr.id)
-        .fetch_one(engine.db().pool())
-        .await
-        .unwrap();
+    assert!(
+        matches!(
+            err,
+            EngineError::ForgePrReviewEvidenceConflict {
+                reason: "guide_evidence_incomplete"
+            }
+        ),
+        "{err:?}"
+    );
+    let review: Option<String> =
+        sqlx::query_scalar("SELECT owner_review_decision FROM pull_requests WHERE id = ?")
+            .bind(&pr.id)
+            .fetch_one(engine.db().pool())
+            .await
+            .unwrap();
     assert!(review.is_none(), "zero rows changed on rejection");
 }
 
@@ -5015,17 +5115,36 @@ async fn decision_with_the_correct_id_but_a_stale_seq_is_rejected() {
     .fetch_one(engine.db().pool())
     .await
     .unwrap();
-    engine.regenerate_pr_guide(&pr.id).await.expect("regeneration advances the sequence");
+    engine
+        .regenerate_pr_guide(&pr.id)
+        .await
+        .expect("regeneration advances the sequence");
     let err = engine
-        .review_forge_pr(&pr.id, "approve", None, ReviewHeadExpectation::Unspecified, Some(stale_seq), Some(guide_id.as_str()))
+        .review_forge_pr(
+            &pr.id,
+            "approve",
+            None,
+            ReviewHeadExpectation::Unspecified,
+            Some(stale_seq),
+            Some(guide_id.as_str()),
+        )
         .await
         .expect_err("the correct row id with a superseded generation must be rejected");
-    assert!(matches!(err, EngineError::ForgePrReviewEvidenceConflict { reason: "guide_generation_mismatch" }), "{err:?}");
-    let review: Option<String> = sqlx::query_scalar("SELECT owner_review_decision FROM pull_requests WHERE id = ?")
-        .bind(&pr.id)
-        .fetch_one(engine.db().pool())
-        .await
-        .unwrap();
+    assert!(
+        matches!(
+            err,
+            EngineError::ForgePrReviewEvidenceConflict {
+                reason: "guide_generation_mismatch"
+            }
+        ),
+        "{err:?}"
+    );
+    let review: Option<String> =
+        sqlx::query_scalar("SELECT owner_review_decision FROM pull_requests WHERE id = ?")
+            .bind(&pr.id)
+            .fetch_one(engine.db().pool())
+            .await
+            .unwrap();
     assert!(review.is_none(), "zero rows changed on rejection");
 }
 
@@ -5038,14 +5157,22 @@ async fn decision_without_any_evidence_is_accepted_unscoped() {
     let engine = seq_engine(&tmp, db);
     let pr = track_seq_pr(&engine, "octo/no-evidence", 102).await;
     engine
-        .review_forge_pr(&pr.id, "approve", None, ReviewHeadExpectation::Unspecified, None, None)
+        .review_forge_pr(
+            &pr.id,
+            "approve",
+            None,
+            ReviewHeadExpectation::Unspecified,
+            None,
+            None,
+        )
         .await
         .expect("a decision without guide evidence is still accepted");
-    let review: Option<String> = sqlx::query_scalar("SELECT owner_review_decision FROM pull_requests WHERE id = ?")
-        .bind(&pr.id)
-        .fetch_one(engine.db().pool())
-        .await
-        .unwrap();
+    let review: Option<String> =
+        sqlx::query_scalar("SELECT owner_review_decision FROM pull_requests WHERE id = ?")
+            .bind(&pr.id)
+            .fetch_one(engine.db().pool())
+            .await
+            .unwrap();
     assert_eq!(review.as_deref(), Some("approved"));
 }
 
@@ -5056,19 +5183,31 @@ async fn generation_sequences_are_monotonic_and_reads_serve_the_current_head() {
     let engine = seq_engine(&tmp, db);
     let pr = track_seq_pr(&engine, "octo/seq-mono", 103).await;
     // Two rapid regenerations — same wall-clock millisecond is fine — must still order.
-    engine.regenerate_pr_guide(&pr.id).await.expect("regeneration one");
-    engine.regenerate_pr_guide(&pr.id).await.expect("regeneration two");
+    engine
+        .regenerate_pr_guide(&pr.id)
+        .await
+        .expect("regeneration one");
+    engine
+        .regenerate_pr_guide(&pr.id)
+        .await
+        .expect("regeneration two");
     // Same head and version: regenerations upsert one row, so the monotonic signal is the
     // stored sequence moving forward — never backward — regardless of wall-clock ordering.
-    let seqs: Vec<i64> = sqlx::query_scalar(
-        "SELECT generation_seq FROM pr_review_guides WHERE pull_request_id = ?",
-    )
-    .bind(&pr.id)
-    .fetch_all(engine.db().pool())
-    .await
-    .unwrap();
-    assert_eq!(seqs.len(), 1, "regenerations of the same head upsert a single row");
-    assert_eq!(seqs[0], 3, "the stored row carries the newest reserved sequence");
+    let seqs: Vec<i64> =
+        sqlx::query_scalar("SELECT generation_seq FROM pr_review_guides WHERE pull_request_id = ?")
+            .bind(&pr.id)
+            .fetch_all(engine.db().pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        seqs.len(),
+        1,
+        "regenerations of the same head upsert a single row"
+    );
+    assert_eq!(
+        seqs[0], 3,
+        "the stored row carries the newest reserved sequence"
+    );
     let next: i64 = sqlx::query_scalar(
         "SELECT next_seq FROM pr_guide_generation_counters WHERE pull_request_id = ?",
     )
@@ -5085,7 +5224,10 @@ async fn generation_sequences_are_monotonic_and_reads_serve_the_current_head() {
         "the served guide describes the current head",
     );
     assert!(
-        guide.get("generation_seq").and_then(|v| v.as_i64()).is_some_and(|s| s >= 1),
+        guide
+            .get("generation_seq")
+            .and_then(|v| v.as_i64())
+            .is_some_and(|s| s >= 1),
         "the served guide exposes its generation sequence",
     );
 }
@@ -5111,8 +5253,14 @@ async fn latest_guide_seq_tracks_the_current_head_across_a_move() {
         .await
         .unwrap();
     let listed = engine.list_forge_prs().await.expect("list PRs");
-    let moved = listed.iter().find(|item| item.id == pr.id).expect("PR listed");
-    assert_eq!(moved.latest_guide_seq, 0, "nothing is advertised for a head with no generation");
+    let moved = listed
+        .iter()
+        .find(|item| item.id == pr.id)
+        .expect("PR listed");
+    assert_eq!(
+        moved.latest_guide_seq, 0,
+        "nothing is advertised for a head with no generation"
+    );
 
     // Re-tracking with the moved head generates fresh evidence: a strictly newer sequence.
     let retracked = engine

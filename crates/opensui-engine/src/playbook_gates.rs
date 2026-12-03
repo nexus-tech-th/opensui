@@ -1110,7 +1110,9 @@ impl OrchestratorEngine {
                 .map_err(EngineError::Mission)?;
             if matches!(
                 run.status,
-                PlaybookRunStatus::Completed | PlaybookRunStatus::Failed | PlaybookRunStatus::Cancelled
+                PlaybookRunStatus::Completed
+                    | PlaybookRunStatus::Failed
+                    | PlaybookRunStatus::Cancelled
             ) {
                 tx.commit().await?;
                 return Ok(false);
@@ -1139,7 +1141,10 @@ impl OrchestratorEngine {
                     .map(|node_id| {
                         (
                             node_id.clone(),
-                            run.node_states.get(node_id).map(|state| state.attempts).unwrap_or(1),
+                            run.node_states
+                                .get(node_id)
+                                .map(|state| state.attempts)
+                                .unwrap_or(1),
                         )
                     })
                     .collect();
@@ -1216,7 +1221,9 @@ impl OrchestratorEngine {
                         .await?;
                     if !matches!(
                         run_tx.status,
-                        PlaybookRunStatus::Completed | PlaybookRunStatus::Failed | PlaybookRunStatus::Cancelled
+                        PlaybookRunStatus::Completed
+                            | PlaybookRunStatus::Failed
+                            | PlaybookRunStatus::Cancelled
                     ) {
                         let dead: Vec<(String, u32)> = waiting_gates
                             .iter()
@@ -1240,7 +1247,9 @@ impl OrchestratorEngine {
                             .await?;
                         tx.commit().await?;
                         for item in items {
-                            self.broadcast_ws(WsServerEvent::AttentionRaised { item: item.clone() });
+                            self.broadcast_ws(WsServerEvent::AttentionRaised {
+                                item: item.clone(),
+                            });
                             self.queue_attention_notifications(&item).await;
                         }
                         return Ok(1usize);
@@ -1271,7 +1280,8 @@ impl OrchestratorEngine {
                         .await?;
                     seen.insert(ensured.gate.id.clone());
                     let outcome = self.reconcile_playbook_gate(&ensured.gate.id).await?;
-                    per_run_changed += usize::from(outcome.applied || outcome.closed || ensured.created);
+                    per_run_changed +=
+                        usize::from(outcome.applied || outcome.closed || ensured.created);
                 }
                 Ok(per_run_changed)
             }

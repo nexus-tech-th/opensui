@@ -168,7 +168,6 @@ impl FakeForgeProvider {
             .push_back(error);
     }
 
-
     pub fn set_authenticated_login(&self, login: Option<&str>) {
         self.state
             .lock()

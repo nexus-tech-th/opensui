@@ -11,7 +11,7 @@ use crate::error::{ForgeError, ForgeResult};
 use crate::intake::{CoalescePolicy, DeliveryOutcome, IntakeSkipReason};
 use crate::merge_governor::SecretScanner;
 use crate::review_guide::ReviewGuide;
-use crate::types::{PullRequestDetail, sha256_hex};
+use crate::types::{sha256_hex, PullRequestDetail};
 use crate::watch::{PrWatchState, WatchLifecycle, WatchUntil};
 
 pub fn new_forge_id(prefix: &str) -> String {
@@ -42,10 +42,7 @@ impl<'a> ForgeRepository<'a> {
     // Webhook triggers and durable intake
     // ---------------------------------------------------------------------
 
-    pub async fn create_webhook_trigger(
-        &self,
-        input: &WebhookTriggerInput,
-    ) -> ForgeResult<String> {
+    pub async fn create_webhook_trigger(&self, input: &WebhookTriggerInput) -> ForgeResult<String> {
         let id = new_forge_id("wht");
         let now = Utc::now().to_rfc3339();
         sqlx::query(
@@ -111,7 +108,9 @@ impl<'a> ForgeRepository<'a> {
         .bind(input.actor_is_bot.map(|v| if v { 1 } else { 0 }))
         .bind(if input.caused_by_opensui { 1 } else { 0 })
         .bind(serde_json::to_string(&input.caused_object_ids)?)
-        .bind(serde_json::to_string(&sanitized_storage_json(&input.payload))?)
+        .bind(serde_json::to_string(&sanitized_storage_json(
+            &input.payload,
+        ))?)
         .bind(&input.payload_sha256)
         .bind(input.received_at.to_rfc3339())
         .bind(input.outcome.as_str())
@@ -123,18 +122,20 @@ impl<'a> ForgeRepository<'a> {
         .bind(&now)
         .execute(self.db.pool())
         .await?;
-    if insert_result.rows_affected() == 0 {
-        let existing = sqlx::query_scalar::<_, String>(
-            "SELECT id FROM webhook_deliveries WHERE trigger_id = ? AND delivery_id = ?",
-        )
-        .bind(&input.trigger_id)
-        .bind(&input.delivery_id)
-        .fetch_optional(self.db.pool())
-        .await?
-        .unwrap_or_else(|| "unknown".to_string());
-        return Ok(DeliveryInsertOutcome::Replay { existing_id: existing });
-    }
-    Ok(DeliveryInsertOutcome::Inserted { id })
+        if insert_result.rows_affected() == 0 {
+            let existing = sqlx::query_scalar::<_, String>(
+                "SELECT id FROM webhook_deliveries WHERE trigger_id = ? AND delivery_id = ?",
+            )
+            .bind(&input.trigger_id)
+            .bind(&input.delivery_id)
+            .fetch_optional(self.db.pool())
+            .await?
+            .unwrap_or_else(|| "unknown".to_string());
+            return Ok(DeliveryInsertOutcome::Replay {
+                existing_id: existing,
+            });
+        }
+        Ok(DeliveryInsertOutcome::Inserted { id })
     }
 
     /// Merge a new event into the newest waiting delivery for a busy object.
@@ -169,8 +170,12 @@ impl<'a> ForgeRepository<'a> {
             WHERE id = ?
             "#,
         )
-        .bind(serde_json::to_string(&sanitized_storage_json(merged_payload))?)
-        .bind(sha256_hex(serde_json::to_string(&sanitized_storage_json(merged_payload))?.as_bytes()))
+        .bind(serde_json::to_string(&sanitized_storage_json(
+            merged_payload,
+        ))?)
+        .bind(sha256_hex(
+            serde_json::to_string(&sanitized_storage_json(merged_payload))?.as_bytes(),
+        ))
         .bind(DeliveryOutcome::Coalesced.as_str())
         .bind(&now)
         .bind(&id)
@@ -362,7 +367,8 @@ impl<'a> ForgeRepository<'a> {
             detail.number,
         );
         let now = Utc::now().to_rfc3339();
-        let snapshot = serde_json::to_string(&sanitized_storage_json(&pull_request_snapshot(detail)))?;
+        let snapshot =
+            serde_json::to_string(&sanitized_storage_json(&pull_request_snapshot(detail)))?;
         let labels = serde_json::to_string(&detail.labels)?;
         let reviewers = serde_json::to_string(&detail.reviewers)?;
         let checks_state = checks_state_summary(detail);
@@ -533,7 +539,10 @@ impl<'a> ForgeRepository<'a> {
         Ok(id)
     }
 
-    pub async fn load_watch(&self, watch_id: &str) -> ForgeResult<Option<(String, String, WatchUntil, PrWatchState)>> {
+    pub async fn load_watch(
+        &self,
+        watch_id: &str,
+    ) -> ForgeResult<Option<(String, String, WatchUntil, PrWatchState)>> {
         let row = sqlx::query(
             r#"
             SELECT thread_id, pull_request_id, until, baseline_head_sha, head_sha,
@@ -571,7 +580,9 @@ impl<'a> ForgeRepository<'a> {
             rebase_required: row.get::<Option<i64>, _>("rebase_required").map(|v| v != 0),
             merge_queue_removal_id: row.get("merge_queue_removal_id"),
             checks_awaited_since: parse_opt_dt(row.get("checks_awaited_since"))?,
-            checks_pending: row.get::<Option<i64>, _>("checks_pending").map(|v| v as u32),
+            checks_pending: row
+                .get::<Option<i64>, _>("checks_pending")
+                .map(|v| v as u32),
             comment_only_wakes: row.get::<i64, _>("comment_only_wakes") as u32,
             consecutive_read_failures: row.get::<i64, _>("consecutive_read_failures") as u32,
             last_read_at: parse_opt_dt(row.get("last_read_at"))?,
@@ -585,7 +596,11 @@ impl<'a> ForgeRepository<'a> {
         )))
     }
 
-    pub async fn save_watch_state_by_id(&self, watch_id: &str, state: &PrWatchState) -> ForgeResult<()> {
+    pub async fn save_watch_state_by_id(
+        &self,
+        watch_id: &str,
+        state: &PrWatchState,
+    ) -> ForgeResult<()> {
         sqlx::query(
             r#"
             UPDATE pr_watches SET
@@ -697,7 +712,10 @@ impl<'a> ForgeRepository<'a> {
         Ok(stored_id)
     }
 
-    pub async fn record_auto_fix_attempt(&self, input: &AutoFixAttemptInput) -> ForgeResult<String> {
+    pub async fn record_auto_fix_attempt(
+        &self,
+        input: &AutoFixAttemptInput,
+    ) -> ForgeResult<String> {
         let id = new_forge_id("afa");
         let now = Utc::now().to_rfc3339();
         sqlx::query(
@@ -970,7 +988,9 @@ impl<'a> ForgeRepository<'a> {
         .bind(&input.state_category)
         .bind(&input.state_name)
         .bind(&input.linked_by)
-        .bind(serde_json::to_string(&sanitized_storage_json(&input.snapshot))?)
+        .bind(serde_json::to_string(&sanitized_storage_json(
+            &input.snapshot,
+        ))?)
         .bind(input.last_synced_at.map(|dt| dt.to_rfc3339()))
         .bind(&now)
         .bind(&now)
@@ -1474,7 +1494,9 @@ fn _assert_btree_serde(_: BTreeSet<String>) {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{CheckConclusion, CheckRun, CheckStatus, Mergeability, PullRequestState, ReviewDecision};
+    use crate::types::{
+        CheckConclusion, CheckRun, CheckStatus, Mergeability, PullRequestState, ReviewDecision,
+    };
     use opensui_db::Database;
 
     async fn db() -> Database {
@@ -1527,7 +1549,11 @@ mod tests {
         }
     }
 
-    fn delivery(trigger_id: &str, delivery_id: &str, outcome: DeliveryOutcome) -> DeliveryRecordInput {
+    fn delivery(
+        trigger_id: &str,
+        delivery_id: &str,
+        outcome: DeliveryOutcome,
+    ) -> DeliveryRecordInput {
         DeliveryRecordInput {
             trigger_id: trigger_id.into(),
             delivery_id: delivery_id.into(),
@@ -1592,7 +1618,10 @@ mod tests {
         let first = repo.record_forge_action(&input).await.unwrap();
         let second = repo.record_forge_action(&input).await.unwrap();
         assert!(matches!(first, ForgeActionInsertOutcome::Inserted { .. }));
-        assert!(matches!(second, ForgeActionInsertOutcome::AlreadyExists { .. }));
+        assert!(matches!(
+            second,
+            ForgeActionInsertOutcome::AlreadyExists { .. }
+        ));
 
         let action_id = match first {
             ForgeActionInsertOutcome::Inserted { id } => id,
@@ -1705,7 +1734,17 @@ mod tests {
             .await
             .unwrap();
         }
-        assert_eq!(repo.count_auto_fix_attempts(&pr_id, Some("targeted_fix")).await.unwrap(), 2);
-        assert_eq!(repo.count_identical_failure_attempts(&pr_id, "sig").await.unwrap(), 2);
+        assert_eq!(
+            repo.count_auto_fix_attempts(&pr_id, Some("targeted_fix"))
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            repo.count_identical_failure_attempts(&pr_id, "sig")
+                .await
+                .unwrap(),
+            2
+        );
     }
 }

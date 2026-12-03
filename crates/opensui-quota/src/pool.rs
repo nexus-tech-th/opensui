@@ -99,7 +99,11 @@ impl AccountPoolAggregator {
             .iter()
             .map(|(account, _, _)| plan_weight(account.plan.as_deref()))
             .sum();
-        let total_weight = if total_weight > 0.0 { total_weight } else { 1.0 };
+        let total_weight = if total_weight > 0.0 {
+            total_weight
+        } else {
+            1.0
+        };
 
         let mut weighted_used = 0.0;
         let mut weighted_elapsed = 0.0;
@@ -111,7 +115,9 @@ impl AccountPoolAggregator {
             let weight = plan_weight(account.plan.as_deref());
             let share = weight / total_weight;
             weighted_used += window.used_percent * share;
-            if let (Some(duration_mins), Some(reset_at)) = (window.window_duration_mins, window.resets_at) {
+            if let (Some(duration_mins), Some(reset_at)) =
+                (window.window_duration_mins, window.resets_at)
+            {
                 if duration_mins > 0 && reset_at > now {
                     let total_ms = i64::from(duration_mins) * 60_000;
                     let remaining_ms = (reset_at - now).num_milliseconds().clamp(0, total_ms);
@@ -184,7 +190,10 @@ pub fn plan_weight(plan: Option<&str>) -> f64 {
     };
     if plan.contains("pro200") || plan.contains("ultra") {
         20.0
-    } else if plan.contains("pro100") || plan.contains("max") || (plan.contains("pro") && !plan.contains("plus")) {
+    } else if plan.contains("pro100")
+        || plan.contains("max")
+        || (plan.contains("pro") && !plan.contains("plus"))
+    {
         5.0
     } else {
         1.0
@@ -196,7 +205,9 @@ mod tests {
     use chrono::Duration;
 
     use super::*;
-    use crate::types::{AuthKind, PoolStrategy, ProviderHealthState, QuotaUnit, QuotaWindow, QuotaWindowKind};
+    use crate::types::{
+        AuthKind, PoolStrategy, ProviderHealthState, QuotaUnit, QuotaWindow, QuotaWindowKind,
+    };
 
     fn account(id: &str, env: &str, email: Option<&str>, plan: &str) -> ProviderAccount {
         let now = Utc::now();
@@ -262,7 +273,10 @@ mod tests {
         snapshots.insert("b".to_string(), snapshot("b", 10.0, 100));
         let pool = AccountPoolAggregator::aggregate("codex", &accounts, &snapshots, now);
         assert_eq!(pool.segments.len(), 2);
-        assert!(pool.segments.iter().any(|segment| segment.account_id == "a-vps"));
+        assert!(pool
+            .segments
+            .iter()
+            .any(|segment| segment.account_id == "a-vps"));
         assert_eq!(pool.total_weight, 21.0);
     }
 }

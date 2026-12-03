@@ -804,7 +804,9 @@ pub fn parse_numstat(numstat: &str) -> Vec<PullRequestFile> {
 /// entries — at least one file with at least one parsed hunk — not merely a non-empty
 /// `unified_diff` string. Binary-only or malformed diffs degrade honestly.
 pub fn has_parsed_diff_evidence(unified_diff: Option<&str>) -> bool {
-    let Some(diff) = unified_diff else { return false };
+    let Some(diff) = unified_diff else {
+        return false;
+    };
     if diff.trim().is_empty() {
         return false;
     }

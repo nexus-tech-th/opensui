@@ -52,7 +52,9 @@ pub fn plan_failover(
                 kind: FailoverKind::ContinueWork,
                 backup: Some(backup),
                 requires_portable_handoff: true,
-                message: "continue-work failover: send budgeted portable handoff plus work-step digest".into(),
+                message:
+                    "continue-work failover: send budgeted portable handoff plus work-step digest"
+                        .into(),
             };
         }
     }

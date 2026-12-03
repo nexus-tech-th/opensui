@@ -3,8 +3,8 @@ use opensui_vault::RedactionRegistry;
 use crate::directive::estimate_tokens;
 use crate::error::KnowledgeResult;
 use crate::memory::{MemoryDrive, MemoryEntry};
-use crate::retrieval::{ConsumerRole, DirectiveRetriever, RetrievalContext, RetrievedDirective};
 use crate::retrieval::truncate_to_token_budget;
+use crate::retrieval::{ConsumerRole, DirectiveRetriever, RetrievalContext, RetrievedDirective};
 use crate::store::{DirectiveUsageInput, KnowledgeRepository, LearningEventRecord};
 
 const RENDER_OVERHEAD_RESERVE_TOKENS: usize = 96;
@@ -115,7 +115,9 @@ impl CognitionTurnInjector {
             .unwrap_or_else(|| role.token_budget())
             .min(role.token_budget())
             .max(32);
-        let usable_budget = hard_budget.saturating_sub(RENDER_OVERHEAD_RESERVE_TOKENS).max(16);
+        let usable_budget = hard_budget
+            .saturating_sub(RENDER_OVERHEAD_RESERVE_TOKENS)
+            .max(16);
 
         let mut constraints_truncated = false;
         let mut remaining = usable_budget;
@@ -166,7 +168,9 @@ impl CognitionTurnInjector {
                 omissions.push(CognitionOmission {
                     kind: "directive".to_string(),
                     name: hit.name,
-                    reason: "hard token budget exhausted by constraints and higher-priority directives".to_string(),
+                    reason:
+                        "hard token budget exhausted by constraints and higher-priority directives"
+                            .to_string(),
                 });
             }
         }
@@ -315,7 +319,8 @@ impl CognitionTurnInjector {
             return None;
         }
         let summary = self.redaction.redact_text(&summary);
-        let evidence: Vec<String> = serde_json::from_str(&event.evidence_refs_json).unwrap_or_default();
+        let evidence: Vec<String> =
+            serde_json::from_str(&event.evidence_refs_json).unwrap_or_default();
         let citation = evidence
             .first()
             .map(|evidence| self.redaction.redact_text(evidence))

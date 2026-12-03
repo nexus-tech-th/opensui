@@ -284,7 +284,11 @@ async fn inline_playbook_ir_rejects_secret_shapes_before_persistence() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, db) = engine_fixture(&tmp).await;
     let playbook = engine
-        .create_playbook("secret-inline-ir", "Secret Inline IR", "# Secret Inline IR\n")
+        .create_playbook(
+            "secret-inline-ir",
+            "Secret Inline IR",
+            "# Secret Inline IR\n",
+        )
         .await
         .unwrap();
     let raw = "sk-1234567890abcdef";
@@ -297,8 +301,14 @@ async fn inline_playbook_ir_rejects_secret_shapes_before_persistence() {
         .await
         .unwrap_err();
     let message = err.to_string();
-    assert!(message.contains("vault secret references"), "unexpected error: {message}");
-    assert!(!message.contains(raw), "error echoed inline secret: {message}");
+    assert!(
+        message.contains("vault secret references"),
+        "unexpected error: {message}"
+    );
+    assert!(
+        !message.contains(raw),
+        "error echoed inline secret: {message}"
+    );
     let run_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM playbook_runs")
         .fetch_one(db.pool())
         .await
@@ -353,7 +363,8 @@ async fn legacy_empty_verify_run_fails_closed_and_stops() {
         .unwrap_or_default()
         .contains("verification not configured"));
     let now = chrono::Utc::now();
-    let valid_ir: PlaybookIr = serde_json::from_value(verify_ir(&playbook.id, json!(["true"]))).unwrap();
+    let valid_ir: PlaybookIr =
+        serde_json::from_value(verify_ir(&playbook.id, json!(["true"]))).unwrap();
     let (mut legacy_run, _) = PlaybookRun::start(valid_ir, Default::default(), now).unwrap();
     if let Some(node) = legacy_run.ir.nodes.get_mut("verify") {
         if let PlaybookNodeKind::ClosedLoopVerify(config) = &mut node.kind {
@@ -385,10 +396,7 @@ async fn legacy_empty_verify_run_fails_closed_and_stops() {
     .unwrap();
 
     let err = engine
-        .run_playbook(
-            &playbook.id,
-            &json!({ "run_id": legacy_run.id }),
-        )
+        .run_playbook(&playbook.id, &json!({ "run_id": legacy_run.id }))
         .await
         .unwrap_err();
     assert!(err.to_string().contains("verification not configured"));
@@ -509,7 +517,8 @@ async fn parallel_uncertain_nodes_are_all_failed_before_resume_returns() {
     }))
     .unwrap();
     let now = chrono::Utc::now();
-    let (mut interrupted_run, initial_steps) = PlaybookRun::start(ir, Default::default(), now).unwrap();
+    let (mut interrupted_run, initial_steps) =
+        PlaybookRun::start(ir, Default::default(), now).unwrap();
     assert_eq!(initial_steps.len(), 2);
     if let Some(node) = interrupted_run.ir.nodes.get_mut("alegacy") {
         if let PlaybookNodeKind::ClosedLoopVerify(config) = &mut node.kind {
@@ -547,7 +556,10 @@ async fn parallel_uncertain_nodes_are_all_failed_before_resume_returns() {
         "verification not configured"
     );
     assert_eq!(checkpoint["node_states"]["zside"]["status"], "FAILED");
-    assert_eq!(checkpoint["node_states"]["zside"]["last_error"], INTERRUPTED);
+    assert_eq!(
+        checkpoint["node_states"]["zside"]["last_error"],
+        INTERRUPTED
+    );
     assert_eq!(checkpoint["node_states"]["zside"]["attempts"], 1);
 }
 
@@ -650,14 +662,16 @@ async fn waiting_human_resume_binds_legacy_gate_without_duplicate() {
         attention_count, 1,
         "resume must bind the legacy gate to exactly one attention item"
     );
-    let gate_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM playbook_gate_instances WHERE run_id = ?",
-    )
-    .bind(&waiting_run.id)
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
-    assert_eq!(gate_count, 1, "concurrent binders must share exactly one gate row");
+    let gate_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM playbook_gate_instances WHERE run_id = ?")
+            .bind(&waiting_run.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        gate_count, 1,
+        "concurrent binders must share exactly one gate row"
+    );
     let checkpoint_after =
         sqlx::query_scalar::<_, String>("SELECT checkpoint_json FROM playbook_runs WHERE id = ?")
             .bind(&waiting_run.id)
@@ -723,7 +737,13 @@ async fn pending_nodes_run_normally_on_resume() {
         .get_mut("downstream")
         .unwrap()
         .status = PlaybookNodeStatus::Pending;
-    persist_playbook_run(&db, &interrupted_run, now, Some(&tmp.path().to_string_lossy())).await;
+    persist_playbook_run(
+        &db,
+        &interrupted_run,
+        now,
+        Some(&tmp.path().to_string_lossy()),
+    )
+    .await;
 
     let resumed = engine
         .run_playbook(
@@ -741,7 +761,11 @@ async fn malformed_inline_ir_error_is_pathed_and_does_not_echo_values() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, db) = engine_fixture(&tmp).await;
     let playbook = engine
-        .create_playbook("malformed-inline-ir", "Malformed Inline IR", "# Malformed Inline IR\n")
+        .create_playbook(
+            "malformed-inline-ir",
+            "Malformed Inline IR",
+            "# Malformed Inline IR\n",
+        )
         .await
         .unwrap();
     let sensitive_text = "synthetic-lowercase-credential";
@@ -831,7 +855,10 @@ async fn route_preview_uses_winning_account_reserve_when_provider_and_model_matc
     assert_eq!(route["provider_id"], "mock");
     assert_eq!(route["model_id"], "mock-mock-model");
     assert!(
-        route["reason"].as_str().unwrap_or_default().contains("mock:z-second"),
+        route["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("mock:z-second"),
         "the lower-reserve second account must be the actual winner: {route}"
     );
     assert_eq!(
@@ -922,7 +949,10 @@ async fn start_gate_run(
 async fn run_gate_continuation_outbox(engine: &Arc<OrchestratorEngine>, db: &Database) {
     let ids: Vec<String> = sqlx::query_scalar(
         "SELECT id FROM outbox_effects WHERE kind = 'PLAYBOOK_ADVANCE' AND status = 'PENDING'",
-    ).fetch_all(db.pool()).await.unwrap();
+    )
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
     assert_eq!(
         ids.len(),
         1,
@@ -1204,7 +1234,12 @@ fn gate_then_verify_ir(id: &str, command: &str) -> Value {
     })
 }
 
-fn gate_then_verify_ir_with_retry(id: &str, command: &str, max_attempts: u32, backoff_seconds: u64) -> Value {
+fn gate_then_verify_ir_with_retry(
+    id: &str,
+    command: &str,
+    max_attempts: u32,
+    backoff_seconds: u64,
+) -> Value {
     json!({
         "id": id,
         "version": "1",
@@ -1234,40 +1269,89 @@ async fn playbook_gate_restart_continuation_verifies_in_original_repo_cwd() {
     let agent_id = create_gate_operator(&engine, &tmp, "verify-context-operator").await;
     let repo = tmp.path().join("verify-repo");
     std::fs::create_dir_all(&repo).unwrap();
-    for args in [vec!["init"], vec!["-c", "user.email=t@t", "-c", "user.name=t", "commit", "--allow-empty", "-m", "init"]] {
-        let output = std::process::Command::new("git").args(&args).current_dir(&repo).output().unwrap();
+    for args in [
+        vec!["init"],
+        vec![
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+    ] {
+        let output = std::process::Command::new("git")
+            .args(&args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
         assert!(output.status.success(), "git {args:?} failed");
     }
     let repo_path = repo.canonicalize().unwrap().to_string_lossy().to_string();
-    let playbook = engine.create_playbook("gate-verify-context", "Gate Verify Context", "# gate\n").await.unwrap();
+    let playbook = engine
+        .create_playbook("gate-verify-context", "Gate Verify Context", "# gate\n")
+        .await
+        .unwrap();
     let command = format!("test \"$PWD\" = '{repo_path}'");
     let run = engine
-        .run_playbook(&playbook.id, &json!({
-            "ir": gate_then_verify_ir(&playbook.id, &command),
-            "agent_id": agent_id,
-            "repo_path": &repo_path,
-        }))
+        .run_playbook(
+            &playbook.id,
+            &json!({
+                "ir": gate_then_verify_ir(&playbook.id, &command),
+                "agent_id": agent_id,
+                "repo_path": &repo_path,
+            }),
+        )
         .await
         .unwrap();
     let run_id = run["run_id"].as_str().unwrap().to_string();
-    let stored_context: String = sqlx::query_scalar("SELECT invocation_context_json FROM playbook_runs WHERE id = ?")
-        .bind(&run_id).fetch_one(db.pool()).await.unwrap();
+    let stored_context: String =
+        sqlx::query_scalar("SELECT invocation_context_json FROM playbook_runs WHERE id = ?")
+            .bind(&run_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
     let stored_context: Value = serde_json::from_str(&stored_context).unwrap();
     assert_eq!(stored_context["repo_path"], json!(repo_path));
-    assert!(stored_context.get("inputs").is_none(), "invocation context must not persist inputs");
-    let attention_id: String = sqlx::query_scalar("SELECT attention_item_id FROM playbook_gate_instances WHERE run_id = ?")
-        .bind(&run_id).fetch_one(db.pool()).await.unwrap();
-    engine.resolve_playbook_gate_attention(&attention_id, &json!({"choice":"Approve"}), "opensui-owner").await.unwrap();
+    assert!(
+        stored_context.get("inputs").is_none(),
+        "invocation context must not persist inputs"
+    );
+    let attention_id: String = sqlx::query_scalar(
+        "SELECT attention_item_id FROM playbook_gate_instances WHERE run_id = ?",
+    )
+    .bind(&run_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    engine
+        .resolve_playbook_gate_attention(
+            &attention_id,
+            &json!({"choice":"Approve"}),
+            "opensui-owner",
+        )
+        .await
+        .unwrap();
     drop(engine);
 
     let providers = ProviderRegistry::new();
     providers.register(Arc::new(MockProviderAdapter::echo("mock")));
     let restarted = Arc::new(OrchestratorEngine::new(
-        db.clone(), providers, tmp.path().join("worktrees"), RedactionRegistry::new(), None,
+        db.clone(),
+        providers,
+        tmp.path().join("worktrees"),
+        RedactionRegistry::new(),
+        None,
     ));
     run_gate_continuation_outbox(&restarted, &db).await;
-    let (status, error): (String, Option<String>) = sqlx::query_as("SELECT status, error FROM playbook_runs WHERE id = ?")
-        .bind(&run_id).fetch_one(db.pool()).await.unwrap();
+    let (status, error): (String, Option<String>) =
+        sqlx::query_as("SELECT status, error FROM playbook_runs WHERE id = ?")
+            .bind(&run_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
     assert_eq!(status, "COMPLETED", "verification error: {error:?}");
 }
 
@@ -1277,14 +1361,33 @@ async fn playbook_gate_legacy_missing_invocation_context_fails_closed() {
     let (engine, db) = engine_fixture(&tmp).await;
     let (run_id, _) = start_gate_run(&engine, &db, &tmp, "gate-legacy-context", None).await;
     sqlx::query("UPDATE playbook_runs SET invocation_context_json = NULL WHERE id = ?")
-        .bind(&run_id).execute(db.pool()).await.unwrap();
-    let attention_id: String = sqlx::query_scalar("SELECT attention_item_id FROM playbook_gate_instances WHERE run_id = ?")
-        .bind(&run_id).fetch_one(db.pool()).await.unwrap();
-    engine.resolve_playbook_gate_attention(&attention_id, &json!({"choice":"Approve"}), "opensui-owner").await.unwrap();
+        .bind(&run_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let attention_id: String = sqlx::query_scalar(
+        "SELECT attention_item_id FROM playbook_gate_instances WHERE run_id = ?",
+    )
+    .bind(&run_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    engine
+        .resolve_playbook_gate_attention(
+            &attention_id,
+            &json!({"choice":"Approve"}),
+            "opensui-owner",
+        )
+        .await
+        .unwrap();
 
     run_gate_continuation_outbox(&engine, &db).await;
-    let (status, error): (String, Option<String>) = sqlx::query_as("SELECT status, error FROM playbook_runs WHERE id = ?")
-        .bind(&run_id).fetch_one(db.pool()).await.unwrap();
+    let (status, error): (String, Option<String>) =
+        sqlx::query_as("SELECT status, error FROM playbook_runs WHERE id = ?")
+            .bind(&run_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
     assert_eq!(status, "FAILED");
     assert!(error.unwrap().contains("no durable invocation context"));
 }
@@ -1391,13 +1494,13 @@ async fn spawn_slow_gate_continuation(
         .execute(db.pool())
         .await
         .unwrap();
-    let claim = db.claim_due_outbox_by_id(&effect_id).await.unwrap().unwrap();
+    let claim = db
+        .claim_due_outbox_by_id(&effect_id)
+        .await
+        .unwrap()
+        .unwrap();
     let continuation_engine = engine.clone();
-    tokio::spawn(async move {
-        continuation_engine
-            .run_claimed_outbox_effect(&claim)
-            .await
-    })
+    tokio::spawn(async move { continuation_engine.run_claimed_outbox_effect(&claim).await })
 }
 
 async fn db_attention_id(db: &Database, node_id: &str) -> String {
@@ -1461,7 +1564,10 @@ async fn parallel_gate_approval_is_merged_into_in_flight_continuation() {
     .await
     .unwrap();
     assert_eq!(row.0, "COMPLETED");
-    assert!(row.2 >= 4, "each fenced transition must advance the checkpoint version");
+    assert!(
+        row.2 >= 4,
+        "each fenced transition must advance the checkpoint version"
+    );
     let checkpoint: Value = serde_json::from_str(&row.1).unwrap();
     assert_eq!(checkpoint["node_states"]["gate_b"]["status"], "COMPLETED");
     assert_eq!(checkpoint["node_states"]["verify"]["status"], "COMPLETED");
@@ -1521,7 +1627,11 @@ async fn approving_gate_binds_downstream_waiting_gate_atomically_before_continua
     .await
     .unwrap();
     engine
-        .resolve_playbook_gate_attention(&first_attention, &json!({"choice":"Approve"}), "opensui-owner")
+        .resolve_playbook_gate_attention(
+            &first_attention,
+            &json!({"choice":"Approve"}),
+            "opensui-owner",
+        )
         .await
         .unwrap();
 
@@ -1595,13 +1705,12 @@ async fn running_run_with_waiting_gate_is_reconciled() {
 
     engine.reconcile_playbook_human_gates().await.unwrap();
 
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM playbook_gate_instances WHERE run_id = ?",
-    )
-    .bind(&run.id)
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM playbook_gate_instances WHERE run_id = ?")
+            .bind(&run.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
     assert_eq!(count, 1, "reconciler must scan non-terminal RUNNING runs");
 }
 
@@ -1633,7 +1742,10 @@ async fn playbook_invocation_rejects_uncanaonicalizable_repo_path() {
         .fetch_one(db.pool())
         .await
         .unwrap();
-    assert_eq!(runs, 0, "a rejected invocation must not create a durable run");
+    assert_eq!(
+        runs, 0,
+        "a rejected invocation must not create a durable run"
+    );
 }
 
 #[tokio::test]
@@ -1648,7 +1760,8 @@ async fn legacy_gate_rows_are_untouched_and_repaired_with_fresh_item() {
         opensui_missions::PlaybookRunStatus::WaitingHuman,
     )
     .await;
-    let foreign_agent_id = create_gate_operator(&engine, &tmp, "uncorrelated-foreign-operator").await;
+    let foreign_agent_id =
+        create_gate_operator(&engine, &tmp, "uncorrelated-foreign-operator").await;
     let foreign = db
         .create_attention_item(
             &foreign_agent_id,
@@ -1663,7 +1776,10 @@ async fn legacy_gate_rows_are_untouched_and_repaired_with_fresh_item() {
         .unwrap();
 
     engine
-        .run_playbook(&run.ir.id, &json!({ "run_id": run.id, "agent_id": agent_id }))
+        .run_playbook(
+            &run.ir.id,
+            &json!({ "run_id": run.id, "agent_id": agent_id }),
+        )
         .await
         .unwrap();
 
@@ -1674,7 +1790,10 @@ async fn legacy_gate_rows_are_untouched_and_repaired_with_fresh_item() {
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_ne!(bound, foreign.id, "an uncorrelated legacy row must never be adopted");
+    assert_ne!(
+        bound, foreign.id,
+        "an uncorrelated legacy row must never be adopted"
+    );
     let foreign_untouched: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM attention_items WHERE id=? AND resolved_at IS NULL",
     )
@@ -1682,7 +1801,10 @@ async fn legacy_gate_rows_are_untouched_and_repaired_with_fresh_item() {
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_eq!(foreign_untouched, 1, "the uncorrelated legacy row must be left untouched");
+    assert_eq!(
+        foreign_untouched, 1,
+        "the uncorrelated legacy row must be left untouched"
+    );
     let replacement: (String, String) = sqlx::query_as(
         "SELECT kind, agent_id FROM attention_items WHERE id=? AND resolved_at IS NULL",
     )
@@ -1729,7 +1851,10 @@ async fn legacy_waiting_gate_attempt_zero_is_normalized_and_resolvable() {
     .unwrap();
 
     engine
-        .run_playbook(&run.ir.id, &json!({ "run_id": run.id, "agent_id": agent_id }))
+        .run_playbook(
+            &run.ir.id,
+            &json!({ "run_id": run.id, "agent_id": agent_id }),
+        )
         .await
         .unwrap();
     let attention: String = sqlx::query_scalar(
@@ -1803,7 +1928,10 @@ async fn converged_gate_continuations_claim_verification_exactly_once() {
         ]
     });
     let run = engine
-        .run_playbook(&playbook.id, &json!({"ir": ir, "agent_id": agent_id, "repo_path": tmp.path()}))
+        .run_playbook(
+            &playbook.id,
+            &json!({"ir": ir, "agent_id": agent_id, "repo_path": tmp.path()}),
+        )
         .await
         .unwrap();
     let run_id = run["run_id"].as_str().unwrap();
@@ -1817,7 +1945,11 @@ async fn converged_gate_continuations_claim_verification_exactly_once() {
         .await
         .unwrap();
         engine
-            .resolve_playbook_gate_attention(&attention, &json!({"choice":"Approve"}), "opensui-owner")
+            .resolve_playbook_gate_attention(
+                &attention,
+                &json!({"choice":"Approve"}),
+                "opensui-owner",
+            )
             .await
             .unwrap();
     }
@@ -1829,19 +1961,30 @@ async fn converged_gate_continuations_claim_verification_exactly_once() {
     .unwrap();
     // The single-driver design coalesces both gate approvals into exactly one active
     // PLAYBOOK_ADVANCE row per run; exactly-once is structural rather than raced.
-    assert_eq!(effect_ids.len(), 1, "gate approvals must coalesce into one driver");
+    assert_eq!(
+        effect_ids.len(),
+        1,
+        "gate approvals must coalesce into one driver"
+    );
     sqlx::query("UPDATE outbox_effects SET run_after='2000-01-01T00:00:00Z' WHERE id=?")
         .bind(&effect_ids[0])
         .execute(db.pool())
         .await
         .unwrap();
-    let claim = db.claim_due_outbox_by_id(&effect_ids[0]).await.unwrap().unwrap();
+    let claim = db
+        .claim_due_outbox_by_id(&effect_ids[0])
+        .await
+        .unwrap()
+        .unwrap();
     engine.run_claimed_outbox_effect(&claim).await.unwrap();
     let verification_runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM verification_runs")
         .fetch_one(db.pool())
         .await
         .unwrap();
-    assert_eq!(verification_runs, 1, "the converged verifier must execute exactly once");
+    assert_eq!(
+        verification_runs, 1,
+        "the converged verifier must execute exactly once"
+    );
     let status: String = sqlx::query_scalar("SELECT status FROM playbook_runs WHERE id=?")
         .bind(run_id)
         .fetch_one(db.pool())
@@ -1863,7 +2006,11 @@ async fn approve_and_get_continuation(
     .await
     .unwrap();
     engine
-        .resolve_playbook_gate_attention(&attention_id, &json!({"choice":"Approve"}), "opensui-owner")
+        .resolve_playbook_gate_attention(
+            &attention_id,
+            &json!({"choice":"Approve"}),
+            "opensui-owner",
+        )
         .await
         .unwrap();
     let effect_id: String = sqlx::query_scalar(
@@ -1877,7 +2024,10 @@ async fn approve_and_get_continuation(
         .execute(db.pool())
         .await
         .unwrap();
-    db.claim_due_outbox_by_id(&effect_id).await.unwrap().unwrap()
+    db.claim_due_outbox_by_id(&effect_id)
+        .await
+        .unwrap()
+        .unwrap()
 }
 
 #[tokio::test]
@@ -1892,11 +2042,14 @@ async fn post_claim_verification_setup_error_is_committed_as_terminal_failure() 
         .await
         .unwrap();
     let run = engine
-        .run_playbook(&playbook.id, &json!({
-            "ir": gate_then_verify_ir(&playbook.id, "true"),
-            "agent_id": agent_id,
-            "repo_path": not_a_directory,
-        }))
+        .run_playbook(
+            &playbook.id,
+            &json!({
+                "ir": gate_then_verify_ir(&playbook.id, "true"),
+                "agent_id": agent_id,
+                "repo_path": not_a_directory,
+            }),
+        )
         .await
         .unwrap();
     let run_id = run["run_id"].as_str().unwrap().to_string();
@@ -1925,11 +2078,14 @@ async fn continuation_redelivery_fails_claimed_running_node_closed() {
         .await
         .unwrap();
     let run = engine
-        .run_playbook(&playbook.id, &json!({
-            "ir": gate_then_verify_ir(&playbook.id, "sleep 1"),
-            "agent_id": agent_id,
-            "repo_path": tmp.path(),
-        }))
+        .run_playbook(
+            &playbook.id,
+            &json!({
+                "ir": gate_then_verify_ir(&playbook.id, "sleep 1"),
+                "agent_id": agent_id,
+                "repo_path": tmp.path(),
+            }),
+        )
         .await
         .unwrap();
     let run_id = run["run_id"].as_str().unwrap().to_string();
@@ -1942,7 +2098,11 @@ async fn continuation_redelivery_fails_claimed_running_node_closed() {
     .await
     .unwrap();
     engine
-        .resolve_playbook_gate_attention(&attention_id, &json!({"choice":"Approve"}), "opensui-owner")
+        .resolve_playbook_gate_attention(
+            &attention_id,
+            &json!({"choice":"Approve"}),
+            "opensui-owner",
+        )
         .await
         .unwrap();
     sqlx::query(
@@ -1958,12 +2118,18 @@ async fn continuation_redelivery_fails_claimed_running_node_closed() {
     .fetch_one(db.pool())
     .await
     .unwrap();
-    sqlx::query("UPDATE outbox_effects SET attempts=1, run_after='2000-01-01T00:00:00Z' WHERE id=?")
-        .bind(&effect_id)
-        .execute(db.pool())
+    sqlx::query(
+        "UPDATE outbox_effects SET attempts=1, run_after='2000-01-01T00:00:00Z' WHERE id=?",
+    )
+    .bind(&effect_id)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let claim = db
+        .claim_due_outbox_by_id(&effect_id)
         .await
+        .unwrap()
         .unwrap();
-    let claim = db.claim_due_outbox_by_id(&effect_id).await.unwrap().unwrap();
     assert!(claim.attempts > 1);
     engine.run_claimed_outbox_effect(&claim).await.unwrap();
 
@@ -1988,10 +2154,13 @@ async fn verification_invocation_rejects_blank_repo_path() {
         .await
         .unwrap();
     let error = engine
-        .run_playbook(&playbook.id, &json!({
-            "ir": verify_ir(&playbook.id, json!(["true"])),
-            "repo_path": "   ",
-        }))
+        .run_playbook(
+            &playbook.id,
+            &json!({
+                "ir": verify_ir(&playbook.id, json!(["true"])),
+                "repo_path": "   ",
+            }),
+        )
         .await
         .unwrap_err();
     assert!(error.to_string().contains("explicit repo_path"));
@@ -2013,11 +2182,14 @@ async fn explicit_repo_path_equal_to_daemon_cwd_is_honored() {
         .await
         .unwrap();
     let run = engine
-        .run_playbook(&playbook.id, &json!({
-            "ir": gate_then_verify_ir(&playbook.id, "true"),
-            "agent_id": agent_id,
-            "repo_path": cwd,
-        }))
+        .run_playbook(
+            &playbook.id,
+            &json!({
+                "ir": gate_then_verify_ir(&playbook.id, "true"),
+                "agent_id": agent_id,
+                "repo_path": cwd,
+            }),
+        )
         .await
         .unwrap();
     let run_id = run["run_id"].as_str().unwrap().to_string();
@@ -2050,7 +2222,10 @@ async fn start_gate_verify_run_with_backoff(
     backoff_seconds: u64,
 ) -> String {
     let agent_id = create_gate_operator(engine, tmp, &format!("{slug}-operator")).await;
-    let playbook = engine.create_playbook(slug, slug, "# gate\n").await.unwrap();
+    let playbook = engine
+        .create_playbook(slug, slug, "# gate\n")
+        .await
+        .unwrap();
     let run = engine
         .run_playbook(&playbook.id, &json!({
             "ir": gate_then_verify_ir_with_retry(&playbook.id, command, max_attempts, backoff_seconds),
@@ -2075,7 +2250,11 @@ async fn redelivery_before_any_claim_executes_unstarted_ready_work() {
     .await
     .unwrap();
     engine
-        .resolve_playbook_gate_attention(&attention_id, &json!({"choice":"Approve"}), "opensui-owner")
+        .resolve_playbook_gate_attention(
+            &attention_id,
+            &json!({"choice":"Approve"}),
+            "opensui-owner",
+        )
         .await
         .unwrap();
     // Simulate a crash after the first outbox claim but before any node claim:
@@ -2086,12 +2265,18 @@ async fn redelivery_before_any_claim_executes_unstarted_ready_work() {
     .fetch_one(db.pool())
     .await
     .unwrap();
-    sqlx::query("UPDATE outbox_effects SET attempts=1, run_after='2000-01-01T00:00:00Z' WHERE id=?")
-        .bind(&effect_id)
-        .execute(db.pool())
+    sqlx::query(
+        "UPDATE outbox_effects SET attempts=1, run_after='2000-01-01T00:00:00Z' WHERE id=?",
+    )
+    .bind(&effect_id)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let claim = db
+        .claim_due_outbox_by_id(&effect_id)
         .await
+        .unwrap()
         .unwrap();
-    let claim = db.claim_due_outbox_by_id(&effect_id).await.unwrap().unwrap();
     assert!(claim.attempts > 1);
     engine.run_claimed_outbox_effect(&claim).await.unwrap();
 
@@ -2102,15 +2287,25 @@ async fn redelivery_before_any_claim_executes_unstarted_ready_work() {
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_eq!(node_status, "COMPLETED", "unclaimed READY work must execute on redelivery, not fail closed");
+    assert_eq!(
+        node_status, "COMPLETED",
+        "unclaimed READY work must execute on redelivery, not fail closed"
+    );
     assert_eq!(status, "COMPLETED");
 }
 
 async fn deliver_advance_now(engine: &Arc<OrchestratorEngine>, db: &Database) {
     let ids: Vec<String> = sqlx::query_scalar(
         "SELECT id FROM outbox_effects WHERE kind = 'PLAYBOOK_ADVANCE' AND status = 'PENDING'",
-    ).fetch_all(db.pool()).await.unwrap();
-    assert_eq!(ids.len(), 1, "exactly one advance driver effect must be pending");
+    )
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        ids.len(),
+        1,
+        "exactly one advance driver effect must be pending"
+    );
     sqlx::query("UPDATE outbox_effects SET run_after = '2000-01-01T00:00:00Z' WHERE id = ?")
         .bind(&ids[0])
         .execute(db.pool())
@@ -2136,7 +2331,9 @@ async fn verification_failure_retries_once_then_success_completes() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, db) = engine_file_fixture(&tmp).await;
     let command = "test -f retry_flip_marker || (touch retry_flip_marker && exit 1)";
-    let run_id = start_gate_verify_run_with_backoff(&engine, &tmp, "verify-retry-success", command, 2, 3600).await;
+    let run_id =
+        start_gate_verify_run_with_backoff(&engine, &tmp, "verify-retry-success", command, 2, 3600)
+            .await;
     let claim = approve_and_get_continuation(&engine, &db, &run_id).await;
     engine.run_claimed_outbox_effect(&claim).await.unwrap();
 
@@ -2172,7 +2369,10 @@ async fn verification_failure_retries_once_then_success_completes() {
         .fetch_one(db.pool())
         .await
         .unwrap();
-    assert_eq!(verification_runs, 1, "retry must not execute before its durable not_before");
+    assert_eq!(
+        verification_runs, 1,
+        "retry must not execute before its durable not_before"
+    );
 
     // A crash between the failed-attempt commit and the retry delivery is exactly this
     // state. Once the durable not_before passes, the retried attempt executes exactly
@@ -2192,7 +2392,10 @@ async fn verification_failure_retries_once_then_success_completes() {
         .fetch_one(db.pool())
         .await
         .unwrap();
-    assert_eq!(verification_runs, 2, "the failed attempt plus exactly one retried attempt");
+    assert_eq!(
+        verification_runs, 2,
+        "the failed attempt plus exactly one retried attempt"
+    );
 }
 
 #[tokio::test]
@@ -2202,8 +2405,15 @@ async fn retry_redelivery_after_completion_commit_continues_downstream_work() {
     // gate -> verify(fail once then succeed) -> finish, so a successful retry has
     // downstream work the same driver loop must continue.
     let agent_id = create_gate_operator(&engine, &tmp, "retry-downstream-operator").await;
-    let playbook = engine.create_playbook("retry-downstream", "retry downstream", "# gate
-").await.unwrap();
+    let playbook = engine
+        .create_playbook(
+            "retry-downstream",
+            "retry downstream",
+            "# gate
+",
+        )
+        .await
+        .unwrap();
     let ir = json!({
         "id": playbook.id,
         "version": "1",
@@ -2233,7 +2443,10 @@ async fn retry_redelivery_after_completion_commit_continues_downstream_work() {
         ]
     });
     let run = engine
-        .run_playbook(&playbook.id, &json!({"ir": ir, "agent_id": agent_id, "repo_path": tmp.path()}))
+        .run_playbook(
+            &playbook.id,
+            &json!({"ir": ir, "agent_id": agent_id, "repo_path": tmp.path()}),
+        )
         .await
         .unwrap();
     let run_id = run["run_id"].as_str().unwrap().to_string();
@@ -2248,7 +2461,10 @@ async fn retry_redelivery_after_completion_commit_continues_downstream_work() {
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_eq!(finish_status, "COMPLETED", "a successful retry must continue downstream in the same driver loop");
+    assert_eq!(
+        finish_status, "COMPLETED",
+        "a successful retry must continue downstream in the same driver loop"
+    );
     assert_eq!(status, "COMPLETED");
 }
 
@@ -2271,14 +2487,20 @@ async fn verification_failures_exhausted_fail_run_honestly() {
     assert_eq!(node_status, "FAILED");
     assert_eq!(status, "FAILED");
     let error = error.unwrap();
-    assert!(error.contains("false"), "honest failure reason expected, got: {error}");
+    assert!(
+        error.contains("false"),
+        "honest failure reason expected, got: {error}"
+    );
     let pending_drivers: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM outbox_effects WHERE kind='PLAYBOOK_ADVANCE' AND status='PENDING'",
     )
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_eq!(pending_drivers, 0, "exhaustion must not schedule further work");
+    assert_eq!(
+        pending_drivers, 0,
+        "exhaustion must not schedule further work"
+    );
 }
 
 #[tokio::test]
@@ -2307,15 +2529,20 @@ async fn legacy_repair_warning_covers_resolved_legacy_cards() {
         )
         .await
         .unwrap();
-    sqlx::query("UPDATE attention_items SET resolved_at = ?, resolution_payload = '{}' WHERE id = ?")
-        .bind("2026-01-01T00:00:00Z")
-        .bind(&legacy.id)
-        .execute(db.pool())
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE attention_items SET resolved_at = ?, resolution_payload = '{}' WHERE id = ?",
+    )
+    .bind("2026-01-01T00:00:00Z")
+    .bind(&legacy.id)
+    .execute(db.pool())
+    .await
+    .unwrap();
 
     engine
-        .run_playbook(&run.ir.id, &json!({ "run_id": run.id, "agent_id": agent_id }))
+        .run_playbook(
+            &run.ir.id,
+            &json!({ "run_id": run.id, "agent_id": agent_id }),
+        )
         .await
         .unwrap();
 
@@ -2359,7 +2586,11 @@ async fn same_boot_running_claim_is_never_failed_closed_by_redelivery() {
     .await
     .unwrap();
     engine
-        .resolve_playbook_gate_attention(&attention_id, &json!({"choice":"Approve"}), "opensui-owner")
+        .resolve_playbook_gate_attention(
+            &attention_id,
+            &json!({"choice":"Approve"}),
+            "opensui-owner",
+        )
         .await
         .unwrap();
     // Simulate a live overlapping delivery of the same boot: the claim token carries
@@ -2384,7 +2615,10 @@ async fn same_boot_running_claim_is_never_failed_closed_by_redelivery() {
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_eq!(node_status, "RUNNING", "a live same-boot claim must be left to its owner");
+    assert_eq!(
+        node_status, "RUNNING",
+        "a live same-boot claim must be left to its owner"
+    );
     assert_eq!(status, "RUNNING");
     // The driver reschedules itself briefly instead of settling or killing the work.
     let pending: i64 = sqlx::query_scalar(
@@ -2393,7 +2627,10 @@ async fn same_boot_running_claim_is_never_failed_closed_by_redelivery() {
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_eq!(pending, 1, "the driver must reschedule while the owner is live");
+    assert_eq!(
+        pending, 1,
+        "the driver must reschedule while the owner is live"
+    );
 }
 
 #[tokio::test]
@@ -2409,7 +2646,11 @@ async fn startup_reconciliation_fails_dead_boot_claims_and_alerts_owner() {
     .await
     .unwrap();
     engine
-        .resolve_playbook_gate_attention(&attention_id, &json!({"choice":"Approve"}), "opensui-owner")
+        .resolve_playbook_gate_attention(
+            &attention_id,
+            &json!({"choice":"Approve"}),
+            "opensui-owner",
+        )
         .await
         .unwrap();
     // Simulate a crash during execution under a previous boot: the claim token's boot
@@ -2459,7 +2700,11 @@ async fn startup_reconciliation_resumes_crash_interrupted_runnable_work() {
     .await
     .unwrap();
     engine
-        .resolve_playbook_gate_attention(&attention_id, &json!({"choice":"Approve"}), "opensui-owner")
+        .resolve_playbook_gate_attention(
+            &attention_id,
+            &json!({"choice":"Approve"}),
+            "opensui-owner",
+        )
         .await
         .unwrap();
     sqlx::query("DELETE FROM outbox_effects WHERE kind='PLAYBOOK_ADVANCE'")
@@ -2498,7 +2743,11 @@ async fn same_boot_dead_owner_is_failed_closed_with_alert_not_stranded() {
     .await
     .unwrap();
     engine
-        .resolve_playbook_gate_attention(&attention_id, &json!({"choice":"Approve"}), "opensui-owner")
+        .resolve_playbook_gate_attention(
+            &attention_id,
+            &json!({"choice":"Approve"}),
+            "opensui-owner",
+        )
         .await
         .unwrap();
     // A same-boot token whose executor vanished (cancelled/panicked/dropped delivery)
@@ -2522,7 +2771,10 @@ async fn same_boot_dead_owner_is_failed_closed_with_alert_not_stranded() {
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_eq!(node_status, "FAILED", "a dead same-boot claim must fail closed, not strand");
+    assert_eq!(
+        node_status, "FAILED",
+        "a dead same-boot claim must fail closed, not strand"
+    );
     assert_eq!(status, "FAILED");
     let alerts: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM attention_items WHERE kind='BUILD_BLOCKER' AND json_extract(context_json,'$.playbook_run_id') = ?",
@@ -2531,7 +2783,10 @@ async fn same_boot_dead_owner_is_failed_closed_with_alert_not_stranded() {
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_eq!(alerts, 1, "the driver fail-closed path must raise the crash alert");
+    assert_eq!(
+        alerts, 1,
+        "the driver fail-closed path must raise the crash alert"
+    );
     // Delivering again must not duplicate the alert (deduplicated per run+node+attempt).
     sqlx::query("DELETE FROM outbox_effects WHERE kind='PLAYBOOK_ADVANCE'")
         .execute(db.pool())
@@ -2545,7 +2800,10 @@ async fn same_boot_dead_owner_is_failed_closed_with_alert_not_stranded() {
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert!(alerts_after <= 1, "alerts must be deduplicated, got {alerts_after}");
+    assert!(
+        alerts_after <= 1,
+        "alerts must be deduplicated, got {alerts_after}"
+    );
 }
 
 #[tokio::test]
@@ -2553,7 +2811,9 @@ async fn periodic_crash_reconciler_never_pulls_retry_backoff_earlier() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, db) = engine_file_fixture(&tmp).await;
     let command = "false";
-    let run_id = start_gate_verify_run_with_backoff(&engine, &tmp, "reconciler-backoff", command, 2, 3600).await;
+    let run_id =
+        start_gate_verify_run_with_backoff(&engine, &tmp, "reconciler-backoff", command, 2, 3600)
+            .await;
     let claim = approve_and_get_continuation(&engine, &db, &run_id).await;
     engine.run_claimed_outbox_effect(&claim).await.unwrap();
     // The driver rescheduled itself at the retry's durable not_before (one hour out).
@@ -2575,21 +2835,29 @@ async fn periodic_crash_reconciler_never_pulls_retry_backoff_earlier() {
     .await
     .unwrap();
     assert_eq!(count, 1, "no duplicate driver rows");
-    assert_eq!(run_after_after, run_after_before, "speculative recovery must not pull the row earlier");
+    assert_eq!(
+        run_after_after, run_after_before,
+        "speculative recovery must not pull the row earlier"
+    );
 
     // Idle WAITING_HUMAN runs produce no outbox writes at all.
     let (waiting_run, _) = start_gate_run(&engine, &db, &tmp, "idle-waiting-gate", None).await;
     let _ = waiting_run;
-    let writes_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbox_effects WHERE kind='PLAYBOOK_ADVANCE'")
-        .fetch_one(db.pool())
-        .await
-        .unwrap();
+    let writes_before: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM outbox_effects WHERE kind='PLAYBOOK_ADVANCE'")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
     engine.reconcile_playbook_crash_recovery().await.unwrap();
-    let writes_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbox_effects WHERE kind='PLAYBOOK_ADVANCE'")
-        .fetch_one(db.pool())
-        .await
-        .unwrap();
-    assert_eq!(writes_after, writes_before, "idle waiting runs must not churn the outbox");
+    let writes_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM outbox_effects WHERE kind='PLAYBOOK_ADVANCE'")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        writes_after, writes_before,
+        "idle waiting runs must not churn the outbox"
+    );
 }
 
 #[tokio::test]
@@ -2598,7 +2866,10 @@ async fn redelivery_never_executes_parallel_work_while_first_owner_live() {
     let (engine, db) = engine_file_fixture(&tmp).await;
     // Gate fans out to two independent verification nodes: a_slow sleeps, b_fast returns.
     let agent_id = create_gate_operator(&engine, &tmp, "fanout-operator").await;
-    let playbook = engine.create_playbook("parallel-fanout", "parallel-fanout", "# fanout\n").await.unwrap();
+    let playbook = engine
+        .create_playbook("parallel-fanout", "parallel-fanout", "# fanout\n")
+        .await
+        .unwrap();
     let ir = json!({
         "id": playbook.id,
         "version": "1",
@@ -2628,11 +2899,14 @@ async fn redelivery_never_executes_parallel_work_while_first_owner_live() {
         ]
     });
     let response = engine
-        .run_playbook(&playbook.id, &json!({
-            "ir": ir,
-            "agent_id": agent_id,
-            "repo_path": tmp.path(),
-        }))
+        .run_playbook(
+            &playbook.id,
+            &json!({
+                "ir": ir,
+                "agent_id": agent_id,
+                "repo_path": tmp.path(),
+            }),
+        )
         .await
         .unwrap();
     let run_id = response["run_id"].as_str().unwrap().to_string();
@@ -2644,7 +2918,11 @@ async fn redelivery_never_executes_parallel_work_while_first_owner_live() {
     .await
     .unwrap();
     engine
-        .resolve_playbook_gate_attention(&attention_id, &json!({"choice":"Approve"}), "opensui-owner")
+        .resolve_playbook_gate_attention(
+            &attention_id,
+            &json!({"choice":"Approve"}),
+            "opensui-owner",
+        )
         .await
         .unwrap();
     // Simulate: delivery 1 claimed a_slow and is still executing it (live registry),
@@ -2669,7 +2947,10 @@ async fn redelivery_never_executes_parallel_work_while_first_owner_live() {
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_eq!(b_status, "READY", "a redelivery must not execute parallel ready work while the first owner is live");
+    assert_eq!(
+        b_status, "READY",
+        "a redelivery must not execute parallel ready work while the first owner is live"
+    );
     let a_token_after: String = sqlx::query_scalar(
         "SELECT json_extract(checkpoint_json,'$.node_states.a_slow.claim_token') FROM playbook_runs WHERE id=?",
     )
@@ -2677,14 +2958,20 @@ async fn redelivery_never_executes_parallel_work_while_first_owner_live() {
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_eq!(a_token_after, live_token, "the live owner's claim is untouched");
+    assert_eq!(
+        a_token_after, live_token,
+        "the live owner's claim is untouched"
+    );
     let rows: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM outbox_effects WHERE kind='PLAYBOOK_ADVANCE' AND status='PENDING'",
     )
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_eq!(rows, 1, "the driver must reschedule rather than settle or execute");
+    assert_eq!(
+        rows, 1,
+        "the driver must reschedule rather than settle or execute"
+    );
 }
 
 #[tokio::test]
@@ -2697,7 +2984,10 @@ async fn unscoped_dead_claim_alert_anchors_on_oldest_visible_agent_without_corru
         .fetch_one(db.pool())
         .await
         .unwrap();
-    let playbook = engine.create_playbook("verify-only-crash", "verify-only-crash", "# verify\n").await.unwrap();
+    let playbook = engine
+        .create_playbook("verify-only-crash", "verify-only-crash", "# verify\n")
+        .await
+        .unwrap();
     let ir = json!({
         "id": playbook.id,
         "version": "1",
@@ -2712,10 +3002,13 @@ async fn unscoped_dead_claim_alert_anchors_on_oldest_visible_agent_without_corru
         "edges": []
     });
     let response = engine
-        .run_playbook(&playbook.id, &json!({
-            "ir": ir,
-            "repo_path": tmp.path(),
-        }))
+        .run_playbook(
+            &playbook.id,
+            &json!({
+                "ir": ir,
+                "repo_path": tmp.path(),
+            }),
+        )
         .await
         .unwrap();
     let run_id = response["run_id"].as_str().unwrap().to_string();
@@ -2739,33 +3032,51 @@ async fn unscoped_dead_claim_alert_anchors_on_oldest_visible_agent_without_corru
     .fetch_all(db.pool())
     .await
     .unwrap();
-    assert_eq!(alerts.len(), 1, "exactly one owner alert even without any scope, got {alerts:?}");
-    assert_eq!(alerts[0].0, owner_agent, "the alert is anchored on the oldest visible agent");
+    assert_eq!(
+        alerts.len(),
+        1,
+        "exactly one owner alert even without any scope, got {alerts:?}"
+    );
+    assert_eq!(
+        alerts[0].0, owner_agent,
+        "the alert is anchored on the oldest visible agent"
+    );
 
     // The agent surface is uncorrupted: no synthetic row, count unchanged, list works.
     let agents_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agents")
         .fetch_one(db.pool())
         .await
         .unwrap();
-    assert_eq!(agents_after, agents_before, "no synthetic agents row may be inserted");
+    assert_eq!(
+        agents_after, agents_before,
+        "no synthetic agents row may be inserted"
+    );
     let system_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agents WHERE id='system'")
         .fetch_one(db.pool())
         .await
         .unwrap();
     assert_eq!(system_rows, 0);
     let agents = db.list_agents().await.unwrap();
-    assert_eq!(agents.len() as i64, agents_before, "list_agents succeeds with unchanged count");
+    assert_eq!(
+        agents.len() as i64,
+        agents_before,
+        "list_agents succeeds with unchanged count"
+    );
 
     // The alert appears in the open attention listing the Needs You inbox uses.
     let open_items = db.list_open_attention_items().await.unwrap();
     assert!(
-        open_items.iter().any(|item| item.agent_id == owner_agent && item.kind == opensui_protocol::AttentionKind::BuildBlocker),
+        open_items.iter().any(|item| item.agent_id == owner_agent
+            && item.kind == opensui_protocol::AttentionKind::BuildBlocker),
         "the owner alert must appear in the Needs You inbox listing"
     );
 
     // Sole-agent scope inference still works: a human-gated playbook without an
     // explicit agent_id starts and waits on its gate.
-    let gated = engine.create_playbook("sole-agent-gated", "sole-agent-gated", "# gated\n").await.unwrap();
+    let gated = engine
+        .create_playbook("sole-agent-gated", "sole-agent-gated", "# gated\n")
+        .await
+        .unwrap();
     let gated_ir = json!({
         "id": gated.id,
         "version": "1",
@@ -2780,20 +3091,33 @@ async fn unscoped_dead_claim_alert_anchors_on_oldest_visible_agent_without_corru
         "edges": []
     });
     let response = engine
-        .run_playbook(&gated.id, &json!({
-            "ir": gated_ir,
-            "repo_path": tmp.path(),
-        }))
+        .run_playbook(
+            &gated.id,
+            &json!({
+                "ir": gated_ir,
+                "repo_path": tmp.path(),
+            }),
+        )
         .await
         .unwrap();
-    assert_eq!(response["status"], "WAITING_HUMAN", "sole-agent inference must survive the crash alert");
+    assert_eq!(
+        response["status"], "WAITING_HUMAN",
+        "sole-agent inference must survive the crash alert"
+    );
 }
 
 #[tokio::test]
 async fn zero_agent_dead_claim_fails_closed_without_alert_or_agents_row() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, db) = engine_file_fixture(&tmp).await;
-    let playbook = engine.create_playbook("verify-only-zero-agent", "verify-only-zero-agent", "# verify\n").await.unwrap();
+    let playbook = engine
+        .create_playbook(
+            "verify-only-zero-agent",
+            "verify-only-zero-agent",
+            "# verify\n",
+        )
+        .await
+        .unwrap();
     let ir = json!({
         "id": playbook.id,
         "version": "1",
@@ -2808,14 +3132,20 @@ async fn zero_agent_dead_claim_fails_closed_without_alert_or_agents_row() {
         "edges": []
     });
     let response = engine
-        .run_playbook(&playbook.id, &json!({
-            "ir": ir,
-            "repo_path": tmp.path(),
-        }))
+        .run_playbook(
+            &playbook.id,
+            &json!({
+                "ir": ir,
+                "repo_path": tmp.path(),
+            }),
+        )
         .await
         .unwrap();
     let run_id = response["run_id"].as_str().unwrap().to_string();
-    sqlx::query("DELETE FROM agents").execute(db.pool()).await.unwrap();
+    sqlx::query("DELETE FROM agents")
+        .execute(db.pool())
+        .await
+        .unwrap();
     sqlx::query(
         "UPDATE playbook_runs SET checkpoint_json=json_set(checkpoint_json, '$.node_states.verify.status','RUNNING', '$.node_states.verify.attempts',1, '$.node_states.verify.claim_token','pbc:boot_dead:delivery:abc'), status='RUNNING' WHERE id=?",
     )
@@ -2835,7 +3165,10 @@ async fn zero_agent_dead_claim_fails_closed_without_alert_or_agents_row() {
         .fetch_one(db.pool())
         .await
         .unwrap();
-    assert_eq!(status, "FAILED", "the dead claim is failed closed even with no agents");
+    assert_eq!(
+        status, "FAILED",
+        "the dead claim is failed closed even with no agents"
+    );
     // No alert can be addressed, and no synthetic agents row is inserted.
     let alerts: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM attention_items WHERE kind='BUILD_BLOCKER' AND json_extract(context_json,'$.playbook_run_id') = ?",
@@ -2849,7 +3182,10 @@ async fn zero_agent_dead_claim_fails_closed_without_alert_or_agents_row() {
         .fetch_one(db.pool())
         .await
         .unwrap();
-    assert_eq!(agents, 0, "no agents row may be inserted in the zero-agent case");
+    assert_eq!(
+        agents, 0,
+        "no agents row may be inserted in the zero-agent case"
+    );
 }
 
 #[tokio::test]
@@ -2858,7 +3194,10 @@ async fn deleted_invocation_agent_does_not_block_fail_closed_and_alert_falls_thr
     let (engine, db) = engine_file_fixture(&tmp).await;
     let owner_agent = create_gate_operator(&engine, &tmp, "remaining-owner").await;
     let deleted_agent = create_gate_operator(&engine, &tmp, "deleted-invoker").await;
-    let playbook = engine.create_playbook("deleted-agent-crash", "deleted-agent-crash", "# verify\n").await.unwrap();
+    let playbook = engine
+        .create_playbook("deleted-agent-crash", "deleted-agent-crash", "# verify\n")
+        .await
+        .unwrap();
     let ir = json!({
         "id": playbook.id,
         "version": "1",
@@ -2873,11 +3212,14 @@ async fn deleted_invocation_agent_does_not_block_fail_closed_and_alert_falls_thr
         "edges": []
     });
     let response = engine
-        .run_playbook(&playbook.id, &json!({
-            "ir": ir,
-            "agent_id": deleted_agent,
-            "repo_path": tmp.path(),
-        }))
+        .run_playbook(
+            &playbook.id,
+            &json!({
+                "ir": ir,
+                "agent_id": deleted_agent,
+                "repo_path": tmp.path(),
+            }),
+        )
         .await
         .unwrap();
     let run_id = response["run_id"].as_str().unwrap().to_string();
@@ -2905,7 +3247,10 @@ async fn deleted_invocation_agent_does_not_block_fail_closed_and_alert_falls_thr
         .fetch_one(db.pool())
         .await
         .unwrap();
-    assert_eq!(status, "FAILED", "fail-closed must commit even when the context agent is deleted");
+    assert_eq!(
+        status, "FAILED",
+        "fail-closed must commit even when the context agent is deleted"
+    );
     let alerts: Vec<(String,)> = sqlx::query_as(
         "SELECT agent_id FROM attention_items WHERE kind='BUILD_BLOCKER' AND json_extract(context_json,'$.playbook_run_id') = ?",
     )
@@ -2914,7 +3259,10 @@ async fn deleted_invocation_agent_does_not_block_fail_closed_and_alert_falls_thr
     .await
     .unwrap();
     assert_eq!(alerts.len(), 1, "exactly one alert must still be created");
-    assert_eq!(alerts[0].0, owner_agent, "the chain falls through to the oldest visible agent");
+    assert_eq!(
+        alerts[0].0, owner_agent,
+        "the chain falls through to the oldest visible agent"
+    );
 }
 
 #[tokio::test]
@@ -2922,7 +3270,10 @@ async fn archiving_alert_anchor_agent_keeps_the_open_owner_alert() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, db) = engine_file_fixture(&tmp).await;
     let owner_agent = create_gate_operator(&engine, &tmp, "archived-anchor").await;
-    let playbook = engine.create_playbook("archive-anchor-crash", "archive-anchor-crash", "# verify\n").await.unwrap();
+    let playbook = engine
+        .create_playbook("archive-anchor-crash", "archive-anchor-crash", "# verify\n")
+        .await
+        .unwrap();
     let ir = json!({
         "id": playbook.id,
         "version": "1",
@@ -2937,10 +3288,13 @@ async fn archiving_alert_anchor_agent_keeps_the_open_owner_alert() {
         "edges": []
     });
     let response = engine
-        .run_playbook(&playbook.id, &json!({
-            "ir": ir,
-            "repo_path": tmp.path(),
-        }))
+        .run_playbook(
+            &playbook.id,
+            &json!({
+                "ir": ir,
+                "repo_path": tmp.path(),
+            }),
+        )
         .await
         .unwrap();
     let run_id = response["run_id"].as_str().unwrap().to_string();
@@ -2967,7 +3321,8 @@ async fn archiving_alert_anchor_agent_keeps_the_open_owner_alert() {
         .unwrap();
     let open_items = db.list_open_attention_items().await.unwrap();
     assert!(
-        open_items.iter().any(|item| item.agent_id == owner_agent && item.kind == opensui_protocol::AttentionKind::BuildBlocker),
+        open_items.iter().any(|item| item.agent_id == owner_agent
+            && item.kind == opensui_protocol::AttentionKind::BuildBlocker),
         "archiving the anchor must keep the open owner alert"
     );
 }
@@ -2977,7 +3332,10 @@ async fn malformed_invocation_context_converges_to_fail_closed_with_one_alert() 
     let tmp = tempfile::tempdir().unwrap();
     let (engine, db) = engine_file_fixture(&tmp).await;
     let owner_agent = create_gate_operator(&engine, &tmp, "malformed-owner").await;
-    let playbook = engine.create_playbook("malformed-context", "malformed-context", "# verify\n").await.unwrap();
+    let playbook = engine
+        .create_playbook("malformed-context", "malformed-context", "# verify\n")
+        .await
+        .unwrap();
     let ir = json!({
         "id": playbook.id,
         "version": "1",
@@ -2992,10 +3350,13 @@ async fn malformed_invocation_context_converges_to_fail_closed_with_one_alert() 
         "edges": []
     });
     let response = engine
-        .run_playbook(&playbook.id, &json!({
-            "ir": ir,
-            "repo_path": tmp.path(),
-        }))
+        .run_playbook(
+            &playbook.id,
+            &json!({
+                "ir": ir,
+                "repo_path": tmp.path(),
+            }),
+        )
         .await
         .unwrap();
     let run_id = response["run_id"].as_str().unwrap().to_string();
@@ -3023,7 +3384,10 @@ async fn malformed_invocation_context_converges_to_fail_closed_with_one_alert() 
         .fetch_one(db.pool())
         .await
         .unwrap();
-    assert_eq!(status, "FAILED", "malformed context must converge to fail-closed, not wedge");
+    assert_eq!(
+        status, "FAILED",
+        "malformed context must converge to fail-closed, not wedge"
+    );
     let alerts: Vec<(String,)> = sqlx::query_as(
         "SELECT agent_id FROM attention_items WHERE kind='BUILD_BLOCKER' AND json_extract(context_json,'$.playbook_run_id') = ?",
     )
@@ -3032,7 +3396,10 @@ async fn malformed_invocation_context_converges_to_fail_closed_with_one_alert() 
     .await
     .unwrap();
     assert_eq!(alerts.len(), 1, "exactly one owner alert");
-    assert_eq!(alerts[0].0, owner_agent, "agents-table fallback is not poisoned");
+    assert_eq!(
+        alerts[0].0, owner_agent,
+        "agents-table fallback is not poisoned"
+    );
 }
 
 #[tokio::test]
@@ -3040,7 +3407,10 @@ async fn only_archived_agents_remain_still_raise_owner_alert() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, db) = engine_file_fixture(&tmp).await;
     let archived = create_gate_operator(&engine, &tmp, "archived-only").await;
-    let playbook = engine.create_playbook("archived-only-crash", "archived-only-crash", "# verify\n").await.unwrap();
+    let playbook = engine
+        .create_playbook("archived-only-crash", "archived-only-crash", "# verify\n")
+        .await
+        .unwrap();
     let ir = json!({
         "id": playbook.id,
         "version": "1",
@@ -3055,10 +3425,13 @@ async fn only_archived_agents_remain_still_raise_owner_alert() {
         "edges": []
     });
     let response = engine
-        .run_playbook(&playbook.id, &json!({
-            "ir": ir,
-            "repo_path": tmp.path(),
-        }))
+        .run_playbook(
+            &playbook.id,
+            &json!({
+                "ir": ir,
+                "repo_path": tmp.path(),
+            }),
+        )
         .await
         .unwrap();
     let run_id = response["run_id"].as_str().unwrap().to_string();
@@ -3088,11 +3461,20 @@ async fn only_archived_agents_remain_still_raise_owner_alert() {
     .fetch_all(db.pool())
     .await
     .unwrap();
-    assert_eq!(alerts.len(), 1, "archived-only installations still get exactly one alert");
-    assert_eq!(alerts[0].0, archived, "the alert falls back to the existing archived agent");
+    assert_eq!(
+        alerts.len(),
+        1,
+        "archived-only installations still get exactly one alert"
+    );
+    assert_eq!(
+        alerts[0].0, archived,
+        "the alert falls back to the existing archived agent"
+    );
     let open_items = db.list_open_attention_items().await.unwrap();
     assert!(
-        open_items.iter().any(|item| item.kind == opensui_protocol::AttentionKind::BuildBlocker),
+        open_items
+            .iter()
+            .any(|item| item.kind == opensui_protocol::AttentionKind::BuildBlocker),
         "the alert is listed regardless of agent visibility"
     );
 }
@@ -3102,7 +3484,10 @@ async fn malformed_context_ready_work_converges_failed_one_alert_zero_replacemen
     let tmp = tempfile::tempdir().unwrap();
     let (engine, db) = engine_file_fixture(&tmp).await;
     let owner_agent = create_gate_operator(&engine, &tmp, "malformed-ready-owner").await;
-    let playbook = engine.create_playbook("malformed-ready", "malformed-ready", "# verify\n").await.unwrap();
+    let playbook = engine
+        .create_playbook("malformed-ready", "malformed-ready", "# verify\n")
+        .await
+        .unwrap();
     let ir = json!({
         "id": playbook.id,
         "version": "1",
@@ -3117,10 +3502,13 @@ async fn malformed_context_ready_work_converges_failed_one_alert_zero_replacemen
         "edges": []
     });
     let response = engine
-        .run_playbook(&playbook.id, &json!({
-            "ir": ir,
-            "repo_path": tmp.path(),
-        }))
+        .run_playbook(
+            &playbook.id,
+            &json!({
+                "ir": ir,
+                "repo_path": tmp.path(),
+            }),
+        )
         .await
         .unwrap();
     let run_id = response["run_id"].as_str().unwrap().to_string();
@@ -3150,7 +3538,10 @@ async fn malformed_context_ready_work_converges_failed_one_alert_zero_replacemen
         .fetch_one(db.pool())
         .await
         .unwrap();
-    assert_eq!(status, "FAILED", "malformed context must fail closed on first delivery");
+    assert_eq!(
+        status, "FAILED",
+        "malformed context must fail closed on first delivery"
+    );
     let alerts: Vec<(String,)> = sqlx::query_as(
         "SELECT agent_id FROM attention_items WHERE kind='BUILD_BLOCKER' AND json_extract(context_json,'$.playbook_run_id') = ?",
     )
@@ -3158,7 +3549,12 @@ async fn malformed_context_ready_work_converges_failed_one_alert_zero_replacemen
     .fetch_all(db.pool())
     .await
     .unwrap();
-    assert_eq!(alerts.len(), 1, "exactly one owner alert, got {}", alerts.len());
+    assert_eq!(
+        alerts.len(),
+        1,
+        "exactly one owner alert, got {}",
+        alerts.len()
+    );
     assert_eq!(alerts[0].0, owner_agent);
     // Zero replacement drivers: no active rows, and no FAILED row beside a nonterminal run.
     let active: i64 = sqlx::query_scalar(
@@ -3175,7 +3571,10 @@ async fn malformed_context_ready_work_converges_failed_one_alert_zero_replacemen
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_eq!(invariant_violations, 0, "invariant: never a FAILED driver row beside a live run");
+    assert_eq!(
+        invariant_violations, 0,
+        "invariant: never a FAILED driver row beside a live run"
+    );
 }
 
 #[tokio::test]
@@ -3183,7 +3582,10 @@ async fn exhaustion_real_path_atomic_fenced_and_never_replaces_driver() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, db) = engine_file_fixture(&tmp).await;
     let owner_agent = create_gate_operator(&engine, &tmp, "exhaustion-real-owner").await;
-    let playbook = engine.create_playbook("exhaustion-real", "exhaustion-real", "# verify\n").await.unwrap();
+    let playbook = engine
+        .create_playbook("exhaustion-real", "exhaustion-real", "# verify\n")
+        .await
+        .unwrap();
     let ir = json!({
         "id": playbook.id,
         "version": "1",
@@ -3198,10 +3600,13 @@ async fn exhaustion_real_path_atomic_fenced_and_never_replaces_driver() {
         "edges": []
     });
     let response = engine
-        .run_playbook(&playbook.id, &json!({
-            "ir": ir,
-            "repo_path": tmp.path(),
-        }))
+        .run_playbook(
+            &playbook.id,
+            &json!({
+                "ir": ir,
+                "repo_path": tmp.path(),
+            }),
+        )
         .await
         .unwrap();
     let run_id = response["run_id"].as_str().unwrap().to_string();
@@ -3226,7 +3631,9 @@ async fn exhaustion_real_path_atomic_fenced_and_never_replaces_driver() {
         .fetch_optional(db.pool())
         .await
         .unwrap();
-        if claimed.is_none() { break; }
+        if claimed.is_none() {
+            break;
+        }
         deliver_advance_now(&engine, &db).await;
         sqlx::query("UPDATE outbox_effects SET run_after=datetime('now') WHERE kind='PLAYBOOK_ADVANCE' AND status='PENDING'")
             .execute(db.pool())
@@ -3242,8 +3649,14 @@ async fn exhaustion_real_path_atomic_fenced_and_never_replaces_driver() {
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_eq!(run_status, "FAILED", "undecodable checkpoint converges to terminal failure");
-    assert_eq!(row_status, "FAILED", "the exhausted row is FAILED only alongside the terminal run");
+    assert_eq!(
+        run_status, "FAILED",
+        "undecodable checkpoint converges to terminal failure"
+    );
+    assert_eq!(
+        row_status, "FAILED",
+        "the exhausted row is FAILED only alongside the terminal run"
+    );
     let alerts: Vec<(String,)> = sqlx::query_as(
         "SELECT agent_id FROM attention_items WHERE kind='BUILD_BLOCKER' AND json_extract(context_json,'$.playbook_run_id') = ?",
     )
@@ -3251,7 +3664,12 @@ async fn exhaustion_real_path_atomic_fenced_and_never_replaces_driver() {
     .fetch_all(db.pool())
     .await
     .unwrap();
-    assert_eq!(alerts.len(), 1, "exactly one owner alert through the real path, got {}", alerts.len());
+    assert_eq!(
+        alerts.len(),
+        1,
+        "exactly one owner alert through the real path, got {}",
+        alerts.len()
+    );
     assert_eq!(alerts[0].0, owner_agent);
     let active: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM outbox_effects WHERE kind='PLAYBOOK_ADVANCE' AND status IN ('PENDING','RUNNING') AND json_extract(payload_json,'$.run_id') = ?",
@@ -3268,7 +3686,10 @@ async fn dangling_context_thread_does_not_block_owner_alert() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, db) = engine_file_fixture(&tmp).await;
     let owner_agent = create_gate_operator(&engine, &tmp, "dangling-thread-owner").await;
-    let playbook = engine.create_playbook("dangling-thread", "dangling-thread", "# verify\n").await.unwrap();
+    let playbook = engine
+        .create_playbook("dangling-thread", "dangling-thread", "# verify\n")
+        .await
+        .unwrap();
     let ir = json!({
         "id": playbook.id,
         "version": "1",
@@ -3283,11 +3704,14 @@ async fn dangling_context_thread_does_not_block_owner_alert() {
         "edges": []
     });
     let response = engine
-        .run_playbook(&playbook.id, &json!({
-            "ir": ir,
-            "agent_id": owner_agent,
-            "repo_path": tmp.path(),
-        }))
+        .run_playbook(
+            &playbook.id,
+            &json!({
+                "ir": ir,
+                "agent_id": owner_agent,
+                "repo_path": tmp.path(),
+            }),
+        )
         .await
         .unwrap();
     let run_id = response["run_id"].as_str().unwrap().to_string();
@@ -3318,7 +3742,10 @@ async fn dangling_context_thread_does_not_block_owner_alert() {
         .fetch_one(db.pool())
         .await
         .unwrap();
-    assert_eq!(status, "FAILED", "the settlement must not roll back forever");
+    assert_eq!(
+        status, "FAILED",
+        "the settlement must not roll back forever"
+    );
     let alerts: Vec<(String, Option<String>)> = sqlx::query_as(
         "SELECT agent_id, thread_id FROM attention_items WHERE kind='BUILD_BLOCKER' AND json_extract(context_json,'$.playbook_run_id') = ?",
     )
@@ -3326,9 +3753,19 @@ async fn dangling_context_thread_does_not_block_owner_alert() {
     .fetch_all(db.pool())
     .await
     .unwrap();
-    assert_eq!(alerts.len(), 1, "exactly one alert despite the dangling thread");
-    assert_eq!(alerts[0].0, owner_agent, "the validated context agent keeps the alert");
-    assert_eq!(alerts[0].1, None, "the dangling thread is nulled, never blocking the FK");
+    assert_eq!(
+        alerts.len(),
+        1,
+        "exactly one alert despite the dangling thread"
+    );
+    assert_eq!(
+        alerts[0].0, owner_agent,
+        "the validated context agent keeps the alert"
+    );
+    assert_eq!(
+        alerts[0].1, None,
+        "the dangling thread is nulled, never blocking the FK"
+    );
 }
 
 #[tokio::test]
@@ -3336,7 +3773,10 @@ async fn archived_context_agent_with_dangling_thread_still_gets_alert() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, db) = engine_file_fixture(&tmp).await;
     let archived = create_gate_operator(&engine, &tmp, "archived-dangling").await;
-    let playbook = engine.create_playbook("arch-dangle", "arch-dangle", "# verify\n").await.unwrap();
+    let playbook = engine
+        .create_playbook("arch-dangle", "arch-dangle", "# verify\n")
+        .await
+        .unwrap();
     let ir = json!({
         "id": playbook.id,
         "version": "1",
@@ -3351,11 +3791,14 @@ async fn archived_context_agent_with_dangling_thread_still_gets_alert() {
         "edges": []
     });
     let response = engine
-        .run_playbook(&playbook.id, &json!({
-            "ir": ir,
-            "agent_id": archived,
-            "repo_path": tmp.path(),
-        }))
+        .run_playbook(
+            &playbook.id,
+            &json!({
+                "ir": ir,
+                "agent_id": archived,
+                "repo_path": tmp.path(),
+            }),
+        )
         .await
         .unwrap();
     let run_id = response["run_id"].as_str().unwrap().to_string();
@@ -3390,7 +3833,10 @@ async fn archived_context_agent_with_dangling_thread_still_gets_alert() {
         .fetch_one(db.pool())
         .await
         .unwrap();
-    assert_eq!(status, "FAILED", "recovery must not repeat forever on the dangling FK");
+    assert_eq!(
+        status, "FAILED",
+        "recovery must not repeat forever on the dangling FK"
+    );
     let alerts: Vec<(String, Option<String>)> = sqlx::query_as(
         "SELECT agent_id, thread_id FROM attention_items WHERE kind='BUILD_BLOCKER' AND json_extract(context_json,'$.playbook_run_id') = ?",
     )
@@ -3399,7 +3845,10 @@ async fn archived_context_agent_with_dangling_thread_still_gets_alert() {
     .await
     .unwrap();
     assert_eq!(alerts.len(), 1, "exactly one alert");
-    assert_eq!(alerts[0].0, archived, "archived context agent is the recipient");
+    assert_eq!(
+        alerts[0].0, archived,
+        "archived context agent is the recipient"
+    );
     assert_eq!(alerts[0].1, None, "dangling thread validated to NULL");
 }
 
@@ -3416,7 +3865,11 @@ async fn stale_reclaimed_driver_cannot_mutate_run_in_normal_settlement() {
     .await
     .unwrap();
     engine
-        .resolve_playbook_gate_attention(&attention_id, &json!({"choice":"Approve"}), "opensui-owner")
+        .resolve_playbook_gate_attention(
+            &attention_id,
+            &json!({"choice":"Approve"}),
+            "opensui-owner",
+        )
         .await
         .unwrap();
     // Simulate: attempt-2 delivery claimed the row, its lease was reaped and the row
@@ -3465,7 +3918,10 @@ async fn stale_reclaimed_driver_cannot_mutate_run_in_normal_settlement() {
     // The dead foreign-boot claim may legitimately be failed closed by the CURRENT
     // owner — but never by the stale attempt. Since the stale delivery is fenced out
     // before scanning, the node must still be RUNNING here.
-    assert_eq!(node_status, "RUNNING", "the stale attempt-2 delivery must not mutate the run");
+    assert_eq!(
+        node_status, "RUNNING",
+        "the stale attempt-2 delivery must not mutate the run"
+    );
 }
 
 #[tokio::test]
@@ -3530,7 +3986,10 @@ async fn minimal_escalation_addresses_context_agent_and_sets_finished_at() {
     let older = create_gate_operator(&engine, &tmp, "minimal-older").await;
     let context_agent = create_gate_operator(&engine, &tmp, "minimal-context").await;
     let _ = older;
-    let playbook = engine.create_playbook("minimal-escalation", "minimal-escalation", "# verify\n").await.unwrap();
+    let playbook = engine
+        .create_playbook("minimal-escalation", "minimal-escalation", "# verify\n")
+        .await
+        .unwrap();
     let ir = json!({
         "id": playbook.id,
         "version": "1",
@@ -3545,11 +4004,14 @@ async fn minimal_escalation_addresses_context_agent_and_sets_finished_at() {
         "edges": []
     });
     let response = engine
-        .run_playbook(&playbook.id, &json!({
-            "ir": ir,
-            "agent_id": context_agent,
-            "repo_path": tmp.path(),
-        }))
+        .run_playbook(
+            &playbook.id,
+            &json!({
+                "ir": ir,
+                "agent_id": context_agent,
+                "repo_path": tmp.path(),
+            }),
+        )
         .await
         .unwrap();
     let run_id = response["run_id"].as_str().unwrap().to_string();
@@ -3579,7 +4041,9 @@ async fn minimal_escalation_addresses_context_agent_and_sets_finished_at() {
         .fetch_optional(db.pool())
         .await
         .unwrap();
-        if claimed.is_none() { break; }
+        if claimed.is_none() {
+            break;
+        }
         deliver_advance_now(&engine, &db).await;
         sqlx::query("UPDATE outbox_effects SET run_after=datetime('now') WHERE kind='PLAYBOOK_ADVANCE' AND status='PENDING'")
             .execute(db.pool())
@@ -3587,15 +4051,17 @@ async fn minimal_escalation_addresses_context_agent_and_sets_finished_at() {
             .unwrap();
     }
 
-    let (status, finished_at): (String, Option<String>) = sqlx::query_as(
-        "SELECT status, finished_at FROM playbook_runs WHERE id=?",
-    )
-    .bind(&run_id)
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
+    let (status, finished_at): (String, Option<String>) =
+        sqlx::query_as("SELECT status, finished_at FROM playbook_runs WHERE id=?")
+            .bind(&run_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
     assert_eq!(status, "FAILED");
-    assert!(finished_at.is_some(), "the terminal direct update must set finished_at");
+    assert!(
+        finished_at.is_some(),
+        "the terminal direct update must set finished_at"
+    );
     let alerts: Vec<(String,)> = sqlx::query_as(
         "SELECT agent_id FROM attention_items WHERE kind='BUILD_BLOCKER' AND json_extract(context_json,'$.playbook_run_id') = ?",
     )
@@ -3603,8 +4069,16 @@ async fn minimal_escalation_addresses_context_agent_and_sets_finished_at() {
     .fetch_all(db.pool())
     .await
     .unwrap();
-    assert_eq!(alerts.len(), 1, "exactly one alert from minimal escalation, got {}", alerts.len());
-    assert_eq!(alerts[0].0, context_agent, "the context agent outranks the oldest archived agent");
+    assert_eq!(
+        alerts.len(),
+        1,
+        "exactly one alert from minimal escalation, got {}",
+        alerts.len()
+    );
+    assert_eq!(
+        alerts[0].0, context_agent,
+        "the context agent outranks the oldest archived agent"
+    );
 }
 
 // ---------- round 15: lease loss is a driver-abort; claim loss is control flow ----------
@@ -3628,7 +4102,11 @@ async fn advance_effect_id_for_run(db: &Database, run_id: &str) -> String {
     .unwrap()
 }
 
-async fn approve_gate_and_claim(engine: &Arc<OrchestratorEngine>, db: &Database, run_id: &str) -> (String, opensui_protocol::OutboxEffect) {
+async fn approve_gate_and_claim(
+    engine: &Arc<OrchestratorEngine>,
+    db: &Database,
+    run_id: &str,
+) -> (String, opensui_protocol::OutboxEffect) {
     let attention: String = sqlx::query_scalar(
         "SELECT attention_item_id FROM playbook_gate_instances WHERE run_id = ?",
     )
@@ -3646,7 +4124,11 @@ async fn approve_gate_and_claim(engine: &Arc<OrchestratorEngine>, db: &Database,
         .execute(db.pool())
         .await
         .unwrap();
-    let claim = db.claim_due_outbox_by_id(&effect_id).await.unwrap().unwrap();
+    let claim = db
+        .claim_due_outbox_by_id(&effect_id)
+        .await
+        .unwrap()
+        .unwrap();
     (effect_id, claim)
 }
 
@@ -3688,12 +4170,17 @@ async fn visibility_redelivery_live_owner_converges_without_error() {
     let run_id = start_gate_verify_run(&engine, &tmp, "vis-redeliver", "sleep 1", 1).await;
     let (effect_id, first_claim) = approve_gate_and_claim(&engine, &db, &run_id).await;
     let first_engine = engine.clone();
-    let first = tokio::spawn(async move { first_engine.run_claimed_outbox_effect(&first_claim).await });
+    let first =
+        tokio::spawn(async move { first_engine.run_claimed_outbox_effect(&first_claim).await });
     wait_for_node_claim_token(&db, &run_id, "verify").await;
 
     // The compressed visibility race: the live first owner's row is reaped and reclaimed.
     force_reap_advance_row(&db, &effect_id).await;
-    let second = db.claim_due_outbox_by_id(&effect_id).await.unwrap().unwrap();
+    let second = db
+        .claim_due_outbox_by_id(&effect_id)
+        .await
+        .unwrap()
+        .unwrap();
     // The blocked redelivery reschedules the row and returns without error.
     engine.run_claimed_outbox_effect(&second).await.unwrap();
 
@@ -3720,17 +4207,23 @@ async fn visibility_redelivery_live_owner_converges_without_error() {
         .execute(db.pool())
         .await
         .unwrap();
-    let third = db.claim_due_outbox_by_id(&effect_id).await.unwrap().unwrap();
+    let third = db
+        .claim_due_outbox_by_id(&effect_id)
+        .await
+        .unwrap()
+        .unwrap();
     engine.run_claimed_outbox_effect(&third).await.unwrap();
 
-    let (run_status, run_error): (String, Option<String>) = sqlx::query_as(
-        "SELECT status, error FROM playbook_runs WHERE id=?",
-    )
-    .bind(&run_id)
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
-    assert_eq!(run_status, "FAILED", "the interrupted node must be classified honestly");
+    let (run_status, run_error): (String, Option<String>) =
+        sqlx::query_as("SELECT status, error FROM playbook_runs WHERE id=?")
+            .bind(&run_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        run_status, "FAILED",
+        "the interrupted node must be classified honestly"
+    );
     let error = run_error.unwrap_or_default();
     assert!(
         error.contains("interrupted before completion"),
@@ -3744,13 +4237,19 @@ async fn visibility_redelivery_live_owner_converges_without_error() {
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_eq!(alerts, 1, "exactly one owner alert for the interrupted attempt");
+    assert_eq!(
+        alerts, 1,
+        "exactly one owner alert for the interrupted attempt"
+    );
     let row_status: String = sqlx::query_scalar("SELECT status FROM outbox_effects WHERE id=?")
         .bind(&effect_id)
         .fetch_one(db.pool())
         .await
         .unwrap();
-    assert_eq!(row_status, "DONE", "the driver row converges instead of starving");
+    assert_eq!(
+        row_status, "DONE",
+        "the driver row converges instead of starving"
+    );
 }
 
 fn gate_then_parallel_verify_ir(id: &str) -> Value {
@@ -3789,34 +4288,57 @@ async fn blocked_redelivery_not_starved_after_owner_finishes() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, db) = engine_file_fixture(&tmp).await;
     let agent = create_gate_operator(&engine, &tmp, "r15-liveness-operator").await;
-    let playbook = engine.create_playbook("r15-driver-liveness", "driver liveness", "# probe\n").await.unwrap();
-    let run = engine.run_playbook(&playbook.id, &json!({
-        "ir": gate_then_parallel_verify_ir(&playbook.id),
-        "agent_id": agent,
-        "repo_path": tmp.path(),
-    })).await.unwrap();
+    let playbook = engine
+        .create_playbook("r15-driver-liveness", "driver liveness", "# probe\n")
+        .await
+        .unwrap();
+    let run = engine
+        .run_playbook(
+            &playbook.id,
+            &json!({
+                "ir": gate_then_parallel_verify_ir(&playbook.id),
+                "agent_id": agent,
+                "repo_path": tmp.path(),
+            }),
+        )
+        .await
+        .unwrap();
     let run_id = run["run_id"].as_str().unwrap().to_string();
     let (effect_id, first_claim) = approve_gate_and_claim(&engine, &db, &run_id).await;
     let first_engine = engine.clone();
-    let first = tokio::spawn(async move { first_engine.run_claimed_outbox_effect(&first_claim).await });
+    let first =
+        tokio::spawn(async move { first_engine.run_claimed_outbox_effect(&first_claim).await });
     wait_for_node_claim_token(&db, &run_id, "a_slow").await;
 
     // Force the visibility race while the first owner is live. The blocked redelivery
     // must only release the row to the future; it must not steal work or DONE it.
     force_reap_advance_row(&db, &effect_id).await;
-    let second = db.claim_due_outbox_by_id(&effect_id).await.unwrap().unwrap();
+    let second = db
+        .claim_due_outbox_by_id(&effect_id)
+        .await
+        .unwrap()
+        .unwrap();
     engine.run_claimed_outbox_effect(&second).await.unwrap();
-    let (status_after_second, attempts_after_second): (String, i64) = sqlx::query_as(
-        "SELECT status, attempts FROM outbox_effects WHERE id=?",
-    )
-    .bind(&effect_id)
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
-    assert_eq!(status_after_second, "PENDING", "blocked redelivery must reschedule the same row");
-    assert_eq!(attempts_after_second, second.attempts as i64, "blocked redelivery keeps the claim generation");
+    let (status_after_second, attempts_after_second): (String, i64) =
+        sqlx::query_as("SELECT status, attempts FROM outbox_effects WHERE id=?")
+            .bind(&effect_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        status_after_second, "PENDING",
+        "blocked redelivery must reschedule the same row"
+    );
+    assert_eq!(
+        attempts_after_second, second.attempts as i64,
+        "blocked redelivery keeps the claim generation"
+    );
     assert_eq!(node_status(&db, &run_id, "a_slow").await, "RUNNING");
-    assert_eq!(node_status(&db, &run_id, "b_fast").await, "READY", "blocked redelivery executed parallel work");
+    assert_eq!(
+        node_status(&db, &run_id, "b_fast").await,
+        "READY",
+        "blocked redelivery executed parallel work"
+    );
 
     // The superseded owner finishes without error; its fenced commits write nothing.
     let first_result = tokio::time::timeout(std::time::Duration::from_secs(8), first)
@@ -3826,7 +4348,10 @@ async fn blocked_redelivery_not_starved_after_owner_finishes() {
     assert!(
         first_result.is_ok(),
         "first owner failed: {}",
-        first_result.err().map(|e| e.to_string()).unwrap_or_default()
+        first_result
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default()
     );
     assert_ne!(
         node_status(&db, &run_id, "a_slow").await,
@@ -3841,20 +4366,30 @@ async fn blocked_redelivery_not_starved_after_owner_finishes() {
         .execute(db.pool())
         .await
         .unwrap();
-    let third = db.claim_due_outbox_by_id(&effect_id).await.unwrap().unwrap();
+    let third = db
+        .claim_due_outbox_by_id(&effect_id)
+        .await
+        .unwrap()
+        .unwrap();
     engine.run_claimed_outbox_effect(&third).await.unwrap();
     let row_status: String = sqlx::query_scalar("SELECT status FROM outbox_effects WHERE id=?")
         .bind(&effect_id)
         .fetch_one(db.pool())
         .await
         .unwrap();
-    assert_eq!(row_status, "DONE", "the driver row settles instead of starving");
+    assert_eq!(
+        row_status, "DONE",
+        "the driver row settles instead of starving"
+    );
     let run_status: String = sqlx::query_scalar("SELECT status FROM playbook_runs WHERE id=?")
         .bind(&run_id)
         .fetch_one(db.pool())
         .await
         .unwrap();
-    assert_eq!(run_status, "FAILED", "interrupted work is classified honestly, never silently completed");
+    assert_eq!(
+        run_status, "FAILED",
+        "interrupted work is classified honestly, never silently completed"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -3886,13 +4421,12 @@ async fn passive_successful_effect_claim_loss_is_benign_without_warning() {
     // returns Ok with nothing to apply. The row is reaped before settlement, so the
     // exact-claim write matches zero rows — a designed benign outcome, not an error.
     let gate_run = start_gate_verify_run(&engine, &tmp, "passive-claim-loss", "true", 1).await;
-    let gate_id: String = sqlx::query_scalar(
-        "SELECT id FROM playbook_gate_instances WHERE run_id = ?",
-    )
-    .bind(&gate_run)
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
+    let gate_id: String =
+        sqlx::query_scalar("SELECT id FROM playbook_gate_instances WHERE run_id = ?")
+            .bind(&gate_run)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
     sqlx::query(
         "INSERT INTO outbox_effects (id, kind, payload_json, status, attempts, run_after, created_at, updated_at, idempotency_key) VALUES ('obx_passive_loss', 'PLAYBOOK_GATE_RECONCILE', ?, 'PENDING', 0, '2000-01-01T00:00:00Z', '2000-01-01T00:00:00Z', '2000-01-01T00:00:00Z', 'passive-loss-test')",
     )
@@ -3900,7 +4434,11 @@ async fn passive_successful_effect_claim_loss_is_benign_without_warning() {
     .execute(db.pool())
     .await
     .unwrap();
-    let claim = db.claim_due_outbox_by_id("obx_passive_loss").await.unwrap().unwrap();
+    let claim = db
+        .claim_due_outbox_by_id("obx_passive_loss")
+        .await
+        .unwrap()
+        .unwrap();
     sqlx::query("UPDATE outbox_effects SET status='PENDING', run_after='2000-01-01T00:00:00Z' WHERE id='obx_passive_loss' AND status='RUNNING'")
         .execute(db.pool())
         .await
@@ -3910,10 +4448,11 @@ async fn passive_successful_effect_claim_loss_is_benign_without_warning() {
         result.is_ok(),
         "passive claim loss on the success path must not error: {result:?}"
     );
-    let status: String = sqlx::query_scalar("SELECT status FROM outbox_effects WHERE id='obx_passive_loss'")
-        .fetch_one(db.pool())
-        .await
-        .unwrap();
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM outbox_effects WHERE id='obx_passive_loss'")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
     assert_eq!(status, "PENDING", "the lost claim is never falsely settled");
     let logs = String::from_utf8_lossy(&capture.0.lock().unwrap()).to_string();
     assert!(
@@ -3927,7 +4466,10 @@ async fn lease_loss_before_command_commits_no_step_outcome() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, db) = engine_file_fixture(&tmp).await;
     let agent = create_gate_operator(&engine, &tmp, "lease-loss-pre-operator").await;
-    let playbook = engine.create_playbook("r15-lease-loss-pre", "lease loss pre", "# probe\n").await.unwrap();
+    let playbook = engine
+        .create_playbook("r15-lease-loss-pre", "lease loss pre", "# probe\n")
+        .await
+        .unwrap();
     let marker = tmp.path().join("lease-loss-marker");
     let ir = json!({
         "id": playbook.id,
@@ -3948,15 +4490,22 @@ async fn lease_loss_before_command_commits_no_step_outcome() {
         },
         "edges": [{ "from_node": "gate", "from_port": "decision", "to_node": "verify", "to_port": "decision" }]
     });
-    let run = engine.run_playbook(&playbook.id, &json!({
-        "ir": ir,
-        "agent_id": agent,
-        "repo_path": tmp.path(),
-    })).await.unwrap();
+    let run = engine
+        .run_playbook(
+            &playbook.id,
+            &json!({
+                "ir": ir,
+                "agent_id": agent,
+                "repo_path": tmp.path(),
+            }),
+        )
+        .await
+        .unwrap();
     let run_id = run["run_id"].as_str().unwrap().to_string();
     let (effect_id, first_claim) = approve_gate_and_claim(&engine, &db, &run_id).await;
     let first_engine = engine.clone();
-    let first = tokio::spawn(async move { first_engine.run_claimed_outbox_effect(&first_claim).await });
+    let first =
+        tokio::spawn(async move { first_engine.run_claimed_outbox_effect(&first_claim).await });
     wait_for_node_claim_token(&db, &run_id, "verify").await;
     // The lease is lost while the first command runs: the pre-command fence must abort
     // the driver before the second command starts — no side effect, no outcome.
@@ -3966,7 +4515,10 @@ async fn lease_loss_before_command_commits_no_step_outcome() {
         .await
         .expect("first owner must finish")
         .expect("first owner task must not panic");
-    assert!(first_result.is_ok(), "driver-abort is not an error: {first_result:?}");
+    assert!(
+        first_result.is_ok(),
+        "driver-abort is not an error: {first_result:?}"
+    );
     assert!(
         !marker.exists(),
         "the second command never started after the lease was lost"
@@ -3983,16 +4535,23 @@ async fn lease_loss_before_command_commits_no_step_outcome() {
         .execute(db.pool())
         .await
         .unwrap();
-    let claim = db.claim_due_outbox_by_id(&effect_id).await.unwrap().unwrap();
+    let claim = db
+        .claim_due_outbox_by_id(&effect_id)
+        .await
+        .unwrap()
+        .unwrap();
     engine.run_claimed_outbox_effect(&claim).await.unwrap();
     assert_eq!(node_status(&db, &run_id, "verify").await, "FAILED");
-    let run_error: Option<String> = sqlx::query_scalar("SELECT error FROM playbook_runs WHERE id=?")
-        .bind(&run_id)
-        .fetch_one(db.pool())
-        .await
-        .unwrap();
+    let run_error: Option<String> =
+        sqlx::query_scalar("SELECT error FROM playbook_runs WHERE id=?")
+            .bind(&run_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
     assert!(
-        run_error.unwrap_or_default().contains("interrupted before completion"),
+        run_error
+            .unwrap_or_default()
+            .contains("interrupted before completion"),
         "the interrupted node is classified honestly"
     );
 }
@@ -4004,7 +4563,8 @@ async fn command_finishing_after_claim_loss_is_never_committed() {
     let run_id = start_gate_verify_run(&engine, &tmp, "late-finish", "sleep 1", 1).await;
     let (effect_id, first_claim) = approve_gate_and_claim(&engine, &db, &run_id).await;
     let first_engine = engine.clone();
-    let first = tokio::spawn(async move { first_engine.run_claimed_outbox_effect(&first_claim).await });
+    let first =
+        tokio::spawn(async move { first_engine.run_claimed_outbox_effect(&first_claim).await });
     wait_for_node_claim_token(&db, &run_id, "verify").await;
     // The only command already passed the pre-command fence; the lease is lost while it
     // runs. The command finishes legitimately, but the commit fence must refuse it.
@@ -4014,7 +4574,10 @@ async fn command_finishing_after_claim_loss_is_never_committed() {
         .await
         .expect("first owner must finish")
         .expect("first owner task must not panic");
-    assert!(first_result.is_ok(), "driver-abort is not an error: {first_result:?}");
+    assert!(
+        first_result.is_ok(),
+        "driver-abort is not an error: {first_result:?}"
+    );
     let status = node_status(&db, &run_id, "verify").await;
     assert_eq!(
         status, "RUNNING",
@@ -4027,7 +4590,11 @@ async fn command_finishing_after_claim_loss_is_never_committed() {
         .execute(db.pool())
         .await
         .unwrap();
-    let claim = db.claim_due_outbox_by_id(&effect_id).await.unwrap().unwrap();
+    let claim = db
+        .claim_due_outbox_by_id(&effect_id)
+        .await
+        .unwrap()
+        .unwrap();
     engine.run_claimed_outbox_effect(&claim).await.unwrap();
     assert_eq!(node_status(&db, &run_id, "verify").await, "FAILED");
     let run_status: String = sqlx::query_scalar("SELECT status FROM playbook_runs WHERE id=?")
@@ -4090,16 +4657,23 @@ async fn delegated_side_effect_cannot_be_created_after_exact_lease_loss() {
             .await
             .unwrap();
         let playbook = engine
-            .create_playbook(&format!("r16-fence-{iteration}"), "delegated fence probe", "# probe\n")
+            .create_playbook(
+                &format!("r16-fence-{iteration}"),
+                "delegated fence probe",
+                "# probe\n",
+            )
             .await
             .unwrap();
         let run = engine
-            .run_playbook(&playbook.id, &json!({
-                "ir": gate_then_delegated_ir(&playbook.id),
-                "agent_id": agent,
-                "thread_id": parent.id,
-                "repo_path": tmp.path(),
-            }))
+            .run_playbook(
+                &playbook.id,
+                &json!({
+                    "ir": gate_then_delegated_ir(&playbook.id),
+                    "agent_id": agent,
+                    "thread_id": parent.id,
+                    "repo_path": tmp.path(),
+                }),
+            )
             .await
             .unwrap();
         let run_id = run["run_id"].as_str().unwrap().to_string();
@@ -4111,7 +4685,11 @@ async fn delegated_side_effect_cannot_be_created_after_exact_lease_loss() {
         .await
         .unwrap();
         engine
-            .resolve_playbook_gate_attention(&attention, &json!({"choice":"Approve"}), "opensui-owner")
+            .resolve_playbook_gate_attention(
+                &attention,
+                &json!({"choice":"Approve"}),
+                "opensui-owner",
+            )
             .await
             .unwrap();
         let effect_id: String = sqlx::query_scalar(
@@ -4126,10 +4704,15 @@ async fn delegated_side_effect_cannot_be_created_after_exact_lease_loss() {
             .execute(db.pool())
             .await
             .unwrap();
-        let first = db.claim_due_outbox_by_id(&effect_id).await.unwrap().unwrap();
+        let first = db
+            .claim_due_outbox_by_id(&effect_id)
+            .await
+            .unwrap()
+            .unwrap();
         let first_attempts = first.attempts as i64;
         let first_engine = engine.clone();
-        let driver = tokio::spawn(async move { first_engine.run_claimed_outbox_effect(&first).await });
+        let driver =
+            tokio::spawn(async move { first_engine.run_claimed_outbox_effect(&first).await });
         let step_key = format!("{run_id}:work:1");
         let token_query = "SELECT json_extract(checkpoint_json,'$.node_states.work.claim_token') FROM playbook_runs WHERE id=?";
         let mut reaped_before_spawn = false;
@@ -4179,7 +4762,10 @@ async fn delegated_side_effect_cannot_be_created_after_exact_lease_loss() {
             .await
             .expect("first driver must finish")
             .expect("first driver must not panic");
-        assert!(finished.is_ok(), "superseded driver converges without error: {finished:?}");
+        assert!(
+            finished.is_ok(),
+            "superseded driver converges without error: {finished:?}"
+        );
         let created_after_loss: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM delegated_tasks WHERE parent_thread_id=? AND client_request_id=?",
         )
@@ -4193,26 +4779,33 @@ async fn delegated_side_effect_cannot_be_created_after_exact_lease_loss() {
             0,
             "the exact lease was reaped while no delegated task existed; the stale owner must never create the child side effect"
         );
-        let orphan_threads: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM threads WHERE parent_thread_id=?",
-        )
-        .bind(&parent.id)
-        .fetch_one(db.pool())
-        .await
-        .unwrap();
+        let orphan_threads: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM threads WHERE parent_thread_id=?")
+                .bind(&parent.id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
         let orphan_intents: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM outbox_effects WHERE kind='START_TURN' AND json_extract(payload_json,'$.delegated_task_id') IS NOT NULL",
         )
         .fetch_one(db.pool())
         .await
         .unwrap();
-        assert_eq!(orphan_threads, 0, "no orphaned child thread may be committed either");
-        assert_eq!(orphan_intents, 0, "no runnable START_TURN intent may be committed either");
+        assert_eq!(
+            orphan_threads, 0,
+            "no orphaned child thread may be committed either"
+        );
+        assert_eq!(
+            orphan_intents, 0,
+            "no runnable START_TURN intent may be committed either"
+        );
         break;
     }
-    assert!(attained, "probe never established the reaped-before-spawn precondition");
+    assert!(
+        attained,
+        "probe never established the reaped-before-spawn precondition"
+    );
 }
-
 
 // ---------------------------------------------------------------------------
 // Round 17: crash-atomic delegated node side effects, evidence fencing,
@@ -4250,22 +4843,24 @@ async fn delegated_node_commits_side_effects_atomically_and_child_runs_via_outbo
         .await
         .unwrap();
     let run = engine
-        .run_playbook(&playbook.id, &json!({
-            "ir": gate_then_delegated_ir(&playbook.id),
-            "agent_id": agent,
-            "thread_id": parent.id,
-            "repo_path": tmp.path(),
-        }))
+        .run_playbook(
+            &playbook.id,
+            &json!({
+                "ir": gate_then_delegated_ir(&playbook.id),
+                "agent_id": agent,
+                "thread_id": parent.id,
+                "repo_path": tmp.path(),
+            }),
+        )
         .await
         .unwrap();
     let run_id = run["run_id"].as_str().unwrap().to_string();
-    let attention: String = sqlx::query_scalar(
-        "SELECT attention_item_id FROM playbook_gate_instances WHERE run_id=?",
-    )
-    .bind(&run_id)
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
+    let attention: String =
+        sqlx::query_scalar("SELECT attention_item_id FROM playbook_gate_instances WHERE run_id=?")
+            .bind(&run_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
     engine
         .resolve_playbook_gate_attention(&attention, &json!({"choice":"Approve"}), "opensui-owner")
         .await
@@ -4279,7 +4874,10 @@ async fn delegated_node_commits_side_effects_atomically_and_child_runs_via_outbo
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_eq!(node_status, "COMPLETED", "the delegated node must complete through the real path");
+    assert_eq!(
+        node_status, "COMPLETED",
+        "the delegated node must complete through the real path"
+    );
 
     let step_key = format!("{run_id}:work:1");
     let tasks: Vec<(String, String)> = sqlx::query_as(
@@ -4293,13 +4891,17 @@ async fn delegated_node_commits_side_effects_atomically_and_child_runs_via_outbo
     assert_eq!(tasks.len(), 1, "exactly one delegated task must exist");
     let (task_id, child_thread_id) = &tasks[0];
 
-    let thread_exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM threads WHERE id=? AND parent_thread_id=?")
-        .bind(child_thread_id)
-        .bind(&parent.id)
-        .fetch_one(db.pool())
-        .await
-        .unwrap();
-    assert_eq!(thread_exists, 1, "the child thread must exist and be parented correctly");
+    let thread_exists: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM threads WHERE id=? AND parent_thread_id=?")
+            .bind(child_thread_id)
+            .bind(&parent.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        thread_exists, 1,
+        "the child thread must exist and be parented correctly"
+    );
 
     let start_rows: Vec<(String,)> = sqlx::query_as(
         "SELECT id FROM outbox_effects WHERE kind='START_TURN' AND json_extract(payload_json,'$.delegated_task_id')=?",
@@ -4308,7 +4910,11 @@ async fn delegated_node_commits_side_effects_atomically_and_child_runs_via_outbo
     .fetch_all(db.pool())
     .await
     .unwrap();
-    assert_eq!(start_rows.len(), 1, "exactly one START_TURN intent must exist for the child");
+    assert_eq!(
+        start_rows.len(),
+        1,
+        "exactly one START_TURN intent must exist for the child"
+    );
 
     // The child runs strictly via the outbox: claim the START_TURN and the
     // delegation driver must pick the task up from durable state alone.
@@ -4322,23 +4928,28 @@ async fn delegated_node_commits_side_effects_atomically_and_child_runs_via_outbo
     let _ = engine.run_claimed_outbox_effect(&start_claim).await;
     let mut progressed = false;
     for _ in 0..60 {
-        let messages: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM thread_messages WHERE thread_id=?")
-            .bind(child_thread_id)
-            .fetch_one(db.pool())
-            .await
-            .unwrap();
-        let work_state: String = sqlx::query_scalar("SELECT work_state FROM delegated_tasks WHERE id=?")
-            .bind(task_id)
-            .fetch_one(db.pool())
-            .await
-            .unwrap();
+        let messages: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM thread_messages WHERE thread_id=?")
+                .bind(child_thread_id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        let work_state: String =
+            sqlx::query_scalar("SELECT work_state FROM delegated_tasks WHERE id=?")
+                .bind(task_id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
         if messages > 0 || work_state != "working" {
             progressed = true;
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert!(progressed, "the delegated child must execute strictly via the outbox after the atomic commit");
+    assert!(
+        progressed,
+        "the delegated child must execute strictly via the outbox after the atomic commit"
+    );
 
     // Canonical parity: the playbook child emits the same projections, event, and
     // audit record as a canonical spawn.
@@ -4352,7 +4963,10 @@ async fn delegated_node_commits_side_effects_atomically_and_child_runs_via_outbo
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_eq!(events, 1, "the delegation.created event must be emitted exactly once");
+    assert_eq!(
+        events, 1,
+        "the delegation.created event must be emitted exactly once"
+    );
     let audits: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM audit_events WHERE action='delegate.create' AND target_id=?",
     )
@@ -4360,7 +4974,10 @@ async fn delegated_node_commits_side_effects_atomically_and_child_runs_via_outbo
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_eq!(audits, 1, "the delegate.create audit record must exist exactly once");
+    assert_eq!(
+        audits, 1,
+        "the delegate.create audit record must exist exactly once"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4398,22 +5015,24 @@ async fn plan_mode_parent_yields_workspace_only_playbook_child() {
         .await
         .unwrap();
     let run = engine
-        .run_playbook(&playbook.id, &json!({
-            "ir": gate_then_delegated_ir(&playbook.id),
-            "agent_id": agent,
-            "thread_id": parent.id,
-            "repo_path": tmp.path(),
-        }))
+        .run_playbook(
+            &playbook.id,
+            &json!({
+                "ir": gate_then_delegated_ir(&playbook.id),
+                "agent_id": agent,
+                "thread_id": parent.id,
+                "repo_path": tmp.path(),
+            }),
+        )
         .await
         .unwrap();
     let run_id = run["run_id"].as_str().unwrap().to_string();
-    let attention: String = sqlx::query_scalar(
-        "SELECT attention_item_id FROM playbook_gate_instances WHERE run_id=?",
-    )
-    .bind(&run_id)
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
+    let attention: String =
+        sqlx::query_scalar("SELECT attention_item_id FROM playbook_gate_instances WHERE run_id=?")
+            .bind(&run_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
     engine
         .resolve_playbook_gate_attention(&attention, &json!({"choice":"Approve"}), "opensui-owner")
         .await
@@ -4515,22 +5134,24 @@ async fn concurrent_children_never_exceed_max_concurrent_children() {
         .await
         .unwrap();
     let run = engine
-        .run_playbook(&playbook.id, &json!({
-            "ir": gate_then_delegated_ir(&playbook.id),
-            "agent_id": agent,
-            "thread_id": parent.id,
-            "repo_path": tmp.path(),
-        }))
+        .run_playbook(
+            &playbook.id,
+            &json!({
+                "ir": gate_then_delegated_ir(&playbook.id),
+                "agent_id": agent,
+                "thread_id": parent.id,
+                "repo_path": tmp.path(),
+            }),
+        )
         .await
         .unwrap();
     let run_id = run["run_id"].as_str().unwrap().to_string();
-    let attention: String = sqlx::query_scalar(
-        "SELECT attention_item_id FROM playbook_gate_instances WHERE run_id=?",
-    )
-    .bind(&run_id)
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
+    let attention: String =
+        sqlx::query_scalar("SELECT attention_item_id FROM playbook_gate_instances WHERE run_id=?")
+            .bind(&run_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
     engine
         .resolve_playbook_gate_attention(&attention, &json!({"choice":"Approve"}), "opensui-owner")
         .await
@@ -4551,9 +5172,11 @@ async fn concurrent_children_never_exceed_max_concurrent_children() {
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_eq!(node_status, "FAILED", "the over-ceiling spawn must fail the node honestly");
+    assert_eq!(
+        node_status, "FAILED",
+        "the over-ceiling spawn must fail the node honestly"
+    );
 }
-
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn verification_evidence_never_committed_after_exact_lease_loss() {
@@ -4562,13 +5185,12 @@ async fn verification_evidence_never_committed_after_exact_lease_loss() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, db) = engine_file_fixture(&tmp).await;
     let run_id = start_gate_verify_run(&engine, &tmp, "r17-evidence-fence", "sleep 1", 1).await;
-    let attention: String = sqlx::query_scalar(
-        "SELECT attention_item_id FROM playbook_gate_instances WHERE run_id=?",
-    )
-    .bind(&run_id)
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
+    let attention: String =
+        sqlx::query_scalar("SELECT attention_item_id FROM playbook_gate_instances WHERE run_id=?")
+            .bind(&run_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
     engine
         .resolve_playbook_gate_attention(&attention, &json!({"choice":"Approve"}), "opensui-owner")
         .await
@@ -4585,7 +5207,11 @@ async fn verification_evidence_never_committed_after_exact_lease_loss() {
         .execute(db.pool())
         .await
         .unwrap();
-    let claim = db.claim_due_outbox_by_id(&effect_id).await.unwrap().unwrap();
+    let claim = db
+        .claim_due_outbox_by_id(&effect_id)
+        .await
+        .unwrap()
+        .unwrap();
     let attempts = claim.attempts as i64;
     let first_engine = engine.clone();
     let driver = tokio::spawn(async move { first_engine.run_claimed_outbox_effect(&claim).await });
@@ -4613,12 +5239,18 @@ async fn verification_evidence_never_committed_after_exact_lease_loss() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
     }
-    assert!(reaped, "must reap the exact claim while the command is in flight");
+    assert!(
+        reaped,
+        "must reap the exact claim while the command is in flight"
+    );
     let finished = tokio::time::timeout(std::time::Duration::from_secs(8), driver)
         .await
         .expect("driver must finish")
         .expect("driver must not panic");
-    assert!(finished.is_ok(), "lease loss is a quiet driver abort: {finished:?}");
+    assert!(
+        finished.is_ok(),
+        "lease loss is a quiet driver abort: {finished:?}"
+    );
     let node_status: String = sqlx::query_scalar(
         "SELECT json_extract(checkpoint_json,'$.node_states.verify.status') FROM playbook_runs WHERE id=?",
     )
@@ -4626,14 +5258,16 @@ async fn verification_evidence_never_committed_after_exact_lease_loss() {
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_eq!(node_status, "RUNNING", "the node result itself is fenced out");
+    assert_eq!(
+        node_status, "RUNNING",
+        "the node result itself is fenced out"
+    );
     let evidence_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM verification_runs")
         .fetch_one(db.pool())
         .await
         .unwrap();
     assert_eq!(
-        evidence_rows,
-        0,
+        evidence_rows, 0,
         "no verification evidence row may be committed without its node result"
     );
 }
@@ -4693,14 +5327,16 @@ async fn legacy_waiting_gate_without_inferable_scope_fails_closed() {
     .unwrap();
 
     let changed = engine.reconcile_playbook_human_gates().await.unwrap();
-    assert!(changed > 0, "the legacy run must be reconciled, not skipped: changed={changed}");
-    let (status, error): (String, Option<String>) = sqlx::query_as(
-        "SELECT status, error FROM playbook_runs WHERE id=?",
-    )
-    .bind(&run.id)
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
+    assert!(
+        changed > 0,
+        "the legacy run must be reconciled, not skipped: changed={changed}"
+    );
+    let (status, error): (String, Option<String>) =
+        sqlx::query_as("SELECT status, error FROM playbook_runs WHERE id=?")
+            .bind(&run.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
     assert_eq!(status, "FAILED", "the legacy run must fail closed");
     let error = error.unwrap_or_default();
     assert!(
@@ -4711,20 +5347,30 @@ async fn legacy_waiting_gate_without_inferable_scope_fails_closed() {
         .fetch_one(db.pool())
         .await
         .unwrap();
-    assert_eq!(alerts, 1, "exactly one deduplicated owner alert must be created");
-    let gates: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM playbook_gate_instances WHERE run_id=?")
-        .bind(&run.id)
-        .fetch_one(db.pool())
-        .await
-        .unwrap();
-    assert_eq!(gates, 0, "no gate instance is created for a run that can never be resumed");
+    assert_eq!(
+        alerts, 1,
+        "exactly one deduplicated owner alert must be created"
+    );
+    let gates: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM playbook_gate_instances WHERE run_id=?")
+            .bind(&run.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        gates, 0,
+        "no gate instance is created for a run that can never be resumed"
+    );
     // Idempotent: a second pass must not duplicate the alert.
     let _ = engine.reconcile_playbook_human_gates().await.unwrap();
     let alerts_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM attention_items")
         .fetch_one(db.pool())
         .await
         .unwrap();
-    assert_eq!(alerts_after, 1, "the owner alert must be deduplicated across reconcile passes");
+    assert_eq!(
+        alerts_after, 1,
+        "the owner alert must be deduplicated across reconcile passes"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4756,16 +5402,23 @@ async fn delegated_node_crash_midflight_is_crash_consistent() {
             .await
             .unwrap();
         let playbook = engine
-            .create_playbook(&format!("r17-crash-{iteration}"), "crash consistency", "# probe\n")
+            .create_playbook(
+                &format!("r17-crash-{iteration}"),
+                "crash consistency",
+                "# probe\n",
+            )
             .await
             .unwrap();
         let run = engine
-            .run_playbook(&playbook.id, &json!({
-                "ir": gate_then_delegated_ir(&playbook.id),
-                "agent_id": agent,
-                "thread_id": parent.id,
-                "repo_path": tmp.path(),
-            }))
+            .run_playbook(
+                &playbook.id,
+                &json!({
+                    "ir": gate_then_delegated_ir(&playbook.id),
+                    "agent_id": agent,
+                    "thread_id": parent.id,
+                    "repo_path": tmp.path(),
+                }),
+            )
             .await
             .unwrap();
         let run_id = run["run_id"].as_str().unwrap().to_string();
@@ -4777,7 +5430,11 @@ async fn delegated_node_crash_midflight_is_crash_consistent() {
         .await
         .unwrap();
         engine
-            .resolve_playbook_gate_attention(&attention, &json!({"choice":"Approve"}), "opensui-owner")
+            .resolve_playbook_gate_attention(
+                &attention,
+                &json!({"choice":"Approve"}),
+                "opensui-owner",
+            )
             .await
             .unwrap();
         let effect_id: String = sqlx::query_scalar(
@@ -4792,9 +5449,14 @@ async fn delegated_node_crash_midflight_is_crash_consistent() {
             .execute(db.pool())
             .await
             .unwrap();
-        let claim = db.claim_due_outbox_by_id(&effect_id).await.unwrap().unwrap();
+        let claim = db
+            .claim_due_outbox_by_id(&effect_id)
+            .await
+            .unwrap()
+            .unwrap();
         let first_engine = engine.clone();
-        let driver = tokio::spawn(async move { first_engine.run_claimed_outbox_effect(&claim).await });
+        let driver =
+            tokio::spawn(async move { first_engine.run_claimed_outbox_effect(&claim).await });
         // Abort at a varying point: iteration 0 immediately, others after the
         // node claim token appears plus a small stagger — simulating a crash
         // between every pair of steps of the delegated node execution.
@@ -4844,11 +5506,12 @@ async fn delegated_node_crash_midflight_is_crash_consistent() {
                 "crash-consistency violation: side effects exist but the node never committed"
             );
             for (task_id, child_thread_id) in &tasks {
-                let thread_exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM threads WHERE id=?")
-                    .bind(child_thread_id)
-                    .fetch_one(db.pool())
-                    .await
-                    .unwrap();
+                let thread_exists: i64 =
+                    sqlx::query_scalar("SELECT COUNT(*) FROM threads WHERE id=?")
+                        .bind(child_thread_id)
+                        .fetch_one(db.pool())
+                        .await
+                        .unwrap();
                 let intent_exists: i64 = sqlx::query_scalar(
                     "SELECT COUNT(*) FROM outbox_effects WHERE kind='START_TURN' AND json_extract(payload_json,'$.delegated_task_id')=?",
                 )
@@ -4856,13 +5519,18 @@ async fn delegated_node_crash_midflight_is_crash_consistent() {
                 .fetch_one(db.pool())
                 .await
                 .unwrap();
-                assert_eq!(thread_exists, 1, "every committed task must have its child thread");
-                assert_eq!(intent_exists, 1, "every committed task must have its START_TURN intent");
+                assert_eq!(
+                    thread_exists, 1,
+                    "every committed task must have its child thread"
+                );
+                assert_eq!(
+                    intent_exists, 1,
+                    "every committed task must have its START_TURN intent"
+                );
             }
         }
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // Round 19: setup-mutex ordering, in-transaction event/audit, RAII path hold.
@@ -4897,22 +5565,24 @@ async fn start_gate_delegated_run(
         .await
         .unwrap();
     let run = engine
-        .run_playbook(&playbook.id, &json!({
-            "ir": gate_then_delegated_ir(&playbook.id),
-            "agent_id": agent,
-            "thread_id": parent.id,
-            "repo_path": tmp.path(),
-        }))
+        .run_playbook(
+            &playbook.id,
+            &json!({
+                "ir": gate_then_delegated_ir(&playbook.id),
+                "agent_id": agent,
+                "thread_id": parent.id,
+                "repo_path": tmp.path(),
+            }),
+        )
         .await
         .unwrap();
     let run_id = run["run_id"].as_str().unwrap().to_string();
-    let attention: String = sqlx::query_scalar(
-        "SELECT attention_item_id FROM playbook_gate_instances WHERE run_id=?",
-    )
-    .bind(&run_id)
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
+    let attention: String =
+        sqlx::query_scalar("SELECT attention_item_id FROM playbook_gate_instances WHERE run_id=?")
+            .bind(&run_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
     engine
         .resolve_playbook_gate_attention(&attention, &json!({"choice":"Approve"}), "opensui-owner")
         .await
@@ -4984,7 +5654,10 @@ async fn canonical_delegated_spawn_rekey_cannot_be_stolen() {
 
     assert_target_lock_conflict(
         engine
-            .spawn_delegated_task(&parent.id, rekey_probe_request("rekey-canonical-paused-thief"))
+            .spawn_delegated_task(
+                &parent.id,
+                rekey_probe_request("rekey-canonical-paused-thief"),
+            )
             .await,
     );
 
@@ -5002,7 +5675,10 @@ async fn canonical_delegated_spawn_rekey_cannot_be_stolen() {
     assert!(!owner_task.id.is_empty());
     assert_target_lock_conflict(
         engine
-            .spawn_delegated_task(&parent.id, rekey_probe_request("rekey-canonical-final-thief"))
+            .spawn_delegated_task(
+                &parent.id,
+                rekey_probe_request("rekey-canonical-final-thief"),
+            )
             .await,
     );
 }
@@ -5064,7 +5740,10 @@ async fn canonical_duplicate_spawn_cannot_release_publisher_temp_hold() {
         .expect("same-key publisher never reached the rekey point");
     assert_target_lock_conflict(
         engine
-            .spawn_delegated_task(&parent.id, rekey_probe_request("rekey-duplicate-paused-thief"))
+            .spawn_delegated_task(
+                &parent.id,
+                rekey_probe_request("rekey-duplicate-paused-thief"),
+            )
             .await,
     );
 
@@ -5090,7 +5769,10 @@ async fn canonical_duplicate_spawn_cannot_release_publisher_temp_hold() {
     );
     assert_target_lock_conflict(
         engine
-            .spawn_delegated_task(&parent.id, rekey_probe_request("rekey-duplicate-final-thief"))
+            .spawn_delegated_task(
+                &parent.id,
+                rekey_probe_request("rekey-duplicate-final-thief"),
+            )
             .await,
     );
 }
@@ -5099,7 +5781,8 @@ async fn canonical_duplicate_spawn_cannot_release_publisher_temp_hold() {
 async fn playbook_delegated_spawn_rekey_cannot_be_stolen() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, db) = engine_file_fixture(&tmp).await;
-    let (run_id, _agent, parent) = start_gate_delegated_run(&engine, &db, &tmp, "r19-rekey-race").await;
+    let (run_id, _agent, parent) =
+        start_gate_delegated_run(&engine, &db, &tmp, "r19-rekey-race").await;
     let step_key = format!("{run_id}:work:1");
     let hook = engine.install_delegated_spawn_rekey_test_hook(&step_key);
     let effect_id: String = sqlx::query_scalar(
@@ -5114,7 +5797,11 @@ async fn playbook_delegated_spawn_rekey_cannot_be_stolen() {
         .execute(db.pool())
         .await
         .unwrap();
-    let claim = db.claim_due_outbox_by_id(&effect_id).await.unwrap().unwrap();
+    let claim = db
+        .claim_due_outbox_by_id(&effect_id)
+        .await
+        .unwrap()
+        .unwrap();
     let driver_engine = engine.clone();
     let driver = tokio::spawn(async move { driver_engine.run_claimed_outbox_effect(&claim).await });
     tokio::time::timeout(std::time::Duration::from_secs(5), hook.entered.notified())
@@ -5123,7 +5810,10 @@ async fn playbook_delegated_spawn_rekey_cannot_be_stolen() {
 
     assert_target_lock_conflict(
         engine
-            .spawn_delegated_task(&parent.id, rekey_probe_request("rekey-playbook-paused-thief"))
+            .spawn_delegated_task(
+                &parent.id,
+                rekey_probe_request("rekey-playbook-paused-thief"),
+            )
             .await,
     );
 
@@ -5137,10 +5827,16 @@ async fn playbook_delegated_spawn_rekey_cannot_be_stolen() {
         .await
         .expect("playbook driver did not finish")
         .expect("playbook driver panicked");
-    assert!(driver_result.is_ok(), "playbook driver failed: {driver_result:?}");
+    assert!(
+        driver_result.is_ok(),
+        "playbook driver failed: {driver_result:?}"
+    );
     assert_target_lock_conflict(
         engine
-            .spawn_delegated_task(&parent.id, rekey_probe_request("rekey-playbook-final-thief"))
+            .spawn_delegated_task(
+                &parent.id,
+                rekey_probe_request("rekey-playbook-final-thief"),
+            )
             .await,
     );
 }
@@ -5166,13 +5862,16 @@ async fn playbook_redelivery_cannot_release_original_temp_hold() {
         .execute(db.pool())
         .await
         .unwrap();
-    let claim = db.claim_due_outbox_by_id(&effect_id).await.unwrap().unwrap();
+    let claim = db
+        .claim_due_outbox_by_id(&effect_id)
+        .await
+        .unwrap()
+        .unwrap();
 
     let first_engine = engine.clone();
     let first_claim = claim.clone();
-    let first = tokio::spawn(async move {
-        first_engine.run_claimed_outbox_effect(&first_claim).await
-    });
+    let first =
+        tokio::spawn(async move { first_engine.run_claimed_outbox_effect(&first_claim).await });
     let mut first_entered = false;
     for _ in 0..240 {
         if commit_hook.entered_count() >= 1 {
@@ -5181,7 +5880,10 @@ async fn playbook_redelivery_cannot_release_original_temp_hold() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
-    assert!(first_entered, "first delivery never reached the commit boundary");
+    assert!(
+        first_entered,
+        "first delivery never reached the commit boundary"
+    );
     let original_claim_token: Option<String> = sqlx::query_scalar(
         "SELECT json_extract(checkpoint_json,'$.node_states.work.claim_token') FROM playbook_runs WHERE id=?",
     )
@@ -5205,9 +5907,8 @@ async fn playbook_redelivery_cannot_release_original_temp_hold() {
     engine.clear_playbook_driver_ownership_for_test(&run_id);
     let second_engine = engine.clone();
     let second_claim = claim.clone();
-    let second = tokio::spawn(async move {
-        second_engine.run_claimed_outbox_effect(&second_claim).await
-    });
+    let second =
+        tokio::spawn(async move { second_engine.run_claimed_outbox_effect(&second_claim).await });
     let mut second_entered = false;
     for _ in 0..240 {
         if commit_hook.entered_count() >= 2 {
@@ -5239,9 +5940,12 @@ async fn playbook_redelivery_cannot_release_original_temp_hold() {
     // original is then paused in its post-commit pre-rekey window while the redelivery
     // converges as already-applied.
     commit_hook.release_one();
-    tokio::time::timeout(std::time::Duration::from_secs(5), rekey_hook.entered.notified())
-        .await
-        .expect("original playbook spawn never reached the rekey point");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        rekey_hook.entered.notified(),
+    )
+    .await
+    .expect("original playbook spawn never reached the rekey point");
     commit_hook.release_one();
     let second_result = tokio::time::timeout(std::time::Duration::from_secs(8), second)
         .await
@@ -5259,17 +5963,26 @@ async fn playbook_redelivery_cannot_release_original_temp_hold() {
 
     tokio::task::yield_now().await;
     rekey_hook.release.notify_one();
-    tokio::time::timeout(std::time::Duration::from_secs(10), rekey_hook.finished.notified())
-        .await
-        .expect("original playbook rekey did not finish");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        rekey_hook.finished.notified(),
+    )
+    .await
+    .expect("original playbook rekey did not finish");
     let first_result = tokio::time::timeout(std::time::Duration::from_secs(8), first)
         .await
         .expect("original playbook driver did not finish")
         .expect("original playbook driver panicked");
-    assert!(first_result.is_ok(), "original playbook driver failed: {first_result:?}");
+    assert!(
+        first_result.is_ok(),
+        "original playbook driver failed: {first_result:?}"
+    );
     assert_target_lock_conflict(
         engine
-            .spawn_delegated_task(&parent.id, rekey_probe_request("rekey-redelivery-final-thief"))
+            .spawn_delegated_task(
+                &parent.id,
+                rekey_probe_request("rekey-redelivery-final-thief"),
+            )
             .await,
     );
 }
@@ -5297,29 +6010,35 @@ async fn playbook_same_step_temp_lock_conflict_retries_to_one_child() {
         .await
         .unwrap();
     let playbook = engine
-        .create_playbook("same-step-retry", "same-step-retry", "# probe
-")
+        .create_playbook(
+            "same-step-retry",
+            "same-step-retry",
+            "# probe
+",
+        )
         .await
         .unwrap();
     let mut ir = gate_then_delegated_ir(&playbook.id);
     ir["nodes"]["work"]["retry"] = json!({"max_attempts": 2, "backoff_seconds": 1});
     let run = engine
-        .run_playbook(&playbook.id, &json!({
-            "ir": ir,
-            "agent_id": agent,
-            "thread_id": parent.id,
-            "repo_path": tmp.path(),
-        }))
+        .run_playbook(
+            &playbook.id,
+            &json!({
+                "ir": ir,
+                "agent_id": agent,
+                "thread_id": parent.id,
+                "repo_path": tmp.path(),
+            }),
+        )
         .await
         .unwrap();
     let run_id = run["run_id"].as_str().unwrap().to_string();
-    let attention: String = sqlx::query_scalar(
-        "SELECT attention_item_id FROM playbook_gate_instances WHERE run_id=?",
-    )
-    .bind(&run_id)
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
+    let attention: String =
+        sqlx::query_scalar("SELECT attention_item_id FROM playbook_gate_instances WHERE run_id=?")
+            .bind(&run_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
     engine
         .resolve_playbook_gate_attention(&attention, &json!({"choice":"Approve"}), "opensui-owner")
         .await
@@ -5345,8 +6064,15 @@ async fn playbook_same_step_temp_lock_conflict_retries_to_one_child() {
         .execute(db.pool())
         .await
         .unwrap();
-    let first_claim = db.claim_due_outbox_by_id(&first_effect).await.unwrap().unwrap();
-    engine.run_claimed_outbox_effect(&first_claim).await.unwrap();
+    let first_claim = db
+        .claim_due_outbox_by_id(&first_effect)
+        .await
+        .unwrap()
+        .unwrap();
+    engine
+        .run_claimed_outbox_effect(&first_claim)
+        .await
+        .unwrap();
 
     let state_after_conflict: (String, i64, Option<String>) = sqlx::query_as(
         "SELECT json_extract(checkpoint_json,'$.node_states.work.status'), json_extract(checkpoint_json,'$.node_states.work.attempts'), json_extract(checkpoint_json,'$.node_states.work.last_error') FROM playbook_runs WHERE id=?",
@@ -5355,8 +6081,16 @@ async fn playbook_same_step_temp_lock_conflict_retries_to_one_child() {
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_eq!(state_after_conflict.0, "READY", "same-step unwinding conflict must re-arm rather than fail: {:?}", state_after_conflict.2);
-    assert_eq!(state_after_conflict.1, 1, "the retry is bounded by the node's declared attempts: {:?}", state_after_conflict.2);
+    assert_eq!(
+        state_after_conflict.0, "READY",
+        "same-step unwinding conflict must re-arm rather than fail: {:?}",
+        state_after_conflict.2
+    );
+    assert_eq!(
+        state_after_conflict.1, 1,
+        "the retry is bounded by the node's declared attempts: {:?}",
+        state_after_conflict.2
+    );
     let child_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM delegated_tasks WHERE parent_thread_id=? AND client_request_id=?",
     )
@@ -5365,16 +6099,24 @@ async fn playbook_same_step_temp_lock_conflict_retries_to_one_child() {
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_eq!(child_count, 0, "the conflicting first attempt must not spawn a child");
+    assert_eq!(
+        child_count, 0,
+        "the conflicting first attempt must not spawn a child"
+    );
 
-    engine.path_locks_for_test().release(&repo_key, &predecessor_holder);
+    engine
+        .path_locks_for_test()
+        .release(&repo_key, &predecessor_holder);
     let retry_effect = first_effect;
     let retry_status: String = sqlx::query_scalar("SELECT status FROM outbox_effects WHERE id=?")
         .bind(&retry_effect)
         .fetch_one(db.pool())
         .await
         .unwrap();
-    assert_eq!(retry_status, "PENDING", "the retryable conflict must reschedule its driver row");
+    assert_eq!(
+        retry_status, "PENDING",
+        "the retryable conflict must reschedule its driver row"
+    );
     // Make the durable node retry due as well as the driver row. The backoff itself is
     // exercised by the rescheduled row above; this direct checkpoint adjustment keeps
     // the regression test deterministic instead of sleeping for wall-clock backoff.
@@ -5388,8 +6130,15 @@ async fn playbook_same_step_temp_lock_conflict_retries_to_one_child() {
         .execute(db.pool())
         .await
         .unwrap();
-    let retry_claim = db.claim_due_outbox_by_id(&retry_effect).await.unwrap().unwrap();
-    engine.run_claimed_outbox_effect(&retry_claim).await.unwrap();
+    let retry_claim = db
+        .claim_due_outbox_by_id(&retry_effect)
+        .await
+        .unwrap()
+        .unwrap();
+    engine
+        .run_claimed_outbox_effect(&retry_claim)
+        .await
+        .unwrap();
 
     let child_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM delegated_tasks WHERE parent_thread_id=? AND client_request_id LIKE ?",
@@ -5399,7 +6148,10 @@ async fn playbook_same_step_temp_lock_conflict_retries_to_one_child() {
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_eq!(child_count, 1, "the retried attempt converges to exactly one logical child");
+    assert_eq!(
+        child_count, 1,
+        "the retried attempt converges to exactly one logical child"
+    );
     let statuses: (String, String) = sqlx::query_as(
         "SELECT status, json_extract(checkpoint_json,'$.node_states.work.status') FROM playbook_runs WHERE id=?",
     )
@@ -5407,7 +6159,10 @@ async fn playbook_same_step_temp_lock_conflict_retries_to_one_child() {
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_ne!(statuses.0, "FAILED", "the transient same-step conflict must not fail the run");
+    assert_ne!(
+        statuses.0, "FAILED",
+        "the transient same-step conflict must not fail the run"
+    );
     assert_eq!(statuses.1, "COMPLETED");
 }
 
@@ -5421,9 +6176,7 @@ async fn playbook_prefixed_but_different_temp_lock_conflict_stays_terminal() {
     // Under the old starts_with classifier this holder looked like the same step because
     // it begins with `tmp:{step_key}:`. Exact parsing instead strips the UUID and leaves
     // the DIFFERENT step key `{step_key}:2`, so the conflict must remain terminal/honest.
-    let different_holder = format!(
-        "tmp:{step_key}:2:0123456789abcdef0123456789abcdef"
-    );
+    let different_holder = format!("tmp:{step_key}:2:0123456789abcdef0123456789abcdef");
     let repo_key = tmp.path().to_string_lossy().to_string();
     engine
         .path_locks_for_test()
@@ -5455,7 +6208,11 @@ async fn playbook_prefixed_but_different_temp_lock_conflict_stays_terminal() {
     assert_eq!(state.0, "FAILED");
     assert_eq!(state.1, "FAILED");
     assert!(
-        state.2.as_deref().unwrap_or_default().contains("target path lock conflict"),
+        state
+            .2
+            .as_deref()
+            .unwrap_or_default()
+            .contains("target path lock conflict"),
         "different holders must keep the honest lock-conflict failure: {:?}",
         state.2
     );
@@ -5468,7 +6225,9 @@ async fn playbook_prefixed_but_different_temp_lock_conflict_stays_terminal() {
     .await
     .unwrap();
     assert_eq!(child_count, 0);
-    engine.path_locks_for_test().release(&repo_key, &different_holder);
+    engine
+        .path_locks_for_test()
+        .release(&repo_key, &different_holder);
 }
 
 #[tokio::test]
@@ -5508,12 +6267,11 @@ async fn forge_escalation_for_missing_thread_goes_to_oldest_visible_agent() {
     assert_eq!(item.thread_id, None);
     assert_eq!(item.kind, AttentionKind::BuildBlocker);
     assert_eq!(item.summary, "ci/test: the check runner is exhausted");
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM attention_items WHERE kind='BUILD_BLOCKER'",
-    )
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM attention_items WHERE kind='BUILD_BLOCKER'")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
     assert_eq!(count, 1);
 }
 
@@ -5537,18 +6295,21 @@ async fn forge_escalation_visible_agent_query_failure_is_not_misrouted() {
         .await
         .unwrap();
     let result = engine
-        .create_forge_escalation_attention("thr_forge_query_missing", "query failure probe", Some("query-check"))
+        .create_forge_escalation_attention(
+            "thr_forge_query_missing",
+            "query failure probe",
+            Some("query-check"),
+        )
         .await;
     assert!(
         result.is_err(),
         "visible-agent query failure must propagate instead of falling back: {result:?}"
     );
-    let alerts: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM attention_items WHERE kind='BUILD_BLOCKER'",
-    )
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
+    let alerts: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM attention_items WHERE kind='BUILD_BLOCKER'")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
     assert_eq!(alerts, 0, "query failure must not create a misrouted alert");
 }
 
@@ -5595,12 +6356,11 @@ async fn forge_escalation_for_existing_thread_goes_to_thread_agent() {
     assert_eq!(item.agent_id, thread_agent);
     assert_eq!(item.thread_id.as_deref(), Some(thread.id.as_str()));
     assert_eq!(item.kind, AttentionKind::BuildBlocker);
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM attention_items WHERE kind='BUILD_BLOCKER'",
-    )
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM attention_items WHERE kind='BUILD_BLOCKER'")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
     assert_eq!(count, 1);
 }
 
@@ -5611,7 +6371,8 @@ async fn delegated_child_cannot_run_before_playbook_setup_completes() {
     // the post-commit window through the deterministic Notify hook — no sleeps.
     let tmp = tempfile::tempdir().unwrap();
     let (engine, db) = engine_file_fixture(&tmp).await;
-    let (run_id, _agent, parent) = start_gate_delegated_run(&engine, &db, &tmp, "r19-setup-order").await;
+    let (run_id, _agent, parent) =
+        start_gate_delegated_run(&engine, &db, &tmp, "r19-setup-order").await;
     let hook = engine.install_playbook_setup_test_hook(&run_id);
 
     let effect_id: String = sqlx::query_scalar(
@@ -5626,7 +6387,11 @@ async fn delegated_child_cannot_run_before_playbook_setup_completes() {
         .execute(db.pool())
         .await
         .unwrap();
-    let claim = db.claim_due_outbox_by_id(&effect_id).await.unwrap().unwrap();
+    let claim = db
+        .claim_due_outbox_by_id(&effect_id)
+        .await
+        .unwrap()
+        .unwrap();
     let driver_engine = engine.clone();
     let driver = tokio::spawn(async move { driver_engine.run_claimed_outbox_effect(&claim).await });
 
@@ -5634,13 +6399,12 @@ async fn delegated_child_cannot_run_before_playbook_setup_completes() {
     tokio::time::timeout(std::time::Duration::from_secs(5), hook.entered.notified())
         .await
         .expect("playbook driver never entered the setup window");
-    let (task_id, child_thread_id): (String, String) = sqlx::query_as(
-        "SELECT id, child_thread_id FROM delegated_tasks WHERE parent_thread_id=?",
-    )
-    .bind(&parent.id)
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
+    let (task_id, child_thread_id): (String, String) =
+        sqlx::query_as("SELECT id, child_thread_id FROM delegated_tasks WHERE parent_thread_id=?")
+            .bind(&parent.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
 
     // While the driver is paused, a worker claiming the committed START_TURN through
     // the real dispatcher path cannot run the child: drive_delegated_child blocks on
@@ -5659,7 +6423,8 @@ async fn delegated_child_cannot_run_before_playbook_setup_completes() {
         .unwrap();
     let start_claim = db.claim_due_outbox_by_id(&start_id).await.unwrap().unwrap();
     let worker_engine = engine.clone();
-    let mut worker = tokio::spawn(async move { worker_engine.run_claimed_outbox_effect(&start_claim).await });
+    let mut worker =
+        tokio::spawn(async move { worker_engine.run_claimed_outbox_effect(&start_claim).await });
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
         hook.child_driver_waiting.notified(),
@@ -5667,13 +6432,20 @@ async fn delegated_child_cannot_run_before_playbook_setup_completes() {
     .await
     .expect("worker never reached the child driver mutex");
     let blocked = tokio::time::timeout(std::time::Duration::from_millis(300), &mut worker).await;
-    assert!(blocked.is_err(), "the child must not run while the driver holds the setup mutex");
-    let messages: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM thread_messages WHERE thread_id=?")
-        .bind(&child_thread_id)
-        .fetch_one(db.pool())
-        .await
-        .unwrap();
-    assert_eq!(messages, 0, "no child turn may start during the setup window");
+    assert!(
+        blocked.is_err(),
+        "the child must not run while the driver holds the setup mutex"
+    );
+    let messages: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM thread_messages WHERE thread_id=?")
+            .bind(&child_thread_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        messages, 0,
+        "no child turn may start during the setup window"
+    );
 
     // Release the driver: setup completes (projections, lineage — inside the guarded
     // region so strictly before the child can run — rekey, broadcast), then the
@@ -5686,12 +6458,18 @@ async fn delegated_child_cannot_run_before_playbook_setup_completes() {
         .await
         .expect("playbook driver did not finish")
         .expect("playbook driver panicked");
-    assert!(driver_result.is_ok(), "playbook driver failed: {driver_result:?}");
+    assert!(
+        driver_result.is_ok(),
+        "playbook driver failed: {driver_result:?}"
+    );
     let worker_result = tokio::time::timeout(std::time::Duration::from_secs(5), &mut worker)
         .await
         .expect("child worker did not finish")
         .expect("child worker panicked");
-    assert!(worker_result.is_ok(), "child worker failed: {worker_result:?}");
+    assert!(
+        worker_result.is_ok(),
+        "child worker failed: {worker_result:?}"
+    );
 
     // Drive any remaining outbox work to convergence: the child runs, completes, and
     // the parent wake rewrites the waiting projection.
@@ -5702,16 +6480,18 @@ async fn delegated_child_cannot_run_before_playbook_setup_completes() {
         .fetch_all(db.pool())
         .await
         .unwrap();
-        let mut parent_state: String = sqlx::query_scalar("SELECT work_state FROM threads WHERE id=?")
-            .bind(&parent.id)
-            .fetch_one(db.pool())
-            .await
-            .unwrap();
-        let task_state: String = sqlx::query_scalar("SELECT work_state FROM delegated_tasks WHERE id=?")
-            .bind(&task_id)
-            .fetch_one(db.pool())
-            .await
-            .unwrap();
+        let mut parent_state: String =
+            sqlx::query_scalar("SELECT work_state FROM threads WHERE id=?")
+                .bind(&parent.id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        let task_state: String =
+            sqlx::query_scalar("SELECT work_state FROM delegated_tasks WHERE id=?")
+                .bind(&task_id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
         if parent_state != "waiting_for_children" && task_state != "working" {
             break;
         }
@@ -5735,11 +6515,12 @@ async fn delegated_child_cannot_run_before_playbook_setup_completes() {
             .await
             .unwrap();
         if parent_state != "waiting_for_children" {
-            let task_state2: String = sqlx::query_scalar("SELECT work_state FROM delegated_tasks WHERE id=?")
-                .bind(&task_id)
-                .fetch_one(db.pool())
-                .await
-                .unwrap();
+            let task_state2: String =
+                sqlx::query_scalar("SELECT work_state FROM delegated_tasks WHERE id=?")
+                    .bind(&task_id)
+                    .fetch_one(db.pool())
+                    .await
+                    .unwrap();
             if task_state2 != "working" {
                 break;
             }
@@ -5761,7 +6542,10 @@ async fn delegated_child_cannot_run_before_playbook_setup_completes() {
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_ne!(agent_status, "waiting_for_children", "the agent must not be stuck waiting either");
+    assert_ne!(
+        agent_status, "waiting_for_children",
+        "the agent must not be stuck waiting either"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5771,7 +6555,8 @@ async fn delegated_spawn_event_and_audit_survive_interrupted_projection() {
     // post-commit waiting projection cannot lose them.
     let tmp = tempfile::tempdir().unwrap();
     let (engine, db) = engine_file_fixture(&tmp).await;
-    let (run_id, _agent, parent) = start_gate_delegated_run(&engine, &db, &tmp, "r19-event-atomic").await;
+    let (run_id, _agent, parent) =
+        start_gate_delegated_run(&engine, &db, &tmp, "r19-event-atomic").await;
     sqlx::query("CREATE TRIGGER interrupt_projection BEFORE UPDATE OF work_state ON threads
                  WHEN NEW.work_state='waiting_for_children' BEGIN SELECT RAISE(ABORT, 'projection interrupted'); END")
         .execute(db.pool())
@@ -5789,7 +6574,11 @@ async fn delegated_spawn_event_and_audit_survive_interrupted_projection() {
         .execute(db.pool())
         .await
         .unwrap();
-    let claim = db.claim_due_outbox_by_id(&effect_id).await.unwrap().unwrap();
+    let claim = db
+        .claim_due_outbox_by_id(&effect_id)
+        .await
+        .unwrap()
+        .unwrap();
     let _ = engine.run_claimed_outbox_effect(&claim).await;
     sqlx::query("DROP TRIGGER interrupt_projection")
         .execute(db.pool())
@@ -5804,13 +6593,15 @@ async fn delegated_spawn_event_and_audit_survive_interrupted_projection() {
     .await
     .unwrap();
     assert_eq!(events, 1, "the delegation.created event commits with the node result even when the projection is interrupted");
-    let audits: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM audit_events WHERE action='delegate.create'",
-    )
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
-    assert_eq!(audits, 1, "the delegate.create audit record commits with the node result exactly once");
+    let audits: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE action='delegate.create'")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        audits, 1,
+        "the delegate.create audit record commits with the node result exactly once"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5820,7 +6611,8 @@ async fn aborted_driver_releases_temporary_path_hold() {
     // acquire the repo lock afterwards.
     let tmp = tempfile::tempdir().unwrap();
     let (engine, db) = engine_file_fixture(&tmp).await;
-    let (run_id, _agent, parent) = start_gate_delegated_run(&engine, &db, &tmp, "r19-hold-release").await;
+    let (run_id, _agent, parent) =
+        start_gate_delegated_run(&engine, &db, &tmp, "r19-hold-release").await;
     let hook = engine.install_playbook_setup_test_hook(&run_id);
     let effect_id: String = sqlx::query_scalar(
         "SELECT id FROM outbox_effects WHERE kind='PLAYBOOK_ADVANCE' AND status='PENDING' AND json_extract(payload_json,'$.run_id')=? ORDER BY created_at DESC LIMIT 1",
@@ -5834,7 +6626,11 @@ async fn aborted_driver_releases_temporary_path_hold() {
         .execute(db.pool())
         .await
         .unwrap();
-    let claim = db.claim_due_outbox_by_id(&effect_id).await.unwrap().unwrap();
+    let claim = db
+        .claim_due_outbox_by_id(&effect_id)
+        .await
+        .unwrap()
+        .unwrap();
     let driver_engine = engine.clone();
     let driver = tokio::spawn(async move { driver_engine.run_claimed_outbox_effect(&claim).await });
     tokio::time::timeout(std::time::Duration::from_secs(5), hook.entered.notified())

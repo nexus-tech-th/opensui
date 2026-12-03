@@ -1435,7 +1435,10 @@ while True:
         .parse()
         .unwrap();
     let alive = unsafe { libc::kill(pid, 0) } == 0;
-    assert!(!alive, "timed-out child process {pid} survived the kill path");
+    assert!(
+        !alive,
+        "timed-out child process {pid} survived the kill path"
+    );
 }
 
 #[tokio::test]
@@ -1450,7 +1453,8 @@ async fn turn_timeout_sends_session_cancel_before_killing_child() {
         .unwrap_err();
     assert!(err.to_string().contains("timed out"), "{err}");
     assert!(
-        err.to_string().contains("session/cancel flushed before child termination"),
+        err.to_string()
+            .contains("session/cancel flushed before child termination"),
         "a confirmed cancellation must be reported honestly: {err}"
     );
     // The client has already proved the cancel bytes were flushed before termination;
@@ -1464,7 +1468,10 @@ async fn turn_timeout_sends_session_cancel_before_killing_child() {
         if log.iter().any(|v| v.get("cancelled").is_some()) {
             break;
         }
-        assert!(std::time::Instant::now() < deadline, "fake agent never observed session/cancel");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "fake agent never observed session/cancel"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 }

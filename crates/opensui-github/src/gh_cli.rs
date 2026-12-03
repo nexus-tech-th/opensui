@@ -1,7 +1,7 @@
 use tokio::process::Command;
 
-use crate::error::GitHubError;
 use crate::auth::GitHubCredential;
+use crate::error::GitHubError;
 use opensui_forge::CredentialReference;
 
 /// Read-only `gh` CLI credential and API fallback helper.
@@ -33,7 +33,9 @@ impl GhCli {
             .args(["auth", "token", "--hostname", &self.host])
             .output()
             .await
-            .map_err(|err| GitHubError::CredentialUnavailable(format!("gh executable failed to start: {err}")))?;
+            .map_err(|err| {
+                GitHubError::CredentialUnavailable(format!("gh executable failed to start: {err}"))
+            })?;
         if !output.status.success() {
             return Err(GitHubError::CredentialUnavailable(format!(
                 "gh auth token exited with status {}",
@@ -74,7 +76,9 @@ impl GhCli {
             .args(["api", "--hostname", &self.host, endpoint])
             .output()
             .await
-            .map_err(|err| GitHubError::CredentialUnavailable(format!("gh executable failed to start: {err}")))?;
+            .map_err(|err| {
+                GitHubError::CredentialUnavailable(format!("gh executable failed to start: {err}"))
+            })?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(GitHubError::Api {
@@ -82,7 +86,8 @@ impl GhCli {
                 message: stderr.chars().take(300).collect(),
             });
         }
-        serde_json::from_slice(&output.stdout)
-            .map_err(|err| GitHubError::MalformedData(format!("gh api returned invalid json: {err}")))
+        serde_json::from_slice(&output.stdout).map_err(|err| {
+            GitHubError::MalformedData(format!("gh api returned invalid json: {err}"))
+        })
     }
 }

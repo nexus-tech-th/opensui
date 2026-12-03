@@ -248,7 +248,11 @@ async fn nested_gitignore_is_respected_and_chunks_are_redacted_before_sqlite() {
     fs::write(root.join("src/.gitignore"), "ignored/\n").unwrap();
     fs::write(root.join("Cargo.toml"), "[package]\nname = \"fixture\"\n").unwrap();
     fs::write(root.join("root-ignored.rs"), "pub fn ignored_root() {}\n").unwrap();
-    fs::write(root.join("src/ignored/nested/ignored.rs"), "pub fn ignored() {}\n").unwrap();
+    fs::write(
+        root.join("src/ignored/nested/ignored.rs"),
+        "pub fn ignored() {}\n",
+    )
+    .unwrap();
     fs::write(
         root.join("src/kept.rs"),
         "pub fn kept() -> u32 {\n    let _token = \"canary-secret-value\";\n    1\n}\n",
@@ -264,25 +268,23 @@ async fn nested_gitignore_is_respected_and_chunks_are_redacted_before_sqlite() {
         .await
         .expect("redacted index");
 
-    let paths: Vec<String> = sqlx::query_scalar(
-        "SELECT path FROM repo_files WHERE repo_index_id = ? ORDER BY path",
-    )
-    .bind(&report.repo_index_id)
-    .fetch_all(db.pool())
-    .await
-    .unwrap();
+    let paths: Vec<String> =
+        sqlx::query_scalar("SELECT path FROM repo_files WHERE repo_index_id = ? ORDER BY path")
+            .bind(&report.repo_index_id)
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
     assert!(paths.contains(&"src/kept.rs".to_string()));
     assert!(!paths.iter().any(|path| path == "root-ignored.rs"));
-    assert!(!paths
-        .iter()
-        .any(|path| path.starts_with("src/ignored/")));
+    assert!(!paths.iter().any(|path| path.starts_with("src/ignored/")));
 
-    let chunk_text = sqlx::query_scalar::<_, String>("SELECT text FROM repo_chunks WHERE repo_index_id = ?")
-        .bind(&report.repo_index_id)
-        .fetch_all(db.pool())
-        .await
-        .unwrap()
-        .join("\n");
+    let chunk_text =
+        sqlx::query_scalar::<_, String>("SELECT text FROM repo_chunks WHERE repo_index_id = ?")
+            .bind(&report.repo_index_id)
+            .fetch_all(db.pool())
+            .await
+            .unwrap()
+            .join("\n");
     assert!(!chunk_text.contains("canary-secret-value"));
     assert!(chunk_text.contains("[REDACTED_SECRET]"));
     let fts_text = sqlx::query_scalar::<_, String>("SELECT text FROM repo_chunks_fts")
@@ -332,11 +334,21 @@ async fn fresh_index_is_reused_from_sqlite_without_redundant_rescan() {
         .expect("second index");
     assert!(second.report.cache_hit);
     assert_eq!(second.report.head_sha, first.report.head_sha);
-    assert!(!second.report.head_sha.is_empty(), "real git HEAD must participate in freshness");
+    assert!(
+        !second.report.head_sha.is_empty(),
+        "real git HEAD must participate in freshness"
+    );
     assert_eq!(second.report.repo_index_id, first.report.repo_index_id);
-    assert_eq!(second.report.indexing_version, first.report.indexing_version);
+    assert_eq!(
+        second.report.indexing_version,
+        first.report.indexing_version
+    );
     assert_eq!(second.snapshot.symbols.len(), first.snapshot.symbols.len());
-    assert!(second.snapshot.chunks.iter().any(|chunk| chunk.text.contains("alpha")));
+    assert!(second
+        .snapshot
+        .chunks
+        .iter()
+        .any(|chunk| chunk.text.contains("alpha")));
 
     let stored_version: i64 =
         sqlx::query_scalar("SELECT indexing_version FROM repo_indexes WHERE id = ?")
@@ -347,7 +359,11 @@ async fn fresh_index_is_reused_from_sqlite_without_redundant_rescan() {
     assert_eq!(stored_version, first.report.indexing_version);
 
     std::thread::sleep(std::time::Duration::from_millis(2));
-    fs::write(root.join("src/a.rs"), "pub fn alpha() -> u32 {\n    12345\n}\n").unwrap();
+    fs::write(
+        root.join("src/a.rs"),
+        "pub fn alpha() -> u32 {\n    12345\n}\n",
+    )
+    .unwrap();
     let third = indexer
         .ensure_repository_index_redacted(&repository, root, Some("example/repo"), &redaction)
         .await
@@ -385,7 +401,9 @@ async fn wiki_generator_persists_cited_mermaid_pages_and_reloads_them() {
         .list_wiki_pages(&indexed.report.repo_index_id)
         .await
         .expect("list wiki");
-    assert!(listed.iter().any(|page| page.page_key == "architecture-overview"));
+    assert!(listed
+        .iter()
+        .any(|page| page.page_key == "architecture-overview"));
     assert!(listed.iter().any(|page| page.page_key == "module-src"));
     assert!(listed.iter().all(|page| !page.stale));
 

@@ -1100,8 +1100,7 @@ impl MissionRepository {
         run: &PlaybookRun,
         error: Option<&str>,
     ) -> MissionResult<u64> {
-        self.update_playbook_run_tx_inner(tx, run, error)
-            .await
+        self.update_playbook_run_tx_inner(tx, run, error).await
     }
 
     async fn update_playbook_run_tx_inner(

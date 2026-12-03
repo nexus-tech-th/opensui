@@ -990,9 +990,11 @@ mod tests {
             "tier_scoped_cache_root must be idempotent"
         );
 
-        let Ok(backend) =
-            Tier1LinuxBwrapBackend::detect(SharedToolchainCachePool::new(&base_cache), RedactionRegistry::new())
-                .await
+        let Ok(backend) = Tier1LinuxBwrapBackend::detect(
+            SharedToolchainCachePool::new(&base_cache),
+            RedactionRegistry::new(),
+        )
+        .await
         else {
             return;
         };

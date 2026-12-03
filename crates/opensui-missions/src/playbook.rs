@@ -371,7 +371,11 @@ impl PlaybookIr {
                 )));
             }
             if let PlaybookNodeKind::ClosedLoopVerify(config) = &node.kind {
-                if !config.commands.iter().any(|command| !command.trim().is_empty()) {
+                if !config
+                    .commands
+                    .iter()
+                    .any(|command| !command.trim().is_empty())
+                {
                     return Err(MissionError::Playbook(format!(
                         "closed-loop verify node '{}': verification not configured",
                         node.id
@@ -988,9 +992,10 @@ impl PlaybookRun {
         state.completed_at = Some(now);
         state.last_error = None;
         if self.status == PlaybookRunStatus::WaitingHuman
-            && !self.node_states.values().any(|state| {
-                state.status == PlaybookNodeStatus::WaitingHuman
-            })
+            && !self
+                .node_states
+                .values()
+                .any(|state| state.status == PlaybookNodeStatus::WaitingHuman)
         {
             self.status = PlaybookRunStatus::Running;
         }
@@ -1052,9 +1057,11 @@ impl PlaybookRun {
         error: impl Into<String>,
         now: DateTime<Utc>,
     ) -> MissionResult<()> {
-        if self.node_states.get(node_id).is_some_and(|state| {
-            state.status == PlaybookNodeStatus::Completed
-        }) {
+        if self
+            .node_states
+            .get(node_id)
+            .is_some_and(|state| state.status == PlaybookNodeStatus::Completed)
+        {
             return Err(MissionError::InvalidTransition(format!(
                 "playbook node '{node_id}' cannot fail after completion"
             )));
@@ -1396,7 +1403,10 @@ mod terminal_transition_tests {
         run.mark_started("work", now).unwrap();
         run.complete_node("work", Default::default(), now).unwrap();
         assert!(run.fail_node_terminal("work", "stale resume", now).is_err());
-        assert_eq!(run.node_states["work"].status, PlaybookNodeStatus::Completed);
+        assert_eq!(
+            run.node_states["work"].status,
+            PlaybookNodeStatus::Completed
+        );
     }
 
     #[test]
@@ -1417,31 +1427,43 @@ mod terminal_transition_tests {
         assert_eq!(run.status, PlaybookRunStatus::WaitingHuman);
     }
 
-
     #[test]
     fn retry_backoff_is_bounded_with_honest_validation_error() {
-        let make_ir = |backoff: u64| serde_json::json!({
-            "id":"backoff-bound","version":"1","inputs":[],
-            "nodes":{"work":{"id":"work","kind":{"type":"delegated_agents","config":{}},"retry":{"max_attempts":2,"backoff_seconds":backoff}}},
-            "edges":[]
-        });
+        let make_ir = |backoff: u64| {
+            serde_json::json!({
+                "id":"backoff-bound","version":"1","inputs":[],
+                "nodes":{"work":{"id":"work","kind":{"type":"delegated_agents","config":{}},"retry":{"max_attempts":2,"backoff_seconds":backoff}}},
+                "edges":[]
+            })
+        };
         let valid: PlaybookIr = serde_json::from_value(make_ir(86_400)).unwrap();
         assert!(valid.validate().is_ok());
         let invalid: PlaybookIr = serde_json::from_value(make_ir(86_401)).unwrap();
         let error = invalid.validate().unwrap_err().to_string();
-        assert!(error.contains("backoff_seconds"), "unexpected error: {error}");
+        assert!(
+            error.contains("backoff_seconds"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]
     fn human_gate_timeout_is_bounded_for_checked_arithmetic() {
-        let make_ir = |timeout: u64| serde_json::json!({
-            "id":"timeout-bound","version":"1","inputs":[],
-            "nodes":{"gate":{"id":"gate","kind":{"type":"human_gate","config":{"timeout_seconds":timeout}}}},
-            "edges":[]
-        });
-        let valid: PlaybookIr = serde_json::from_value(make_ir(MAX_HUMAN_GATE_TIMEOUT_SECONDS)).unwrap();
+        let make_ir = |timeout: u64| {
+            serde_json::json!({
+                "id":"timeout-bound","version":"1","inputs":[],
+                "nodes":{"gate":{"id":"gate","kind":{"type":"human_gate","config":{"timeout_seconds":timeout}}}},
+                "edges":[]
+            })
+        };
+        let valid: PlaybookIr =
+            serde_json::from_value(make_ir(MAX_HUMAN_GATE_TIMEOUT_SECONDS)).unwrap();
         assert!(valid.validate().is_ok());
-        let invalid: PlaybookIr = serde_json::from_value(make_ir(MAX_HUMAN_GATE_TIMEOUT_SECONDS + 1)).unwrap();
-        assert!(invalid.validate().unwrap_err().to_string().contains("timeout_seconds"));
+        let invalid: PlaybookIr =
+            serde_json::from_value(make_ir(MAX_HUMAN_GATE_TIMEOUT_SECONDS + 1)).unwrap();
+        assert!(invalid
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("timeout_seconds"));
     }
 }

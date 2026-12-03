@@ -1,10 +1,10 @@
 use chrono::{DateTime, Utc};
 use opensui_forge::{
-    CacheFetch, CacheRead, CredentialRateLimiter, ETagCache, ForgeError, ForgeResult,
-    RateLimitAdmission, RateLimitKey, RateLimitResource, RateLimitSnapshot, RequestClass,
-    cooldown_from_retry_after,
+    cooldown_from_retry_after, CacheFetch, CacheRead, CredentialRateLimiter, ETagCache, ForgeError,
+    ForgeResult, RateLimitAdmission, RateLimitKey, RateLimitResource, RateLimitSnapshot,
+    RequestClass,
 };
-use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, IF_NONE_MATCH, USER_AGENT};
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, IF_NONE_MATCH, USER_AGENT};
 use reqwest::{Method, StatusCode};
 
 use crate::auth::GitHubCredential;
@@ -100,7 +100,8 @@ impl GitHubRestClient {
         let credential_scoped_key = format!("{}:{cache_key}", self.credential_fingerprint);
         self.cache
             .get_or_fetch(&credential_scoped_key, |etag| async move {
-                self.get_json_once(path, etag, class, RateLimitResource::Core).await
+                self.get_json_once(path, etag, class, RateLimitResource::Core)
+                    .await
             })
             .await
     }
@@ -159,7 +160,6 @@ impl GitHubRestClient {
         Ok(items)
     }
 
-
     /// Fresh uncached JSON GET. Security-sensitive idempotency scans must not reuse an
     /// ETag-cached page because a crash-recovery marker may have appeared after that cache entry.
     pub async fn get_json_uncached(
@@ -194,10 +194,9 @@ impl GitHubRestClient {
             let body = response.text().await.unwrap_or_default();
             return Err(api_error(status, body));
         }
-        let body = response
-            .json::<serde_json::Value>()
-            .await
-            .map_err(|err| ForgeError::MalformedData(format!("invalid github json response: {err}")))?;
+        let body = response.json::<serde_json::Value>().await.map_err(|err| {
+            ForgeError::MalformedData(format!("invalid github json response: {err}"))
+        })?;
         Ok((body, headers))
     }
 
@@ -240,10 +239,9 @@ impl GitHubRestClient {
             .get(reqwest::header::ETAG)
             .and_then(|value| value.to_str().ok())
             .map(str::to_string);
-        let body = response
-            .json::<serde_json::Value>()
-            .await
-            .map_err(|err| ForgeError::MalformedData(format!("invalid github json response: {err}")))?;
+        let body = response.json::<serde_json::Value>().await.map_err(|err| {
+            ForgeError::MalformedData(format!("invalid github json response: {err}"))
+        })?;
         Ok(CacheFetch::Fresh {
             etag,
             status: status.as_u16(),
@@ -256,7 +254,8 @@ impl GitHubRestClient {
         path: &str,
         body: &serde_json::Value,
     ) -> ForgeResult<serde_json::Value> {
-        self.send_json(Method::POST, path, Some(body), RateLimitResource::Core).await
+        self.send_json(Method::POST, path, Some(body), RateLimitResource::Core)
+            .await
     }
 
     pub async fn patch_json(
@@ -264,7 +263,8 @@ impl GitHubRestClient {
         path: &str,
         body: &serde_json::Value,
     ) -> ForgeResult<serde_json::Value> {
-        self.send_json(Method::PATCH, path, Some(body), RateLimitResource::Core).await
+        self.send_json(Method::PATCH, path, Some(body), RateLimitResource::Core)
+            .await
     }
 
     pub async fn put_json(
@@ -272,11 +272,13 @@ impl GitHubRestClient {
         path: &str,
         body: &serde_json::Value,
     ) -> ForgeResult<serde_json::Value> {
-        self.send_json(Method::PUT, path, Some(body), RateLimitResource::Core).await
+        self.send_json(Method::PUT, path, Some(body), RateLimitResource::Core)
+            .await
     }
 
     pub async fn post_empty(&self, path: &str) -> ForgeResult<serde_json::Value> {
-        self.send_json(Method::POST, path, None, RateLimitResource::Core).await
+        self.send_json(Method::POST, path, None, RateLimitResource::Core)
+            .await
     }
 
     async fn send_json(
@@ -310,8 +312,9 @@ impl GitHubRestClient {
         if body_text.trim().is_empty() {
             return Ok(serde_json::Value::Null);
         }
-        serde_json::from_str(&body_text)
-            .map_err(|err| ForgeError::MalformedData(format!("invalid github json response: {err}")))
+        serde_json::from_str(&body_text).map_err(|err| {
+            ForgeError::MalformedData(format!("invalid github json response: {err}"))
+        })
     }
 
     pub async fn get_text(&self, path: &str, class: RequestClass) -> ForgeResult<String> {
@@ -362,10 +365,9 @@ impl GitHubRestClient {
             self.record_retry_cooldown(RateLimitResource::Graphql, &headers);
             return Err(rate_limited_error(&headers));
         }
-        let body: serde_json::Value = response
-            .json()
-            .await
-            .map_err(|err| ForgeError::MalformedData(format!("invalid github graphql json: {err}")))?;
+        let body: serde_json::Value = response.json().await.map_err(|err| {
+            ForgeError::MalformedData(format!("invalid github graphql json: {err}"))
+        })?;
         if !status.is_success() {
             return Err(api_error(status, body.to_string()));
         }
@@ -422,8 +424,10 @@ impl GitHubRestClient {
     }
 
     fn record_retry_cooldown(&self, resource: RateLimitResource, headers: &HeaderMap) {
-        let retry_at = retry_after_at(headers).unwrap_or_else(|| cooldown_from_retry_after(Utc::now(), 60));
-        self.rate_limiter.record_cooldown(self.rate_key(resource), retry_at);
+        let retry_at =
+            retry_after_at(headers).unwrap_or_else(|| cooldown_from_retry_after(Utc::now(), 60));
+        self.rate_limiter
+            .record_cooldown(self.rate_key(resource), retry_at);
     }
 
     fn authenticated(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -442,7 +446,15 @@ impl GitHubRestClient {
         if path.starts_with("http://") || path.starts_with("https://") {
             path.to_string()
         } else {
-            format!("{}{}", self.api_base, if path.starts_with('/') { path.to_string() } else { format!("/{path}") })
+            format!(
+                "{}{}",
+                self.api_base,
+                if path.starts_with('/') {
+                    path.to_string()
+                } else {
+                    format!("/{path}")
+                }
+            )
         }
     }
 }
@@ -475,7 +487,9 @@ fn rate_limited_error(headers: &HeaderMap) -> ForgeError {
             })
         })
         .unwrap_or(60);
-    ForgeError::RateLimited { retry_after_seconds }
+    ForgeError::RateLimited {
+        retry_after_seconds,
+    }
 }
 
 fn api_error(status: StatusCode, body: String) -> ForgeError {
@@ -484,7 +498,11 @@ fn api_error(status: StatusCode, body: String) -> ForgeError {
         401 | 403 => ForgeError::Unauthorized { scope: concise },
         404 => ForgeError::NotFound(concise),
         422 => ForgeError::UnprocessableEntity { message: concise },
-        _ => ForgeError::Transport(format!("github api status {}: {}", status.as_u16(), concise)),
+        _ => ForgeError::Transport(format!(
+            "github api status {}: {}",
+            status.as_u16(),
+            concise
+        )),
     }
 }
 
@@ -499,9 +517,9 @@ fn concise_json(value: &serde_json::Value, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::GitHubCredential;
     use opensui_forge::AuthorAssociation;
     use opensui_forge::CredentialReference;
-    use crate::auth::GitHubCredential;
 
     #[test]
     fn client_does_not_expose_token_in_debug() {
@@ -515,7 +533,8 @@ mod tests {
                 scopes: vec![],
             },
         );
-        let client = GitHubRestClient::new("http://127.0.0.1", "github.test", Some(credential)).unwrap();
+        let client =
+            GitHubRestClient::new("http://127.0.0.1", "github.test", Some(credential)).unwrap();
         let debug = format!("{client:?}");
         assert!(!debug.contains("ghp_secret"));
         assert!(debug.contains("fp"));
@@ -523,7 +542,13 @@ mod tests {
 
     #[test]
     fn association_parser_is_case_insensitive() {
-        assert_eq!(AuthorAssociation::from_provider_str("MEMBER"), AuthorAssociation::Member);
-        assert_eq!(AuthorAssociation::from_provider_str("collaborator"), AuthorAssociation::Collaborator);
+        assert_eq!(
+            AuthorAssociation::from_provider_str("MEMBER"),
+            AuthorAssociation::Member
+        );
+        assert_eq!(
+            AuthorAssociation::from_provider_str("collaborator"),
+            AuthorAssociation::Collaborator
+        );
     }
 }

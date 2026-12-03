@@ -3,7 +3,9 @@ use std::collections::BTreeSet;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::types::{CheckRun, Mergeability, PullRequestDetail, PullRequestRemark, PullRequestState};
+use crate::types::{
+    CheckRun, Mergeability, PullRequestDetail, PullRequestRemark, PullRequestState,
+};
 
 pub const COMMENT_ONLY_WAKE_CAP: u32 = 10;
 pub const MISSING_CHECKS_TIMEOUT_MINUTES: i64 = 10;
@@ -226,7 +228,11 @@ pub fn evaluate_watch_transition(
         });
     }
 
-    let required: Vec<&CheckRun> = detail.checks.iter().filter(|check| check.required).collect();
+    let required: Vec<&CheckRun> = detail
+        .checks
+        .iter()
+        .filter(|check| check.required)
+        .collect();
     let required_passed = !required.is_empty() && required.iter().all(|check| check.is_success());
     let previously_required_passed = !next.passed_checks.is_empty()
         && required
@@ -341,9 +347,9 @@ pub fn evaluate_watch_transition(
     next.awaiting_approval_checks = current_awaiting;
     next.owed_checks = current_pending;
 
-    let has_non_comment_change = changes.iter().any(|change| {
-        !matches!(change.kind, WatchChangeKind::Remarks)
-    });
+    let has_non_comment_change = changes
+        .iter()
+        .any(|change| !matches!(change.kind, WatchChangeKind::Remarks));
     if has_non_comment_change {
         next.comment_only_wakes = 0;
     }
@@ -444,8 +450,18 @@ pub fn is_actionable_remark(remark: &PullRequestRemark) -> bool {
     ];
     if remark.author.is_bot && known_auto_ack.iter().any(|needle| lower.contains(needle)) {
         let substantive = [
-            "error", "bug", "security", "vulnerability", "failing", "failure", "panic",
-            "line ", "file ", "suggestion", "must fix", "potential",
+            "error",
+            "bug",
+            "security",
+            "vulnerability",
+            "failing",
+            "failure",
+            "panic",
+            "line ",
+            "file ",
+            "suggestion",
+            "must fix",
+            "potential",
         ]
         .iter()
         .any(|needle| lower.contains(needle));
@@ -481,7 +497,9 @@ pub fn next_poll_delay_seconds(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{ActorIdentity, CheckConclusion, CheckStatus, PullRequestState, RemarkKind, ReviewDecision};
+    use crate::types::{
+        ActorIdentity, CheckConclusion, CheckStatus, PullRequestState, RemarkKind, ReviewDecision,
+    };
 
     fn now() -> DateTime<Utc> {
         DateTime::from_timestamp(1_700_000_000, 0).unwrap()
@@ -581,7 +599,8 @@ mod tests {
     #[test]
     fn new_failure_pass_comment_and_conflict_wake_exactly_once() {
         let base = detail(vec![check("unit", Some(CheckConclusion::Success), true)]);
-        let mut state = evaluate_watch_transition(&PrWatchState::default(), &base, None, now()).next_state;
+        let mut state =
+            evaluate_watch_transition(&PrWatchState::default(), &base, None, now()).next_state;
 
         let mut failed = detail(vec![check("unit", Some(CheckConclusion::Failure), true)]);
         failed.head_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into();
@@ -597,7 +616,12 @@ mod tests {
         assert_eq!(eval.wake_intent.unwrap().reason, WakeReason::ChecksPassed);
         state = eval.next_state;
 
-        let eval = evaluate_watch_transition(&state, &green, Some(&[remark("r2", "question?", false)]), now());
+        let eval = evaluate_watch_transition(
+            &state,
+            &green,
+            Some(&[remark("r2", "question?", false)]),
+            now(),
+        );
         assert_eq!(eval.wake_intent.unwrap().reason, WakeReason::Remarks);
         state = eval.next_state;
 
@@ -622,7 +646,8 @@ mod tests {
     #[test]
     fn comment_only_wake_cap_is_enforced() {
         let base = detail(vec![check("unit", Some(CheckConclusion::Success), true)]);
-        let mut state = evaluate_watch_transition(&PrWatchState::default(), &base, None, now()).next_state;
+        let mut state =
+            evaluate_watch_transition(&PrWatchState::default(), &base, None, now()).next_state;
         for idx in 0..COMMENT_ONLY_WAKE_CAP {
             let r = remark(&format!("r{idx}"), "new human comment", false);
             let eval = evaluate_watch_transition(&state, &base, Some(&[r]), now());
@@ -638,14 +663,25 @@ mod tests {
     #[test]
     fn awaiting_approval_and_merge_queue_removal_wake() {
         let base = detail(vec![check("deploy", Some(CheckConclusion::Success), true)]);
-        let state = evaluate_watch_transition(&PrWatchState::default(), &base, None, now()).next_state;
-        let approval = detail(vec![check("deploy", Some(CheckConclusion::ActionRequired), true)]);
+        let state =
+            evaluate_watch_transition(&PrWatchState::default(), &base, None, now()).next_state;
+        let approval = detail(vec![check(
+            "deploy",
+            Some(CheckConclusion::ActionRequired),
+            true,
+        )]);
         let eval = evaluate_watch_transition(&state, &approval, None, now());
-        assert_eq!(eval.wake_intent.unwrap().reason, WakeReason::ChecksAwaitingApproval);
+        assert_eq!(
+            eval.wake_intent.unwrap().reason,
+            WakeReason::ChecksAwaitingApproval
+        );
 
         let mut removed = approval.clone();
         removed.merge_queue_removal_id = Some("mq-1".into());
         let eval = evaluate_watch_transition(&eval.next_state, &removed, None, now());
-        assert_eq!(eval.wake_intent.unwrap().reason, WakeReason::MergeQueueRemoved);
+        assert_eq!(
+            eval.wake_intent.unwrap().reason,
+            WakeReason::MergeQueueRemoved
+        );
     }
 }

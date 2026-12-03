@@ -45,8 +45,18 @@ pub fn classify_review_thread(thread: &ReviewThread) -> ReviewThreadClassificati
         return ReviewThreadClassification::Question;
     }
     if [
-        "bug", "broken", "must", "should fix", "incorrect", "security", "panic", "crash",
-        "regression", "request changes", "please change", "please fix",
+        "bug",
+        "broken",
+        "must",
+        "should fix",
+        "incorrect",
+        "security",
+        "panic",
+        "crash",
+        "regression",
+        "request changes",
+        "please change",
+        "please fix",
     ]
     .iter()
     .any(|needle| body.contains(needle))
@@ -54,18 +64,22 @@ pub fn classify_review_thread(thread: &ReviewThread) -> ReviewThreadClassificati
         return ReviewThreadClassification::BugOrChangeRequest;
     }
     if [
-        "nit", "optional", "style", "typo", "consider", "minor", "non-blocking",
+        "nit",
+        "optional",
+        "style",
+        "typo",
+        "consider",
+        "minor",
+        "non-blocking",
     ]
     .iter()
     .any(|needle| body.contains(needle))
     {
         return ReviewThreadClassification::Nit;
     }
-    if [
-        "lgtm", "approved", "fyi", "nice", "thanks", "looks good",
-    ]
-    .iter()
-    .any(|needle| body.contains(needle))
+    if ["lgtm", "approved", "fyi", "nice", "thanks", "looks good"]
+        .iter()
+        .any(|needle| body.contains(needle))
     {
         return ReviewThreadClassification::ApprovalOrFyi;
     }
@@ -169,18 +183,23 @@ pub fn plan_review_response(
         });
     }
 
-    if context.classification == ReviewThreadClassification::Question || context.human_design_question {
+    if context.classification == ReviewThreadClassification::Question
+        || context.human_design_question
+    {
         return Ok(ReviewResponsePlan {
             action: ReviewResponseAction::AnswerWithoutResolving,
             reply_body: None,
             may_resolve: false,
-            rationale: "questions and design/product judgment remain unresolved for the reviewer".into(),
+            rationale: "questions and design/product judgment remain unresolved for the reviewer"
+                .into(),
         });
     }
 
     if matches!(
         context.classification,
-        ReviewThreadClassification::BugOrChangeRequest | ReviewThreadClassification::Nit | ReviewThreadClassification::BotFinding
+        ReviewThreadClassification::BugOrChangeRequest
+            | ReviewThreadClassification::Nit
+            | ReviewThreadClassification::BotFinding
     ) {
         let Some(sha) = &context.fix_commit_sha else {
             return Ok(ReviewResponsePlan {
@@ -318,11 +337,8 @@ mod tests {
     #[test]
     fn design_question_is_not_auto_resolved() {
         let thread = thread_with("why choose this architecture?", false);
-        let mut context = ReviewResponseContext::new(
-            ReviewThreadClassification::Question,
-            "head1",
-            "head1",
-        );
+        let mut context =
+            ReviewResponseContext::new(ReviewThreadClassification::Question, "head1", "head1");
         context.human_design_question = true;
         context.disagreement_settled = true;
         let plan = plan_review_response(&thread, &context).unwrap();
@@ -333,13 +349,13 @@ mod tests {
     #[test]
     fn bot_finding_requires_verification_before_edit() {
         let thread = thread_with("possible null dereference", true);
-        let context = ReviewResponseContext::new(
-            ReviewThreadClassification::BotFinding,
-            "head1",
-            "head1",
-        );
+        let context =
+            ReviewResponseContext::new(ReviewThreadClassification::BotFinding, "head1", "head1");
         let plan = plan_review_response(&thread, &context).unwrap();
-        assert_eq!(plan.action, ReviewResponseAction::VerifyBotFindingBeforeEditing);
+        assert_eq!(
+            plan.action,
+            ReviewResponseAction::VerifyBotFindingBeforeEditing
+        );
     }
 
     #[test]

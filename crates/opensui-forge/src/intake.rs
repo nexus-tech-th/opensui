@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::{ActorIdentity, ForgeEventFacts, sha256_hex};
+use crate::types::{sha256_hex, ActorIdentity, ForgeEventFacts};
 
 pub const DEFAULT_APPEND_BOUNDED_BYTES: usize = 64 * 1024;
 pub const DEFAULT_CHAIN_LOOP_THRESHOLD: u32 = 5;
@@ -171,7 +171,11 @@ pub fn evaluate_intake_guard(input: &IntakeGuardInput) -> IntakeVerdict {
         }
     }
 
-    let coalesce_key = input.facts.coalesce_key.clone().or_else(|| default_coalesce_key(&input.facts));
+    let coalesce_key = input
+        .facts
+        .coalesce_key
+        .clone()
+        .or_else(|| default_coalesce_key(&input.facts));
     if input.target_busy {
         if let Some(key) = coalesce_key.clone() {
             let existing = input
@@ -303,10 +307,7 @@ pub fn guard_public_repo_write(
     actor: &ActorIdentity,
     explicitly_allowed: bool,
 ) -> Result<(), String> {
-    if !public_repository
-        || explicitly_allowed
-        || actor.association.has_write_authority()
-    {
+    if !public_repository || explicitly_allowed || actor.association.has_write_authority() {
         return Ok(());
     }
     Err(format!(
@@ -462,7 +463,10 @@ mod tests {
             parse_control_command("@opensui retry", "opensui"),
             Some("retry".into())
         );
-        assert_eq!(parse_control_command("please /opensui retry", "opensui"), None);
+        assert_eq!(
+            parse_control_command("please /opensui retry", "opensui"),
+            None
+        );
         assert_eq!(parse_control_command("/opensuix retry", "opensui"), None);
     }
 }

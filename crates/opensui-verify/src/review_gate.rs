@@ -307,8 +307,18 @@ mod tests {
     #[test]
     fn unresolved_critical_and_high_findings_block_merge() {
         let decision = ReviewGate::evaluate(&input(vec![
-            finding("f1", ReviewSeverity::High, ReviewFindingStatus::Open, "fp-high"),
-            finding("f2", ReviewSeverity::Medium, ReviewFindingStatus::Open, "fp-medium"),
+            finding(
+                "f1",
+                ReviewSeverity::High,
+                ReviewFindingStatus::Open,
+                "fp-high",
+            ),
+            finding(
+                "f2",
+                ReviewSeverity::Medium,
+                ReviewFindingStatus::Open,
+                "fp-medium",
+            ),
         ]));
         assert!(!decision.allowed);
         assert_eq!(decision.blocking_findings.len(), 1);
@@ -318,9 +328,24 @@ mod tests {
     #[test]
     fn fixed_or_dismissed_high_findings_do_not_block() {
         let decision = ReviewGate::evaluate(&input(vec![
-            finding("f1", ReviewSeverity::Critical, ReviewFindingStatus::Fixed, "fp-fixed"),
-            finding("f2", ReviewSeverity::High, ReviewFindingStatus::Dismissed, "fp-dismissed"),
-            finding("f3", ReviewSeverity::Medium, ReviewFindingStatus::Open, "fp-medium"),
+            finding(
+                "f1",
+                ReviewSeverity::Critical,
+                ReviewFindingStatus::Fixed,
+                "fp-fixed",
+            ),
+            finding(
+                "f2",
+                ReviewSeverity::High,
+                ReviewFindingStatus::Dismissed,
+                "fp-dismissed",
+            ),
+            finding(
+                "f3",
+                ReviewSeverity::Medium,
+                ReviewFindingStatus::Open,
+                "fp-medium",
+            ),
         ]));
         assert!(decision.allowed);
         assert!(decision.blocking_findings.is_empty());
@@ -329,8 +354,18 @@ mod tests {
     #[test]
     fn duplicate_fingerprints_are_deduplicated_with_unresolved_preferred() {
         let decision = ReviewGate::evaluate(&input(vec![
-            finding("fixed-copy", ReviewSeverity::Critical, ReviewFindingStatus::Fixed, "same"),
-            finding("open-copy", ReviewSeverity::Low, ReviewFindingStatus::Open, "same"),
+            finding(
+                "fixed-copy",
+                ReviewSeverity::Critical,
+                ReviewFindingStatus::Fixed,
+                "same",
+            ),
+            finding(
+                "open-copy",
+                ReviewSeverity::Low,
+                ReviewFindingStatus::Open,
+                "same",
+            ),
         ]));
         assert_eq!(decision.deduplicated_findings.len(), 1);
         assert_eq!(decision.duplicate_fingerprint_count, 1);

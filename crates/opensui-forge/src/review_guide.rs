@@ -367,7 +367,11 @@ mod tests {
     fn strict_coverage_accepts_every_changed_file_exactly_once() {
         let guide = guide();
         let validation = validate_coverage(
-            &["src/lib.rs".into(), "src/other.rs".into(), "Cargo.lock".into()],
+            &[
+                "src/lib.rs".into(),
+                "src/other.rs".into(),
+                "Cargo.lock".into(),
+            ],
             &guide,
         )
         .unwrap();

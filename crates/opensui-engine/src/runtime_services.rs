@@ -220,8 +220,7 @@ impl OrchestratorEngine {
         // P1-14 R3b: manual regeneration uses the exact same evidence contract as the
         // automatic path — `ready` requires real parsed diff entries with hunks plus
         // complete coverage; anything else persists as `degraded`.
-        let has_diff_evidence =
-            opensui_forge::has_parsed_diff_evidence(unified_diff.as_deref());
+        let has_diff_evidence = opensui_forge::has_parsed_diff_evidence(unified_diff.as_deref());
         // Reserve the generation sequence before generation work begins: a regeneration that
         // started earlier always carries the lower sequence even when it commits later.
         let repo = opensui_forge::ForgeRepository::new(self.db());
@@ -426,8 +425,7 @@ impl OrchestratorEngine {
             // without the server ever re-exposing raw `ics_` bearer strings.
             let tokens = self.db().list_ics_feed_tokens().await?;
             for entry in tokens {
-                if entry.revoked_at.is_none()
-                    && ics_token_fingerprint(&entry.token) == token_or_id
+                if entry.revoked_at.is_none() && ics_token_fingerprint(&entry.token) == token_or_id
                 {
                     revoked = self.db().revoke_ics_feed_token(&entry.token).await?;
                     break;
@@ -529,7 +527,9 @@ impl OrchestratorEngine {
                 MAX_VAULT_RECOVERY_TICKETS,
                 |previous| {
                     let invalid_binding = || {
-                        opensui_db::DbError::InvalidInput("invalid webhook credential binding".into())
+                        opensui_db::DbError::InvalidInput(
+                            "invalid webhook credential binding".into(),
+                        )
                     };
                     let reference = serde_json::from_str(&previous.url_secret_ref)
                         .map_err(|_| invalid_binding())?;

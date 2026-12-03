@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use opensui_vault::RedactionRegistry;
 use serde::{Deserialize, Serialize};
 
-use crate::types::{CheckAnnotation, blake3_hex};
+use crate::types::{blake3_hex, CheckAnnotation};
 
 pub const DEFAULT_LOG_TAIL_CHARS: usize = 12_000;
 pub const DEFAULT_LOG_TAIL_LINES: usize = 200;
@@ -197,9 +197,25 @@ fn tail_lines(lines: &[String], max_lines: usize) -> Vec<String> {
 pub fn is_error_evidence(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     [
-        "error[", "error:", "failed", "failure", "assertionerror", "panic", "exit code",
-        "npm err", "typecheck", "lint", "timeout", "timed out", "econnreset", "etimedout",
-        "rate limit", "runner lost", "command not found", "no such file", "exception",
+        "error[",
+        "error:",
+        "failed",
+        "failure",
+        "assertionerror",
+        "panic",
+        "exit code",
+        "npm err",
+        "typecheck",
+        "lint",
+        "timeout",
+        "timed out",
+        "econnreset",
+        "etimedout",
+        "rate limit",
+        "runner lost",
+        "command not found",
+        "no such file",
+        "exception",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -262,27 +278,51 @@ pub fn classify_failure(reduced: &ReducedLog) -> CiFailureClassification {
     let signature = failure_signature(&evidence);
 
     let has_real_code_signal = [
-        "error[", "error:", "assertionerror", "panic", "failed test", "test failed",
-        "typecheck failed", "lint failed", "compilation failed",
+        "error[",
+        "error:",
+        "assertionerror",
+        "panic",
+        "failed test",
+        "test failed",
+        "typecheck failed",
+        "lint failed",
+        "compilation failed",
     ]
     .iter()
     .any(|needle| text.contains(needle));
     let has_flaky_signal = [
-        "econnreset", "etimedout", "network reset", "artifact upload timeout",
-        "runner lost communication", "rate limited", "rate limit", "502 bad gateway",
-        "503 service unavailable", "504 gateway timeout", "package registry", "flaky",
+        "econnreset",
+        "etimedout",
+        "network reset",
+        "artifact upload timeout",
+        "runner lost communication",
+        "rate limited",
+        "rate limit",
+        "502 bad gateway",
+        "503 service unavailable",
+        "504 gateway timeout",
+        "package registry",
+        "flaky",
     ]
     .iter()
     .any(|needle| text.contains(needle));
     let has_environment_signal = [
-        "command not found", "missing tool", "version mismatch", "cache corruption",
-        "setup step failed", "no such file or directory", "permission denied",
+        "command not found",
+        "missing tool",
+        "version mismatch",
+        "cache corruption",
+        "setup step failed",
+        "no such file or directory",
+        "permission denied",
     ]
     .iter()
     .any(|needle| text.contains(needle));
     let has_external_dep_signal = [
-        "upstream dependency", "dependency unavailable", "external service unavailable",
-        "service unavailable dependency", "api is down",
+        "upstream dependency",
+        "dependency unavailable",
+        "external service unavailable",
+        "service unavailable dependency",
+        "api is down",
     ]
     .iter()
     .any(|needle| text.contains(needle));
@@ -450,7 +490,9 @@ pub fn evaluate_auto_heal_action(
             } else {
                 AutoHealDecision {
                     action: AutoHealAction::EscalateNeedsYou,
-                    reasons: vec!["unknown failure lacks sufficient evidence after diagnostic rerun".into()],
+                    reasons: vec![
+                        "unknown failure lacks sufficient evidence after diagnostic rerun".into(),
+                    ],
                 }
             }
         }
@@ -554,17 +596,22 @@ mod tests {
 
     #[test]
     fn classifier_detects_flaky_real_environment_and_external() {
-        let flaky = LogReducer::default().reduce("artifact upload timeout after ECONNRESET", &[], None);
+        let flaky =
+            LogReducer::default().reduce("artifact upload timeout after ECONNRESET", &[], None);
         assert_eq!(classify_failure(&flaky).class, CiFailureClass::FlakyInfra);
 
         let real = LogReducer::default().reduce("error[E0308]: mismatched types", &[], None);
         assert_eq!(classify_failure(&real).class, CiFailureClass::RealCode);
 
-        let env = LogReducer::default().reduce("setup step failed: cargo command not found", &[], None);
+        let env =
+            LogReducer::default().reduce("setup step failed: cargo command not found", &[], None);
         assert_eq!(classify_failure(&env).class, CiFailureClass::Environment);
 
         let external = LogReducer::default().reduce("upstream dependency unavailable", &[], None);
-        assert_eq!(classify_failure(&external).class, CiFailureClass::ExternalDep);
+        assert_eq!(
+            classify_failure(&external).class,
+            CiFailureClass::ExternalDep
+        );
     }
 
     #[test]
@@ -621,7 +668,8 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            evaluate_auto_heal_action(CiFailureClass::RealCode, HealingBudget::default(), &input).action,
+            evaluate_auto_heal_action(CiFailureClass::RealCode, HealingBudget::default(), &input)
+                .action,
             AutoHealAction::HaltHumanBranchChanged
         );
     }

@@ -5,7 +5,7 @@ use opensui_forge::{
     CapabilitySet, CheckRun, CiLogTail, CreateIssueRequest, ForgeResult, IssueDetail,
     IssueStateCategory, IssueTracker, MergePullRequestRequest, MergePullRequestResult, Page,
     PullRequestDetail, PullRequestProvider, PullRequestRemark, PullRequestReviewListing,
-    PullRequestState, ReviewThread, RerunFailedJobsResult, SubmitReviewRequest, SubmittedReview,
+    PullRequestState, RerunFailedJobsResult, ReviewThread, SubmitReviewRequest, SubmittedReview,
 };
 
 use crate::auth::GitHubCredential;
@@ -138,8 +138,14 @@ impl PullRequestProvider for GitHubForgeAdapter {
         self.pull_requests.pull_request_capabilities()
     }
 
-    async fn get_pull_request(&self, repository: &str, number: u64) -> ForgeResult<PullRequestDetail> {
-        self.pull_requests.get_pull_request(repository, number).await
+    async fn get_pull_request(
+        &self,
+        repository: &str,
+        number: u64,
+    ) -> ForgeResult<PullRequestDetail> {
+        self.pull_requests
+            .get_pull_request(repository, number)
+            .await
     }
 
     async fn list_pull_requests(
@@ -148,19 +154,38 @@ impl PullRequestProvider for GitHubForgeAdapter {
         state: PullRequestState,
         cursor: Option<String>,
     ) -> ForgeResult<Page<PullRequestDetail>> {
-        self.pull_requests.list_pull_requests(repository, state, cursor).await
+        self.pull_requests
+            .list_pull_requests(repository, state, cursor)
+            .await
     }
 
-    async fn list_review_threads(&self, repository: &str, number: u64) -> ForgeResult<Vec<ReviewThread>> {
-        self.pull_requests.list_review_threads(repository, number).await
+    async fn list_review_threads(
+        &self,
+        repository: &str,
+        number: u64,
+    ) -> ForgeResult<Vec<ReviewThread>> {
+        self.pull_requests
+            .list_review_threads(repository, number)
+            .await
     }
 
-    async fn list_remarks(&self, repository: &str, number: u64) -> ForgeResult<Vec<PullRequestRemark>> {
+    async fn list_remarks(
+        &self,
+        repository: &str,
+        number: u64,
+    ) -> ForgeResult<Vec<PullRequestRemark>> {
         self.pull_requests.list_remarks(repository, number).await
     }
 
-    async fn create_pull_request_comment(&self, repository: &str, number: u64, body: &str) -> ForgeResult<String> {
-        self.pull_requests.create_pull_request_comment(repository, number, body).await
+    async fn create_pull_request_comment(
+        &self,
+        repository: &str,
+        number: u64,
+        body: &str,
+    ) -> ForgeResult<String> {
+        self.pull_requests
+            .create_pull_request_comment(repository, number, body)
+            .await
     }
 
     async fn reply_to_review_thread(
@@ -170,7 +195,9 @@ impl PullRequestProvider for GitHubForgeAdapter {
         thread: &ReviewThread,
         body: &str,
     ) -> ForgeResult<String> {
-        self.pull_requests.reply_to_review_thread(repository, number, thread, body).await
+        self.pull_requests
+            .reply_to_review_thread(repository, number, thread, body)
+            .await
     }
 
     async fn resolve_review_thread(
@@ -191,7 +218,9 @@ impl PullRequestProvider for GitHubForgeAdapter {
         number: u64,
         request: &SubmitReviewRequest,
     ) -> ForgeResult<SubmittedReview> {
-        self.pull_requests.submit_review(repository, number, request).await
+        self.pull_requests
+            .submit_review(repository, number, request)
+            .await
     }
 
     async fn list_reviews(
@@ -212,11 +241,19 @@ impl PullRequestProvider for GitHubForgeAdapter {
         number: u64,
         request: &MergePullRequestRequest,
     ) -> ForgeResult<MergePullRequestResult> {
-        self.pull_requests.merge_pull_request(repository, number, request).await
+        self.pull_requests
+            .merge_pull_request(repository, number, request)
+            .await
     }
 
-    async fn list_check_runs(&self, repository: &str, head_sha: &str) -> ForgeResult<Vec<CheckRun>> {
-        self.pull_requests.list_check_runs(repository, head_sha).await
+    async fn list_check_runs(
+        &self,
+        repository: &str,
+        head_sha: &str,
+    ) -> ForgeResult<Vec<CheckRun>> {
+        self.pull_requests
+            .list_check_runs(repository, head_sha)
+            .await
     }
 
     async fn fetch_ci_log_tail(
@@ -225,7 +262,9 @@ impl PullRequestProvider for GitHubForgeAdapter {
         check: &CheckRun,
         max_chars: usize,
     ) -> ForgeResult<CiLogTail> {
-        self.pull_requests.fetch_ci_log_tail(repository, check, max_chars).await
+        self.pull_requests
+            .fetch_ci_log_tail(repository, check, max_chars)
+            .await
     }
 
     async fn rerun_failed_jobs(
@@ -233,7 +272,9 @@ impl PullRequestProvider for GitHubForgeAdapter {
         repository: &str,
         failed_checks: &[CheckRun],
     ) -> ForgeResult<RerunFailedJobsResult> {
-        self.pull_requests.rerun_failed_jobs(repository, failed_checks).await
+        self.pull_requests
+            .rerun_failed_jobs(repository, failed_checks)
+            .await
     }
 }
 
@@ -256,16 +297,32 @@ impl IssueTracker for GitHubForgeAdapter {
         self.issues.list_issues(scope, state, cursor).await
     }
 
-    async fn create_issue(&self, scope: &str, request: &CreateIssueRequest) -> ForgeResult<IssueDetail> {
+    async fn create_issue(
+        &self,
+        scope: &str,
+        request: &CreateIssueRequest,
+    ) -> ForgeResult<IssueDetail> {
         self.issues.create_issue(scope, request).await
     }
 
-    async fn comment_on_issue(&self, scope: &str, issue_key: &str, body: &str) -> ForgeResult<String> {
+    async fn comment_on_issue(
+        &self,
+        scope: &str,
+        issue_key: &str,
+        body: &str,
+    ) -> ForgeResult<String> {
         self.issues.comment_on_issue(scope, issue_key, body).await
     }
 
-    async fn set_issue_state(&self, scope: &str, issue_key: &str, state_name: &str) -> ForgeResult<IssueDetail> {
-        self.issues.set_issue_state(scope, issue_key, state_name).await
+    async fn set_issue_state(
+        &self,
+        scope: &str,
+        issue_key: &str,
+        state_name: &str,
+    ) -> ForgeResult<IssueDetail> {
+        self.issues
+            .set_issue_state(scope, issue_key, state_name)
+            .await
     }
 }
 

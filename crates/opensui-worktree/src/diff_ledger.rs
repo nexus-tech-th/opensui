@@ -32,7 +32,9 @@ impl DiffLedger {
             }
         }
 
-        let numstat = run_git(cwd, &["diff", "HEAD", "--numstat"]).await.unwrap_or_default();
+        let numstat = run_git(cwd, &["diff", "HEAD", "--numstat"])
+            .await
+            .unwrap_or_default();
         let mut insertions = 0u64;
         let mut deletions = 0u64;
         for line in numstat.lines() {
@@ -72,7 +74,9 @@ mod tests {
         tokio::fs::create_dir_all(&repo).await.unwrap();
 
         run_git(&repo, &["init", "-b", "main"]).await.unwrap();
-        run_git(&repo, &["config", "user.name", "Test"]).await.unwrap();
+        run_git(&repo, &["config", "user.name", "Test"])
+            .await
+            .unwrap();
         run_git(&repo, &["config", "user.email", "test@opensui.local"])
             .await
             .unwrap();
@@ -83,7 +87,10 @@ mod tests {
         run_git(&repo, &["commit", "-m", "init"]).await.unwrap();
 
         let mgr = WorktreeManager::new(&wts);
-        let wt = mgr.create_worktree(&repo, "task-01", Some("HEAD")).await.unwrap();
+        let wt = mgr
+            .create_worktree(&repo, "task-01", Some("HEAD"))
+            .await
+            .unwrap();
 
         // Capture checkpoint at v2
         tokio::fs::write(wt.worktree_path.join("hello.txt"), "v2\n")
@@ -94,7 +101,9 @@ mod tests {
             .unwrap();
         assert!(chk.git_ref.starts_with("refs/opensui/checkpoints/thr_1/1"));
 
-        let diff = DiffLedger::capture_diff(&wt.worktree_path, 8192).await.unwrap();
+        let diff = DiffLedger::capture_diff(&wt.worktree_path, 8192)
+            .await
+            .unwrap();
         assert!(diff.changed_files.contains(&"hello.txt".to_string()));
         assert_eq!(diff.insertions, 1);
 

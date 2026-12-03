@@ -104,7 +104,10 @@ impl VisualTestPlan {
                 issues.push(format!("duplicate assertion id '{}'", assertion.id));
             }
             if assertion.action.trim().is_empty() {
-                issues.push(format!("assertion '{}' action must not be empty", assertion.id));
+                issues.push(format!(
+                    "assertion '{}' action must not be empty",
+                    assertion.id
+                ));
             }
             if assertion.expected_before_action.trim().is_empty() {
                 issues.push(format!(
@@ -170,7 +173,10 @@ mod tests {
                 diff_hash: format!("blake3:{}", "a".repeat(64)),
                 acceptance_criteria: vec!["user can save offline draft".to_string()],
             },
-            setup: vec!["start backend".to_string(), "seed draft fixture".to_string()],
+            setup: vec![
+                "start backend".to_string(),
+                "seed draft fixture".to_string(),
+            ],
             assertions: vec![
                 VisualAssertion {
                     id: "open-drafts-screen".to_string(),
@@ -225,7 +231,8 @@ mod tests {
     #[test]
     fn javascript_injection_is_rejected_for_user_flow_tests() {
         let mut plan = valid_plan();
-        plan.assertions[0].action = "call page.evaluate(() => document.querySelector('button').click())".to_string();
+        plan.assertions[0].action =
+            "call page.evaluate(() => document.querySelector('button').click())".to_string();
         let err = plan.validate_pre_execution(Utc::now()).unwrap_err();
         assert!(err
             .issues

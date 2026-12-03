@@ -35,14 +35,18 @@ impl BurnRateAnalyzer {
         let mut points: Vec<WindowPoint> = snapshots
             .iter()
             .filter_map(|snapshot| {
-                snapshot.windows.iter().find(|window| window.id == window_id).map(|window| {
-                    (
-                        snapshot.checked_at,
-                        window.used_percent.clamp(0.0, 100.0),
-                        window.resets_at,
-                        window.window_duration_mins,
-                    )
-                })
+                snapshot
+                    .windows
+                    .iter()
+                    .find(|window| window.id == window_id)
+                    .map(|window| {
+                        (
+                            snapshot.checked_at,
+                            window.used_percent.clamp(0.0, 100.0),
+                            window.resets_at,
+                            window.window_duration_mins,
+                        )
+                    })
             })
             .collect();
         points.sort_by_key(|point| point.0);
@@ -94,7 +98,10 @@ impl BurnRateAnalyzer {
         };
         let summary = match projected_exhaustion_seconds {
             Some(seconds) if seconds >= 90 => {
-                format!("projected to hit limit in ~{}m at current burn", seconds / 60)
+                format!(
+                    "projected to hit limit in ~{}m at current burn",
+                    seconds / 60
+                )
             }
             Some(_) => "projected to hit limit in under a minute at current burn".to_string(),
             None => "no positive burn-rate projection available".to_string(),
@@ -158,6 +165,9 @@ mod tests {
             .analyze("primary", &snapshots, now)
             .unwrap();
         assert!(projection.burn_rate_percent_per_minute >= 0.0);
-        assert!(projection.summary.contains("projected") || projection.burn_rate_percent_per_minute == 0.0);
+        assert!(
+            projection.summary.contains("projected")
+                || projection.burn_rate_percent_per_minute == 0.0
+        );
     }
 }

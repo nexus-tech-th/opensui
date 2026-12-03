@@ -1,5 +1,5 @@
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -82,7 +82,6 @@ impl ForgeReviewClientFactory for FakeFactory {
         Ok(Arc::new(self.provider.clone()))
     }
 }
-
 
 struct SharedFactory {
     provider: Arc<dyn PullRequestProvider>,
@@ -250,9 +249,7 @@ async fn posting_row(
     .unwrap()
 }
 
-async fn initial_posting_audit(
-    db: &Database,
-) -> (String, String, Option<String>, Option<String>) {
+async fn initial_posting_audit(db: &Database) -> (String, String, Option<String>, Option<String>) {
     sqlx::query_as(
         "SELECT actor_type, json_extract(payload_json, '$.outcome'), json_extract(payload_json, '$.status'), json_extract(payload_json, '$.reason') FROM audit_events WHERE action = 'forge.pr.review_post' ORDER BY rowid DESC LIMIT 1",
     )
@@ -368,7 +365,12 @@ async fn local_only_decision_has_no_outbox_and_post_later_requeues_same_generati
     assert_eq!((status.as_str(), reason), ("local_only", None));
     assert_eq!(
         initial_posting_audit(&db).await,
-        ("system".into(), "local_only".into(), Some("local_only".into()), None)
+        (
+            "system".into(),
+            "local_only".into(),
+            Some("local_only".into()),
+            None
+        )
     );
     let outbox_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM outbox_effects WHERE kind = 'FORGE_SUBMIT_REVIEW'",
@@ -568,11 +570,18 @@ async fn superseded_generation_never_posts_and_newer_generation_posts_once() {
     assert_eq!((generation, status.as_str()), (2, "posted"));
 }
 
-
 #[tokio::test]
 async fn newer_decision_waits_for_in_flight_post_then_posts_latest_in_order() {
     let (_tmp, db, engine, pr_id) = setup("head-a").await;
-    decide(&engine, &pr_id, "approve", Some("first"), true, Some("head-a")).await;
+    decide(
+        &engine,
+        &pr_id,
+        "approve",
+        Some("first"),
+        true,
+        Some("head-a"),
+    )
+    .await;
     let inner = FakeForgeProvider::new();
     inner.insert_pull_request(detail("head-a"));
     let blocking = Arc::new(BlockingFirstSubmitProvider {
@@ -587,12 +596,13 @@ async fn newer_decision_waits_for_in_flight_post_then_posts_latest_in_order() {
 
     let first = claim_review_effect(&db, 1).await;
     let runner_engine = engine.clone();
-    let runner = tokio::spawn(async move {
-        runner_engine.run_claimed_outbox_effect(&first).await
-    });
-    tokio::time::timeout(std::time::Duration::from_secs(2), blocking.started.notified())
-        .await
-        .expect("first submit should be in flight");
+    let runner = tokio::spawn(async move { runner_engine.run_claimed_outbox_effect(&first).await });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        blocking.started.notified(),
+    )
+    .await
+    .expect("first submit should be in flight");
 
     decide(
         &engine,
@@ -613,12 +623,19 @@ async fn newer_decision_waits_for_in_flight_post_then_posts_latest_in_order() {
     let second = claim_review_effect(&db, 2).await;
     engine.run_claimed_outbox_effect(&second).await.unwrap();
     let requests = inner.recorded_review_requests();
-    assert_eq!(requests.len(), 2, "the in-flight first post may land, then the newer generation must land");
+    assert_eq!(
+        requests.len(),
+        2,
+        "the in-flight first post may land, then the newer generation must land"
+    );
     assert!(requests[0].body.contains("generation=1"));
     assert!(requests[1].body.contains("generation=2"));
     assert_eq!(requests[1].event, ReviewEvent::RequestChanges);
     let (generation, status, _, event, _, _) = posting_row(&db, &pr_id).await;
-    assert_eq!((generation, status.as_str(), event.as_deref()), (2, "posted", Some("REQUEST_CHANGES")));
+    assert_eq!(
+        (generation, status.as_str(), event.as_deref()),
+        (2, "posted", Some("REQUEST_CHANGES"))
+    );
     let superseded: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM audit_events WHERE action = 'forge.pr.review_post' AND json_extract(payload_json, '$.outcome') = 'superseded'",
     )
@@ -631,10 +648,34 @@ async fn newer_decision_waits_for_in_flight_post_then_posts_latest_in_order() {
 #[tokio::test]
 async fn foreign_wrong_commit_wrong_state_or_wrong_body_markers_are_never_adopted() {
     for (name, author, commit, state, wrong_body) in [
-        ("foreign", Some("attacker"), Some("head-a"), PullRequestReviewState::Approved, false),
-        ("wrong-commit", Some("fake-owner"), Some("other-head"), PullRequestReviewState::Approved, false),
-        ("dismissed", Some("fake-owner"), Some("head-a"), PullRequestReviewState::Dismissed, false),
-        ("wrong-body", Some("fake-owner"), Some("head-a"), PullRequestReviewState::Approved, true),
+        (
+            "foreign",
+            Some("attacker"),
+            Some("head-a"),
+            PullRequestReviewState::Approved,
+            false,
+        ),
+        (
+            "wrong-commit",
+            Some("fake-owner"),
+            Some("other-head"),
+            PullRequestReviewState::Approved,
+            false,
+        ),
+        (
+            "dismissed",
+            Some("fake-owner"),
+            Some("head-a"),
+            PullRequestReviewState::Dismissed,
+            false,
+        ),
+        (
+            "wrong-body",
+            Some("fake-owner"),
+            Some("head-a"),
+            PullRequestReviewState::Approved,
+            true,
+        ),
     ] {
         let (_tmp, db, engine, pr_id) = setup("head-a").await;
         decide(&engine, &pr_id, "approve", None, true, Some("head-a")).await;
@@ -668,7 +709,15 @@ async fn foreign_wrong_commit_wrong_state_or_wrong_body_markers_are_never_adopte
 #[tokio::test]
 async fn exact_authenticated_request_changes_review_is_adopted() {
     let (_tmp, db, engine, pr_id) = setup("head-a").await;
-    decide(&engine, &pr_id, "request_changes", Some("fix this"), true, Some("head-a")).await;
+    decide(
+        &engine,
+        &pr_id,
+        "request_changes",
+        Some("fix this"),
+        true,
+        Some("head-a"),
+    )
+    .await;
     let provider = FakeForgeProvider::new();
     provider.insert_pull_request(detail("head-a"));
     let marker = format!("<!-- opensui-owner-review:pr_id={pr_id}:generation=1 -->");
@@ -690,7 +739,10 @@ async fn exact_authenticated_request_changes_review_is_adopted() {
     engine.run_claimed_outbox_effect(&claim).await.unwrap();
     assert!(provider.recorded_review_requests().is_empty());
     let (_, status, _, event, _, _) = posting_row(&db, &pr_id).await;
-    assert_eq!((status.as_str(), event.as_deref()), ("posted", Some("REQUEST_CHANGES")));
+    assert_eq!(
+        (status.as_str(), event.as_deref()),
+        ("posted", Some("REQUEST_CHANGES"))
+    );
 }
 
 #[tokio::test]
@@ -700,9 +752,7 @@ async fn exact_authenticated_fallback_comment_is_adopted_as_comment() {
     let provider = FakeForgeProvider::new();
     provider.insert_pull_request(detail("head-a"));
     let marker = format!("<!-- opensui-owner-review:pr_id={pr_id}:generation=1 -->");
-    let fallback = format!(
-        "Approved in OpenSUI for reviewed head `head-a`.\n\n{marker}"
-    );
+    let fallback = format!("Approved in OpenSUI for reviewed head `head-a`.\n\n{marker}");
     provider.insert_review(
         "opensui/mobile-parity",
         42,
@@ -723,7 +773,11 @@ async fn exact_authenticated_fallback_comment_is_adopted_as_comment() {
     let (_, status, reason, event, _, _) = posting_row(&db, &pr_id).await;
     assert_eq!(
         (status.as_str(), reason.as_deref(), event.as_deref()),
-        ("posted_as_comment", Some("own_pull_request"), Some("COMMENT"))
+        (
+            "posted_as_comment",
+            Some("own_pull_request"),
+            Some("COMMENT")
+        )
     );
 }
 
@@ -789,7 +843,10 @@ async fn owner_retry_while_terminal_worker_is_unsettled_creates_runnable_dispatc
     assert_eq!(retry.payload["dispatch_seq"], 2);
     engine.run_claimed_outbox_effect(&retry).await.unwrap();
     let (_, status, _, event, _, _) = posting_row(&db, &pr_id).await;
-    assert_eq!((status.as_str(), event.as_deref()), ("posted", Some("APPROVE")));
+    assert_eq!(
+        (status.as_str(), event.as_deref()),
+        ("posted", Some("APPROVE"))
+    );
 }
 
 #[tokio::test]
@@ -1050,7 +1107,11 @@ async fn manual_retry_after_terminal_failure_inserts_a_fresh_dispatch_intent() {
     .fetch_all(db.pool())
     .await
     .unwrap();
-    assert_eq!(rows.len(), 2, "manual retry must create a new per-dispatch intent");
+    assert_eq!(
+        rows.len(),
+        2,
+        "manual retry must create a new per-dispatch intent"
+    );
     assert_eq!(rows[0].0, first.id);
     assert_eq!(rows[1].3, format!("forge-submit-review:{pr_id}:1:2"));
     assert_eq!((rows[1].1.as_str(), rows[1].2), ("PENDING", 0));
@@ -1182,7 +1243,10 @@ async fn target_aware_factory_receives_github_dot_com_host_and_repository() {
     assert_eq!(factory.calls.load(Ordering::SeqCst), 1);
     assert_eq!(
         factory.targets.lock().unwrap().as_slice(),
-        &[("github.com".to_string(), "opensui/mobile-parity".to_string())]
+        &[(
+            "github.com".to_string(),
+            "opensui/mobile-parity".to_string()
+        )]
     );
 }
 
@@ -1194,7 +1258,10 @@ async fn production_factory_refuses_non_github_dot_com_before_credential_resolut
             repository: "opensui/mobile-parity".into(),
         })
         .await;
-    assert!(matches!(err, Err(ForgeError::UnsupportedCapability(_))), "expected target refusal");
+    assert!(
+        matches!(err, Err(ForgeError::UnsupportedCapability(_))),
+        "expected target refusal"
+    );
 }
 
 #[tokio::test]

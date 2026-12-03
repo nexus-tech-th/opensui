@@ -5,7 +5,9 @@ use opensui_forge::{
 };
 use serde_json::json;
 
-use crate::parse::{actor, parse_datetime, parse_required_datetime, str_field, string_field, u64_field};
+use crate::parse::{
+    actor, parse_datetime, parse_required_datetime, str_field, string_field, u64_field,
+};
 use crate::rest::GitHubRestClient;
 
 #[derive(Clone)]
@@ -36,7 +38,10 @@ impl GitHubIssueTracker {
             .rest
             .get_paginated(
                 &format!("/repos/{scope}/issues/{issue_key}/comments"),
-                &format!("github:{}:{}:issue:{}:comments", self.host, scope, issue_key),
+                &format!(
+                    "github:{}:{}:issue:{}:comments",
+                    self.host, scope, issue_key
+                ),
                 RequestClass::Critical,
                 10,
             )
@@ -81,7 +86,9 @@ impl IssueTracker for GitHubIssueTracker {
             )
             .await?;
         let Some(array) = values.as_array() else {
-            return Err(ForgeError::MalformedData("github issue list was not an array".into()));
+            return Err(ForgeError::MalformedData(
+                "github issue list was not an array".into(),
+            ));
         };
         let mut items = Vec::new();
         for value in array {
@@ -115,8 +122,9 @@ impl IssueTracker for GitHubIssueTracker {
                 }),
             )
             .await?;
-        let number = u64_field(&response, "number")
-            .ok_or_else(|| ForgeError::MalformedData("github create issue response missing number".into()))?;
+        let number = u64_field(&response, "number").ok_or_else(|| {
+            ForgeError::MalformedData("github create issue response missing number".into())
+        })?;
         self.canonical_issue(scope, &number.to_string()).await
     }
 
@@ -137,8 +145,14 @@ impl IssueTracker for GitHubIssueTracker {
             .await?;
         response
             .get("id")
-            .and_then(|id| id.as_u64().map(|n| n.to_string()).or_else(|| id.as_str().map(str::to_string)))
-            .ok_or_else(|| ForgeError::MalformedData("github issue comment response missing id".into()))
+            .and_then(|id| {
+                id.as_u64()
+                    .map(|n| n.to_string())
+                    .or_else(|| id.as_str().map(str::to_string))
+            })
+            .ok_or_else(|| {
+                ForgeError::MalformedData("github issue comment response missing id".into())
+            })
     }
 
     async fn set_issue_state(
@@ -211,11 +225,16 @@ pub fn parse_issue_json(
         .iter()
         .filter_map(|comment| {
             Some(IssueComment {
-                external_id: comment
-                    .get("id")
-                    .and_then(|id| id.as_u64().map(|n| n.to_string()).or_else(|| id.as_str().map(str::to_string)))?,
-                author: actor(comment.get("user"), str_field(comment, "author_association"))
-                    .unwrap_or_else(|| opensui_forge::ActorIdentity::new("unknown")),
+                external_id: comment.get("id").and_then(|id| {
+                    id.as_u64()
+                        .map(|n| n.to_string())
+                        .or_else(|| id.as_str().map(str::to_string))
+                })?,
+                author: actor(
+                    comment.get("user"),
+                    str_field(comment, "author_association"),
+                )
+                .unwrap_or_else(|| opensui_forge::ActorIdentity::new("unknown")),
                 body: string_field(comment, "body").unwrap_or_default(),
                 created_at: parse_datetime(str_field(comment, "created_at"))?,
                 updated_at: parse_datetime(str_field(comment, "updated_at")),
