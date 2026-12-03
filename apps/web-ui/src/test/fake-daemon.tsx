@@ -263,6 +263,11 @@ export function text(body: string, status: number): Response {
   return new Response(body, { status });
 }
 
+/** Same gate as the daemon: review posting targets only GitHub pull requests on github.com. */
+function isGithubDotComPostingTarget(pr: Pick<ForgePrSummaryDto, 'provider' | 'host'>): boolean {
+  return pr.provider?.toLowerCase() === 'github' && pr.host?.toLowerCase() === 'github.com';
+}
+
 export function createFakeDaemon() {
   const data = {
     providerInstances: [providerInstance()],
@@ -874,8 +879,13 @@ export function createFakeDaemon() {
       if (expected !== posting.generation) {
         return json({ error: 'forge_pr_review_post_conflict', reason: 'stale_generation', generation: posting.generation, posting_status: posting.status, posting_reason: posting.reason, message: 'This review changed after the page was loaded. Refresh the pull request before posting again.' }, 409);
       }
-      if (posting.status !== 'failed' && posting.status !== 'local_only') {
-        return json({ error: 'forge_pr_review_post_conflict', reason: 'not_postable', generation: posting.generation, posting_status: posting.status, posting_reason: posting.reason, message: 'This review is not currently in a state that can be posted to GitHub.' }, 409);
+      // Mirror the daemon's gate: only failed/local-only decisions with a reviewed head on a
+      // github.com pull request can be queued again.
+      const forgeSupported = isGithubDotComPostingTarget(pr);
+      const headMissing = !posting.reviewed_head_sha;
+      if ((posting.status !== 'failed' && posting.status !== 'local_only') || headMissing || !forgeSupported) {
+        const postingReason = !forgeSupported ? 'unsupported_forge' : headMissing ? 'no_reviewed_head' : posting.reason;
+        return json({ error: 'forge_pr_review_post_conflict', reason: 'not_postable', generation: posting.generation, posting_status: posting.status, posting_reason: postingReason, message: 'This review is not currently in a state that can be posted to GitHub.' }, 409);
       }
       const stamp = now();
       pr.owner_review_posting = {
@@ -913,15 +923,16 @@ export function createFakeDaemon() {
       pr.owner_reviewed_at = stamp;
       const previous = pr.owner_review_posting;
       const generation = (previous?.generation ?? 0) + 1;
+      const forgeSupported = isGithubDotComPostingTarget(pr);
       const status = !postToForge
         ? 'local_only'
-        : pr.provider !== 'github'
+        : !forgeSupported
           ? 'not_posted'
           : pr.owner_reviewed_head_sha
             ? 'pending'
             : 'not_posted';
       const reason = status === 'not_posted'
-        ? (pr.provider !== 'github' ? 'unsupported_forge' : 'no_reviewed_head')
+        ? (!forgeSupported ? 'unsupported_forge' : 'no_reviewed_head')
         : null;
       pr.owner_review_posting = {
         generation,

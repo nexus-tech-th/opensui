@@ -48,7 +48,7 @@ function postingReasonText(reason: string | null | undefined): string {
     case 'forge_unavailable':
       return 'GitHub posting is unavailable on this daemon';
     case 'unsupported_forge':
-      return 'this pull request is not on GitHub';
+      return 'only pull requests on github.com can be posted';
     case 'no_credentials':
       return 'no GitHub credential is configured';
     case 'head_moved':

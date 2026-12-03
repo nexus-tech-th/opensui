@@ -977,7 +977,7 @@ export interface ForgeReviewResponse {
   owner_reviewed_head_sha: string | null;
   owner_reviewed_at: string | null;
   post_to_forge?: boolean;
-  posting?: OwnerReviewPostingDto;
+  posting: OwnerReviewPostingDto | null;
 }
 
 export interface ForgeReviewPostRequest {
