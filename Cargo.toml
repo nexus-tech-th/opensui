@@ -39,7 +39,7 @@ base64 = "0.22"
 blake2 = "0.10.6"
 blake3 = "1"
 bytes = "1"
-chacha20poly1305 = "0.10"
+chacha20poly1305 = "0.11"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10.4"
 clap = { version = "4", features = ["derive", "env"] }
