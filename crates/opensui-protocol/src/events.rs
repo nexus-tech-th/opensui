@@ -24,6 +24,7 @@ pub enum OutboxKind {
     RetryRateLimit,
     PlaybookGateReconcile,
     PlaybookAdvance,
+    ForgeSubmitReview,
 }
 
 impl OutboxKind {
@@ -37,6 +38,7 @@ impl OutboxKind {
             Self::RetryRateLimit => "RETRY_RATE_LIMIT",
             Self::PlaybookGateReconcile => "PLAYBOOK_GATE_RECONCILE",
             Self::PlaybookAdvance => "PLAYBOOK_ADVANCE",
+            Self::ForgeSubmitReview => "FORGE_SUBMIT_REVIEW",
         }
     }
 
@@ -49,6 +51,7 @@ impl OutboxKind {
             "RETRY_RATE_LIMIT" => Self::RetryRateLimit,
             "PLAYBOOK_GATE_RECONCILE" => Self::PlaybookGateReconcile,
             "PLAYBOOK_ADVANCE" => Self::PlaybookAdvance,
+            "FORGE_SUBMIT_REVIEW" => Self::ForgeSubmitReview,
             _ => Self::StartTurn,
         }
     }

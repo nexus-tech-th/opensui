@@ -26,6 +26,10 @@ pub enum ForgeError {
     ReviewGuideCoverage(String),
     #[error("invalid input: {0}")]
     InvalidInput(String),
+    #[error("forge rejected the request as unprocessable: {message}")]
+    UnprocessableEntity { message: String },
+    #[error("paginated provider listing for {operation} exceeded safety cap of {pages} pages")]
+    PaginationIncomplete { operation: String, pages: u32 },
     #[error("provider transport error: {0}")]
     Transport(String),
     #[error("provider returned malformed data: {0}")]

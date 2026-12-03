@@ -730,18 +730,28 @@ async fn review_evidence_conflicts_are_structured_and_honest_at_http() {
                 "branch":"evidence/honesty", "head_sha":"abc123",
                 "files":[{"path":"src/lib.rs","additions":3,"deletions":1}]
             })),
-        ).await;
+        )
+        .await;
         assert_eq!(status, StatusCode::CREATED, "{text}");
         value
     };
     let pr_id = pr["id"].as_str().unwrap().to_string();
     // Generate a guide row so genuine evidence exists.
     let guide = {
-        let (status, text, value) = request(&router, Method::GET, &format!("/api/forge/prs/{pr_id}/guide"), None).await;
+        let (status, text, value) = request(
+            &router,
+            Method::GET,
+            &format!("/api/forge/prs/{pr_id}/guide"),
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{text}");
         value
     };
-    let guide_id = guide["guide_id"].as_str().expect("the guide DTO exposes its row id").to_string();
+    let guide_id = guide["guide_id"]
+        .as_str()
+        .expect("the guide DTO exposes its row id")
+        .to_string();
     let seq = guide["generation_seq"].as_i64().unwrap();
 
     // seq without guide_id is half-evidence: structured rejection, honest reason, no write.
@@ -750,12 +760,19 @@ async fn review_evidence_conflicts_are_structured_and_honest_at_http() {
         Method::POST,
         &format!("/api/forge/prs/{pr_id}/review"),
         Some(json!({"decision":"approve","guide_generation_seq":seq})),
-    ).await;
+    )
+    .await;
     assert_eq!(status, StatusCode::CONFLICT, "{text}");
     assert_eq!(value["error"], "forge_pr_review_evidence_conflict");
     assert_eq!(value["reason"], "guide_evidence_incomplete");
-    assert!(value["message"].as_str().unwrap().contains("evidence"), "honest copy, not head-movement: {text}");
-    assert!(value.get("expected_head_sha").is_none(), "no head-conflict dressing on evidence conflicts");
+    assert!(
+        value["message"].as_str().unwrap().contains("evidence"),
+        "honest copy, not head-movement: {text}"
+    );
+    assert!(
+        value.get("expected_head_sha").is_none(),
+        "no head-conflict dressing on evidence conflicts"
+    );
 
     // guide_id without seq is likewise half-evidence.
     let (status, text, value) = request(
@@ -763,7 +780,8 @@ async fn review_evidence_conflicts_are_structured_and_honest_at_http() {
         Method::POST,
         &format!("/api/forge/prs/{pr_id}/review"),
         Some(json!({"decision":"approve","guide_id":guide_id})),
-    ).await;
+    )
+    .await;
     assert_eq!(status, StatusCode::CONFLICT, "{text}");
     assert_eq!(value["reason"], "guide_evidence_incomplete");
 
@@ -773,7 +791,8 @@ async fn review_evidence_conflicts_are_structured_and_honest_at_http() {
         Method::POST,
         &format!("/api/forge/prs/{pr_id}/review"),
         Some(json!({"decision":"approve","guide_generation_seq":seq,"guide_id":"prg-foreign"})),
-    ).await;
+    )
+    .await;
     assert_eq!(status, StatusCode::CONFLICT, "{text}");
     assert_eq!(value["error"], "forge_pr_review_evidence_conflict");
     assert_eq!(value["reason"], "guide_id_mismatch");
@@ -784,9 +803,107 @@ async fn review_evidence_conflicts_are_structured_and_honest_at_http() {
         Method::POST,
         &format!("/api/forge/prs/{pr_id}/review"),
         Some(json!({"decision":"approve","guide_generation_seq":seq,"guide_id":guide_id})),
-    ).await;
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{text}");
     assert_eq!(value["status"], "approved");
+}
+
+#[tokio::test]
+async fn review_post_to_forge_validation_local_only_and_retry_endpoint_are_honest() {
+    let (_tmp, engine, router, _canary) = fixture().await;
+    let (status, text, pr) = request(
+        &router,
+        Method::POST,
+        "/api/forge/prs",
+        Some(json!({
+            "repo":"nexus-tech-th/opensui", "number":78,
+            "title":"Posting control",
+            "branch":"posting/control", "head_sha":"abc123",
+            "files":[{"path":"src/lib.rs","additions":3,"deletions":1}]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    let pr_id = pr["id"].as_str().unwrap();
+
+    for invalid_flag in [json!("yes"), json!(null)] {
+        let (status, text, _) = request(
+            &router,
+            Method::POST,
+            &format!("/api/forge/prs/{pr_id}/review"),
+            Some(json!({"decision":"approve","post_to_forge":invalid_flag})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(text.contains("post_to_forge must be a boolean"), "{text}");
+    }
+    let posting_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM pull_request_review_postings")
+            .fetch_one(engine.db().pool())
+            .await
+            .unwrap();
+    assert_eq!(posting_count, 0);
+
+    let (status, text, value) = request(
+        &router,
+        Method::POST,
+        &format!("/api/forge/prs/{pr_id}/review"),
+        Some(json!({"decision":"approve","post_to_forge":false,"expected_head_sha":"abc123"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(value["posting"]["status"], "local_only");
+    assert_eq!(value["posting"]["generation"], 1);
+    assert!(value["posting"]["reviewed_head_sha"].as_str() == Some("abc123"));
+    let outbox_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM outbox_effects WHERE kind = 'FORGE_SUBMIT_REVIEW'",
+    )
+    .fetch_one(engine.db().pool())
+    .await
+    .unwrap();
+    assert_eq!(outbox_count, 0);
+
+    let (status, text, value) = request(
+        &router,
+        Method::POST,
+        &format!("/api/forge/prs/{pr_id}/review/post"),
+        Some(json!({"expected_generation":99})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{text}");
+    assert_eq!(value["error"], "forge_pr_review_post_conflict");
+    assert_eq!(value["reason"], "stale_generation");
+    assert_eq!(value["generation"], 1);
+
+    let (status, text, value) = request(
+        &router,
+        Method::POST,
+        &format!("/api/forge/prs/{pr_id}/review/post"),
+        Some(json!({"expected_generation":1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(value["posting"]["status"], "pending");
+    let key: String = sqlx::query_scalar(
+        "SELECT idempotency_key FROM outbox_effects WHERE kind = 'FORGE_SUBMIT_REVIEW'",
+    )
+    .fetch_one(engine.db().pool())
+    .await
+    .unwrap();
+    assert_eq!(key, format!("forge-submit-review:{pr_id}:1:1"));
+
+    let (status, text, value) = request(
+        &router,
+        Method::POST,
+        &format!("/api/forge/prs/{pr_id}/review/post"),
+        Some(json!({"expected_generation":1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{text}");
+    assert_eq!(value["error"], "forge_pr_review_post_conflict");
+    assert_eq!(value["reason"], "not_postable");
+    assert_eq!(value["posting_status"], "pending");
 }
 
 #[tokio::test]
@@ -843,7 +960,10 @@ async fn session_mint_enforces_the_expected_boot_id_before_creating_anything() {
         .fetch_one(_engine.db().pool())
         .await
         .unwrap();
-    assert_eq!(rows, 0, "the mismatched mint created zero browser_sessions rows");
+    assert_eq!(
+        rows, 0,
+        "the mismatched mint created zero browser_sessions rows"
+    );
 
     // A matching expected boot id mints exactly as today, cookie included.
     let matching = router
@@ -879,7 +999,6 @@ async fn session_mint_enforces_the_expected_boot_id_before_creating_anything() {
         .unwrap();
     assert_eq!(absent.status(), StatusCode::OK);
 }
-
 
 #[tokio::test]
 async fn tauri_preflight_allows_the_complete_mint_header_set() {

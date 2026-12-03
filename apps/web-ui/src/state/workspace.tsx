@@ -232,7 +232,8 @@ interface WorkspaceContextValue {
   refreshPrAndGuide: (prId: string) => Promise<ForgePrGuideDto | null>;
   setPrGuide: (guide: ForgePrGuideDto, startedEpoch?: number) => void;
   worldEpoch: () => number;
-  reviewPullRequest: (prId: string, decision: ForgeReviewDecision, comment?: string, evidence?: { headSha: string | null; generationSeq?: number | null; guideId?: string | null }) => Promise<boolean>;
+  reviewPullRequest: (prId: string, decision: ForgeReviewDecision, comment?: string, evidence?: { headSha: string | null; generationSeq?: number | null; guideId?: string | null }, postToForge?: boolean) => Promise<boolean>;
+  postPullRequestReview: (prId: string, generation: number) => Promise<boolean>;
   previewRoute: (input: RouterRouteRequest) => Promise<RouterDecisionDto | null>;
   scanKnowledge: (repoPath: string) => Promise<KnowledgeScanResultDto | null>;
   createContextPack: (input: ContextPackRequest) => Promise<ContextPackResultDto | null>;
@@ -2506,7 +2507,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   );
 
   const reviewPullRequest = useCallback(
-    async (prId: string, decision: ForgeReviewDecision, comment?: string, evidence?: { headSha: string | null; generationSeq?: number | null; guideId?: string | null }) => {
+    async (prId: string, decision: ForgeReviewDecision, comment?: string, evidence?: { headSha: string | null; generationSeq?: number | null; guideId?: string | null }, postToForge = true) => {
       const pr = stateRef.current.forgePrs.find((item) => item.id === prId);
       if (!pr) {
         notify('That pull request is no longer tracked.', 'error');
@@ -2516,6 +2517,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         let reviewDecision = decision === 'approve' ? 'approved' : 'changes_requested';
         let ownerReviewedHeadSha: string | null | undefined;
         let ownerReviewedAt: string | null | undefined;
+        let ownerReviewPosting: import('../types/protocol').OwnerReviewPostingDto | null | undefined;
         const live = isLive();
         if (live) {
           try {
@@ -2526,6 +2528,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
             const reply = await api.reviewForgePr(prId, {
               decision,
               comment: comment?.trim() || undefined,
+              ...(postToForge ? {} : { post_to_forge: false }),
               expected_head_sha: observedHeadSha,
               guide_generation_seq: evidence?.generationSeq ?? undefined,
               guide_id: evidence?.guideId ?? undefined,
@@ -2533,6 +2536,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
             if (reply?.status === 'approved' || reply?.status === 'changes_requested') reviewDecision = reply.status;
             ownerReviewedHeadSha = reply?.owner_reviewed_head_sha;
             ownerReviewedAt = reply?.owner_reviewed_at;
+            ownerReviewPosting = reply?.posting ?? null;
           } catch (error) {
             if (error instanceof ApiError && error.status === 409) {
               const hadCachedGuide = Boolean(stateRef.current.prGuidesById[prId]);
@@ -2558,6 +2562,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           reviewDecision,
           ownerReviewedHeadSha,
           ownerReviewedAt,
+          ownerReviewPosting,
           mutationEpoch,
         });
         // Reconcile with the exact epoch committed by that dispatch; React has not necessarily
@@ -2566,6 +2571,44 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         const verb = decision === 'approve' ? 'Approved' : 'Requested changes on';
         notify(`${live ? '' : 'Demo: '}${verb} #${pr.number} · ${pr.title}`, 'success');
         return true;
+      });
+    },
+    [allocatePanelMutationEpoch, fail, notify, refreshPrAndGuide, retryPanel, runExclusive],
+  );
+
+  const postPullRequestReview = useCallback(
+    async (prId: string, generation: number): Promise<boolean> => {
+      const pr = stateRef.current.forgePrs.find((item) => item.id === prId);
+      if (!pr) {
+        notify('That pull request is no longer tracked.', 'error');
+        return false;
+      }
+      if (!isLive()) {
+        notify('Demo mode does not contact GitHub.', 'info');
+        return false;
+      }
+      return runExclusive(`pr:${prId}`, async () => {
+        try {
+          const reply = await api.postForgePrReview(prId, { expected_generation: generation });
+          const mutationEpoch = allocatePanelMutationEpoch('forge');
+          dispatch({
+            type: 'update-pr-review-posting',
+            prId,
+            posting: reply.posting,
+            mutationEpoch,
+          });
+          void retryPanel('forge', mutationEpoch);
+          notify(`GitHub posting queued for #${pr.number}`, 'success');
+          return true;
+        } catch (error) {
+          if (error instanceof ApiError && error.status === 409) {
+            notify(error.message || 'This review is not currently ready to post. Refresh the pull request.', 'error');
+            void refreshPrAndGuide(prId);
+            return false;
+          }
+          fail(`GitHub posting for #${pr.number} was not queued`, error);
+          return false;
+        }
       });
     },
     [allocatePanelMutationEpoch, fail, notify, refreshPrAndGuide, retryPanel, runExclusive],
@@ -2693,6 +2736,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setPrGuide,
       worldEpoch,
       reviewPullRequest,
+      postPullRequestReview,
       previewRoute,
       scanKnowledge,
       createContextPack,
@@ -2768,6 +2812,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       countPrGuideLoadEntries,
       setPrGuide,
       reviewPullRequest,
+      postPullRequestReview,
       previewRoute,
       scanKnowledge,
       createContextPack,

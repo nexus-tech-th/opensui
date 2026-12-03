@@ -1471,6 +1471,8 @@ export function createDemoForgePrs(): ForgePrSummaryDto[] {
       id: 'pr_login_parity',
       number: 42,
       repo: 'opensui/mobile-parity',
+      provider: 'github',
+      host: 'github.com',
       title: 'Port LoginScreen.kt parity slice',
       branch: 'parity/auth-login',
       status: 'open',
@@ -1484,11 +1486,14 @@ export function createDemoForgePrs(): ForgePrSummaryDto[] {
       risk_level: 'low',
       estimated_review_seconds: 45,
       url: 'https://github.com/opensui/mobile-parity/pull/42',
+      owner_review_posting: null,
     },
     {
       id: 'pr_ci_healer',
       number: 43,
       repo: 'opensui/mobile-parity',
+      provider: 'github',
+      host: 'github.com',
       title: 'Stabilize Android CI Gradle wrapper',
       branch: 'fix/android-ci',
       status: 'open',
@@ -1502,6 +1507,7 @@ export function createDemoForgePrs(): ForgePrSummaryDto[] {
       risk_level: 'medium',
       estimated_review_seconds: 60,
       url: 'https://github.com/opensui/mobile-parity/pull/43',
+      owner_review_posting: null,
     },
   ];
 }

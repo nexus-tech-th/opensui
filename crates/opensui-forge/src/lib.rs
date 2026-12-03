@@ -45,8 +45,9 @@ pub use merge_governor::{
 };
 pub use provider::{
     CiLogTail, CreateIssueRequest, ForgeProvider, IssueTracker, MergeMethod,
-    MergePullRequestRequest, MergePullRequestResult, PullRequestProvider, ReviewEvent,
-    ReviewLineComment, RerunFailedJobsResult, SubmitReviewRequest,
+    MergePullRequestRequest, MergePullRequestResult, PullRequestProvider, PullRequestReview,
+    PullRequestReviewListing, PullRequestReviewState, ReviewEvent, ReviewLineComment,
+    RerunFailedJobsResult, SubmitReviewRequest, SubmittedReview,
 };
 pub use rate_limit::{
     CredentialRateLimiter, RateLimitAdmission, RateLimitKey, RateLimitResource, RateLimitSnapshot,

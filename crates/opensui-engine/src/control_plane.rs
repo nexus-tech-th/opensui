@@ -19,7 +19,7 @@ use opensui_knowledge::{
 };
 use opensui_missions::{Mission, MissionItemStatus, MissionKind, MissionStatus, PlaybookIr};
 use opensui_notify::{generate_private_ics_feed, IcsEventStatus, IcsRoutineEvent};
-use opensui_protocol::AccessPolicy;
+use opensui_protocol::{AccessPolicy, OutboxKind, WsServerEvent};
 use opensui_quota::{
     AuthKind, BurnRateAnalyzer, PoolStrategy, ProviderAccount, ProviderHealthState, QuotaSnapshot,
     UsageLedgerEntry,
@@ -126,10 +126,43 @@ pub struct QuotaProviderLimitDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
+pub struct OwnerReviewPostingDto {
+    #[ts(type = "number")]
+    pub generation: i64,
+    pub decision: String,
+    #[ts(optional)]
+    pub reviewed_head_sha: Option<String>,
+    pub status: String,
+    #[ts(optional)]
+    pub reason: Option<String>,
+    #[ts(optional)]
+    pub github_review_id: Option<String>,
+    #[ts(optional)]
+    pub github_review_html_url: Option<String>,
+    #[ts(optional)]
+    pub posted_event: Option<String>,
+    #[ts(type = "number")]
+    pub attempt_count: i64,
+    #[ts(optional)]
+    pub error_detail: Option<String>,
+    #[ts(optional)]
+    pub first_attempted_at: Option<String>,
+    #[ts(optional)]
+    pub last_attempted_at: Option<String>,
+    #[ts(optional)]
+    pub posted_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
 pub struct ForgePrDto {
     pub id: String,
     pub number: u64,
     pub repo: String,
+    pub provider: String,
+    pub host: String,
     pub title: String,
     pub branch: String,
     pub status: String,
@@ -147,6 +180,10 @@ pub struct ForgePrDto {
     pub latest_guide_seq: i64,
     #[ts(optional)]
     pub url: Option<String>,
+    /// Latest owner-review posting generation. Null until the owner records a decision
+    /// through the posting-aware control-plane path (or for legacy pre-migration rows).
+    #[ts(optional)]
+    pub owner_review_posting: Option<OwnerReviewPostingDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -570,9 +607,12 @@ impl OrchestratorEngine {
                 };
                 let is_valid = validation_error.is_none();
                 let has_verification = parsed.as_ref().is_some_and(|ir| {
-                    ir.nodes
-                        .values()
-                        .any(|node| matches!(node.kind, opensui_missions::PlaybookNodeKind::ClosedLoopVerify(_)))
+                    ir.nodes.values().any(|node| {
+                        matches!(
+                            node.kind,
+                            opensui_missions::PlaybookNodeKind::ClosedLoopVerify(_)
+                        )
+                    })
                 });
                 Ok(PlaybookSummaryDto {
                     id: row.get("id"),
@@ -618,9 +658,12 @@ impl OrchestratorEngine {
         let description = first_description(&safe_markdown);
         let node_count = parsed.as_ref().map(|ir| ir.nodes.len()).unwrap_or(0) as i64;
         let has_verification = parsed.as_ref().is_some_and(|ir| {
-            ir.nodes
-                .values()
-                .any(|node| matches!(node.kind, opensui_missions::PlaybookNodeKind::ClosedLoopVerify(_)))
+            ir.nodes.values().any(|node| {
+                matches!(
+                    node.kind,
+                    opensui_missions::PlaybookNodeKind::ClosedLoopVerify(_)
+                )
+            })
         });
         let row = sqlx::query(
             r#"INSERT INTO playbook_templates (
@@ -1303,11 +1346,99 @@ impl OrchestratorEngine {
 
     pub async fn list_forge_prs(&self) -> EngineResult<Vec<ForgePrDto>> {
         let rows = sqlx::query(
-            "SELECT pull_requests.*, COALESCE((SELECT MAX(g.generation_seq) FROM pr_review_guides g WHERE g.pull_request_id = pull_requests.id AND g.head_sha = pull_requests.head_sha AND g.status IN ('ready','degraded')), 0) AS latest_guide_seq FROM pull_requests ORDER BY updated_at DESC",
+            r#"SELECT pull_requests.*,
+                COALESCE((SELECT MAX(g.generation_seq) FROM pr_review_guides g WHERE g.pull_request_id = pull_requests.id AND g.head_sha = pull_requests.head_sha AND g.status IN ('ready','degraded')), 0) AS latest_guide_seq,
+                posting.generation AS posting_generation,
+                posting.decision AS posting_decision,
+                posting.reviewed_head_sha AS posting_reviewed_head_sha,
+                posting.status AS posting_status,
+                posting.reason AS posting_reason,
+                posting.github_review_id AS posting_github_review_id,
+                posting.github_review_html_url AS posting_github_review_html_url,
+                posting.posted_event AS posting_posted_event,
+                posting.attempt_count AS posting_attempt_count,
+                posting.error_detail AS posting_error_detail,
+                posting.first_attempted_at AS posting_first_attempted_at,
+                posting.last_attempted_at AS posting_last_attempted_at,
+                posting.posted_at AS posting_posted_at,
+                posting.created_at AS posting_created_at,
+                posting.updated_at AS posting_updated_at
+             FROM pull_requests
+             LEFT JOIN pull_request_review_postings posting ON posting.pull_request_id = pull_requests.id
+             ORDER BY pull_requests.updated_at DESC"#,
         )
             .fetch_all(self.db().pool())
             .await?;
         rows.iter().map(|r| self.pr_row_to_dto(r)).collect()
+    }
+
+    pub async fn get_forge_pr(&self, pr_id: &str) -> EngineResult<Option<ForgePrDto>> {
+        let row = sqlx::query(
+            r#"SELECT pull_requests.*,
+                COALESCE((SELECT MAX(g.generation_seq) FROM pr_review_guides g WHERE g.pull_request_id = pull_requests.id AND g.head_sha = pull_requests.head_sha AND g.status IN ('ready','degraded')), 0) AS latest_guide_seq,
+                posting.generation AS posting_generation,
+                posting.decision AS posting_decision,
+                posting.reviewed_head_sha AS posting_reviewed_head_sha,
+                posting.status AS posting_status,
+                posting.reason AS posting_reason,
+                posting.github_review_id AS posting_github_review_id,
+                posting.github_review_html_url AS posting_github_review_html_url,
+                posting.posted_event AS posting_posted_event,
+                posting.attempt_count AS posting_attempt_count,
+                posting.error_detail AS posting_error_detail,
+                posting.first_attempted_at AS posting_first_attempted_at,
+                posting.last_attempted_at AS posting_last_attempted_at,
+                posting.posted_at AS posting_posted_at,
+                posting.created_at AS posting_created_at,
+                posting.updated_at AS posting_updated_at
+             FROM pull_requests
+             LEFT JOIN pull_request_review_postings posting ON posting.pull_request_id = pull_requests.id
+             WHERE pull_requests.id = ?"#,
+        )
+        .bind(pr_id)
+        .fetch_optional(self.db().pool())
+        .await?;
+        row.as_ref().map(|r| self.pr_row_to_dto(r)).transpose()
+    }
+
+    pub(crate) async fn broadcast_forge_pr_update(&self, pr_id: &str) {
+        match self.get_forge_pr(pr_id).await {
+            Ok(Some(pr)) => {
+                if let Ok(value) = serde_json::to_value(pr) {
+                    self.emit_ws(WsServerEvent::ForgePrUpdated { pr: value });
+                }
+            }
+            Ok(None) => {}
+            Err(err) => tracing::warn!(
+                pr_id,
+                error = %self.redaction().redact_text(&err.to_string()),
+                "failed to project pull-request update for websocket broadcast"
+            ),
+        }
+    }
+
+    fn owner_review_posting_from_row(r: &sqlx::sqlite::SqliteRow) -> Option<OwnerReviewPostingDto> {
+        let generation = r
+            .try_get::<Option<i64>, _>("posting_generation")
+            .ok()
+            .flatten()?;
+        Some(OwnerReviewPostingDto {
+            generation,
+            decision: r.get("posting_decision"),
+            reviewed_head_sha: r.get("posting_reviewed_head_sha"),
+            status: r.get("posting_status"),
+            reason: r.get("posting_reason"),
+            github_review_id: r.get("posting_github_review_id"),
+            github_review_html_url: r.get("posting_github_review_html_url"),
+            posted_event: r.get("posting_posted_event"),
+            attempt_count: r.get("posting_attempt_count"),
+            error_detail: r.get("posting_error_detail"),
+            first_attempted_at: r.get("posting_first_attempted_at"),
+            last_attempted_at: r.get("posting_last_attempted_at"),
+            posted_at: r.get("posting_posted_at"),
+            created_at: r.get("posting_created_at"),
+            updated_at: r.get("posting_updated_at"),
+        })
     }
 
     fn pr_row_to_dto(&self, r: &sqlx::sqlite::SqliteRow) -> EngineResult<ForgePrDto> {
@@ -1324,6 +1455,8 @@ impl OrchestratorEngine {
             id: r.get("id"),
             number: r.get::<i64, _>("number") as u64,
             repo: r.get("repository"),
+            provider: r.get("provider"),
+            host: r.get("host"),
             title: self.redaction().redact_text(&r.get::<String, _>("title")),
             branch: r.get("head_branch"),
             status: if draft {
@@ -1339,10 +1472,9 @@ impl OrchestratorEngine {
             checks_state: checks.to_ascii_lowercase(),
             risk_level: risk.into(),
             estimated_review_seconds: secs,
-            latest_guide_seq: r
-                .try_get::<i64, _>("latest_guide_seq")
-                .unwrap_or(0),
+            latest_guide_seq: r.try_get::<i64, _>("latest_guide_seq").unwrap_or(0),
             url: Some(r.get("url")),
+            owner_review_posting: Self::owner_review_posting_from_row(r),
         })
     }
 
@@ -1524,13 +1656,9 @@ impl OrchestratorEngine {
             .await?;
         self.generate_and_store_review_guide(&pr_id, &detail)
             .await?;
-        let row = sqlx::query(
-            "SELECT pull_requests.*, COALESCE((SELECT MAX(g.generation_seq) FROM pr_review_guides g WHERE g.pull_request_id = pull_requests.id AND g.head_sha = pull_requests.head_sha AND g.status IN ('ready','degraded')), 0) AS latest_guide_seq FROM pull_requests WHERE id = ?",
-        )
-        .bind(&pr_id)
-        .fetch_one(self.db().pool())
-        .await?;
-        self.pr_row_to_dto(&row)
+        self.get_forge_pr(&pr_id)
+            .await?
+            .ok_or_else(|| EngineError::InvalidState(format!("pull request {pr_id} not found")))
     }
 
     async fn generate_and_store_review_guide(
@@ -1793,11 +1921,37 @@ impl OrchestratorEngine {
         }))
     }
 
+    /// Legacy-compatible review entrypoint. Callers that predate posting control keep the
+    /// secure product default: posting is requested, while a missing verified head or an
+    /// unsupported forge still records the decision honestly and never performs I/O here.
     pub async fn review_forge_pr(
         &self,
         pr_id: &str,
         decision: &str,
         comment: Option<&str>,
+        expected_head: ReviewHeadExpectation,
+        expected_guide_seq: Option<i64>,
+        expected_guide_id: Option<&str>,
+    ) -> EngineResult<Value> {
+        self.review_forge_pr_with_posting(
+            pr_id,
+            decision,
+            comment,
+            true,
+            expected_head,
+            expected_guide_seq,
+            expected_guide_id,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn review_forge_pr_with_posting(
+        &self,
+        pr_id: &str,
+        decision: &str,
+        comment: Option<&str>,
+        post_to_forge: bool,
         expected_head: ReviewHeadExpectation,
         expected_guide_seq: Option<i64>,
         expected_guide_id: Option<&str>,
@@ -1829,19 +1983,21 @@ impl OrchestratorEngine {
         } else {
             "changes_requested"
         };
-        let mut conn = self.db().pool().acquire().await?;
-        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        let mut tx = self.db().pool().begin_with("BEGIN IMMEDIATE").await?;
         let result: EngineResult<(Option<String>, String)> = async {
-            let row = sqlx::query("SELECT head_sha FROM pull_requests WHERE id = ?")
-                .bind(pr_id)
-                .fetch_optional(&mut *conn)
-                .await?;
+            let row = sqlx::query(
+                "SELECT head_sha, provider, host FROM pull_requests WHERE id = ?",
+            )
+            .bind(pr_id)
+            .fetch_optional(&mut *tx)
+            .await?;
             let Some(row) = row else {
                 return Err(EngineError::InvalidState(format!(
                     "pull request {pr_id} not found"
                 )));
             };
             let stored_head = row.get::<Option<String>, _>("head_sha");
+            let provider = row.get::<String, _>("provider");
             let current_head = normalized_observed_head(stored_head.as_deref());
             if let (Some(seq), Some(guide_id)) = (expected_guide_seq, expected_guide_id) {
                 // ONE same-row predicate binds the decision to the exact evidence the owner
@@ -1858,7 +2014,7 @@ impl OrchestratorEngine {
                 .bind(pr_id)
                 .bind(seq)
                 .bind(current_head.as_deref())
-                .fetch_optional(&mut *conn)
+                .fetch_optional(&mut *tx)
                 .await?;
                 if bound.is_none() {
                     let id_exists = sqlx::query(
@@ -1866,7 +2022,7 @@ impl OrchestratorEngine {
                     )
                     .bind(guide_id)
                     .bind(pr_id)
-                    .fetch_optional(&mut *conn)
+                    .fetch_optional(&mut *tx)
                     .await?
                     .is_some();
                     return Err(EngineError::ForgePrReviewEvidenceConflict {
@@ -1901,11 +2057,108 @@ impl OrchestratorEngine {
             .bind(&reviewed_at)
             .bind(&reviewed_at)
             .bind(pr_id)
-            .execute(&mut *conn)
+            .execute(&mut *tx)
             .await?;
+
+            let host = row.get::<String, _>("host");
+            let supported_forge = crate::forge_review_posting::is_github_dot_com_posting_target(
+                &provider, &host,
+            );
+            let (posting_status, posting_reason): (&'static str, Option<&'static str>) =
+                if !post_to_forge {
+                    ("local_only", None)
+                } else if !supported_forge {
+                    ("not_posted", Some("unsupported_forge"))
+                } else if head_sha.is_none() {
+                    ("not_posted", Some("no_reviewed_head"))
+                } else {
+                    ("pending", None)
+                };
+            let body = safe_comment.clone().unwrap_or_default();
+            let initial_dispatch_seq = i64::from(posting_status == "pending");
+            let generation_row = sqlx::query(
+                r#"INSERT INTO pull_request_review_postings (
+                    pull_request_id, generation, dispatch_seq, decision, reviewed_head_sha, body, status, reason,
+                    github_review_id, github_review_html_url, posted_event, attempt_count, error_detail,
+                    next_attempt_at, first_attempted_at, last_attempted_at, posted_at, created_at, updated_at
+                ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL, NULL, ?, ?)
+                ON CONFLICT(pull_request_id) DO UPDATE SET
+                    generation = pull_request_review_postings.generation + 1,
+                    dispatch_seq = pull_request_review_postings.dispatch_seq
+                        + CASE WHEN excluded.status = 'pending' THEN 1 ELSE 0 END,
+                    decision = excluded.decision,
+                    reviewed_head_sha = excluded.reviewed_head_sha,
+                    body = excluded.body,
+                    status = excluded.status,
+                    reason = excluded.reason,
+                    github_review_id = NULL,
+                    github_review_html_url = NULL,
+                    posted_event = NULL,
+                    attempt_count = 0,
+                    error_detail = NULL,
+                    next_attempt_at = NULL,
+                    first_attempted_at = NULL,
+                    last_attempted_at = NULL,
+                    posted_at = NULL,
+                    updated_at = excluded.updated_at
+                RETURNING generation, dispatch_seq"#,
+            )
+            .bind(pr_id)
+            .bind(initial_dispatch_seq)
+            .bind(decision)
+            .bind(head_sha.as_deref())
+            .bind(&body)
+            .bind(posting_status)
+            .bind(posting_reason)
+            .bind(&reviewed_at)
+            .bind(&reviewed_at)
+            .fetch_one(&mut *tx)
+            .await?;
+            let generation = generation_row.get::<i64, _>("generation");
+            let dispatch_seq = generation_row.get::<i64, _>("dispatch_seq");
+
+            if posting_status == "pending" {
+                self.db()
+                    .enqueue_outbox_idempotent_in_transaction(
+                        &mut tx,
+                        OutboxKind::ForgeSubmitReview,
+                        json!({"pr_id": pr_id, "generation": generation, "dispatch_seq": dispatch_seq}),
+                        None,
+                        &format!("forge-submit-review:{pr_id}:{generation}:{dispatch_seq}"),
+                    )
+                    .await?;
+            }
+
+            if posting_status != "pending" {
+                self.audit()
+                    .record_in_transaction(
+                        &mut tx,
+                        "system",
+                        "opensui",
+                        "forge.pr.review_post",
+                        Some("pull_request"),
+                        Some(pr_id),
+                        None,
+                        None,
+                        json!({
+                            "outcome": posting_status,
+                            "generation": generation,
+                            "decision": decision,
+                            "reviewed_head_sha": head_sha.as_deref(),
+                            "status": posting_status,
+                            "reason": posting_reason,
+                            "posted_event": null,
+                            "github_review_id": null,
+                            "github_review_html_url": null,
+                            "error_detail": null,
+                        }),
+                    )
+                    .await?;
+            }
+
             self.audit()
                 .record_in_transaction(
-                    &mut conn,
+                    &mut tx,
                     "user",
                     "owner",
                     "forge.pr.review",
@@ -1913,7 +2166,15 @@ impl OrchestratorEngine {
                     Some(pr_id),
                     None,
                     None,
-                    json!({"decision": decision, "comment": safe_comment, "head_sha": head_sha.as_deref()}),
+                    json!({
+                        "decision": decision,
+                        "comment": safe_comment,
+                        "head_sha": head_sha.as_deref(),
+                        "post_to_forge": post_to_forge,
+                        "posting_generation": generation,
+                        "posting_status": posting_status,
+                        "posting_reason": posting_reason,
+                    }),
                 )
                 .await?;
             Ok((head_sha, reviewed_at))
@@ -1921,14 +2182,19 @@ impl OrchestratorEngine {
         .await;
         let (head_sha, reviewed_at) = match result {
             Ok(value) => {
-                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                tx.commit().await?;
                 value
             }
             Err(err) => {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                drop(tx);
                 return Err(err);
             }
         };
+        self.broadcast_forge_pr_update(pr_id).await;
+        let posting = self
+            .get_forge_pr(pr_id)
+            .await?
+            .and_then(|pr| pr.owner_review_posting);
         Ok(json!({
             "pr_id": pr_id,
             "decision": decision,
@@ -1936,6 +2202,123 @@ impl OrchestratorEngine {
             "owner_review_decision": review_state,
             "owner_reviewed_head_sha": head_sha,
             "owner_reviewed_at": reviewed_at,
+            "post_to_forge": post_to_forge,
+            "posting": posting,
+        }))
+    }
+
+    /// Owner-initiated retry/post-later for the newest review generation. `dispatch_seq`
+    /// exists only to guarantee a fresh, runnable idempotency key for every owner retry;
+    /// it is not an execution fence. Duplicate rows for the same generation are equivalent
+    /// work serialized by the per-PR mutex and fenced by generation plus posting status.
+    pub async fn queue_forge_pr_review_post(
+        &self,
+        pr_id: &str,
+        expected_generation: i64,
+    ) -> EngineResult<Value> {
+        let mut tx = self.db().pool().begin_with("BEGIN IMMEDIATE").await?;
+        let result: EngineResult<()> = async {
+            let row = sqlx::query(
+                r#"SELECT pr.provider, pr.host, posting.generation, posting.status, posting.reason,
+                          posting.reviewed_head_sha
+                   FROM pull_requests pr
+                   LEFT JOIN pull_request_review_postings posting ON posting.pull_request_id = pr.id
+                   WHERE pr.id = ?"#,
+            )
+            .bind(pr_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(row) = row else {
+                return Err(EngineError::NotFound(format!("pull request {pr_id}")));
+            };
+            let provider = row.get::<String, _>("provider");
+            let host = row.get::<String, _>("host");
+            let generation = row.get::<Option<i64>, _>("generation");
+            let status = row.get::<Option<String>, _>("status");
+            let posting_reason = row.get::<Option<String>, _>("reason");
+            let reviewed_head = row.get::<Option<String>, _>("reviewed_head_sha");
+            let Some(generation) = generation else {
+                return Err(EngineError::ForgePrReviewPostConflict {
+                    reason: "no_review_decision",
+                    generation: None,
+                    status: None,
+                    posting_reason: None,
+                });
+            };
+            if generation != expected_generation {
+                return Err(EngineError::ForgePrReviewPostConflict {
+                    reason: "stale_generation",
+                    generation: Some(generation),
+                    status,
+                    posting_reason,
+                });
+            }
+            let status = status.unwrap_or_else(|| "not_posted".into());
+            let head_missing = verifiable_reviewed_head(reviewed_head).is_none();
+            let forge_supported = crate::forge_review_posting::is_github_dot_com_posting_target(
+                &provider, &host,
+            );
+            if !matches!(status.as_str(), "failed" | "local_only") || head_missing || !forge_supported {
+                return Err(EngineError::ForgePrReviewPostConflict {
+                    reason: "not_postable",
+                    generation: Some(generation),
+                    status: Some(status),
+                    posting_reason: if !forge_supported {
+                        Some("unsupported_forge".into())
+                    } else if head_missing {
+                        Some("no_reviewed_head".into())
+                    } else {
+                        posting_reason
+                    },
+                });
+            }
+
+            let now = Utc::now().to_rfc3339();
+            let dispatch_seq: i64 = sqlx::query_scalar(
+                r#"UPDATE pull_request_review_postings
+                   SET status = 'pending', reason = NULL, error_detail = NULL,
+                       github_review_id = NULL, github_review_html_url = NULL, posted_event = NULL,
+                       attempt_count = 0, next_attempt_at = NULL, first_attempted_at = NULL,
+                       last_attempted_at = NULL, posted_at = NULL,
+                       dispatch_seq = dispatch_seq + 1, updated_at = ?
+                   WHERE pull_request_id = ? AND generation = ?
+                   RETURNING dispatch_seq"#,
+            )
+            .bind(&now)
+            .bind(pr_id)
+            .bind(generation)
+            .fetch_one(&mut *tx)
+            .await?;
+
+            let key = format!("forge-submit-review:{pr_id}:{generation}:{dispatch_seq}");
+            let payload = json!({"pr_id": pr_id, "generation": generation, "dispatch_seq": dispatch_seq});
+            self.db()
+                .enqueue_outbox_idempotent_in_transaction(
+                    &mut tx,
+                    OutboxKind::ForgeSubmitReview,
+                    payload,
+                    None,
+                    &key,
+                )
+                .await?;
+            Ok(())
+        }
+        .await;
+        match result {
+            Ok(()) => tx.commit().await?,
+            Err(err) => {
+                drop(tx);
+                return Err(err);
+            }
+        }
+        self.broadcast_forge_pr_update(pr_id).await;
+        let pr = self
+            .get_forge_pr(pr_id)
+            .await?
+            .ok_or_else(|| EngineError::InvalidState(format!("pull request {pr_id} not found")))?;
+        Ok(json!({
+            "pr_id": pr_id,
+            "posting": pr.owner_review_posting,
         }))
     }
 
@@ -2585,12 +2968,11 @@ impl OrchestratorEngine {
 
     pub async fn mcp_forge_pr_status(&self, args: Value) -> EngineResult<Value> {
         if let Some(id) = args.get("pr_id").and_then(Value::as_str) {
-            let row = sqlx::query("SELECT * FROM pull_requests WHERE id = ?")
-                .bind(id)
-                .fetch_optional(self.db().pool())
+            let pr = self
+                .get_forge_pr(id)
                 .await?
                 .ok_or_else(|| EngineError::InvalidState(format!("pull request {id} not found")))?;
-            return serde_json::to_value(self.pr_row_to_dto(&row)?).map_err(EngineError::Json);
+            return serde_json::to_value(pr).map_err(EngineError::Json);
         }
         serde_json::to_value(self.list_forge_prs().await?).map_err(EngineError::Json)
     }

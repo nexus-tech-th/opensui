@@ -159,6 +159,48 @@ impl GitHubRestClient {
         Ok(items)
     }
 
+
+    /// Fresh uncached JSON GET. Security-sensitive idempotency scans must not reuse an
+    /// ETag-cached page because a crash-recovery marker may have appeared after that cache entry.
+    pub async fn get_json_uncached(
+        &self,
+        path: &str,
+        class: RequestClass,
+    ) -> ForgeResult<serde_json::Value> {
+        Ok(self.get_json_uncached_with_headers(path, class).await?.0)
+    }
+
+    pub(crate) async fn get_json_uncached_with_headers(
+        &self,
+        path: &str,
+        class: RequestClass,
+    ) -> ForgeResult<(serde_json::Value, HeaderMap)> {
+        let resource = RateLimitResource::Core;
+        self.admit(resource, class)?;
+        let mut request = self.client.get(self.url_for(path));
+        request = self.authenticated(request);
+        let response = request
+            .send()
+            .await
+            .map_err(|err| ForgeError::Transport(err.to_string()))?;
+        let status = response.status();
+        let headers = response.headers().clone();
+        self.observe_rate_headers(resource, &headers);
+        if status == StatusCode::TOO_MANY_REQUESTS || is_hard_rate_limit(status, &headers) {
+            self.record_retry_cooldown(resource, &headers);
+            return Err(rate_limited_error(&headers));
+        }
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(api_error(status, body));
+        }
+        let body = response
+            .json::<serde_json::Value>()
+            .await
+            .map_err(|err| ForgeError::MalformedData(format!("invalid github json response: {err}")))?;
+        Ok((body, headers))
+    }
+
     async fn get_json_once(
         &self,
         path: &str,
@@ -441,6 +483,7 @@ fn api_error(status: StatusCode, body: String) -> ForgeError {
     match status.as_u16() {
         401 | 403 => ForgeError::Unauthorized { scope: concise },
         404 => ForgeError::NotFound(concise),
+        422 => ForgeError::UnprocessableEntity { message: concise },
         _ => ForgeError::Transport(format!("github api status {}: {}", status.as_u16(), concise)),
     }
 }

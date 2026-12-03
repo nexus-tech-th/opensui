@@ -325,7 +325,9 @@ export type WsServerEvent =
   /** Quota probe/routing projection. Usually a signal to refresh detailed quota panels. */
   | { type: 'quota_updated'; quota: unknown }
   /** Redacted outbound notification status projection. */
-  | { type: 'notification_dispatched'; notification: unknown };
+  | { type: 'notification_dispatched'; notification: unknown }
+  /** Full pull-request projection after owner-review posting state changes. */
+  | { type: 'forge_pr_updated'; pr: ForgePrSummaryDto };
 
 /** Lowercase tier ids as returned by `GET /api/sandbox/capabilities`. */
 export type SandboxTierId = 'tier0' | 'tier1' | 'tier2';
@@ -778,10 +780,39 @@ export interface ContextPackResultDto {
   summary_markdown: string;
 }
 
+export type ForgeReviewPostingStatus =
+  | 'local_only'
+  | 'not_posted'
+  | 'pending'
+  | 'posting'
+  | 'posted'
+  | 'posted_as_comment'
+  | 'failed';
+
+export interface OwnerReviewPostingDto {
+  generation: number;
+  decision: ForgeReviewDecision;
+  reviewed_head_sha: string | null;
+  status: ForgeReviewPostingStatus;
+  reason: string | null;
+  github_review_id: string | null;
+  github_review_html_url: string | null;
+  posted_event: 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT' | null;
+  attempt_count: number;
+  error_detail: string | null;
+  first_attempted_at: string | null;
+  last_attempted_at: string | null;
+  posted_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface ForgePrSummaryDto {
   id: string;
   number: number;
   repo: string;
+  provider: string;
+  host: string;
   title: string;
   branch: string;
   status: string;
@@ -796,6 +827,7 @@ export interface ForgePrSummaryDto {
   risk_level: string;
   estimated_review_seconds: number;
   url?: string | null;
+  owner_review_posting?: OwnerReviewPostingDto | null;
 }
 
 export interface ForgePrWalkthroughStepDto {
@@ -923,6 +955,8 @@ export type ForgeReviewDecision = 'approve' | 'request_changes';
 export interface ForgeReviewRequest {
   decision: ForgeReviewDecision;
   comment?: string;
+  /** Absent means true on the server; false records the owner decision locally only. */
+  post_to_forge?: boolean;
   /** Head rendered to the reviewer; null when the card itself had no verifiable head. */
   expected_head_sha?: string | null;
   /** Generation of the guide displayed when the decision was made; the server verifies it
@@ -942,6 +976,17 @@ export interface ForgeReviewResponse {
   owner_review_decision: string | null;
   owner_reviewed_head_sha: string | null;
   owner_reviewed_at: string | null;
+  post_to_forge?: boolean;
+  posting: OwnerReviewPostingDto | null;
+}
+
+export interface ForgeReviewPostRequest {
+  expected_generation: number;
+}
+
+export interface ForgeReviewPostResponse {
+  pr_id: string;
+  posting: OwnerReviewPostingDto;
 }
 
 export interface UpdateAgentRequest {

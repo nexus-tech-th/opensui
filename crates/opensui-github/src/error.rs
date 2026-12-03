@@ -27,7 +27,14 @@ impl From<GitHubError> for opensui_forge::ForgeError {
             GitHubError::Api { status, message } if status == 401 || status == 403 => {
                 Self::Unauthorized { scope: message }
             }
-            GitHubError::Api { status: 404, message } => Self::NotFound(message),
+            GitHubError::Api {
+                status: 404,
+                message,
+            } => Self::NotFound(message),
+            GitHubError::Api {
+                status: 422,
+                message,
+            } => Self::UnprocessableEntity { message },
             GitHubError::Api { status, message } => {
                 Self::Transport(format!("github api error {status}: {message}"))
             }

@@ -73,6 +73,11 @@ pub enum WsServerEvent {
     NotificationDispatched {
         notification: serde_json::Value,
     },
+    /// Pull-request projection changed. The payload is a redacted control-plane DTO;
+    /// protocol stays dependency-free like the mission and quota projections.
+    ForgePrUpdated {
+        pr: serde_json::Value,
+    },
     /// Official ACP registry catalog/install state changed. Details are control-plane
     /// metadata only (versions, checksums, counts); no secret-bearing command output is included.
     AcpRegistryUpdated {

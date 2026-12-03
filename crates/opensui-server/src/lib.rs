@@ -703,6 +703,10 @@ pub fn build_router_with_web_dist_and_allowed_hosts(
         .route("/api/forge/prs/{pr_id}/guide", get(read_pr_guide))
         .route("/api/forge/prs/{pr_id}/review", post(review_forge_pr))
         .route(
+            "/api/forge/prs/{pr_id}/review/post",
+            post(queue_forge_pr_review_post),
+        )
+        .route(
             "/api/forge/prs/{pr_id}/guide/regenerate",
             post(regenerate_pr_guide),
         )
@@ -1446,6 +1450,16 @@ async fn review_forge_pr(
 ) -> ApiResult<impl IntoResponse> {
     let decision = body.get("decision").and_then(Value::as_str).unwrap_or("");
     let comment = body.get("comment").and_then(Value::as_str);
+    let post_to_forge = match body.get("post_to_forge") {
+        None => true,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            return Err(api_err(
+                &state,
+                EngineError::InvalidState("post_to_forge must be a boolean when present".into()),
+            ));
+        }
+    };
     let expected_guide_seq = match body.get("guide_generation_seq") {
         None | Some(Value::Null) => None,
         Some(v) => {
@@ -1505,7 +1519,15 @@ async fn review_forge_pr(
     }
     match state
         .engine
-        .review_forge_pr(&id, decision, comment, expected_head, expected_guide_seq, expected_guide_id.as_deref())
+        .review_forge_pr_with_posting(
+            &id,
+            decision,
+            comment,
+            post_to_forge,
+            expected_head,
+            expected_guide_seq,
+            expected_guide_id.as_deref(),
+        )
         .await
     {
         Ok(value) => Ok(Json(value).into_response()),
@@ -1536,6 +1558,51 @@ async fn review_forge_pr(
             )
                 .into_response())
         }
+        Err(err) => Err(api_err(&state, err)),
+    }
+}
+
+async fn queue_forge_pr_review_post(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult<impl IntoResponse> {
+    let raw_generation = body.get("expected_generation");
+    let Some(generation) = raw_generation.and_then(Value::as_i64) else {
+        return Err(api_err(
+            &state,
+            EngineError::InvalidState(
+                "expected_generation must be the current posting generation integer".into(),
+            ),
+        ));
+    };
+    match state
+        .engine
+        .queue_forge_pr_review_post(&id, generation)
+        .await
+    {
+        Ok(value) => Ok(Json(value).into_response()),
+        Err(EngineError::ForgePrReviewPostConflict {
+            reason,
+            generation,
+            status,
+            posting_reason,
+        }) => Ok((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "forge_pr_review_post_conflict",
+                "reason": reason,
+                "generation": generation,
+                "posting_status": status,
+                "posting_reason": posting_reason,
+                "message": match reason {
+                    "stale_generation" => "This review changed after the page was loaded. Refresh the pull request before posting again.",
+                    "no_review_decision" => "No owner review decision is available to post.",
+                    _ => "This review is not currently in a state that can be posted to GitHub.",
+                },
+            })),
+        )
+            .into_response()),
         Err(err) => Err(api_err(&state, err)),
     }
 }
@@ -2316,7 +2383,10 @@ async fn create_auth_session(
     // JavaScript can ever read a response header, so client-side world checks can never cover
     // the case where this mint response is itself the first evidence of the replacement. With
     // no header — first load, nothing accepted yet — behaviour is unchanged.
-    if let Some(expected) = headers.get("x-opensui-expected-boot-id").and_then(|v| v.to_str().ok()) {
+    if let Some(expected) = headers
+        .get("x-opensui-expected-boot-id")
+        .and_then(|v| v.to_str().ok())
+    {
         if expected != state.boot_id {
             return Ok((
                 StatusCode::CONFLICT,
@@ -4298,7 +4368,7 @@ mod idempotency_tests {
             mcp,
             idempotency: IdempotencyStore::default(),
             allowed_hosts: AllowedHosts::default(),
-        
+
             boot_id: new_boot_id(),
         };
         let calls = Arc::new(AtomicUsize::new(0));
@@ -4511,7 +4581,7 @@ mod pairing_attention_tests {
             mcp,
             idempotency: IdempotencyStore::default(),
             allowed_hosts: AllowedHosts::default(),
-        
+
             boot_id: new_boot_id(),
         };
         let router = Router::new()
@@ -4581,7 +4651,7 @@ mod pairing_attention_tests {
             mcp,
             idempotency: IdempotencyStore::default(),
             allowed_hosts: AllowedHosts::default(),
-        
+
             boot_id: new_boot_id(),
         };
         let router = Router::new()
@@ -4699,7 +4769,7 @@ mod pairing_attention_tests {
             mcp,
             idempotency: IdempotencyStore::default(),
             allowed_hosts: AllowedHosts::default(),
-        
+
             boot_id: new_boot_id(),
         };
         let router = Router::new()
@@ -4734,7 +4804,6 @@ mod pairing_attention_tests {
         assert!(!raw.contains("SECRET-SAS"));
     }
 }
-
 
 #[cfg(test)]
 mod boot_id_tests {
@@ -4824,7 +4893,10 @@ mod boot_id_tests {
         let id_a = boot_of_fresh_instance().await;
         let id_b = boot_of_fresh_instance().await;
         assert!(!id_a.is_empty());
-        assert_ne!(id_a, id_b, "two daemon instances must never share a boot id");
+        assert_ne!(
+            id_a, id_b,
+            "two daemon instances must never share a boot id"
+        );
     }
 
     #[tokio::test]
@@ -4833,11 +4905,12 @@ mod boot_id_tests {
         let token = engine.daemon_token().to_string();
         let router = build_router(engine);
 
-        async fn stamped(router: Router, request: axum::http::Request<axum::body::Body>, label: &str) {
-            let resp = router
-                .oneshot(request)
-                .await
-                .unwrap();
+        async fn stamped(
+            router: Router,
+            request: axum::http::Request<axum::body::Body>,
+            label: &str,
+        ) {
+            let resp = router.oneshot(request).await.unwrap();
             assert!(
                 !boot_id_of(&resp).is_empty(),
                 "{label}: status {} must carry the boot id header",
@@ -4854,7 +4927,12 @@ mod boot_id_tests {
         };
 
         // 401: an authenticated API path with no credentials is rejected by security, yet stamped.
-        stamped(router.clone(), bare("/api/agents"), "unauthorized api response").await;
+        stamped(
+            router.clone(),
+            bare("/api/agents"),
+            "unauthorized api response",
+        )
+        .await;
         // 403: a forbidden Host header never reaches the router inner layers, yet is stamped.
         let forbidden_host = axum::http::Request::builder()
             .uri("/api/agents")
@@ -4869,7 +4947,12 @@ mod boot_id_tests {
             .header("origin", "https://evil.example.com")
             .body(axum::body::Body::empty())
             .unwrap();
-        stamped(router.clone(), forbidden_origin, "forbidden origin response").await;
+        stamped(
+            router.clone(),
+            forbidden_origin,
+            "forbidden origin response",
+        )
+        .await;
         // Unknown API 404: routed past security with a valid bearer token.
         let unknown_api = axum::http::Request::builder()
             .uri("/api/definitely-not-a-route")
@@ -4920,8 +5003,14 @@ mod boot_id_tests {
                 second_replayed_marker = marker;
             }
         }
-        assert!(!first_replayed_marker, "the first execution is never a replay");
-        assert!(second_replayed_marker, "the second response must be the cached replay, proving the handler ran exactly once");
+        assert!(
+            !first_replayed_marker,
+            "the first execution is never a replay"
+        );
+        assert!(
+            second_replayed_marker,
+            "the second response must be the cached replay, proving the handler ran exactly once"
+        );
     }
 
     #[tokio::test]
@@ -4950,10 +5039,9 @@ mod boot_id_tests {
             .to_string();
 
         let url = format!("ws://{addr}/ws?token={token}");
-        let request = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
-            &url,
-        )
-        .unwrap();
+        let request =
+            tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(&url)
+                .unwrap();
         let (mut socket, _resp) = tokio_tungstenite::connect_async(request).await.unwrap();
         let first = socket.next().await.expect("hello frame arrives").unwrap();
         let text = first.into_text().unwrap();

@@ -20,7 +20,10 @@ pub fn classify_provider_error(error: &ForgeError) -> RetryClass {
         ForgeError::Transport(_) => RetryClass::RetryableTransport,
         ForgeError::Unauthorized { .. } => RetryClass::AuthFatal,
         ForgeError::NotFound(_) => RetryClass::NotFoundFatal,
-        ForgeError::InvalidInput(_) | ForgeError::MalformedData(_) => RetryClass::ValidationFatal,
+        ForgeError::InvalidInput(_)
+        | ForgeError::MalformedData(_)
+        | ForgeError::UnprocessableEntity { .. }
+        | ForgeError::PaginationIncomplete { .. } => RetryClass::ValidationFatal,
         _ => RetryClass::Unknown,
     }
 }
