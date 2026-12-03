@@ -1,7 +1,7 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { installFakeDaemon, json, pullRequest, renderWithWorkspace, type FakeDaemon } from '../../test/fake-daemon';
-import type { ForgePrGuideDto } from '../../types/protocol';
+import { FakeSocket, installFakeDaemon, json, pullRequest, renderWithWorkspace, type FakeDaemon } from '../../test/fake-daemon';
+import type { ForgePrGuideDto, OwnerReviewPostingDto } from '../../types/protocol';
 import { ReviewGuideCard } from '../chat/ReviewGuideCard';
 import { PrDecision } from './PrDecision';
 import { PrGuide } from './PrGuide';
@@ -12,6 +12,27 @@ let daemon: FakeDaemon;
 beforeEach(() => {
   daemon = installFakeDaemon();
 });
+
+function postingFixture(overrides: Partial<OwnerReviewPostingDto> = {}): OwnerReviewPostingDto {
+  return {
+    generation: 3,
+    decision: 'approve',
+    reviewed_head_sha: 'head-live-7',
+    status: 'pending',
+    reason: null,
+    github_review_id: null,
+    github_review_html_url: null,
+    posted_event: null,
+    attempt_count: 0,
+    error_detail: null,
+    first_attempted_at: null,
+    last_attempted_at: null,
+    posted_at: null,
+    created_at: '2026-11-28T10:00:00.000Z',
+    updated_at: '2026-11-28T10:00:00.000Z',
+    ...overrides,
+  };
+}
 
 async function renderLive(ui: React.ReactNode) {
   const harness = renderWithWorkspace(ui);
@@ -155,6 +176,116 @@ describe('pull request decision craft', () => {
     fireEvent.keyDown(textarea, { key: 'Escape' });
 
     await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Request changes' })));
+  });
+
+
+  it('shows the GitHub toggle on by default and omits post_to_forge for the default path', async () => {
+    daemon.data.forgePrs = [pullRequest()];
+    await renderLive(<PrDecision pr={daemon.data.forgePrs[0]} />);
+    const toggle = screen.getByRole('checkbox', { name: 'Also post to GitHub' });
+    expect((toggle as HTMLInputElement).checked).toBe(true);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Approve PR #7' }));
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/forge/prs/pr_live_7/review')).toHaveLength(1));
+    expect((daemon.callsTo('POST', '/api/forge/prs/pr_live_7/review')[0].body as { post_to_forge?: unknown } | undefined)?.post_to_forge).toBeUndefined();
+    expect(await screen.findByText('Posting to GitHub…')).toBeTruthy();
+  });
+
+  it('sends post_to_forge false when the owner turns the GitHub toggle off', async () => {
+    daemon.data.forgePrs = [pullRequest()];
+    await renderLive(<PrDecision pr={daemon.data.forgePrs[0]} />);
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Also post to GitHub' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Approve PR #7' }));
+
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/forge/prs/pr_live_7/review')).toHaveLength(1));
+    expect((daemon.callsTo('POST', '/api/forge/prs/pr_live_7/review')[0].body as { post_to_forge?: unknown } | undefined)?.post_to_forge).toBe(false);
+    expect(await screen.findByText('Saved in OpenSUI only')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Post to GitHub' })).toBeTruthy();
+  });
+
+  it('hides the GitHub toggle for non-GitHub pull requests', async () => {
+    const pr = pullRequest({ provider: 'gitlab', host: 'gitlab.example' });
+    daemon.data.forgePrs = [pr];
+    await renderLive(<PrDecision pr={pr} />);
+    expect(screen.queryByRole('checkbox', { name: 'Also post to GitHub' })).toBeNull();
+  });
+
+  it('posts later from local-only state with the current generation', async () => {
+    const pr = pullRequest({
+      owner_review_posting: postingFixture({ generation: 4, status: 'local_only' }),
+    });
+    daemon.data.forgePrs = [pr];
+    await renderLive(<PrDecision pr={pr} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Post to GitHub' }));
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/forge/prs/pr_live_7/review/post')).toHaveLength(1));
+    expect(daemon.callsTo('POST', '/api/forge/prs/pr_live_7/review/post')[0].body).toEqual({ expected_generation: 4 });
+    expect(await screen.findByText('Posting to GitHub…')).toBeTruthy();
+  });
+
+  it('shows posted, comment-fallback, failure, and no-reviewed-head states honestly', async () => {
+    const posted = pullRequest({
+      owner_review_posting: postingFixture({
+        status: 'posted',
+        github_review_html_url: 'https://github.test/review/1',
+        posted_event: 'APPROVE',
+      }),
+    });
+    daemon.data.forgePrs = [posted];
+    await renderLive(<PrDecision pr={posted} />);
+    expect(screen.getByRole('link', { name: 'Posted to GitHub' }).getAttribute('href')).toBe('https://github.test/review/1');
+
+    const comment = pullRequest({
+      id: 'pr_comment',
+      owner_review_posting: postingFixture({ status: 'posted_as_comment', reason: 'own_pull_request', posted_event: 'COMMENT' }),
+    });
+    daemon.data.forgePrs = [comment];
+    const second = await renderLive(<PrDecision pr={comment} />);
+    expect(screen.getByText(/posted as a comment because GitHub does not let you approve or request changes on your own pull request/i)).toBeTruthy();
+    expect(screen.getByText(/does not count it as an approval or a blocking review/i)).toBeTruthy();
+    second.view.unmount();
+
+    const failed = pullRequest({
+      id: 'pr_failed',
+      owner_review_posting: postingFixture({ status: 'failed', reason: 'unauthorized' }),
+    });
+    daemon.data.forgePrs = [failed];
+    await renderLive(<PrDecision pr={failed} />);
+    expect(screen.getByText(/Not posted to GitHub: GitHub rejected the configured credentials/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy();
+
+    const headless = pullRequest({
+      id: 'pr_headless',
+      owner_review_posting: postingFixture({ status: 'not_posted', reason: 'no_reviewed_head', reviewed_head_sha: null }),
+    });
+    daemon.data.forgePrs = [headless];
+    await renderLive(<PrDecision pr={headless} />);
+    expect(screen.getByText("Not posted: this decision isn't tied to a reviewed commit")).toBeTruthy();
+  });
+
+  it('updates the posting status line from a live forge_pr_updated websocket event', async () => {
+    const pr = pullRequest({
+      owner_review_posting: postingFixture({ status: 'pending' }),
+    });
+    daemon.data.forgePrs = [pr];
+    await renderLive(<PrDecision pr={pr} />);
+    expect(await screen.findByText('Posting to GitHub…')).toBeTruthy();
+
+    act(() => {
+      FakeSocket.latest().emit({
+        type: 'forge_pr_updated',
+        pr: {
+          ...pr,
+          owner_review_posting: postingFixture({
+            status: 'posted',
+            github_review_html_url: 'https://github.test/review/live',
+            posted_event: 'APPROVE',
+          }),
+        },
+      });
+    });
+
+    expect(await screen.findByRole('link', { name: 'Posted to GitHub' })).toBeTruthy();
   });
 });
 

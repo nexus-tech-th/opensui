@@ -52,6 +52,8 @@ import type {
   ForgePrSummaryDto,
   ForgeReviewRequest,
   ForgeReviewResponse,
+  ForgeReviewPostRequest,
+  ForgeReviewPostResponse,
   HumanTakeoverDto,
   IcsFeedTokenDto,
   InstallAcpAgentOptions,
@@ -1347,6 +1349,8 @@ export const api = {
     post<ForgePrGuideRegenerateResponseDto>(`/api/forge/prs/${encodeId(prId)}/guide/regenerate`),
   reviewForgePr: (prId: string, body: ForgeReviewRequest) =>
     post<ForgeReviewResponse>(`/api/forge/prs/${encodeId(prId)}/review`, body),
+  postForgePrReview: (prId: string, body: ForgeReviewPostRequest) =>
+    post<ForgeReviewPostResponse>(`/api/forge/prs/${encodeId(prId)}/review/post`, body),
 
   listAcpRegistry: async (): Promise<AcpRegistryCatalogDto> => {
     const reply = await request<Record<string, unknown>>('/api/acp/registry');

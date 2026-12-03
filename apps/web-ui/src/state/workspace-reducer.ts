@@ -13,6 +13,7 @@ import type {
   ConnectPairingSessionDto,
   DelegatedTask,
   ForgePrGuideDto,
+  OwnerReviewPostingDto,
   HumanTakeoverDto,
   IcsFeedTokenDto,
   MessageMode,
@@ -226,7 +227,8 @@ export type Action =
   | { type: 'guide-world-reset' }
   | { type: 'pr-guide-load-started'; prId: string; epoch: number }
   | { type: 'pr-guide-load-finished'; prId: string; epoch: number }
-  | { type: 'update-pr-review-decision'; prId: string; reviewDecision: string; ownerReviewedHeadSha?: string | null; ownerReviewedAt?: string | null; mutationEpoch?: number }
+  | { type: 'update-pr-review-decision'; prId: string; reviewDecision: string; ownerReviewedHeadSha?: string | null; ownerReviewedAt?: string | null; ownerReviewPosting?: OwnerReviewPostingDto | null; mutationEpoch?: number }
+  | { type: 'update-pr-review-posting'; prId: string; posting: OwnerReviewPostingDto; mutationEpoch?: number }
   | { type: 'ws-event'; event: WsServerEvent }
   | { type: 'pairing-outcome'; outcome: ConnectPairingOutcomeDto };
 
@@ -784,7 +786,20 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
                 ? pr.head_sha ?? null
                 : action.ownerReviewedHeadSha,
               owner_reviewed_at: action.ownerReviewedAt ?? null,
+              owner_review_posting: action.ownerReviewPosting === undefined
+                ? pr.owner_review_posting ?? null
+                : action.ownerReviewPosting,
             }
+          : pr)),
+        panelMutationEpochs: { ...state.panelMutationEpochs, forge: forgeEpoch },
+      };
+    }
+    case 'update-pr-review-posting': {
+      const forgeEpoch = action.mutationEpoch ?? ((state.panelMutationEpochs.forge ?? 0) + 1);
+      return {
+        ...state,
+        forgePrs: state.forgePrs.map((pr) => (pr.id === action.prId
+          ? { ...pr, owner_review_posting: action.posting }
           : pr)),
         panelMutationEpochs: { ...state.panelMutationEpochs, forge: forgeEpoch },
       };
@@ -975,6 +990,8 @@ function reduceWsEvent(state: WorkspaceState, event: WsServerEvent): WorkspaceSt
           : [...state.missions, mission],
       };
     }
+    case 'forge_pr_updated':
+      return { ...state, forgePrs: upsertById(state.forgePrs, event.pr) };
     case 'quota_updated':
     case 'notification_dispatched':
       // These are intentionally lightweight signals. Panels re-read their detailed DTOs on the

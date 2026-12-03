@@ -137,6 +137,8 @@ export function pullRequest(overrides: Partial<ForgePrSummaryDto> = {}): ForgePr
     id: 'pr_live_7',
     number: 7,
     repo: 'dev/service-api',
+    provider: 'github',
+    host: 'github.com',
     title: 'Harden retry middleware',
     branch: 'feat/retry',
     status: 'open',
@@ -150,6 +152,7 @@ export function pullRequest(overrides: Partial<ForgePrSummaryDto> = {}): ForgePr
     risk_level: 'high',
     estimated_review_seconds: 50,
     url: null,
+    owner_review_posting: null,
     ...overrides,
   };
 }
@@ -851,6 +854,101 @@ export function createFakeDaemon() {
         created_at: item?.created_at ?? null,
         resolved_at: item?.resolved_at ?? null,
         expires_at: context?.expires_at ?? null,
+      });
+    }
+
+    const forgeReviewPostRoute = /^\/api\/forge\/prs\/([^/]+)\/review\/post$/.exec(path);
+    if (forgeReviewPostRoute && call.method === 'POST') {
+      const prId = decodeURIComponent(forgeReviewPostRoute[1]);
+      const pr = data.forgePrs.find((item) => item.id === prId);
+      if (!pr) return json({ error: 'not_found' }, 404);
+      const posting = pr.owner_review_posting;
+      if (!posting) {
+        return json({ error: 'forge_pr_review_post_conflict', reason: 'no_review_decision', generation: null, posting_status: null, posting_reason: null, message: 'No owner review decision is available to post.' }, 409);
+      }
+      const body = (call.body ?? {}) as { expected_generation?: number; generation?: number };
+      const expected = body.expected_generation ?? body.generation;
+      if (typeof expected !== 'number' || !Number.isInteger(expected)) {
+        return json('expected_generation must be the current posting generation integer', 400);
+      }
+      if (expected !== posting.generation) {
+        return json({ error: 'forge_pr_review_post_conflict', reason: 'stale_generation', generation: posting.generation, posting_status: posting.status, posting_reason: posting.reason, message: 'This review changed after the page was loaded. Refresh the pull request before posting again.' }, 409);
+      }
+      if (posting.status !== 'failed' && posting.status !== 'local_only') {
+        return json({ error: 'forge_pr_review_post_conflict', reason: 'not_postable', generation: posting.generation, posting_status: posting.status, posting_reason: posting.reason, message: 'This review is not currently in a state that can be posted to GitHub.' }, 409);
+      }
+      const stamp = now();
+      pr.owner_review_posting = {
+        ...posting,
+        status: 'pending',
+        reason: null,
+        error_detail: null,
+        github_review_id: null,
+        github_review_html_url: null,
+        posted_event: null,
+        attempt_count: 0,
+        first_attempted_at: null,
+        last_attempted_at: null,
+        posted_at: null,
+        updated_at: stamp,
+      };
+      return json({ pr_id: pr.id, posting: pr.owner_review_posting });
+    }
+
+    const forgeReviewRoute = /^\/api\/forge\/prs\/([^/]+)\/review$/.exec(path);
+    if (forgeReviewRoute && call.method === 'POST') {
+      const prId = decodeURIComponent(forgeReviewRoute[1]);
+      const pr = data.forgePrs.find((item) => item.id === prId);
+      if (!pr) return json({ error: 'not_found' }, 404);
+      const body = (call.body ?? {}) as { decision?: string; post_to_forge?: unknown };
+      const decision = body.decision === 'request_changes' ? 'request_changes' : 'approve';
+      if (body.post_to_forge !== undefined && typeof body.post_to_forge !== 'boolean') {
+        return json('post_to_forge must be a boolean when present', 400);
+      }
+      const postToForge = body.post_to_forge !== false;
+      const stamp = now();
+      const reviewState = decision === 'approve' ? 'approved' : 'changes_requested';
+      pr.owner_review_decision = reviewState;
+      pr.owner_reviewed_head_sha = pr.head_sha;
+      pr.owner_reviewed_at = stamp;
+      const previous = pr.owner_review_posting;
+      const generation = (previous?.generation ?? 0) + 1;
+      const status = !postToForge
+        ? 'local_only'
+        : pr.provider !== 'github'
+          ? 'not_posted'
+          : pr.owner_reviewed_head_sha
+            ? 'pending'
+            : 'not_posted';
+      const reason = status === 'not_posted'
+        ? (pr.provider !== 'github' ? 'unsupported_forge' : 'no_reviewed_head')
+        : null;
+      pr.owner_review_posting = {
+        generation,
+        decision,
+        reviewed_head_sha: pr.owner_reviewed_head_sha,
+        status,
+        reason,
+        github_review_id: null,
+        github_review_html_url: null,
+        posted_event: null,
+        attempt_count: 0,
+        error_detail: null,
+        first_attempted_at: null,
+        last_attempted_at: null,
+        posted_at: null,
+        created_at: previous?.created_at ?? stamp,
+        updated_at: stamp,
+      };
+      return json({
+        pr_id: pr.id,
+        decision,
+        status: reviewState,
+        owner_review_decision: reviewState,
+        owner_reviewed_head_sha: pr.owner_reviewed_head_sha,
+        owner_reviewed_at: stamp,
+        post_to_forge: postToForge,
+        posting: pr.owner_review_posting,
       });
     }
 
