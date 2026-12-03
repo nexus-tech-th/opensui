@@ -23,11 +23,27 @@ const MAX_REVIEW_BODY_CHARS: usize = 6_000;
 const MAX_ERROR_DETAIL_CHARS: usize = 240;
 const POSTING_IO_TIMEOUT_SECONDS: u64 = 45;
 
+/// Target identity for a durable review post. The factory receives this before resolving
+/// credentials so it can fail closed instead of accidentally constructing a client for the
+/// wrong GitHub host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgeReviewTarget {
+    pub host: String,
+    pub repository: String,
+}
+
+pub fn is_github_dot_com_posting_target(provider: &str, host: &str) -> bool {
+    provider.eq_ignore_ascii_case("github") && host.eq_ignore_ascii_case("github.com")
+}
+
 /// Injectable production/test factory. Constructing a client may resolve a credential or
 /// invoke `gh`, so it is only called by the posting worker — never inside the decision write.
 #[async_trait]
 pub trait ForgeReviewClientFactory: Send + Sync {
-    async fn review_client(&self) -> ForgeResult<Arc<dyn PullRequestProvider>>;
+    async fn review_client(
+        &self,
+        target: &ForgeReviewTarget,
+    ) -> ForgeResult<Arc<dyn PullRequestProvider>>;
 }
 
 /// Production GitHub factory. Installation is separate from construction; tests and engine
@@ -37,7 +53,16 @@ pub struct GitHubEnvReviewClientFactory;
 
 #[async_trait]
 impl ForgeReviewClientFactory for GitHubEnvReviewClientFactory {
-    async fn review_client(&self) -> ForgeResult<Arc<dyn PullRequestProvider>> {
+    async fn review_client(
+        &self,
+        target: &ForgeReviewTarget,
+    ) -> ForgeResult<Arc<dyn PullRequestProvider>> {
+        if !target.host.eq_ignore_ascii_case("github.com") {
+            return Err(ForgeError::UnsupportedCapability(format!(
+                "review posting is supported only for github.com, not {}",
+                target.host
+            )));
+        }
         let adapter = opensui_github::GitHubForgeAdapter::from_env_or_gh_cli().await?;
         Ok(Arc::new(adapter))
     }
@@ -52,6 +77,8 @@ struct PostingWork {
     body: String,
     repository: String,
     number: u64,
+    provider: String,
+    host: String,
     next_attempt_at: Option<DateTime<Utc>>,
 }
 
@@ -300,7 +327,7 @@ impl OrchestratorEngine {
     ) -> EngineResult<Option<PostingWork>> {
         let row = sqlx::query(
             r#"SELECT posting.generation, posting.decision, posting.reviewed_head_sha, posting.body,
-                      posting.status, posting.next_attempt_at, pr.repository, pr.number, pr.provider
+                      posting.status, posting.next_attempt_at, pr.repository, pr.number, pr.provider, pr.host
                FROM pull_request_review_postings posting
                JOIN pull_requests pr ON pr.id = posting.pull_request_id
                WHERE posting.pull_request_id = ?"#,
@@ -314,12 +341,6 @@ impl OrchestratorEngine {
                 row.get::<String, _>("status").as_str(),
                 "pending" | "posting"
             )
-        {
-            return Ok(None);
-        }
-        if !row
-            .get::<String, _>("provider")
-            .eq_ignore_ascii_case("github")
         {
             return Ok(None);
         }
@@ -341,6 +362,8 @@ impl OrchestratorEngine {
             body: row.get("body"),
             repository: row.get("repository"),
             number: number as u64,
+            provider: row.get("provider"),
+            host: row.get("host"),
             next_attempt_at: row
                 .get::<Option<String>, _>("next_attempt_at")
                 .and_then(|raw| DateTime::parse_from_rfc3339(&raw).ok())
@@ -512,13 +535,19 @@ impl OrchestratorEngine {
         reason: &'static str,
         detail: &str,
     ) -> EngineResult<()> {
+        let terminal_status = if reason == "unsupported_forge" {
+            "not_posted"
+        } else {
+            "failed"
+        };
         let now = Utc::now().to_rfc3339();
         let mut tx = self.db().pool().begin_with("BEGIN IMMEDIATE").await?;
         let result = sqlx::query(
             r#"UPDATE pull_request_review_postings
-               SET status = 'failed', reason = ?, error_detail = ?, next_attempt_at = NULL, updated_at = ?
+               SET status = ?, reason = ?, error_detail = ?, next_attempt_at = NULL, updated_at = ?
                WHERE pull_request_id = ? AND generation = ? AND status = 'posting'"#,
         )
+        .bind(terminal_status)
         .bind(reason)
         .bind(detail)
         .bind(&now)
@@ -536,8 +565,8 @@ impl OrchestratorEngine {
             &mut tx,
             work,
             PostingAuditRecord {
-                outcome: "failed",
-                status: Some("failed"),
+                outcome: terminal_status,
+                status: Some(terminal_status),
                 reason: Some(reason),
                 posted_event: None,
                 review_id: None,
@@ -607,6 +636,19 @@ impl OrchestratorEngine {
         work: &PostingWork,
         posting_attempt: i64,
     ) -> EngineResult<()> {
+        if !is_github_dot_com_posting_target(&work.provider, &work.host) {
+            return self
+                .finish_posting_terminal_failure(
+                    work,
+                    "unsupported_forge",
+                    "review posting is supported only for github.com pull requests",
+                )
+                .await;
+        }
+        let target = ForgeReviewTarget {
+            host: work.host.clone(),
+            repository: work.repository.clone(),
+        };
         let Some(factory) = self
             .forge_review_client_factory
             .read()
@@ -621,7 +663,7 @@ impl OrchestratorEngine {
                 )
                 .await;
         };
-        let client = match posting_io("review client setup", factory.review_client()).await {
+        let client = match posting_io("review client setup", factory.review_client(&target)).await {
             Ok(client) => client,
             Err(ForgeError::Unauthorized { .. }) => {
                 return self

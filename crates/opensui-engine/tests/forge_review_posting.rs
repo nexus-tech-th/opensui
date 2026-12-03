@@ -1,11 +1,14 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use chrono::Utc;
 use opensui_acp::ProviderRegistry;
 use opensui_db::Database;
-use opensui_engine::{ForgeReviewClientFactory, OrchestratorEngine, ReviewHeadExpectation};
+use opensui_engine::{
+    ForgeReviewClientFactory, ForgeReviewTarget, GitHubEnvReviewClientFactory, OrchestratorEngine,
+    ReviewHeadExpectation,
+};
 use opensui_forge::{
     FakeForgeProvider, ForgeError, ForgeRepository, ForgeResult, Mergeability, PullRequestDetail,
     PullRequestProvider, PullRequestReview, PullRequestReviewListing, PullRequestReviewState,
@@ -72,7 +75,10 @@ struct FakeFactory {
 
 #[async_trait]
 impl ForgeReviewClientFactory for FakeFactory {
-    async fn review_client(&self) -> ForgeResult<Arc<dyn PullRequestProvider>> {
+    async fn review_client(
+        &self,
+        _target: &ForgeReviewTarget,
+    ) -> ForgeResult<Arc<dyn PullRequestProvider>> {
         Ok(Arc::new(self.provider.clone()))
     }
 }
@@ -84,8 +90,32 @@ struct SharedFactory {
 
 #[async_trait]
 impl ForgeReviewClientFactory for SharedFactory {
-    async fn review_client(&self) -> ForgeResult<Arc<dyn PullRequestProvider>> {
+    async fn review_client(
+        &self,
+        _target: &ForgeReviewTarget,
+    ) -> ForgeResult<Arc<dyn PullRequestProvider>> {
         Ok(self.provider.clone())
+    }
+}
+
+struct RecordingFactory {
+    provider: FakeForgeProvider,
+    calls: AtomicUsize,
+    targets: Mutex<Vec<(String, String)>>,
+}
+
+#[async_trait]
+impl ForgeReviewClientFactory for RecordingFactory {
+    async fn review_client(
+        &self,
+        target: &ForgeReviewTarget,
+    ) -> ForgeResult<Arc<dyn PullRequestProvider>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.targets
+            .lock()
+            .unwrap()
+            .push((target.host.clone(), target.repository.clone()));
+        Ok(Arc::new(self.provider.clone()))
     }
 }
 
@@ -132,7 +162,10 @@ struct UnauthorizedFactory;
 
 #[async_trait]
 impl ForgeReviewClientFactory for UnauthorizedFactory {
-    async fn review_client(&self) -> ForgeResult<Arc<dyn PullRequestProvider>> {
+    async fn review_client(
+        &self,
+        _target: &ForgeReviewTarget,
+    ) -> ForgeResult<Arc<dyn PullRequestProvider>> {
         Err(ForgeError::Unauthorized {
             scope: "test credential missing".into(),
         })
@@ -212,6 +245,17 @@ async fn posting_row(
         "SELECT generation, status, reason, posted_event, error_detail, attempt_count FROM pull_request_review_postings WHERE pull_request_id = ?",
     )
     .bind(pr_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap()
+}
+
+async fn initial_posting_audit(
+    db: &Database,
+) -> (String, String, Option<String>, Option<String>) {
+    sqlx::query_as(
+        "SELECT actor_type, json_extract(payload_json, '$.outcome'), json_extract(payload_json, '$.status'), json_extract(payload_json, '$.reason') FROM audit_events WHERE action = 'forge.pr.review_post' ORDER BY rowid DESC LIMIT 1",
+    )
     .fetch_one(db.pool())
     .await
     .unwrap()
@@ -322,6 +366,10 @@ async fn local_only_decision_has_no_outbox_and_post_later_requeues_same_generati
     .await;
     let (_, status, reason, _, _, _) = posting_row(&db, &pr_id).await;
     assert_eq!((status.as_str(), reason), ("local_only", None));
+    assert_eq!(
+        initial_posting_audit(&db).await,
+        ("system".into(), "local_only".into(), Some("local_only".into()), None)
+    );
     let outbox_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM outbox_effects WHERE kind = 'FORGE_SUBMIT_REVIEW'",
     )
@@ -1019,6 +1067,99 @@ async fn manual_retry_after_terminal_failure_inserts_a_fresh_dispatch_intent() {
 }
 
 #[tokio::test]
+async fn github_enterprise_host_decision_is_not_posted_and_has_no_outbox() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = OrchestratorEngine::new(
+        db.clone(),
+        ProviderRegistry::new(),
+        tmp.path().join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+    let mut ghe = detail("head-a");
+    ghe.host = "ghe.corp.example".into();
+    ghe.url = "https://ghe.corp.example/opensui/mobile-parity/pull/42".into();
+    let pr_id = ForgeRepository::new(&db)
+        .upsert_pull_request(&ghe)
+        .await
+        .unwrap();
+    decide(&engine, &pr_id, "approve", None, true, Some("head-a")).await;
+    let (_, status, reason, _, _, _) = posting_row(&db, &pr_id).await;
+    assert_eq!(
+        (status.as_str(), reason.as_deref()),
+        ("not_posted", Some("unsupported_forge"))
+    );
+    let outbox_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM outbox_effects WHERE kind = 'FORGE_SUBMIT_REVIEW'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(outbox_count, 0);
+}
+
+#[tokio::test]
+async fn worker_rechecks_changed_host_before_constructing_any_client() {
+    let (_tmp, db, engine, pr_id) = setup("head-a").await;
+    decide(&engine, &pr_id, "approve", None, true, Some("head-a")).await;
+    sqlx::query("UPDATE pull_requests SET host = 'ghe.corp.example' WHERE id = ?")
+        .bind(&pr_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let provider = FakeForgeProvider::new();
+    provider.insert_pull_request(detail("head-a"));
+    let factory = Arc::new(RecordingFactory {
+        provider: provider.clone(),
+        calls: AtomicUsize::new(0),
+        targets: Mutex::new(Vec::new()),
+    });
+    engine.install_forge_review_client_factory(factory.clone());
+    let claim = claim_review_effect(&db, 1).await;
+    engine.run_claimed_outbox_effect(&claim).await.unwrap();
+    assert_eq!(factory.calls.load(Ordering::SeqCst), 0);
+    assert!(provider.recorded_review_requests().is_empty());
+    let (_, status, reason, _, _, _) = posting_row(&db, &pr_id).await;
+    assert_eq!(
+        (status.as_str(), reason.as_deref()),
+        ("not_posted", Some("unsupported_forge"))
+    );
+}
+
+#[tokio::test]
+async fn target_aware_factory_receives_github_dot_com_host_and_repository() {
+    let (_tmp, db, engine, pr_id) = setup("head-a").await;
+    decide(&engine, &pr_id, "approve", None, true, Some("head-a")).await;
+    let provider = FakeForgeProvider::new();
+    provider.insert_pull_request(detail("head-a"));
+    let factory = Arc::new(RecordingFactory {
+        provider,
+        calls: AtomicUsize::new(0),
+        targets: Mutex::new(Vec::new()),
+    });
+    engine.install_forge_review_client_factory(factory.clone());
+    let claim = claim_review_effect(&db, 1).await;
+    engine.run_claimed_outbox_effect(&claim).await.unwrap();
+    assert_eq!(factory.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        factory.targets.lock().unwrap().as_slice(),
+        &[("github.com".to_string(), "opensui/mobile-parity".to_string())]
+    );
+}
+
+#[tokio::test]
+async fn production_factory_refuses_non_github_dot_com_before_credential_resolution() {
+    let err = GitHubEnvReviewClientFactory
+        .review_client(&ForgeReviewTarget {
+            host: "ghe.corp.example".into(),
+            repository: "opensui/mobile-parity".into(),
+        })
+        .await;
+    assert!(matches!(err, Err(ForgeError::UnsupportedCapability(_))), "expected target refusal");
+}
+
+#[tokio::test]
 async fn unsupported_forge_and_missing_reviewed_head_are_not_posted() {
     let tmp = tempfile::tempdir().unwrap();
     let db = Database::connect_in_memory().await.unwrap();
@@ -1042,6 +1183,15 @@ async fn unsupported_forge_and_missing_reviewed_head_are_not_posted() {
         (status.as_str(), reason.as_deref()),
         ("not_posted", Some("unsupported_forge"))
     );
+    assert_eq!(
+        initial_posting_audit(&db).await,
+        (
+            "system".into(),
+            "not_posted".into(),
+            Some("not_posted".into()),
+            Some("unsupported_forge".into())
+        )
+    );
 
     let (_tmp, db, engine, pr_id) = setup("head-a").await;
     engine
@@ -1060,6 +1210,15 @@ async fn unsupported_forge_and_missing_reviewed_head_are_not_posted() {
     assert_eq!(
         (status.as_str(), reason.as_deref()),
         ("not_posted", Some("no_reviewed_head"))
+    );
+    assert_eq!(
+        initial_posting_audit(&db).await,
+        (
+            "system".into(),
+            "not_posted".into(),
+            Some("not_posted".into()),
+            Some("no_reviewed_head".into())
+        )
     );
     let outbox_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM outbox_effects WHERE kind = 'FORGE_SUBMIT_REVIEW'",

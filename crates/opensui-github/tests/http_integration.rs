@@ -425,7 +425,7 @@ async fn review_listing_paginates_to_a_marker_on_a_later_page_and_resolves_user_
     let (base, state) = spawn_server().await;
     {
         let mut reviews = state.listed_reviews.lock().unwrap();
-        for index in 0..100 {
+        for index in 0..500 {
             reviews.push(serde_json::json!({
                 "id": index + 1,
                 "user": {"login":"someone-else"},
@@ -435,7 +435,7 @@ async fn review_listing_paginates_to_a_marker_on_a_later_page_and_resolves_user_
             }));
         }
         reviews.push(serde_json::json!({
-            "id": 101,
+            "id": 501,
             "user": {"login":"octo-owner"},
             "body": "Approved in OpenSUI.\n\n<!-- opensui-owner-review:pr_id=pr_test:generation=2 -->",
             "commit_id": "canonical-head",
@@ -447,14 +447,42 @@ async fn review_listing_paginates_to_a_marker_on_a_later_page_and_resolves_user_
     let adapter = GitHubForgeAdapter::from_rest(rest, "github.test");
     let listing = adapter.list_reviews("org/repo", 42).await.unwrap();
     assert!(listing.complete);
-    assert_eq!(listing.reviews.len(), 101);
-    assert!(listing.reviews[100].body.contains("opensui-owner-review"));
+    assert_eq!(listing.reviews.len(), 501);
+    assert!(listing.reviews[500].body.contains("opensui-owner-review"));
     assert_eq!(
-        listing.reviews[100].author_login.as_deref(),
+        listing.reviews[500].author_login.as_deref(),
         Some("octo-owner")
     );
     assert_eq!(
         adapter.authenticated_review_login().await.unwrap().as_deref(),
         Some("octo-owner")
     );
+}
+
+#[tokio::test]
+async fn review_listing_over_one_hundred_next_linked_pages_is_explicitly_incomplete() {
+    let (base, state) = spawn_server().await;
+    {
+        let mut reviews = state.listed_reviews.lock().unwrap();
+        for index in 0..10_001 {
+            reviews.push(serde_json::json!({
+                "id": index + 1,
+                "user": {"login":"octo-owner"},
+                "body": format!("review {index}"),
+                "commit_id": "canonical-head",
+                "state": "COMMENTED"
+            }));
+        }
+    }
+    let rest =
+        GitHubRestClient::new(base, "github.test", Some(credential("token-a", "fp-a"))).unwrap();
+    let adapter = GitHubForgeAdapter::from_rest(rest, "github.test");
+    let err = adapter.list_reviews("org/repo", 42).await.unwrap_err();
+    match err {
+        ForgeError::PaginationIncomplete { operation, pages } => {
+            assert_eq!(pages, 100);
+            assert!(operation.contains("pull request reviews"));
+        }
+        other => panic!("expected incomplete pagination error, got {other:?}"),
+    }
 }

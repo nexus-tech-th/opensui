@@ -15,6 +15,9 @@ pub mod verifier;
 
 pub use control_plane::*;
 pub use error::{EngineError, EngineResult};
-pub use forge_review_posting::{ForgeReviewClientFactory, GitHubEnvReviewClientFactory};
+pub use forge_review_posting::{
+    ForgeReviewClientFactory, ForgeReviewTarget, GitHubEnvReviewClientFactory,
+    is_github_dot_com_posting_target,
+};
 pub use orchestrator::OrchestratorEngine;
 pub use verifier::{ClosedLoopVerifier, VerifyOutcome};

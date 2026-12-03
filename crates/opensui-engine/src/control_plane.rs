@@ -2060,7 +2060,10 @@ impl OrchestratorEngine {
             .execute(&mut *tx)
             .await?;
 
-            let supported_forge = provider.eq_ignore_ascii_case("github");
+            let host = row.get::<String, _>("host");
+            let supported_forge = crate::forge_review_posting::is_github_dot_com_posting_target(
+                &provider, &host,
+            );
             let (posting_status, posting_reason): (&'static str, Option<&'static str>) =
                 if !post_to_forge {
                     ("local_only", None)
@@ -2126,6 +2129,33 @@ impl OrchestratorEngine {
                     .await?;
             }
 
+            if posting_status != "pending" {
+                self.audit()
+                    .record_in_transaction(
+                        &mut tx,
+                        "system",
+                        "opensui",
+                        "forge.pr.review_post",
+                        Some("pull_request"),
+                        Some(pr_id),
+                        None,
+                        None,
+                        json!({
+                            "outcome": posting_status,
+                            "generation": generation,
+                            "decision": decision,
+                            "reviewed_head_sha": head_sha.as_deref(),
+                            "status": posting_status,
+                            "reason": posting_reason,
+                            "posted_event": null,
+                            "github_review_id": null,
+                            "github_review_html_url": null,
+                            "error_detail": null,
+                        }),
+                    )
+                    .await?;
+            }
+
             self.audit()
                 .record_in_transaction(
                     &mut tx,
@@ -2177,9 +2207,10 @@ impl OrchestratorEngine {
         }))
     }
 
-    /// Owner-initiated retry/post-later for the newest review generation. The transition,
-    /// per-dispatch sequence bump, and fresh durable outbox intent commit together so an
-    /// old still-RUNNING claim can never swallow the owner-visible retry.
+    /// Owner-initiated retry/post-later for the newest review generation. `dispatch_seq`
+    /// exists only to guarantee a fresh, runnable idempotency key for every owner retry;
+    /// it is not an execution fence. Duplicate rows for the same generation are equivalent
+    /// work serialized by the per-PR mutex and fenced by generation plus posting status.
     pub async fn queue_forge_pr_review_post(
         &self,
         pr_id: &str,
