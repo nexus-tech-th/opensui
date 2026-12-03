@@ -71,7 +71,8 @@ impl AcpCommandSpec {
 /// `session/load` on a newly spawned agent process, not by retaining children.
 #[derive(Debug, Clone)]
 pub struct AcpProtocolClient {
-    timeout: Duration,
+    setup_timeout: Duration,
+    turn_timeout: Duration,
 }
 
 impl Default for AcpProtocolClient {
@@ -81,9 +82,7 @@ impl Default for AcpProtocolClient {
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(DEFAULT_PROTOCOL_TIMEOUT_SECS)
             .clamp(5, 3600);
-        Self {
-            timeout: Duration::from_secs(secs),
-        }
+        Self::with_timeout(Duration::from_secs(secs))
     }
 }
 
@@ -92,8 +91,16 @@ impl AcpProtocolClient {
         Self::default()
     }
 
-    pub fn with_timeout(timeout: Duration) -> Self {
-        Self { timeout }
+    pub fn with_timeout(turn_timeout: Duration) -> Self {
+        Self {
+            setup_timeout: turn_timeout.min(Duration::from_secs(30)),
+            turn_timeout,
+        }
+    }
+
+    pub fn with_setup_timeout(mut self, setup_timeout: Duration) -> Self {
+        self.setup_timeout = setup_timeout;
+        self
     }
 
     pub async fn execute_turn(
@@ -216,7 +223,7 @@ impl AcpProtocolClient {
         handler: &ClientRequestHandler,
     ) -> Result<ProviderTurnResponse, ProviderError> {
         let mut events = TurnEventProcessor::new(req.on_delta.clone(), redaction.clone());
-        let setup_timeout = self.timeout.min(Duration::from_secs(30));
+        let setup_timeout = self.setup_timeout;
         let initialize = rpc_with_events(
             connection,
             "initialize",
@@ -373,7 +380,7 @@ impl AcpProtocolClient {
                 "prompt": [{"type": "text", "text": prompt_text}],
             }),
             &mut events,
-            self.timeout,
+            self.turn_timeout,
             Some(session_id.as_str()),
         )
         .await
@@ -390,7 +397,7 @@ impl AcpProtocolClient {
                     provider,
                     format!(
                         "ACP turn timed out after {} seconds; {confirmation}",
-                        self.timeout.as_secs()
+                        self.turn_timeout.as_secs()
                     ),
                 )
             } else {
@@ -3428,6 +3435,92 @@ fn refresh_terminal_status(process: &mut TerminalProcess) {
 mod tests {
     use super::*;
     use opensui_protocol::AccessPolicy;
+
+    #[test]
+    fn setup_timeout_defaults_to_the_legacy_turn_bound() {
+        let short = AcpProtocolClient::with_timeout(Duration::from_millis(350));
+        assert_eq!(short.setup_timeout, Duration::from_millis(350));
+        assert_eq!(short.turn_timeout, Duration::from_millis(350));
+
+        let capped = AcpProtocolClient::with_timeout(Duration::from_secs(60));
+        assert_eq!(capped.setup_timeout, Duration::from_secs(30));
+        assert_eq!(capped.turn_timeout, Duration::from_secs(60));
+    }
+
+    #[tokio::test]
+    async fn setup_and_turn_deadlines_are_applied_independently() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let script_path = tmp.path().join("timeout-independent-agent.py");
+        let script = r#"#!/usr/bin/env python3
+import json, sys, time
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj, separators=(',', ':')) + '\n')
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    try:
+        msg = json.loads(line)
+    except Exception:
+        continue
+    method = msg.get('method')
+    if method == 'initialize':
+        time.sleep(0.35)
+        send({'jsonrpc':'2.0','id':msg.get('id'),'result':{'protocolVersion':1,'agentCapabilities':{},'agentInfo':{'name':'timeout-independent'},'authMethods':[]}})
+    elif method == 'session/new':
+        send({'jsonrpc':'2.0','id':msg.get('id'),'result':{'sessionId':'timeout-independent-session'}})
+    elif method == 'session/cancel':
+        sys.exit(0)
+"#;
+        crate::test_support::write_executable_file(&script_path, script, 0o755).unwrap();
+        let spec = AcpCommandSpec::new(script_path.to_string_lossy().to_string());
+        let req = ProviderTurnRequest {
+            thread_id: "thr".into(),
+            agent_id: "agt".into(),
+            provider: "acp:demo".into(),
+            model: "default".into(),
+            reasoning_effort: "medium".into(),
+            endpoint_url: None,
+            working_dir: workspace,
+            system_instructions: String::new(),
+            profile: opensui_protocol::RuntimeInstructionsProfile::Worker,
+            resume_session_id: None,
+            portable_handoff: None,
+            turn_context_deltas: Vec::new(),
+            prompt: "never answer".into(),
+            mcp_endpoint_url: None,
+            mcp_session_token: None,
+            permission_ceiling: AccessPolicy::WorkspaceOnly,
+            sandbox_tier: SandboxTier::Tier0LocalTrusted,
+            redaction: RedactionRegistry::new(),
+            secret_env: BTreeMap::new(),
+            allow_host_auth_files: true,
+            managed_credential_root: None,
+            on_delta: None,
+        };
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(12),
+            AcpProtocolClient::with_timeout(Duration::from_millis(100))
+                .with_setup_timeout(Duration::from_secs(10))
+                .execute_turn(&spec, req),
+        )
+        .await
+        .expect("independent timeout test must stay bounded")
+        .expect_err("the prompt must use the short turn timeout");
+        let message = err.to_string();
+        assert!(
+            message.contains("ACP turn timed out"),
+            "the turn deadline must produce the prompt timeout: {message}"
+        );
+        assert!(
+            !message.contains("ACP initialize failed")
+                && !message.contains("ACP session/new failed"),
+            "setup must use the generous independent deadline: {message}"
+        );
+    }
 
     #[test]
     fn command_extraction_understands_common_tool_input_shapes() {
