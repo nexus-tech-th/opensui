@@ -283,12 +283,20 @@ jobs:
       - name: Check Rust dependencies
         run: cargo deny check
 
+      # Dependency review needs the repository's dependency graph (Settings > Advanced Security).
+      # GitHub answers 403 while it is off, so the step runs only once the repository variable
+      # DEPENDENCY_REVIEW is "enabled"; until then pull requests show a notice instead of failing.
       - name: Review dependency changes
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && vars.DEPENDENCY_REVIEW == 'enabled'
         uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         with:
           fail-on-severity: high
           comment-summary-in-pr: never
+
+      - name: Note that dependency review is off
+        if: github.event_name == 'pull_request' && vars.DEPENDENCY_REVIEW != 'enabled'
+        run: |
+          echo "::notice title=Dependency review is off::Enable the dependency graph in the repository settings, then set the repository variable DEPENDENCY_REVIEW=enabled."
 
   workflow-lint:
     name: Workflow lint
