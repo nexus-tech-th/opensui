@@ -4,8 +4,8 @@ use opensui_vault::{SecretBroker, SecretRef, SecretScope};
 use opensui_forge::{
     CapabilitySet, CheckRun, CiLogTail, CreateIssueRequest, ForgeResult, IssueDetail,
     IssueStateCategory, IssueTracker, MergePullRequestRequest, MergePullRequestResult, Page,
-    PullRequestDetail, PullRequestProvider, PullRequestRemark, PullRequestReview, PullRequestState,
-    ReviewThread, RerunFailedJobsResult, SubmitReviewRequest, SubmittedReview,
+    PullRequestDetail, PullRequestProvider, PullRequestRemark, PullRequestReviewListing,
+    PullRequestState, ReviewThread, RerunFailedJobsResult, SubmitReviewRequest, SubmittedReview,
 };
 
 use crate::auth::GitHubCredential;
@@ -198,8 +198,12 @@ impl PullRequestProvider for GitHubForgeAdapter {
         &self,
         repository: &str,
         number: u64,
-    ) -> ForgeResult<Vec<PullRequestReview>> {
+    ) -> ForgeResult<PullRequestReviewListing> {
         self.pull_requests.list_reviews(repository, number).await
+    }
+
+    async fn authenticated_review_login(&self) -> ForgeResult<Option<String>> {
+        self.pull_requests.authenticated_review_login().await
     }
 
     async fn merge_pull_request(

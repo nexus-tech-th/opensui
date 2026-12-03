@@ -22,7 +22,8 @@ pub fn classify_provider_error(error: &ForgeError) -> RetryClass {
         ForgeError::NotFound(_) => RetryClass::NotFoundFatal,
         ForgeError::InvalidInput(_)
         | ForgeError::MalformedData(_)
-        | ForgeError::UnprocessableEntity { .. } => RetryClass::ValidationFatal,
+        | ForgeError::UnprocessableEntity { .. }
+        | ForgeError::PaginationIncomplete { .. } => RetryClass::ValidationFatal,
         _ => RetryClass::Unknown,
     }
 }

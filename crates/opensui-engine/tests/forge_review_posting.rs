@@ -8,7 +8,8 @@ use opensui_db::Database;
 use opensui_engine::{ForgeReviewClientFactory, OrchestratorEngine, ReviewHeadExpectation};
 use opensui_forge::{
     FakeForgeProvider, ForgeError, ForgeRepository, ForgeResult, Mergeability, PullRequestDetail,
-    PullRequestProvider, PullRequestReview, PullRequestState, ReviewDecision, ReviewEvent,
+    PullRequestProvider, PullRequestReview, PullRequestReviewListing, PullRequestReviewState,
+    PullRequestState, ReviewDecision, ReviewEvent,
 };
 use opensui_protocol::OutboxKind;
 use opensui_vault::RedactionRegistry;
@@ -45,6 +46,23 @@ fn detail(head_sha: &str) -> PullRequestDetail {
         merge_commit_sha: None,
         merge_queue_removal_id: None,
         raw: json!({}),
+    }
+}
+
+fn stored_review(
+    id: &str,
+    author_login: Option<&str>,
+    body: String,
+    commit_id: Option<&str>,
+    state: PullRequestReviewState,
+) -> PullRequestReview {
+    PullRequestReview {
+        id: id.into(),
+        author_login: author_login.map(str::to_string),
+        body,
+        html_url: None,
+        commit_id: commit_id.map(str::to_string),
+        state,
     }
 }
 
@@ -105,7 +123,7 @@ impl PullRequestProvider for BlockingFirstSubmitProvider {
         &self,
         repository: &str,
         number: u64,
-    ) -> ForgeResult<Vec<PullRequestReview>> {
+    ) -> ForgeResult<PullRequestReviewListing> {
         self.inner.list_reviews(repository, number).await
     }
 }
@@ -200,8 +218,14 @@ async fn posting_row(
 }
 
 async fn force_due(db: &Database) {
+    let past = (Utc::now() - chrono::Duration::seconds(1)).to_rfc3339();
     sqlx::query("UPDATE outbox_effects SET run_after = ? WHERE kind = 'FORGE_SUBMIT_REVIEW'")
-        .bind((Utc::now() - chrono::Duration::seconds(1)).to_rfc3339())
+        .bind(&past)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE pull_request_review_postings SET next_attempt_at = ?")
+        .bind(&past)
         .execute(db.pool())
         .await
         .unwrap();
@@ -275,7 +299,7 @@ async fn decision_records_posting_and_outbox_in_one_durable_generation() {
     .await
     .unwrap();
     assert_eq!(kind, "FORGE_SUBMIT_REVIEW");
-    assert_eq!(key, format!("forge-submit-review:{pr_id}:1"));
+    assert_eq!(key, format!("forge-submit-review:{pr_id}:1:1"));
 
     let listed = engine.list_forge_prs().await.unwrap();
     let posting = listed[0].owner_review_posting.as_ref().unwrap();
@@ -557,6 +581,203 @@ async fn newer_decision_waits_for_in_flight_post_then_posts_latest_in_order() {
 }
 
 #[tokio::test]
+async fn foreign_wrong_commit_wrong_state_or_wrong_body_markers_are_never_adopted() {
+    for (name, author, commit, state, wrong_body) in [
+        ("foreign", Some("attacker"), Some("head-a"), PullRequestReviewState::Approved, false),
+        ("wrong-commit", Some("fake-owner"), Some("other-head"), PullRequestReviewState::Approved, false),
+        ("dismissed", Some("fake-owner"), Some("head-a"), PullRequestReviewState::Dismissed, false),
+        ("wrong-body", Some("fake-owner"), Some("head-a"), PullRequestReviewState::Approved, true),
+    ] {
+        let (_tmp, db, engine, pr_id) = setup("head-a").await;
+        decide(&engine, &pr_id, "approve", None, true, Some("head-a")).await;
+        let provider = FakeForgeProvider::new();
+        provider.insert_pull_request(detail("head-a"));
+        let marker = format!("<!-- opensui-owner-review:pr_id={pr_id}:generation=1 -->");
+        let exact = format!("Approved in OpenSUI.\n\n{marker}");
+        let body = if wrong_body {
+            format!("attacker controlled prefix\n\n{marker}")
+        } else {
+            exact
+        };
+        provider.insert_review(
+            "opensui/mobile-parity",
+            42,
+            stored_review(&format!("hostile-{name}"), author, body, commit, state),
+        );
+        engine.install_forge_review_client_factory(Arc::new(FakeFactory {
+            provider: provider.clone(),
+        }));
+        let claim = claim_review_effect(&db, 1).await;
+        engine.run_claimed_outbox_effect(&claim).await.unwrap();
+        assert_eq!(
+            provider.recorded_review_requests().len(),
+            1,
+            "{name} marker must not be adopted"
+        );
+    }
+}
+
+#[tokio::test]
+async fn exact_authenticated_request_changes_review_is_adopted() {
+    let (_tmp, db, engine, pr_id) = setup("head-a").await;
+    decide(&engine, &pr_id, "request_changes", Some("fix this"), true, Some("head-a")).await;
+    let provider = FakeForgeProvider::new();
+    provider.insert_pull_request(detail("head-a"));
+    let marker = format!("<!-- opensui-owner-review:pr_id={pr_id}:generation=1 -->");
+    provider.insert_review(
+        "opensui/mobile-parity",
+        42,
+        stored_review(
+            "existing-request-changes",
+            Some("fake-owner"),
+            format!("fix this\n\n{marker}"),
+            Some("head-a"),
+            PullRequestReviewState::ChangesRequested,
+        ),
+    );
+    engine.install_forge_review_client_factory(Arc::new(FakeFactory {
+        provider: provider.clone(),
+    }));
+    let claim = claim_review_effect(&db, 1).await;
+    engine.run_claimed_outbox_effect(&claim).await.unwrap();
+    assert!(provider.recorded_review_requests().is_empty());
+    let (_, status, _, event, _, _) = posting_row(&db, &pr_id).await;
+    assert_eq!((status.as_str(), event.as_deref()), ("posted", Some("REQUEST_CHANGES")));
+}
+
+#[tokio::test]
+async fn exact_authenticated_fallback_comment_is_adopted_as_comment() {
+    let (_tmp, db, engine, pr_id) = setup("head-a").await;
+    decide(&engine, &pr_id, "approve", None, true, Some("head-a")).await;
+    let provider = FakeForgeProvider::new();
+    provider.insert_pull_request(detail("head-a"));
+    let marker = format!("<!-- opensui-owner-review:pr_id={pr_id}:generation=1 -->");
+    let fallback = format!(
+        "Approved in OpenSUI for reviewed head `head-a`.\n\n{marker}"
+    );
+    provider.insert_review(
+        "opensui/mobile-parity",
+        42,
+        stored_review(
+            "existing-comment",
+            Some("fake-owner"),
+            fallback,
+            Some("head-a"),
+            PullRequestReviewState::Commented,
+        ),
+    );
+    engine.install_forge_review_client_factory(Arc::new(FakeFactory {
+        provider: provider.clone(),
+    }));
+    let claim = claim_review_effect(&db, 1).await;
+    engine.run_claimed_outbox_effect(&claim).await.unwrap();
+    assert!(provider.recorded_review_requests().is_empty());
+    let (_, status, reason, event, _, _) = posting_row(&db, &pr_id).await;
+    assert_eq!(
+        (status.as_str(), reason.as_deref(), event.as_deref()),
+        ("posted_as_comment", Some("own_pull_request"), Some("COMMENT"))
+    );
+}
+
+#[tokio::test]
+async fn unresolvable_posting_identity_never_adopts_even_an_exact_marker() {
+    let (_tmp, db, engine, pr_id) = setup("head-a").await;
+    decide(&engine, &pr_id, "approve", None, true, Some("head-a")).await;
+    let provider = FakeForgeProvider::new();
+    provider.insert_pull_request(detail("head-a"));
+    provider.set_authenticated_login(None);
+    let marker = format!("<!-- opensui-owner-review:pr_id={pr_id}:generation=1 -->");
+    provider.insert_review(
+        "opensui/mobile-parity",
+        42,
+        stored_review(
+            "exact-but-unproven",
+            Some("fake-owner"),
+            format!("Approved in OpenSUI.\n\n{marker}"),
+            Some("head-a"),
+            PullRequestReviewState::Approved,
+        ),
+    );
+    engine.install_forge_review_client_factory(Arc::new(FakeFactory {
+        provider: provider.clone(),
+    }));
+    let claim = claim_review_effect(&db, 1).await;
+    engine.run_claimed_outbox_effect(&claim).await.unwrap();
+    assert_eq!(provider.recorded_review_requests().len(), 1);
+}
+
+#[tokio::test]
+async fn owner_retry_while_terminal_worker_is_unsettled_creates_runnable_dispatch() {
+    let (_tmp, db, engine, pr_id) = setup("head-a").await;
+    decide(&engine, &pr_id, "approve", None, true, Some("head-a")).await;
+    let first = claim_review_effect(&db, 1).await;
+    engine.run_claimed_outbox_effect(&first).await.unwrap();
+    // Recreate the settlement race exactly: terminal posting state is already committed,
+    // but this same old outbox claim is still RUNNING and has not settled yet.
+    sqlx::query("UPDATE outbox_effects SET status = 'RUNNING', attempts = ? WHERE id = ?")
+        .bind(first.attempts)
+        .bind(&first.id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+    engine.queue_forge_pr_review_post(&pr_id, 1).await.unwrap();
+    let settlement = db.finish_outbox_claim(&first, None, None).await.unwrap();
+    assert_eq!(settlement, opensui_db::ClaimSettlement::Settled);
+    let fresh_key: String = sqlx::query_scalar(
+        "SELECT idempotency_key FROM outbox_effects WHERE kind = 'FORGE_SUBMIT_REVIEW' AND status = 'PENDING'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(fresh_key, format!("forge-submit-review:{pr_id}:1:2"));
+
+    let provider = FakeForgeProvider::new();
+    provider.insert_pull_request(detail("head-a"));
+    engine.install_forge_review_client_factory(Arc::new(FakeFactory {
+        provider: provider.clone(),
+    }));
+    let retry = claim_review_effect(&db, 1).await;
+    assert_eq!(retry.payload["dispatch_seq"], 2);
+    engine.run_claimed_outbox_effect(&retry).await.unwrap();
+    let (_, status, _, event, _, _) = posting_row(&db, &pr_id).await;
+    assert_eq!((status.as_str(), event.as_deref()), ("posted", Some("APPROVE")));
+}
+
+#[tokio::test]
+async fn stale_duplicate_claim_honours_persistent_backoff_without_calling_github() {
+    let (_tmp, db, engine, pr_id) = setup("head-a").await;
+    decide(&engine, &pr_id, "approve", None, true, Some("head-a")).await;
+    let provider = FakeForgeProvider::new();
+    provider.insert_pull_request(detail("head-a"));
+    provider.push_submit_review_error(ForgeError::RateLimited {
+        retry_after_seconds: 3600,
+    });
+    engine.install_forge_review_client_factory(Arc::new(FakeFactory {
+        provider: provider.clone(),
+    }));
+    let first = claim_review_effect(&db, 1).await;
+    engine.run_claimed_outbox_effect(&first).await.unwrap();
+    assert_eq!(provider.recorded_review_requests().len(), 1);
+    let next_attempt: String = sqlx::query_scalar(
+        "SELECT next_attempt_at FROM pull_request_review_postings WHERE pull_request_id = ?",
+    )
+    .bind(&pr_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert!(next_attempt > Utc::now().to_rfc3339());
+
+    // A visibility-timeout duplicate can hold the same stale claim object. It must
+    // reschedule itself from durable posting backoff before any provider call.
+    engine.run_claimed_outbox_effect(&first).await.unwrap();
+    assert_eq!(provider.recorded_review_requests().len(), 1);
+    let (_, status, _, _, detail, attempts) = posting_row(&db, &pr_id).await;
+    assert_eq!((status.as_str(), attempts), ("pending", 1));
+    assert!(detail.unwrap().contains("rate limited"));
+}
+
+#[tokio::test]
 async fn crash_after_post_adopts_existing_marked_review_without_duplicate_submit() {
     let (_tmp, db, engine, pr_id) = setup("head-a").await;
     decide(
@@ -576,10 +797,11 @@ async fn crash_after_post_adopts_existing_marked_review_without_duplicate_submit
         42,
         PullRequestReview {
             id: "existing-review-1".into(),
-            body: format!("Approved in OpenSUI.\n\n{marker}"),
+            body: format!("already posted?\n\n{marker}"),
             html_url: Some("https://example.invalid/review/1".into()),
             commit_id: Some("head-a".into()),
-            event: ReviewEvent::Approve,
+            author_login: Some("fake-owner".into()),
+            state: PullRequestReviewState::Approved,
         },
     );
     engine.install_forge_review_client_factory(Arc::new(FakeFactory {
@@ -717,6 +939,23 @@ async fn terminal_provider_reasons_are_honest() {
         (status.as_str(), reason.as_deref()),
         ("failed", Some("not_found"))
     );
+
+    let (_tmp, db, engine, pr_id) = setup("head-a").await;
+    decide(&engine, &pr_id, "approve", None, true, Some("head-a")).await;
+    let provider = FakeForgeProvider::new();
+    provider.insert_pull_request(detail("head-a"));
+    provider.push_list_reviews_error(ForgeError::PaginationIncomplete {
+        operation: "github pull request reviews".into(),
+        pages: 100,
+    });
+    engine.install_forge_review_client_factory(Arc::new(FakeFactory { provider }));
+    let claim = claim_review_effect(&db, 1).await;
+    engine.run_claimed_outbox_effect(&claim).await.unwrap();
+    let (_, status, reason, _, _, _) = posting_row(&db, &pr_id).await;
+    assert_eq!(
+        (status.as_str(), reason.as_deref()),
+        ("failed", Some("review_listing_incomplete"))
+    );
 }
 
 #[tokio::test]
@@ -744,16 +983,11 @@ async fn missing_factory_and_missing_credentials_fail_closed_without_network() {
 }
 
 #[tokio::test]
-async fn manual_retry_after_terminal_failure_resurrects_same_idempotency_key() {
+async fn manual_retry_after_terminal_failure_inserts_a_fresh_dispatch_intent() {
     let (_tmp, db, engine, pr_id) = setup("head-a").await;
     decide(&engine, &pr_id, "approve", None, true, Some("head-a")).await;
     let first = claim_review_effect(&db, 1).await;
     engine.run_claimed_outbox_effect(&first).await.unwrap();
-    let (_, status, reason, _, _, _) = posting_row(&db, &pr_id).await;
-    assert_eq!(
-        (status.as_str(), reason.as_deref()),
-        ("failed", Some("forge_unavailable"))
-    );
     let first_status: String = sqlx::query_scalar("SELECT status FROM outbox_effects WHERE id = ?")
         .bind(&first.id)
         .fetch_one(db.pool())
@@ -762,19 +996,24 @@ async fn manual_retry_after_terminal_failure_resurrects_same_idempotency_key() {
     assert_eq!(first_status, "DONE");
 
     engine.queue_forge_pr_review_post(&pr_id, 1).await.unwrap();
-    let rows: Vec<(String, String, i64)> =
-        sqlx::query_as("SELECT id, status, attempts FROM outbox_effects WHERE idempotency_key = ?")
-            .bind(format!("forge-submit-review:{pr_id}:1"))
-            .fetch_all(db.pool())
-            .await
-            .unwrap();
-    assert_eq!(
-        rows.len(),
-        1,
-        "manual retry must not duplicate the durable intent"
-    );
+    let rows: Vec<(String, String, i64, String)> = sqlx::query_as(
+        "SELECT id, status, attempts, idempotency_key FROM outbox_effects WHERE kind = 'FORGE_SUBMIT_REVIEW' ORDER BY created_at, id",
+    )
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2, "manual retry must create a new per-dispatch intent");
     assert_eq!(rows[0].0, first.id);
-    assert_eq!((rows[0].1.as_str(), rows[0].2), ("PENDING", 0));
+    assert_eq!(rows[1].3, format!("forge-submit-review:{pr_id}:1:2"));
+    assert_eq!((rows[1].1.as_str(), rows[1].2), ("PENDING", 0));
+    let dispatch: i64 = sqlx::query_scalar(
+        "SELECT dispatch_seq FROM pull_request_review_postings WHERE pull_request_id = ?",
+    )
+    .bind(&pr_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(dispatch, 2);
     let (_, status, reason, _, _, attempts) = posting_row(&db, &pr_id).await;
     assert_eq!((status.as_str(), reason, attempts), ("pending", None, 0));
 }

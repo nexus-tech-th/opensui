@@ -6,8 +6,8 @@ use async_trait::async_trait;
 use crate::error::{ForgeError, ForgeResult};
 use crate::provider::{
     CiLogTail, CreateIssueRequest, IssueTracker, MergePullRequestRequest, MergePullRequestResult,
-    PullRequestProvider, PullRequestReview, RerunFailedJobsResult, SubmitReviewRequest,
-    SubmittedReview,
+    PullRequestProvider, PullRequestReview, PullRequestReviewListing, PullRequestReviewState,
+    RerunFailedJobsResult, SubmitReviewRequest, SubmittedReview,
 };
 use crate::review::assert_expected_head;
 use crate::types::{
@@ -46,21 +46,26 @@ struct FakeState {
     submit_review_errors: VecDeque<ForgeError>,
     merge_requests: Vec<String>,
     rerun_requests: Vec<Vec<String>>,
+    authenticated_login: Option<String>,
 }
 
 impl FakeForgeProvider {
     pub fn new() -> Self {
-        Self {
+        let provider = Self {
             state: Arc::new(Mutex::new(FakeState::default())),
             capabilities: CapabilitySet::github_full(),
-        }
+        };
+        provider.set_authenticated_login(Some("fake-owner"));
+        provider
     }
 
     pub fn with_capabilities(capabilities: CapabilitySet) -> Self {
-        Self {
+        let provider = Self {
             state: Arc::new(Mutex::new(FakeState::default())),
             capabilities,
-        }
+        };
+        provider.set_authenticated_login(Some("fake-owner"));
+        provider
     }
 
     pub fn insert_pull_request(&self, detail: PullRequestDetail) {
@@ -161,6 +166,14 @@ impl FakeForgeProvider {
             .expect("fake provider lock")
             .submit_review_errors
             .push_back(error);
+    }
+
+
+    pub fn set_authenticated_login(&self, login: Option<&str>) {
+        self.state
+            .lock()
+            .expect("fake provider lock")
+            .authenticated_login = login.map(str::to_string);
     }
 
     pub fn insert_review(&self, repository: &str, number: u64, review: PullRequestReview) {
@@ -336,6 +349,7 @@ impl PullRequestProvider for FakeForgeProvider {
             return Err(error);
         }
         let id = format!("fake-review-{}", state.review_submissions.len() + 1);
+        let author_login = state.authenticated_login.clone();
         state
             .review_submissions
             .push(format!("{repository}#{number}:{}", request.body));
@@ -345,10 +359,17 @@ impl PullRequestProvider for FakeForgeProvider {
             .or_default()
             .push(PullRequestReview {
                 id: id.clone(),
+                author_login,
                 body: request.body.clone(),
                 html_url: None,
                 commit_id: Some(request.expected_head_sha.clone()),
-                event: request.event,
+                state: match request.event {
+                    crate::provider::ReviewEvent::Approve => PullRequestReviewState::Approved,
+                    crate::provider::ReviewEvent::RequestChanges => {
+                        PullRequestReviewState::ChangesRequested
+                    }
+                    crate::provider::ReviewEvent::Comment => PullRequestReviewState::Commented,
+                },
             });
         detail.review_decision = match request.event {
             crate::provider::ReviewEvent::Approve => ReviewDecision::Approved,
@@ -365,17 +386,29 @@ impl PullRequestProvider for FakeForgeProvider {
         &self,
         repository: &str,
         number: u64,
-    ) -> ForgeResult<Vec<PullRequestReview>> {
+    ) -> ForgeResult<PullRequestReviewListing> {
         let mut state = self.state.lock().expect("fake provider lock");
         self.get_pr(&state, repository, number)?;
         if let Some(error) = state.list_reviews_errors.pop_front() {
             return Err(error);
         }
-        Ok(state
-            .reviews
-            .get(&(repository.to_string(), number))
-            .cloned()
-            .unwrap_or_default())
+        Ok(PullRequestReviewListing {
+            reviews: state
+                .reviews
+                .get(&(repository.to_string(), number))
+                .cloned()
+                .unwrap_or_default(),
+            complete: true,
+        })
+    }
+
+    async fn authenticated_review_login(&self) -> ForgeResult<Option<String>> {
+        Ok(self
+            .state
+            .lock()
+            .expect("fake provider lock")
+            .authenticated_login
+            .clone())
     }
 
     async fn merge_pull_request(

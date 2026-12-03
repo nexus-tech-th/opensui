@@ -891,7 +891,7 @@ async fn review_post_to_forge_validation_local_only_and_retry_endpoint_are_hones
     .fetch_one(engine.db().pool())
     .await
     .unwrap();
-    assert_eq!(key, format!("forge-submit-review:{pr_id}:1"));
+    assert_eq!(key, format!("forge-submit-review:{pr_id}:1:1"));
 
     let (status, text, value) = request(
         &router,

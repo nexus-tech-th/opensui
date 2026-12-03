@@ -9,8 +9,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use opensui_forge::{
-    ForgeError, ForgeResult, PullRequestProvider, PullRequestReview, ReviewEvent,
-    SubmitReviewRequest,
+    ForgeError, ForgeResult, PullRequestProvider, PullRequestReview, PullRequestReviewState,
+    ReviewEvent, SubmitReviewRequest,
 };
 use opensui_protocol::OutboxEffect;
 use serde_json::json;
@@ -21,6 +21,7 @@ use crate::{EngineError, EngineResult, OrchestratorEngine};
 const MAX_POST_ATTEMPTS: i64 = 5;
 const MAX_REVIEW_BODY_CHARS: usize = 6_000;
 const MAX_ERROR_DETAIL_CHARS: usize = 240;
+const POSTING_IO_TIMEOUT_SECONDS: u64 = 45;
 
 /// Injectable production/test factory. Constructing a client may resolve a credential or
 /// invoke `gh`, so it is only called by the posting worker — never inside the decision write.
@@ -51,6 +52,7 @@ struct PostingWork {
     body: String,
     repository: String,
     number: u64,
+    next_attempt_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug)]
@@ -73,6 +75,68 @@ struct PostingAuditRecord<'a> {
     review_id: Option<&'a str>,
     review_html_url: Option<&'a str>,
     error_detail: Option<&'a str>,
+}
+
+
+async fn posting_io<T>(
+    operation: &str,
+    future: impl std::future::Future<Output = ForgeResult<T>>,
+) -> ForgeResult<T> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(POSTING_IO_TIMEOUT_SECONDS),
+        future,
+    )
+    .await
+    .map_err(|_| {
+        ForgeError::Transport(format!(
+            "github {operation} timed out after {POSTING_IO_TIMEOUT_SECONDS} seconds"
+        ))
+    })?
+}
+
+fn normalize_adoption_body(body: &str) -> String {
+    body.replace("\r\n", "\n")
+        .lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim_end()
+        .to_string()
+}
+fn adoptable_review_event(
+    review: &PullRequestReview,
+    posting_login: &str,
+    work: &PostingWork,
+    desired_body: &str,
+    fallback_body: &str,
+) -> Option<ReviewEvent> {
+    if !review
+        .author_login
+        .as_deref()
+        .is_some_and(|author| author.eq_ignore_ascii_case(posting_login))
+    {
+        return None;
+    }
+    if review.commit_id.as_deref() != Some(work.reviewed_head_sha.as_str()) {
+        return None;
+    }
+    let body = normalize_adoption_body(&review.body);
+    let desired_body = normalize_adoption_body(desired_body);
+    let fallback_body = normalize_adoption_body(fallback_body);
+    match review.state {
+        PullRequestReviewState::Approved
+            if work.decision == "approve" && body == desired_body =>
+        {
+            Some(ReviewEvent::Approve)
+        }
+        PullRequestReviewState::ChangesRequested
+            if work.decision == "request_changes" && body == desired_body =>
+        {
+            Some(ReviewEvent::RequestChanges)
+        }
+        PullRequestReviewState::Commented if body == fallback_body => Some(ReviewEvent::Comment),
+        _ => None,
+    }
 }
 
 fn short_error_detail(
@@ -122,6 +186,10 @@ fn classify_posting_error(
         },
         ForgeError::HeadMismatch { .. } => PostingFailure::Terminal {
             reason: "head_moved",
+            detail,
+        },
+        ForgeError::PaginationIncomplete { .. } => PostingFailure::Terminal {
+            reason: "review_listing_incomplete",
             detail,
         },
         ForgeError::UnprocessableEntity { .. } | ForgeError::InvalidInput(_) => {
@@ -198,9 +266,6 @@ fn event_as_posted(event: ReviewEvent) -> &'static str {
     }
 }
 
-fn adopted_event(review: &PullRequestReview) -> ReviewEvent {
-    review.event
-}
 
 impl OrchestratorEngine {
     pub fn install_forge_review_client_factory(&self, factory: Arc<dyn ForgeReviewClientFactory>) {
@@ -235,7 +300,7 @@ impl OrchestratorEngine {
     ) -> EngineResult<Option<PostingWork>> {
         let row = sqlx::query(
             r#"SELECT posting.generation, posting.decision, posting.reviewed_head_sha, posting.body,
-                      posting.status, pr.repository, pr.number, pr.provider
+                      posting.status, posting.next_attempt_at, pr.repository, pr.number, pr.provider
                FROM pull_request_review_postings posting
                JOIN pull_requests pr ON pr.id = posting.pull_request_id
                WHERE posting.pull_request_id = ?"#,
@@ -276,6 +341,10 @@ impl OrchestratorEngine {
             body: row.get("body"),
             repository: row.get("repository"),
             number: number as u64,
+            next_attempt_at: row
+                .get::<Option<String>, _>("next_attempt_at")
+                .and_then(|raw| DateTime::parse_from_rfc3339(&raw).ok())
+                .map(|value| value.with_timezone(&Utc)),
         }))
     }
 
@@ -334,28 +403,31 @@ impl OrchestratorEngine {
         Ok(())
     }
 
-    async fn mark_posting_attempt(&self, work: &PostingWork) -> EngineResult<bool> {
+    async fn mark_posting_attempt(&self, work: &PostingWork) -> EngineResult<Option<i64>> {
         let mut tx = self.db().pool().begin_with("BEGIN IMMEDIATE").await?;
         let now = Utc::now().to_rfc3339();
         let result = sqlx::query(
             r#"UPDATE pull_request_review_postings
                SET status = 'posting', reason = NULL,
                    attempt_count = attempt_count + 1,
+                   next_attempt_at = NULL,
                    first_attempted_at = COALESCE(first_attempted_at, ?),
                    last_attempted_at = ?, updated_at = ?
-               WHERE pull_request_id = ? AND generation = ? AND status IN ('pending', 'posting')"#,
+               WHERE pull_request_id = ? AND generation = ? AND status IN ('pending', 'posting')
+               RETURNING attempt_count"#,
         )
         .bind(&now)
         .bind(&now)
         .bind(&now)
         .bind(&work.pr_id)
         .bind(work.generation)
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
-        if result.rows_affected() == 0 {
+        let Some(result) = result else {
             drop(tx);
-            return Ok(false);
-        }
+            return Ok(None);
+        };
+        let attempt_count = result.get::<i64, _>("attempt_count");
         self.record_posting_audit(
             &mut tx,
             work,
@@ -372,7 +444,7 @@ impl OrchestratorEngine {
         .await?;
         tx.commit().await?;
         self.broadcast_forge_pr_update(&work.pr_id).await;
-        Ok(true)
+        Ok(Some(attempt_count))
     }
 
     async fn finish_posting_success(
@@ -395,7 +467,7 @@ impl OrchestratorEngine {
         let result = sqlx::query(
             r#"UPDATE pull_request_review_postings
                SET status = ?, reason = ?, github_review_id = ?, github_review_html_url = ?,
-                   posted_event = ?, error_detail = NULL, posted_at = ?, updated_at = ?
+                   posted_event = ?, error_detail = NULL, next_attempt_at = NULL, posted_at = ?, updated_at = ?
                WHERE pull_request_id = ? AND generation = ? AND status = 'posting'"#,
         )
         .bind(status)
@@ -444,7 +516,7 @@ impl OrchestratorEngine {
         let mut tx = self.db().pool().begin_with("BEGIN IMMEDIATE").await?;
         let result = sqlx::query(
             r#"UPDATE pull_request_review_postings
-               SET status = 'failed', reason = ?, error_detail = ?, updated_at = ?
+               SET status = 'failed', reason = ?, error_detail = ?, next_attempt_at = NULL, updated_at = ?
                WHERE pull_request_id = ? AND generation = ? AND status = 'posting'"#,
         )
         .bind(reason)
@@ -489,10 +561,11 @@ impl OrchestratorEngine {
         let mut tx = self.db().pool().begin_with("BEGIN IMMEDIATE").await?;
         let result = sqlx::query(
             r#"UPDATE pull_request_review_postings
-               SET status = 'pending', reason = NULL, error_detail = ?, updated_at = ?
+               SET status = 'pending', reason = NULL, error_detail = ?, next_attempt_at = ?, updated_at = ?
                WHERE pull_request_id = ? AND generation = ? AND status = 'posting'"#,
         )
         .bind(detail)
+        .bind(retry_at.to_rfc3339())
         .bind(&now)
         .bind(&work.pr_id)
         .bind(work.generation)
@@ -531,8 +604,8 @@ impl OrchestratorEngine {
 
     async fn execute_posting_attempt(
         &self,
-        effect: &OutboxEffect,
         work: &PostingWork,
+        posting_attempt: i64,
     ) -> EngineResult<()> {
         let Some(factory) = self
             .forge_review_client_factory
@@ -548,7 +621,7 @@ impl OrchestratorEngine {
                 )
                 .await;
         };
-        let client = match factory.review_client().await {
+        let client = match posting_io("review client setup", factory.review_client()).await {
             Ok(client) => client,
             Err(ForgeError::Unauthorized { .. }) => {
                 return self
@@ -573,9 +646,11 @@ impl OrchestratorEngine {
         let marker = marker_for(&work.pr_id, work.generation);
         let desired_event = event_for_decision(&work.decision);
         let result: ForgeResult<(ReviewEvent, String, Option<String>, bool)> = async {
-            let canonical = client
-                .get_pull_request(&work.repository, work.number)
-                .await?;
+            let canonical = posting_io(
+                "pull request canonical read",
+                client.get_pull_request(&work.repository, work.number),
+            )
+            .await?;
             if !canonical
                 .head_sha
                 .eq_ignore_ascii_case(&work.reviewed_head_sha)
@@ -586,29 +661,56 @@ impl OrchestratorEngine {
                 });
             }
 
-            // Crash-after-POST recovery is deliberately before submission: the hidden marker
-            // binds both the PR and the exact decision generation, so adopting it is never a
-            // duplicate external side effect.
-            let existing = client.list_reviews(&work.repository, work.number).await?;
-            if let Some(review) = existing.iter().find(|review| review.body.contains(&marker)) {
-                return Ok((
-                    adopted_event(review),
-                    review.id.clone(),
-                    review.html_url.clone(),
-                    true,
-                ));
+            let body = review_body(&work.decision, &work.body, &marker);
+            let fallback_body = comment_fallback_body(
+                &work.decision,
+                &work.reviewed_head_sha,
+                &work.body,
+                &marker,
+            );
+            // Crash-after-POST recovery happens before submission, but the predictable marker
+            // is only corroborating evidence. Identity, reviewed commit, exact raw state,
+            // exact deterministic body, and a complete scan are all mandatory.
+            let posting_login = posting_io(
+                "authenticated user read",
+                client.authenticated_review_login(),
+            )
+            .await
+            .ok()
+            .flatten();
+            let listing = posting_io(
+                "pull request review listing",
+                client.list_reviews(&work.repository, work.number),
+            )
+            .await?;
+            if listing.complete {
+                if let Some(posting_login) = posting_login.as_deref() {
+                    if let Some((event, review)) = listing.reviews.iter().find_map(|review| {
+                        adoptable_review_event(
+                            review,
+                            posting_login,
+                            work,
+                            &body,
+                            &fallback_body,
+                        )
+                        .map(|event| (event, review))
+                    }) {
+                        return Ok((event, review.id.clone(), review.html_url.clone(), true));
+                    }
+                }
             }
 
-            let body = review_body(&work.decision, &work.body, &marker);
             let request = SubmitReviewRequest {
                 expected_head_sha: work.reviewed_head_sha.clone(),
                 event: desired_event,
                 body,
                 line_comments: vec![],
             };
-            match client
-                .submit_review(&work.repository, work.number, &request)
-                .await
+            match posting_io(
+                "review submission",
+                client.submit_review(&work.repository, work.number, &request),
+            )
+            .await
             {
                 Ok(submitted) => Ok((desired_event, submitted.id, submitted.html_url, false)),
                 Err(ForgeError::UnprocessableEntity { message })
@@ -620,17 +722,14 @@ impl OrchestratorEngine {
                     let fallback_request = SubmitReviewRequest {
                         expected_head_sha: work.reviewed_head_sha.clone(),
                         event: ReviewEvent::Comment,
-                        body: comment_fallback_body(
-                            &work.decision,
-                            &work.reviewed_head_sha,
-                            &work.body,
-                            &marker,
-                        ),
+                        body: fallback_body.clone(),
                         line_comments: vec![],
                     };
-                    let submitted = client
-                        .submit_review(&work.repository, work.number, &fallback_request)
-                        .await?;
+                    let submitted = posting_io(
+                        "comment fallback review submission",
+                        client.submit_review(&work.repository, work.number, &fallback_request),
+                    )
+                    .await?;
                     Ok((
                         ReviewEvent::Comment,
                         submitted.id,
@@ -649,7 +748,7 @@ impl OrchestratorEngine {
                     .await
             }
             Err(err) => {
-                match classify_posting_error(&err, i64::from(effect.attempts), self.redaction()) {
+                match classify_posting_error(&err, posting_attempt, self.redaction()) {
                     PostingFailure::Terminal { reason, detail } => {
                         self.finish_posting_terminal_failure(work, reason, &detail)
                             .await
@@ -692,10 +791,19 @@ impl OrchestratorEngine {
         let Some(work) = self.load_posting_work(pr_id, generation).await? else {
             return Ok(());
         };
-        if !self.mark_posting_attempt(&work).await? {
-            return Ok(());
+        if let Some(next_attempt_at) = work
+            .next_attempt_at
+            .filter(|retry_at| *retry_at > Utc::now())
+        {
+            return Err(EngineError::ForgeReviewPostRetry {
+                message: "posting backoff has not elapsed".into(),
+                retry_at: next_attempt_at,
+            });
         }
-        self.execute_posting_attempt(effect, &work).await
+        let Some(posting_attempt) = self.mark_posting_attempt(&work).await? else {
+            return Ok(());
+        };
+        self.execute_posting_attempt(&work, posting_attempt).await
     }
 }
 

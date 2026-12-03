@@ -4,8 +4,9 @@ use async_trait::async_trait;
 use opensui_forge::{
     CapabilitySet, CheckRun, ForgeError, ForgeResult, IssueComment, Mergeability, MergeMethod,
     MergePullRequestRequest, MergePullRequestResult, Page, PullRequestDetail, PullRequestProvider,
-    PullRequestRemark, PullRequestReview, PullRequestState, RemarkKind, RequestClass, ReviewDecision,
-    ReviewEvent, ReviewThread, SubmitReviewRequest, SubmittedReview, assert_expected_head,
+    PullRequestRemark, PullRequestReview, PullRequestReviewListing, PullRequestReviewState,
+    PullRequestState, RemarkKind, RequestClass, ReviewDecision, ReviewThread, SubmitReviewRequest,
+    SubmittedReview, assert_expected_head,
 };
 use serde_json::json;
 
@@ -23,6 +24,7 @@ use crate::rest::GitHubRestClient;
 pub struct GitHubPullRequestProvider {
     rest: GitHubRestClient,
     host: String,
+    authenticated_login: std::sync::Arc<tokio::sync::OnceCell<Option<String>>>,
 }
 
 impl GitHubPullRequestProvider {
@@ -30,6 +32,7 @@ impl GitHubPullRequestProvider {
         Self {
             rest,
             host: host.into(),
+            authenticated_login: std::sync::Arc::new(tokio::sync::OnceCell::new()),
         }
     }
 
@@ -408,39 +411,83 @@ impl PullRequestProvider for GitHubPullRequestProvider {
         &self,
         repository: &str,
         number: u64,
-    ) -> ForgeResult<Vec<PullRequestReview>> {
+    ) -> ForgeResult<PullRequestReviewListing> {
         validate_repository(repository)?;
-        let values = self
-            .rest
-            .get_paginated(
-                &format!("/repos/{repository}/pulls/{number}/reviews"),
-                &format!("github:{}:{}:pr:{}:reviews", self.host, repository, number),
-                RequestClass::Critical,
-                5,
-            )
-            .await?;
-        values
-            .iter()
-            .map(|value| {
+        const MAX_REVIEW_PAGES: u32 = 100;
+        let mut reviews = Vec::new();
+        let mut page = 1u32;
+        loop {
+            let separator = if repository.contains('?') { '&' } else { '?' };
+            let _ = separator;
+            let path = format!("/repos/{repository}/pulls/{number}/reviews?per_page=100&page={page}");
+            let (body, headers) = self
+                .rest
+                .get_json_uncached_with_headers(&path, RequestClass::Critical)
+                .await?;
+            let Some(array) = body.as_array() else {
+                return Err(ForgeError::MalformedData(
+                    "github review listing page was not a json array".into(),
+                ));
+            };
+            let count = array.len();
+            for value in array {
                 let id = str_field(value, "id")
                     .map(str::to_string)
                     .or_else(|| u64_field(value, "id").map(|id| id.to_string()))
                     .ok_or_else(|| ForgeError::MalformedData("github review listing entry missing id".into()))?;
-                let state = str_field(value, "state").unwrap_or_default();
-                let event = match state {
-                    "APPROVED" => ReviewEvent::Approve,
-                    "CHANGES_REQUESTED" => ReviewEvent::RequestChanges,
-                    _ => ReviewEvent::Comment,
+                let state = match str_field(value, "state").unwrap_or_default() {
+                    "APPROVED" => PullRequestReviewState::Approved,
+                    "CHANGES_REQUESTED" => PullRequestReviewState::ChangesRequested,
+                    "COMMENTED" => PullRequestReviewState::Commented,
+                    "DISMISSED" => PullRequestReviewState::Dismissed,
+                    "PENDING" => PullRequestReviewState::Pending,
+                    _ => PullRequestReviewState::Unknown,
                 };
-                Ok(PullRequestReview {
+                reviews.push(PullRequestReview {
                     id,
+                    author_login: value
+                        .get("user")
+                        .and_then(|user| str_field(user, "login"))
+                        .map(str::to_string),
                     body: str_field(value, "body").unwrap_or_default().to_string(),
                     html_url: str_field(value, "html_url").map(str::to_string),
                     commit_id: str_field(value, "commit_id").map(str::to_string),
-                    event,
-                })
+                    state,
+                });
+            }
+            let has_next = headers
+                .get(reqwest::header::LINK)
+                .and_then(|value| value.to_str().ok())
+                .map(|link| link.contains("rel=\"next\"") || link.contains("rel=next"))
+                .unwrap_or(false);
+            if count < 100 || !has_next {
+                break;
+            }
+            page += 1;
+            if page > MAX_REVIEW_PAGES {
+                return Err(ForgeError::PaginationIncomplete {
+                    operation: format!("github pull request reviews {repository}#{number}"),
+                    pages: MAX_REVIEW_PAGES,
+                });
+            }
+        }
+        Ok(PullRequestReviewListing {
+            reviews,
+            complete: true,
+        })
+    }
+
+    async fn authenticated_review_login(&self) -> ForgeResult<Option<String>> {
+        let login = self
+            .authenticated_login
+            .get_or_init(|| async {
+                match self.rest.get_json_uncached("/user", RequestClass::Critical).await {
+                    Ok(value) => str_field(&value, "login").map(str::to_string),
+                    Err(_) => None,
+                }
             })
-            .collect()
+            .await;
+        Ok(login.clone())
     }
 
     async fn merge_pull_request(

@@ -60,15 +60,35 @@ pub struct SubmittedReview {
     pub html_url: Option<String>,
 }
 
-/// Neutral projection of one already-submitted pull-request review. Providers map their
-/// host-specific state into the event vocabulary used for posting.
+/// Raw state of one already-submitted pull-request review. Unknown host states are
+/// deliberately explicit instead of being collapsed into a comment-like state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PullRequestReviewState {
+    Approved,
+    ChangesRequested,
+    Commented,
+    Dismissed,
+    Pending,
+    Unknown,
+}
+
+/// Neutral projection of one already-submitted pull-request review. Authorship, commit,
+/// and raw state are security-critical for crash-idempotent adoption.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PullRequestReview {
     pub id: String,
+    pub author_login: Option<String>,
     pub body: String,
     pub html_url: Option<String>,
     pub commit_id: Option<String>,
-    pub event: ReviewEvent,
+    pub state: PullRequestReviewState,
+}
+
+/// Review scan result. Adoption is forbidden unless the provider reports a complete scan.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PullRequestReviewListing {
+    pub reviews: Vec<PullRequestReview>,
+    pub complete: bool,
 }
 
 /// Expected-head pinned merge write. `use_host_auto_merge` asks the provider to arm
@@ -194,9 +214,15 @@ pub trait PullRequestProvider: Send + Sync {
         &self,
         repository: &str,
         number: u64,
-    ) -> ForgeResult<Vec<PullRequestReview>> {
+    ) -> ForgeResult<PullRequestReviewListing> {
         let _ = (repository, number);
         Err(unsupported("pull_request.list_reviews"))
+    }
+
+    /// Login of the account that would author new reviews. `None` means the provider
+    /// cannot prove the identity; callers must not use unproven identity for adoption.
+    async fn authenticated_review_login(&self) -> ForgeResult<Option<String>> {
+        Ok(None)
     }
 
     async fn merge_pull_request(

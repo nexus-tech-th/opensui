@@ -2072,14 +2072,17 @@ impl OrchestratorEngine {
                     ("pending", None)
                 };
             let body = safe_comment.clone().unwrap_or_default();
-            let generation: i64 = sqlx::query_scalar(
+            let initial_dispatch_seq = i64::from(posting_status == "pending");
+            let generation_row = sqlx::query(
                 r#"INSERT INTO pull_request_review_postings (
-                    pull_request_id, generation, decision, reviewed_head_sha, body, status, reason,
+                    pull_request_id, generation, dispatch_seq, decision, reviewed_head_sha, body, status, reason,
                     github_review_id, github_review_html_url, posted_event, attempt_count, error_detail,
-                    first_attempted_at, last_attempted_at, posted_at, created_at, updated_at
-                ) VALUES (?, 1, ?, ?, ?, ?, ?, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL, ?, ?)
+                    next_attempt_at, first_attempted_at, last_attempted_at, posted_at, created_at, updated_at
+                ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL, NULL, ?, ?)
                 ON CONFLICT(pull_request_id) DO UPDATE SET
                     generation = pull_request_review_postings.generation + 1,
+                    dispatch_seq = pull_request_review_postings.dispatch_seq
+                        + CASE WHEN excluded.status = 'pending' THEN 1 ELSE 0 END,
                     decision = excluded.decision,
                     reviewed_head_sha = excluded.reviewed_head_sha,
                     body = excluded.body,
@@ -2090,13 +2093,15 @@ impl OrchestratorEngine {
                     posted_event = NULL,
                     attempt_count = 0,
                     error_detail = NULL,
+                    next_attempt_at = NULL,
                     first_attempted_at = NULL,
                     last_attempted_at = NULL,
                     posted_at = NULL,
                     updated_at = excluded.updated_at
-                RETURNING generation"#,
+                RETURNING generation, dispatch_seq"#,
             )
             .bind(pr_id)
+            .bind(initial_dispatch_seq)
             .bind(decision)
             .bind(head_sha.as_deref())
             .bind(&body)
@@ -2106,15 +2111,17 @@ impl OrchestratorEngine {
             .bind(&reviewed_at)
             .fetch_one(&mut *tx)
             .await?;
+            let generation = generation_row.get::<i64, _>("generation");
+            let dispatch_seq = generation_row.get::<i64, _>("dispatch_seq");
 
             if posting_status == "pending" {
                 self.db()
                     .enqueue_outbox_idempotent_in_transaction(
                         &mut tx,
                         OutboxKind::ForgeSubmitReview,
-                        json!({"pr_id": pr_id, "generation": generation}),
+                        json!({"pr_id": pr_id, "generation": generation, "dispatch_seq": dispatch_seq}),
                         None,
-                        &format!("forge-submit-review:{pr_id}:{generation}"),
+                        &format!("forge-submit-review:{pr_id}:{generation}:{dispatch_seq}"),
                     )
                     .await?;
             }
@@ -2233,45 +2240,33 @@ impl OrchestratorEngine {
             }
 
             let now = Utc::now().to_rfc3339();
-            sqlx::query(
+            let dispatch_seq: i64 = sqlx::query_scalar(
                 r#"UPDATE pull_request_review_postings
                    SET status = 'pending', reason = NULL, error_detail = NULL,
                        github_review_id = NULL, github_review_html_url = NULL, posted_event = NULL,
-                       attempt_count = 0, first_attempted_at = NULL, last_attempted_at = NULL,
-                       posted_at = NULL, updated_at = ?
-                   WHERE pull_request_id = ? AND generation = ?"#,
+                       attempt_count = 0, next_attempt_at = NULL, first_attempted_at = NULL,
+                       last_attempted_at = NULL, posted_at = NULL,
+                       dispatch_seq = dispatch_seq + 1, updated_at = ?
+                   WHERE pull_request_id = ? AND generation = ?
+                   RETURNING dispatch_seq"#,
             )
             .bind(&now)
             .bind(pr_id)
             .bind(generation)
-            .execute(&mut *tx)
+            .fetch_one(&mut *tx)
             .await?;
 
-            let key = format!("forge-submit-review:{pr_id}:{generation}");
-            let payload = json!({"pr_id": pr_id, "generation": generation});
-            let payload_s = serde_json::to_string(&payload)?;
-            let effect_id = format!("obx_{}", uuid::Uuid::new_v4().simple());
-            sqlx::query(
-                r#"INSERT INTO outbox_effects (
-                    id, kind, payload_json, status, attempts, run_after, created_at, updated_at, idempotency_key
-                ) VALUES (?, 'FORGE_SUBMIT_REVIEW', ?, 'PENDING', 0, ?, ?, ?, ?)
-                ON CONFLICT(idempotency_key) WHERE idempotency_key IS NOT NULL DO UPDATE SET
-                    payload_json = excluded.payload_json,
-                    status = 'PENDING',
-                    attempts = 0,
-                    run_after = excluded.run_after,
-                    last_error = NULL,
-                    updated_at = excluded.updated_at
-                WHERE outbox_effects.status IN ('DONE', 'FAILED')"#,
-            )
-            .bind(effect_id)
-            .bind(payload_s)
-            .bind(&now)
-            .bind(&now)
-            .bind(&now)
-            .bind(key)
-            .execute(&mut *tx)
-            .await?;
+            let key = format!("forge-submit-review:{pr_id}:{generation}:{dispatch_seq}");
+            let payload = json!({"pr_id": pr_id, "generation": generation, "dispatch_seq": dispatch_seq});
+            self.db()
+                .enqueue_outbox_idempotent_in_transaction(
+                    &mut tx,
+                    OutboxKind::ForgeSubmitReview,
+                    payload,
+                    None,
+                    &key,
+                )
+                .await?;
             Ok(())
         }
         .await;

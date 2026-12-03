@@ -1,9 +1,10 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::{
@@ -40,6 +41,7 @@ async fn spawn_server() -> (String, TestState) {
             get(check_runs_handler),
         )
         .route("/repos/org/repo/pulls/42/files", get(files_handler))
+        .route("/user", get(user_handler))
         .route("/conditional", get(conditional_handler))
         .route("/limited", get(limited_handler))
         .route(
@@ -57,6 +59,14 @@ async fn spawn_server() -> (String, TestState) {
         axum::serve(listener, app).await.unwrap();
     });
     (format!("http://{addr}"), state)
+}
+
+async fn user_handler() -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"login":"octo-owner"}"#))
+        .unwrap()
 }
 
 async fn conditional_handler(State(state): State<TestState>, headers: HeaderMap) -> Response {
@@ -178,12 +188,34 @@ async fn submit_review_handler(
         .unwrap()
 }
 
-async fn list_reviews_handler(State(state): State<TestState>) -> Response {
+async fn list_reviews_handler(
+    State(state): State<TestState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
     let reviews = state.listed_reviews.lock().unwrap().clone();
-    Response::builder()
+    let page = query
+        .get("page")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let start = (page - 1) * 100;
+    let end = (start + 100).min(reviews.len());
+    let chunk = if start >= reviews.len() {
+        Vec::new()
+    } else {
+        reviews[start..end].to_vec()
+    };
+    let mut builder = Response::builder()
         .status(StatusCode::OK)
-        .header("content-type", "application/json")
-        .body(Body::from(serde_json::to_string(&reviews).unwrap()))
+        .header("content-type", "application/json");
+    if end < reviews.len() {
+        builder = builder.header(
+            "link",
+            format!("</repos/org/repo/pulls/42/reviews?per_page=100&page={}>; rel=\"next\"", page + 1),
+        );
+    }
+    builder
+        .body(Body::from(serde_json::to_string(&chunk).unwrap()))
         .unwrap()
 }
 
@@ -372,14 +404,57 @@ async fn review_listing_exposes_marker_body_state_commit_and_link() {
     let rest =
         GitHubRestClient::new(base, "github.test", Some(credential("token-a", "fp-a"))).unwrap();
     let adapter = GitHubForgeAdapter::from_rest(rest, "github.test");
-    let reviews = adapter.list_reviews("org/repo", 42).await.unwrap();
-    assert_eq!(reviews.len(), 1);
-    assert_eq!(reviews[0].id, "991");
-    assert!(reviews[0].body.contains("opensui-owner-review"));
-    assert_eq!(reviews[0].event, opensui_forge::ReviewEvent::Approve);
-    assert_eq!(reviews[0].commit_id.as_deref(), Some("canonical-head"));
+    let listing = adapter.list_reviews("org/repo", 42).await.unwrap();
+    assert!(listing.complete);
+    assert_eq!(listing.reviews.len(), 1);
+    assert_eq!(listing.reviews[0].id, "991");
+    assert!(listing.reviews[0].body.contains("opensui-owner-review"));
     assert_eq!(
-        reviews[0].html_url.as_deref(),
+        listing.reviews[0].state,
+        opensui_forge::PullRequestReviewState::Approved
+    );
+    assert_eq!(listing.reviews[0].commit_id.as_deref(), Some("canonical-head"));
+    assert_eq!(
+        listing.reviews[0].html_url.as_deref(),
         Some("https://github.test/review/991")
+    );
+}
+
+#[tokio::test]
+async fn review_listing_paginates_to_a_marker_on_a_later_page_and_resolves_user_login() {
+    let (base, state) = spawn_server().await;
+    {
+        let mut reviews = state.listed_reviews.lock().unwrap();
+        for index in 0..100 {
+            reviews.push(serde_json::json!({
+                "id": index + 1,
+                "user": {"login":"someone-else"},
+                "body": format!("ordinary review {index}"),
+                "commit_id": "older-head",
+                "state": "COMMENTED"
+            }));
+        }
+        reviews.push(serde_json::json!({
+            "id": 101,
+            "user": {"login":"octo-owner"},
+            "body": "Approved in OpenSUI.\n\n<!-- opensui-owner-review:pr_id=pr_test:generation=2 -->",
+            "commit_id": "canonical-head",
+            "state": "APPROVED"
+        }));
+    }
+    let rest =
+        GitHubRestClient::new(base, "github.test", Some(credential("token-a", "fp-a"))).unwrap();
+    let adapter = GitHubForgeAdapter::from_rest(rest, "github.test");
+    let listing = adapter.list_reviews("org/repo", 42).await.unwrap();
+    assert!(listing.complete);
+    assert_eq!(listing.reviews.len(), 101);
+    assert!(listing.reviews[100].body.contains("opensui-owner-review"));
+    assert_eq!(
+        listing.reviews[100].author_login.as_deref(),
+        Some("octo-owner")
+    );
+    assert_eq!(
+        adapter.authenticated_review_login().await.unwrap().as_deref(),
+        Some("octo-owner")
     );
 }
