@@ -95,7 +95,8 @@ export function PrDecision({
   const staleEvidenceId = useId();
   const postingToggleId = useId();
   const currentPr = state.forgePrs.find((item) => item.id === pr.id) ?? pr;
-  const isGithubPr = currentPr.provider?.toLowerCase() === 'github';
+  const isGithubDotComPr =
+    currentPr.provider?.toLowerCase() === 'github' && currentPr.host?.toLowerCase() === 'github.com';
   const posting = currentPr.owner_review_posting ?? null;
   const busy = Boolean(state.busy[`pr:${pr.id}`]) || pendingDecision !== null;
   const controlsDisabled = busy || staleEvidence;
@@ -165,7 +166,7 @@ export function PrDecision({
     }
   };
 
-  const postingToggle = isGithubPr ? (
+  const postingToggle = isGithubDotComPr ? (
     <label htmlFor={postingToggleId} className="flex min-h-11 w-fit cursor-pointer items-center gap-2 rounded-xl px-1 text-sm font-medium text-ink-2">
       <input
         id={postingToggleId}
@@ -210,9 +211,11 @@ export function PrDecision({
       return (
         <div className="flex flex-wrap items-center gap-2 rounded-lg bg-sunken px-2.5 py-2 text-xs font-medium text-ink-2">
           <span>Saved in OpenSUI only</span>
-          <button type="button" disabled={busy} onClick={() => void queuePosting()} className="outline-button min-h-9 px-3 py-1 text-xs">
-            Post to GitHub
-          </button>
+          {isGithubDotComPr && (
+            <button type="button" disabled={busy} onClick={() => void queuePosting()} className="outline-button min-h-9 px-3 py-1 text-xs">
+              Post to GitHub
+            </button>
+          )}
         </div>
       );
     }
@@ -223,7 +226,7 @@ export function PrDecision({
       return (
         <div className="flex flex-wrap items-center gap-2 rounded-lg bg-bad-soft px-2.5 py-2 text-xs font-medium text-bad">
           <span>Not posted to GitHub: {postingReasonText(posting.reason)}</span>
-          {posting.status === 'failed' && (
+          {posting.status === 'failed' && isGithubDotComPr && (
             <button type="button" disabled={busy} onClick={() => void queuePosting()} className="outline-button min-h-9 bg-surface px-3 py-1 text-xs">
               Try again
             </button>

@@ -210,6 +210,30 @@ describe('pull request decision craft', () => {
     expect(screen.queryByRole('checkbox', { name: 'Also post to GitHub' })).toBeNull();
   });
 
+  it('hides the GitHub toggle and posting actions for a GitHub Enterprise host', async () => {
+    const localOnly = pullRequest({
+      provider: 'github',
+      host: 'ghe.corp.example',
+      owner_review_posting: postingFixture({ status: 'local_only' }),
+    });
+    daemon.data.forgePrs = [localOnly];
+    const first = await renderLive(<PrDecision pr={localOnly} />);
+    expect(screen.queryByRole('checkbox', { name: 'Also post to GitHub' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Post to GitHub' })).toBeNull();
+    first.view.unmount();
+
+    const failed = pullRequest({
+      id: 'pr_ghe_failed',
+      provider: 'github',
+      host: 'ghe.corp.example',
+      owner_review_posting: postingFixture({ status: 'failed', reason: 'unauthorized' }),
+    });
+    daemon.data.forgePrs = [failed];
+    await renderLive(<PrDecision pr={failed} />);
+    expect(screen.queryByRole('checkbox', { name: 'Also post to GitHub' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+  });
+
   it('posts later from local-only state with the current generation', async () => {
     const pr = pullRequest({
       owner_review_posting: postingFixture({ generation: 4, status: 'local_only' }),
