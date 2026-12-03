@@ -2,7 +2,7 @@
 # OpenSUI controlled stdio MCP provisioning wrapper. Strict POSIX sh.
 set -eu
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 NODE_BIN=${OPENSUI_NODE_BIN:-}
 if [ -z "$NODE_BIN" ]; then
     if command -v node >/dev/null 2>&1; then
