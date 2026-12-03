@@ -69,7 +69,7 @@ tokio-tungstenite = "0.29"
 tower-http = { version = "0.6", features = ["cors", "trace", "fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-ts-rs = { version = "10", features = ["chrono-impl", "serde-json-impl", "uuid-impl"] }
+ts-rs = { version = "12", features = ["chrono-impl", "serde-json-impl", "uuid-impl"] }
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 walkdir = "2"
