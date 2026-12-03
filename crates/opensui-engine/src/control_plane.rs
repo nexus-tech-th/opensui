@@ -2177,9 +2177,9 @@ impl OrchestratorEngine {
         }))
     }
 
-    /// Owner-initiated retry/post-later for the newest review generation. The transition and
-    /// the durable outbox intent commit together; an already active row with the same
-    /// idempotency key is left alone, while a terminal row is resurrected in place.
+    /// Owner-initiated retry/post-later for the newest review generation. The transition,
+    /// per-dispatch sequence bump, and fresh durable outbox intent commit together so an
+    /// old still-RUNNING claim can never swallow the owner-visible retry.
     pub async fn queue_forge_pr_review_post(
         &self,
         pr_id: &str,
