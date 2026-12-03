@@ -1,7 +1,9 @@
 # cargo-deny policy for the MIT-licensed OpenSUI binary.
 
 [advisories]
-# Keep vulnerability and yanked-crate diagnostics at the default deny level.
+# Vulnerabilities fail by default. Yanked crates only warn by default, so deny them explicitly:
+# a yanked dependency must be replaced, not shipped.
+yanked = "deny"
 ignore = [
   # zip is constrained to 2.x by the public dependency specification; all six fixes are only in semver-incompatible 9.x.
   # OpenSUI never calls ZipArchive::extract or ZipStreamReader extraction: it rejects symlinks, validates normalized paths,
@@ -18,26 +20,23 @@ ignore = [
   { id = "RUSTSEC-2026-0543", reason = "Unmaintained with no safe upgrade; replacing chrono across the workspace is outside this CI-only change." },
   { id = "RUSTSEC-2026-0555", reason = "Unmaintained with no safe upgrade; replacing chrono-tz is outside this CI-only change." },
   # curve25519-dalek 5.1.0 is the only fix, while ed25519-dalek, x25519-dalek, and snow require 4.x.
-  # The dependency graph enables default/alloc/digest/precomputed-tables/zeroize, never the vulnerable AVX-512 backend.
-  { id = "RUSTSEC-2026-0620", reason = "No compatible 4.x fix exists; the vulnerable AVX-512 backend is not enabled." },
+  # 4.x selects the affected AVX-512 backend at runtime only when compiled with a nightly toolchain and run on an
+  # AVX-512 IFMA/VL CPU. Official release builds use a pinned stable toolchain, and nothing in this repository
+  # enables the backend; a nightly source build on such a CPU stays exposed until the dalek 5.x migration lands.
+  { id = "RUSTSEC-2026-0620", reason = "No compatible 4.x fix; stable-toolchain builds never select the AVX-512 backend. Nightly builds on AVX-512 CPUs remain exposed until the dalek 5.x migration (tracked follow-up)." },
 ]
 
 [licenses]
+# Only licenses some dependency actually requires. Licenses offered merely as an alternative to an
+# already-allowed one are not listed; add an entry only when `cargo deny check licenses` needs it.
 allow = [
-  "0BSD",
   "Apache-2.0",
-  "Apache-2.0 WITH LLVM-exception",
-  "BSD-1-Clause",
-  "BSD-2-Clause",
   "BSD-3-Clause",
-  "BSL-1.0",
-  "CC0-1.0",
   "CDLA-Permissive-2.0",
   "ISC",
   "MIT",
   "MIT-0",
   "Unicode-3.0",
-  "Unlicense",
   "Zlib",
   "bzip2-1.0.6",
 ]
