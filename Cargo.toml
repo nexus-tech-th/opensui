@@ -59,7 +59,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_path_to_error = "0.1.20"
 serde_yaml = "0.9"
-sha2 = "0.10"
+sha2 = "0.11"
 snow = "0.9.6"
 sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "chrono", "uuid", "migrate", "json"] }
 tempfile = "3"
