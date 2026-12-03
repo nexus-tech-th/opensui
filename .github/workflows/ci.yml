@@ -295,11 +295,10 @@ jobs:
       - name: Run actionlint
         shell: bash
         run: |
-          # release.yml is reworked separately and currently has intentional single-quoted
-          # Node one-liners that ShellCheck reports as SC2016. Audit every workflow's Actions
-          # semantics without that optional integration, then audit ci.yml with it enabled.
-          "$RUNNER_TEMP/bin/actionlint" -shellcheck "" .github/workflows/*.yml
-          "$RUNNER_TEMP/bin/actionlint" .github/workflows/ci.yml
+          # No file arguments: actionlint finds every workflow (.yml and .yaml) itself and runs
+          # ShellCheck on all of them. .github/actionlint.yaml ignores only release.yml's
+          # intentional single-quoted Node one-liners (SC2016) until that workflow is reworked.
+          "$RUNNER_TEMP/bin/actionlint"
 
       - name: Run zizmor
         shell: bash
