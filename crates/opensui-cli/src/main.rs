@@ -27,7 +27,7 @@ use opensui_cli::self_update::{
 use opensui_cli::service::{self, background_service_status, install_service};
 use opensui_connect::IdentityKeypair;
 use opensui_db::Database;
-use opensui_engine::OrchestratorEngine;
+use opensui_engine::{GitHubEnvReviewClientFactory, OrchestratorEngine};
 use opensui_protocol::{
     AccessPolicy, BusyMessageMode, CreateAgentRequest, DelegationPolicy, ExecutionRole,
     SuiDropletConfig,
@@ -639,6 +639,11 @@ async fn build_engine(
         Some(vault),
         Some(daemon_token.token().to_string()),
     );
+    // This is the daemon's sole production engine-construction call site. Installing the
+    // factory object performs no credential lookup or GitHub I/O; the posting worker resolves
+    // credentials lazily outside every control-plane transaction. Non-daemon engine helpers
+    // and tests intentionally leave the factory absent.
+    engine.install_forge_review_client_factory(std::sync::Arc::new(GitHubEnvReviewClientFactory));
     engine.attach_acp_registry(acp_manager);
     Ok(engine)
 }
@@ -2704,6 +2709,28 @@ async fn cmd_pr(data_dir: &Path, action: PrAction) -> Result<()> {
                 str_field(&value, "decision", decision.as_str()),
                 str_field(&value, "status", "recorded")
             );
+            if let Some(posting) = value.get("posting") {
+                let posting_status = str_field(posting, "status", "unknown");
+                match posting_status {
+                    "posted" | "posted_as_comment" => {
+                        let url = posting
+                            .get("github_review_html_url")
+                            .and_then(Value::as_str)
+                            .map(|url| format!(" — {url}"))
+                            .unwrap_or_default();
+                        println!("GitHub posting: {posting_status}{url}");
+                    }
+                    "not_posted" | "failed" => {
+                        let reason = posting
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        println!("GitHub posting: {posting_status} ({reason})");
+                    }
+                    "local_only" => println!("GitHub posting: saved in OpenSUI only"),
+                    _ => println!("GitHub posting: {posting_status}"),
+                }
+            }
         }
     }
     Ok(())

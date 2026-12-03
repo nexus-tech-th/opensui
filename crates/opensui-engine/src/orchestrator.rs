@@ -35,6 +35,7 @@ use serde_json::json;
 use tokio::sync::broadcast;
 
 use crate::error::{EngineError, EngineResult};
+use crate::forge_review_posting::ForgeReviewClientFactory;
 use crate::prompts::{
     McpCallerProfile, PromptCompileInput, PromptCompiler, TurnContextInput,
     prompt_profile_for_execution,
@@ -868,6 +869,12 @@ pub struct OrchestratorEngine {
     pub(crate) memory_write_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) line_channel_secret_ids:
         Arc<std::sync::RwLock<HashMap<String, crate::projects_channels::LineChannelSecretIds>>>,
+    /// Installed only by production daemon startup. Test/helper engines deliberately leave
+    /// this empty so posting fails closed as `forge_unavailable` without network access.
+    pub(crate) forge_review_client_factory:
+        std::sync::RwLock<Option<Arc<dyn ForgeReviewClientFactory>>>,
+    pub(crate) forge_review_posting_locks:
+        std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) line_channel_secret_index_path: Option<PathBuf>,
     pub(crate) provider_auth: ProviderAuthManager,
     pub(crate) provider_auth_sessions:
@@ -1458,6 +1465,8 @@ impl OrchestratorEngine {
             active_teammate_context: Arc::new(std::sync::Mutex::new(HashMap::new())),
             memory_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             line_channel_secret_ids: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            forge_review_client_factory: std::sync::RwLock::new(None),
+            forge_review_posting_locks: std::sync::Mutex::new(HashMap::new()),
             line_channel_secret_index_path,
             provider_auth: ProviderAuthManager::new(),
             provider_auth_sessions: std::sync::Mutex::new(HashMap::new()),
@@ -4264,6 +4273,7 @@ impl OrchestratorEngine {
                 }
             }
             OutboxKind::PlaybookGateReconcile => self.run_playbook_gate_effect(effect).await,
+            OutboxKind::ForgeSubmitReview => self.run_forge_submit_review_effect(effect).await,
             OutboxKind::PlaybookAdvance => {
                 match self.run_playbook_advance_effect(effect).await {
                     // The driver settles or reschedules its own row atomically with the
@@ -4311,6 +4321,19 @@ impl OrchestratorEngine {
                     effect_id = %effect.id,
                     "playbook driver lease lost; settlement deferred to the newer owner"
                 );
+            }
+            Err(EngineError::ForgeReviewPostRetry { message, retry_at }) => {
+                let safe = self.redaction().redact_text(&message);
+                let settlement = self
+                    .db
+                    .finish_outbox_claim(effect, Some(&safe), Some(retry_at))
+                    .await?;
+                if settlement == opensui_db::ClaimSettlement::ClaimLost {
+                    tracing::debug!(
+                        effect_id = %effect.id,
+                        "forge review posting retry settlement lost; newer claim owns the row"
+                    );
+                }
             }
             Err(err) => {
                 let safe = self.redaction().redact_text(&err.to_string());

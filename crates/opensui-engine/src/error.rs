@@ -72,6 +72,21 @@ pub enum EngineError {
         expected_head_sha: Option<String>,
         current_head_sha: Option<String>,
     },
+    #[error("pull-request review posting conflict: {reason}")]
+    ForgePrReviewPostConflict {
+        /// `stale_generation` — the caller is not acting on the newest owner decision;
+        /// `no_review_decision` — no posting-aware decision exists yet;
+        /// `not_postable` — the current state cannot accept a manual post/retry.
+        reason: &'static str,
+        generation: Option<i64>,
+        status: Option<String>,
+        posting_reason: Option<String>,
+    },
+    #[error("forge review posting deferred until {retry_at}: {message}")]
+    ForgeReviewPostRetry {
+        message: String,
+        retry_at: chrono::DateTime<chrono::Utc>,
+    },
     #[error("review evidence conflict: {reason}")]
     ForgePrReviewEvidenceConflict {
         /// `guide_evidence_incomplete` — exactly one of seq/id supplied, or an empty id;
