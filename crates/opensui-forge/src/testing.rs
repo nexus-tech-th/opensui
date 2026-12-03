@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -6,7 +6,8 @@ use async_trait::async_trait;
 use crate::error::{ForgeError, ForgeResult};
 use crate::provider::{
     CiLogTail, CreateIssueRequest, IssueTracker, MergePullRequestRequest, MergePullRequestResult,
-    PullRequestProvider, RerunFailedJobsResult, SubmitReviewRequest,
+    PullRequestProvider, PullRequestReview, RerunFailedJobsResult, SubmitReviewRequest,
+    SubmittedReview,
 };
 use crate::review::assert_expected_head;
 use crate::types::{
@@ -38,6 +39,11 @@ struct FakeState {
     issues: HashMap<(String, String), IssueDetail>,
     comments: Vec<String>,
     review_submissions: Vec<String>,
+    review_requests: Vec<SubmitReviewRequest>,
+    reviews: HashMap<(String, u64), Vec<PullRequestReview>>,
+    get_pull_request_errors: VecDeque<ForgeError>,
+    list_reviews_errors: VecDeque<ForgeError>,
+    submit_review_errors: VecDeque<ForgeError>,
     merge_requests: Vec<String>,
     rerun_requests: Vec<Vec<String>>,
 }
@@ -110,7 +116,11 @@ impl FakeForgeProvider {
     }
 
     pub fn recorded_comments(&self) -> Vec<String> {
-        self.state.lock().expect("fake provider lock").comments.clone()
+        self.state
+            .lock()
+            .expect("fake provider lock")
+            .comments
+            .clone()
     }
 
     pub fn recorded_reviews(&self) -> Vec<String> {
@@ -119,6 +129,48 @@ impl FakeForgeProvider {
             .expect("fake provider lock")
             .review_submissions
             .clone()
+    }
+
+    pub fn recorded_review_requests(&self) -> Vec<SubmitReviewRequest> {
+        self.state
+            .lock()
+            .expect("fake provider lock")
+            .review_requests
+            .clone()
+    }
+
+    pub fn push_get_pull_request_error(&self, error: ForgeError) {
+        self.state
+            .lock()
+            .expect("fake provider lock")
+            .get_pull_request_errors
+            .push_back(error);
+    }
+
+    pub fn push_list_reviews_error(&self, error: ForgeError) {
+        self.state
+            .lock()
+            .expect("fake provider lock")
+            .list_reviews_errors
+            .push_back(error);
+    }
+
+    pub fn push_submit_review_error(&self, error: ForgeError) {
+        self.state
+            .lock()
+            .expect("fake provider lock")
+            .submit_review_errors
+            .push_back(error);
+    }
+
+    pub fn insert_review(&self, repository: &str, number: u64, review: PullRequestReview) {
+        self.state
+            .lock()
+            .expect("fake provider lock")
+            .reviews
+            .entry((repository.to_string(), number))
+            .or_default()
+            .push(review);
     }
 
     pub fn recorded_merges(&self) -> Vec<String> {
@@ -168,7 +220,10 @@ impl PullRequestProvider for FakeForgeProvider {
         repository: &str,
         number: u64,
     ) -> ForgeResult<PullRequestDetail> {
-        let state = self.state.lock().expect("fake provider lock");
+        let mut state = self.state.lock().expect("fake provider lock");
+        if let Some(error) = state.get_pull_request_errors.pop_front() {
+            return Err(error);
+        }
         self.get_pr(&state, repository, number)
     }
 
@@ -272,14 +327,29 @@ impl PullRequestProvider for FakeForgeProvider {
         repository: &str,
         number: u64,
         request: &SubmitReviewRequest,
-    ) -> ForgeResult<String> {
+    ) -> ForgeResult<SubmittedReview> {
         let mut state = self.state.lock().expect("fake provider lock");
         let mut detail = self.get_pr(&state, repository, number)?;
         assert_expected_head(&detail.head_sha, &request.expected_head_sha)?;
+        state.review_requests.push(request.clone());
+        if let Some(error) = state.submit_review_errors.pop_front() {
+            return Err(error);
+        }
         let id = format!("fake-review-{}", state.review_submissions.len() + 1);
         state
             .review_submissions
             .push(format!("{repository}#{number}:{}", request.body));
+        state
+            .reviews
+            .entry((repository.to_string(), number))
+            .or_default()
+            .push(PullRequestReview {
+                id: id.clone(),
+                body: request.body.clone(),
+                html_url: None,
+                commit_id: Some(request.expected_head_sha.clone()),
+                event: request.event,
+            });
         detail.review_decision = match request.event {
             crate::provider::ReviewEvent::Approve => ReviewDecision::Approved,
             crate::provider::ReviewEvent::RequestChanges => ReviewDecision::ChangesRequested,
@@ -288,7 +358,24 @@ impl PullRequestProvider for FakeForgeProvider {
         state
             .pull_requests
             .insert((repository.to_string(), number), detail);
-        Ok(id)
+        Ok(SubmittedReview { id, html_url: None })
+    }
+
+    async fn list_reviews(
+        &self,
+        repository: &str,
+        number: u64,
+    ) -> ForgeResult<Vec<PullRequestReview>> {
+        let mut state = self.state.lock().expect("fake provider lock");
+        self.get_pr(&state, repository, number)?;
+        if let Some(error) = state.list_reviews_errors.pop_front() {
+            return Err(error);
+        }
+        Ok(state
+            .reviews
+            .get(&(repository.to_string(), number))
+            .cloned()
+            .unwrap_or_default())
     }
 
     async fn merge_pull_request(
@@ -360,7 +447,10 @@ impl PullRequestProvider for FakeForgeProvider {
         state.rerun_requests.push(ids.clone());
         Ok(RerunFailedJobsResult {
             workflow_run_ids: ids.clone(),
-            reran_check_names: failed_checks.iter().map(|check| check.name.clone()).collect(),
+            reran_check_names: failed_checks
+                .iter()
+                .map(|check| check.name.clone())
+                .collect(),
         })
     }
 }

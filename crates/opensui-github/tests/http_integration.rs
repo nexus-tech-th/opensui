@@ -1,11 +1,15 @@
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::Response;
-use axum::{Router, routing::get};
+use axum::{
+    routing::{get, post},
+    Json, Router,
+};
 use opensui_forge::{
     CredentialReference, ForgeError, MergeMethod, MergePullRequestRequest, PullRequestProvider,
     RequestClass,
@@ -17,6 +21,10 @@ struct TestState {
     etag_hits: Arc<AtomicUsize>,
     limited_hits: Arc<AtomicUsize>,
     merge_hits: Arc<AtomicUsize>,
+    review_hits: Arc<AtomicUsize>,
+    reject_review_422: Arc<AtomicBool>,
+    review_posts: Arc<Mutex<Vec<serde_json::Value>>>,
+    listed_reviews: Arc<Mutex<Vec<serde_json::Value>>>,
 }
 
 async fn spawn_server() -> (String, TestState) {
@@ -34,7 +42,14 @@ async fn spawn_server() -> (String, TestState) {
         .route("/repos/org/repo/pulls/42/files", get(files_handler))
         .route("/conditional", get(conditional_handler))
         .route("/limited", get(limited_handler))
-        .route("/repos/org/repo/pulls/42/merge", axum::routing::put(merge_handler))
+        .route(
+            "/repos/org/repo/pulls/42/merge",
+            axum::routing::put(merge_handler),
+        )
+        .route(
+            "/repos/org/repo/pulls/42/reviews",
+            post(submit_review_handler).get(list_reviews_handler),
+        )
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -141,12 +156,45 @@ async fn pull_request_handler() -> Response {
         .unwrap()
 }
 
+async fn submit_review_handler(
+    State(state): State<TestState>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    state.review_hits.fetch_add(1, Ordering::SeqCst);
+    state.review_posts.lock().unwrap().push(body);
+    if state.reject_review_422.load(Ordering::SeqCst) {
+        return Response::builder()
+            .status(StatusCode::UNPROCESSABLE_ENTITY)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"message":"Cannot approve your own pull request"}"#,
+            ))
+            .unwrap();
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"id":12345,"html_url":"https://github.test/org/repo/pull/42#pullrequestreview-12345"}"#))
+        .unwrap()
+}
+
+async fn list_reviews_handler(State(state): State<TestState>) -> Response {
+    let reviews = state.listed_reviews.lock().unwrap().clone();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_string(&reviews).unwrap()))
+        .unwrap()
+}
+
 async fn merge_handler(State(state): State<TestState>) -> Response {
     state.merge_hits.fetch_add(1, Ordering::SeqCst);
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "application/json")
-        .body(Body::from(r#"{"merged":true,"sha":"merge-sha","message":"merged"}"#))
+        .body(Body::from(
+            r#"{"merged":true,"sha":"merge-sha","message":"merged"}"#,
+        ))
         .unwrap()
 }
 
@@ -168,11 +216,17 @@ async fn etag_conditional_read_reuses_body_on_304() {
     let (base, state) = spawn_server().await;
     let client = GitHubRestClient::new(base, "github.test", None).unwrap();
 
-    let first = client.get_json("/conditional", RequestClass::Background).await.unwrap();
+    let first = client
+        .get_json("/conditional", RequestClass::Background)
+        .await
+        .unwrap();
     assert_eq!(first["cached"], true);
     assert_eq!(state.etag_hits.load(Ordering::SeqCst), 1);
 
-    let second = client.get_json("/conditional", RequestClass::Background).await.unwrap();
+    let second = client
+        .get_json("/conditional", RequestClass::Background)
+        .await
+        .unwrap();
     assert_eq!(second, first);
     assert_eq!(state.etag_hits.load(Ordering::SeqCst), 2);
 }
@@ -193,11 +247,17 @@ async fn retry_after_cooldown_is_scoped_to_exact_credential() {
     )
     .unwrap();
 
-    let err = client_a.get_json("/limited", RequestClass::Critical).await.unwrap_err();
+    let err = client_a
+        .get_json("/limited", RequestClass::Critical)
+        .await
+        .unwrap_err();
     assert!(matches!(err, ForgeError::RateLimited { .. }));
     assert_eq!(state.limited_hits.load(Ordering::SeqCst), 1);
 
-    let err = client_a.get_json("/limited", RequestClass::Critical).await.unwrap_err();
+    let err = client_a
+        .get_json("/limited", RequestClass::Critical)
+        .await
+        .unwrap_err();
     assert!(matches!(err, ForgeError::RateLimited { .. }));
     assert_eq!(
         state.limited_hits.load(Ordering::SeqCst),
@@ -205,14 +265,18 @@ async fn retry_after_cooldown_is_scoped_to_exact_credential() {
         "second request must be stopped locally by the credential-scoped cooldown"
     );
 
-    let other = client_b.get_json("/limited", RequestClass::Critical).await.unwrap();
+    let other = client_b
+        .get_json("/limited", RequestClass::Critical)
+        .await
+        .unwrap();
     assert_eq!(other["ok"], true);
 }
 
 #[tokio::test]
 async fn merge_refuses_expected_head_mismatch_before_http_mutation() {
     let (base, state) = spawn_server().await;
-    let rest = GitHubRestClient::new(base, "github.test", Some(credential("token-a", "fp-a"))).unwrap();
+    let rest =
+        GitHubRestClient::new(base, "github.test", Some(credential("token-a", "fp-a"))).unwrap();
     let adapter = GitHubForgeAdapter::from_rest(rest, "github.test");
     let err = adapter
         .merge_pull_request(
@@ -230,4 +294,92 @@ async fn merge_refuses_expected_head_mismatch_before_http_mutation() {
         .unwrap_err();
     assert!(matches!(err, ForgeError::HeadMismatch { .. }));
     assert_eq!(state.merge_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn submit_review_posts_expected_commit_event_and_returns_review_link() {
+    let (base, state) = spawn_server().await;
+    let rest =
+        GitHubRestClient::new(base, "github.test", Some(credential("token-a", "fp-a"))).unwrap();
+    let adapter = GitHubForgeAdapter::from_rest(rest, "github.test");
+    let submitted = adapter
+        .submit_review(
+            "org/repo",
+            42,
+            &opensui_forge::SubmitReviewRequest {
+                expected_head_sha: "canonical-head".into(),
+                event: opensui_forge::ReviewEvent::Approve,
+                body: "approved locally".into(),
+                line_comments: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(submitted.id, "12345");
+    assert_eq!(
+        submitted.html_url.as_deref(),
+        Some("https://github.test/org/repo/pull/42#pullrequestreview-12345")
+    );
+    let posts = state.review_posts.lock().unwrap();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0]["commit_id"], "canonical-head");
+    assert_eq!(posts[0]["event"], "APPROVE");
+    assert_eq!(posts[0]["body"], "approved locally");
+}
+
+#[tokio::test]
+async fn own_pr_422_is_dedicated_unprocessable_error_not_transport() {
+    let (base, state) = spawn_server().await;
+    state.reject_review_422.store(true, Ordering::SeqCst);
+    let rest =
+        GitHubRestClient::new(base, "github.test", Some(credential("token-a", "fp-a"))).unwrap();
+    let adapter = GitHubForgeAdapter::from_rest(rest, "github.test");
+    let err = adapter
+        .submit_review(
+            "org/repo",
+            42,
+            &opensui_forge::SubmitReviewRequest {
+                expected_head_sha: "canonical-head".into(),
+                event: opensui_forge::ReviewEvent::Approve,
+                body: "approved locally".into(),
+                line_comments: vec![],
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ForgeError::UnprocessableEntity { .. }),
+        "{err:?}"
+    );
+    assert!(!matches!(err, ForgeError::Transport(_)));
+    assert_eq!(state.review_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn review_listing_exposes_marker_body_state_commit_and_link() {
+    let (base, state) = spawn_server().await;
+    state
+        .listed_reviews
+        .lock()
+        .unwrap()
+        .push(serde_json::json!({
+            "id": 991,
+            "body": " Approved\n\n<!-- opensui-owner-review:pr_id=pr_test:generation=2 -->",
+            "html_url": "https://github.test/review/991",
+            "commit_id": "canonical-head",
+            "state": "APPROVED"
+        }));
+    let rest =
+        GitHubRestClient::new(base, "github.test", Some(credential("token-a", "fp-a"))).unwrap();
+    let adapter = GitHubForgeAdapter::from_rest(rest, "github.test");
+    let reviews = adapter.list_reviews("org/repo", 42).await.unwrap();
+    assert_eq!(reviews.len(), 1);
+    assert_eq!(reviews[0].id, "991");
+    assert!(reviews[0].body.contains("opensui-owner-review"));
+    assert_eq!(reviews[0].event, opensui_forge::ReviewEvent::Approve);
+    assert_eq!(reviews[0].commit_id.as_deref(), Some("canonical-head"));
+    assert_eq!(
+        reviews[0].html_url.as_deref(),
+        Some("https://github.test/review/991")
+    );
 }

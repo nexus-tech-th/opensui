@@ -441,6 +441,7 @@ fn api_error(status: StatusCode, body: String) -> ForgeError {
     match status.as_u16() {
         401 | 403 => ForgeError::Unauthorized { scope: concise },
         404 => ForgeError::NotFound(concise),
+        422 => ForgeError::UnprocessableEntity { message: concise },
         _ => ForgeError::Transport(format!("github api status {}: {}", status.as_u16(), concise)),
     }
 }

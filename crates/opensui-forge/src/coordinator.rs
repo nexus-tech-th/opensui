@@ -183,7 +183,7 @@ impl<'db, P: ForgeProvider> ForgeWatchCoordinator<'db, P> {
         repository: &str,
         number: u64,
         request: &SubmitReviewRequest,
-    ) -> ForgeResult<String> {
+    ) -> ForgeResult<crate::provider::SubmittedReview> {
         let canonical = self.provider.get_pull_request(repository, number).await?;
         assert_can_write_at_head(&canonical.head_sha, &request.expected_head_sha)?;
         self.provider

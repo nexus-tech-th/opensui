@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use opensui_forge::{
     CapabilitySet, CheckRun, ForgeError, ForgeResult, IssueComment, Mergeability, MergeMethod,
     MergePullRequestRequest, MergePullRequestResult, Page, PullRequestDetail, PullRequestProvider,
-    PullRequestRemark, PullRequestState, RemarkKind, RequestClass, ReviewDecision, ReviewThread,
-    SubmitReviewRequest, assert_expected_head,
+    PullRequestRemark, PullRequestReview, PullRequestState, RemarkKind, RequestClass, ReviewDecision,
+    ReviewEvent, ReviewThread, SubmitReviewRequest, SubmittedReview, assert_expected_head,
 };
 use serde_json::json;
 
@@ -362,7 +362,7 @@ impl PullRequestProvider for GitHubPullRequestProvider {
         repository: &str,
         number: u64,
         request: &SubmitReviewRequest,
-    ) -> ForgeResult<String> {
+    ) -> ForgeResult<SubmittedReview> {
         let detail = self.canonical_detail(repository, number).await?;
         assert_expected_head(&detail.head_sha, &request.expected_head_sha)?;
         let event = match request.event {
@@ -394,10 +394,53 @@ impl PullRequestProvider for GitHubPullRequestProvider {
                 }),
             )
             .await?;
-        response
+        let id = response
             .get("id")
             .and_then(|id| id.as_u64().map(|n| n.to_string()).or_else(|| id.as_str().map(str::to_string)))
-            .ok_or_else(|| ForgeError::MalformedData("github review response missing id".into()))
+            .ok_or_else(|| ForgeError::MalformedData("github review response missing id".into()))?;
+        Ok(SubmittedReview {
+            id,
+            html_url: str_field(&response, "html_url").map(str::to_string),
+        })
+    }
+
+    async fn list_reviews(
+        &self,
+        repository: &str,
+        number: u64,
+    ) -> ForgeResult<Vec<PullRequestReview>> {
+        validate_repository(repository)?;
+        let values = self
+            .rest
+            .get_paginated(
+                &format!("/repos/{repository}/pulls/{number}/reviews"),
+                &format!("github:{}:{}:pr:{}:reviews", self.host, repository, number),
+                RequestClass::Critical,
+                5,
+            )
+            .await?;
+        values
+            .iter()
+            .map(|value| {
+                let id = str_field(value, "id")
+                    .map(str::to_string)
+                    .or_else(|| u64_field(value, "id").map(|id| id.to_string()))
+                    .ok_or_else(|| ForgeError::MalformedData("github review listing entry missing id".into()))?;
+                let state = str_field(value, "state").unwrap_or_default();
+                let event = match state {
+                    "APPROVED" => ReviewEvent::Approve,
+                    "CHANGES_REQUESTED" => ReviewEvent::RequestChanges,
+                    _ => ReviewEvent::Comment,
+                };
+                Ok(PullRequestReview {
+                    id,
+                    body: str_field(value, "body").unwrap_or_default().to_string(),
+                    html_url: str_field(value, "html_url").map(str::to_string),
+                    commit_id: str_field(value, "commit_id").map(str::to_string),
+                    event,
+                })
+            })
+            .collect()
     }
 
     async fn merge_pull_request(

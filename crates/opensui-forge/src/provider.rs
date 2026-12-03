@@ -54,6 +54,23 @@ impl MergeMethod {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SubmittedReview {
+    pub id: String,
+    pub html_url: Option<String>,
+}
+
+/// Neutral projection of one already-submitted pull-request review. Providers map their
+/// host-specific state into the event vocabulary used for posting.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PullRequestReview {
+    pub id: String,
+    pub body: String,
+    pub html_url: Option<String>,
+    pub commit_id: Option<String>,
+    pub event: ReviewEvent,
+}
+
 /// Expected-head pinned merge write. `use_host_auto_merge` asks the provider to arm
 /// its native auto-merge/merge-queue mechanism rather than bypassing protection.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -168,9 +185,18 @@ pub trait PullRequestProvider: Send + Sync {
         repository: &str,
         number: u64,
         request: &SubmitReviewRequest,
-    ) -> ForgeResult<String> {
+    ) -> ForgeResult<SubmittedReview> {
         let _ = (repository, number, request);
         Err(unsupported("pull_request.submit_review"))
+    }
+
+    async fn list_reviews(
+        &self,
+        repository: &str,
+        number: u64,
+    ) -> ForgeResult<Vec<PullRequestReview>> {
+        let _ = (repository, number);
+        Err(unsupported("pull_request.list_reviews"))
     }
 
     async fn merge_pull_request(
