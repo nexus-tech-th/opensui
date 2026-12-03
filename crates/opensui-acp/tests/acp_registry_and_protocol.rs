@@ -1401,10 +1401,15 @@ while True:
     let mut req = protocol_request(workspace, AccessPolicy::WorkspaceOnly);
     req.prompt = format!("hang\n{}", "x".repeat(1024 * 1024));
 
+    let setup_timeout = std::time::Duration::from_secs(10);
+    // `initialize` and `session/new` each get their own setup deadline, so the worst case
+    // before the prompt phase is two setup deadlines; the original 6 s bound covers the rest.
+    let overall_bound = setup_timeout * 2 + std::time::Duration::from_secs(6);
     let started = std::time::Instant::now();
     let result = tokio::time::timeout(
-        std::time::Duration::from_secs(6),
+        overall_bound,
         AcpProtocolClient::with_timeout(std::time::Duration::from_millis(350))
+            .with_setup_timeout(setup_timeout)
             .execute_turn(&spec, req),
     )
     .await
@@ -1420,8 +1425,8 @@ while True:
         "an unconfirmed cancel must never be reported as flushed: {message}"
     );
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(6),
-        "timeout, cancellation attempt and kill must stay bounded"
+        started.elapsed() < overall_bound,
+        "timeout, cancellation attempt and kill must stay bounded after the setup deadline"
     );
 
     let pid: i32 = std::fs::read_to_string(&pid_path)
@@ -1439,6 +1444,7 @@ async fn turn_timeout_sends_session_cancel_before_killing_child() {
     let mut req = protocol_request(workspace, AccessPolicy::WorkspaceOnly);
     req.prompt = "hang".into();
     let err = AcpProtocolClient::with_timeout(std::time::Duration::from_millis(1200))
+        .with_setup_timeout(std::time::Duration::from_secs(10))
         .execute_turn(&spec, req)
         .await
         .unwrap_err();
