@@ -1100,6 +1100,44 @@ async fn github_enterprise_host_decision_is_not_posted_and_has_no_outbox() {
 }
 
 #[tokio::test]
+async fn github_enterprise_local_only_decision_cannot_be_posted_later() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = OrchestratorEngine::new(
+        db.clone(),
+        ProviderRegistry::new(),
+        tmp.path().join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+    let mut ghe = detail("head-a");
+    ghe.host = "ghe.corp.example".into();
+    let pr_id = ForgeRepository::new(&db)
+        .upsert_pull_request(&ghe)
+        .await
+        .unwrap();
+    decide(&engine, &pr_id, "approve", None, false, Some("head-a")).await;
+    let err = engine
+        .queue_forge_pr_review_post(&pr_id, 1)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        opensui_engine::EngineError::ForgePrReviewPostConflict {
+            reason: "not_postable",
+            ..
+        }
+    ));
+    let outbox_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM outbox_effects WHERE kind = 'FORGE_SUBMIT_REVIEW'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(outbox_count, 0);
+}
+
+#[tokio::test]
 async fn worker_rechecks_changed_host_before_constructing_any_client() {
     let (_tmp, db, engine, pr_id) = setup("head-a").await;
     decide(&engine, &pr_id, "approve", None, true, Some("head-a")).await;

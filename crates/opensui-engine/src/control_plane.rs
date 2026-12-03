@@ -2219,7 +2219,7 @@ impl OrchestratorEngine {
         let mut tx = self.db().pool().begin_with("BEGIN IMMEDIATE").await?;
         let result: EngineResult<()> = async {
             let row = sqlx::query(
-                r#"SELECT pr.provider, posting.generation, posting.status, posting.reason,
+                r#"SELECT pr.provider, pr.host, posting.generation, posting.status, posting.reason,
                           posting.reviewed_head_sha
                    FROM pull_requests pr
                    LEFT JOIN pull_request_review_postings posting ON posting.pull_request_id = pr.id
@@ -2232,6 +2232,7 @@ impl OrchestratorEngine {
                 return Err(EngineError::NotFound(format!("pull request {pr_id}")));
             };
             let provider = row.get::<String, _>("provider");
+            let host = row.get::<String, _>("host");
             let generation = row.get::<Option<i64>, _>("generation");
             let status = row.get::<Option<String>, _>("status");
             let posting_reason = row.get::<Option<String>, _>("reason");
@@ -2254,7 +2255,9 @@ impl OrchestratorEngine {
             }
             let status = status.unwrap_or_else(|| "not_posted".into());
             let head_missing = verifiable_reviewed_head(reviewed_head).is_none();
-            let forge_supported = provider.eq_ignore_ascii_case("github");
+            let forge_supported = crate::forge_review_posting::is_github_dot_com_posting_target(
+                &provider, &host,
+            );
             if !matches!(status.as_str(), "failed" | "local_only") || head_missing || !forge_supported {
                 return Err(EngineError::ForgePrReviewPostConflict {
                     reason: "not_postable",
