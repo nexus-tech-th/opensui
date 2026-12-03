@@ -53,13 +53,7 @@ pub enum DevicePairingCommitFault {
 
 #[cfg(not(feature = "pairing-fault-injection"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DevicePairingCommitFault {
-    Rollback,
-    CommittedThenError,
-    AmbiguousRollback,
-    AmbiguousCommitted,
-    PendingCommit,
-}
+pub(crate) enum DevicePairingCommitFault {}
 
 fn no_pairing_claim_recovery() -> DevicePairingClaimRecovery {
     Box::new(|_| {})
@@ -3934,18 +3928,21 @@ impl Database {
         }
         let commit_result = match commit_fault {
             None => tx.commit().await,
+            #[cfg(feature = "pairing-fault-injection")]
             Some(DevicePairingCommitFault::Rollback) => {
                 drop(tx);
                 Err(sqlx::Error::Protocol(
                     "injected pairing commit rollback".into(),
                 ))
             }
+            #[cfg(feature = "pairing-fault-injection")]
             Some(DevicePairingCommitFault::AmbiguousRollback) => {
                 drop(tx);
                 Err(sqlx::Error::Protocol(
                     "injected ambiguous pairing commit".into(),
                 ))
             }
+            #[cfg(feature = "pairing-fault-injection")]
             Some(DevicePairingCommitFault::CommittedThenError) => {
                 let result = tx.commit().await;
                 if result.is_ok() {
@@ -3956,6 +3953,7 @@ impl Database {
                     result
                 }
             }
+            #[cfg(feature = "pairing-fault-injection")]
             Some(DevicePairingCommitFault::AmbiguousCommitted) => {
                 let result = tx.commit().await;
                 if result.is_ok() {
@@ -3966,15 +3964,21 @@ impl Database {
                     result
                 }
             }
+            #[cfg(feature = "pairing-fault-injection")]
             Some(DevicePairingCommitFault::PendingCommit) => std::future::pending().await,
+            #[cfg(not(feature = "pairing-fault-injection"))]
+            Some(fault) => match fault {},
         };
         if let Err(error) = commit_result {
             if let Some(recover) = claim_recovery {
-                let ambiguous_fault = matches!(
-                    commit_fault,
+                let ambiguous_fault = match commit_fault {
+                    #[cfg(feature = "pairing-fault-injection")]
                     Some(DevicePairingCommitFault::AmbiguousRollback)
-                        | Some(DevicePairingCommitFault::AmbiguousCommitted)
-                );
+                    | Some(DevicePairingCommitFault::AmbiguousCommitted) => true,
+                    #[cfg(not(feature = "pairing-fault-injection"))]
+                    Some(fault) => match fault {},
+                    _ => false,
+                };
                 let commit_state = if ambiguous_fault {
                     DevicePairingClaimCommitState::Indeterminate
                 } else {
