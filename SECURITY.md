@@ -23,7 +23,7 @@ While OpenSUI is in the `0.x` series, only the latest published release is suppo
 
 ## Response
 
-We will acknowledge private reports as soon as we can, review them, and may ask follow-up questions while preparing a fix. We will coordinate publication of the advisory with the reporter when a fix or mitigation is ready.
+We will acknowledge private reports as soon as we can, review them, and may ask follow-up questions while preparing a fix.
 
 ## Bug Bounty
 

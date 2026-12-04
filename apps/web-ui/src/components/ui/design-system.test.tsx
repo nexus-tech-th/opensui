@@ -229,7 +229,7 @@ describe('UnlockCard', () => {
     render(<UnlockCard />);
     const field = screen.getByLabelText('Daemon access token') as HTMLInputElement;
     expect(screen.getByText('opensui doctor')).toBeTruthy();
-    expect(screen.getByText('~/.opensui/daemon.token')).toBeTruthy();
+    expect(screen.getByText('Daemon token file')).toBeTruthy();
     expect(screen.getByText('/var/lib/opensui/daemon.token')).toBeTruthy();
     expect(screen.queryByText(/sign in automatically/)).toBeNull();
 

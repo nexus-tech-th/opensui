@@ -142,7 +142,7 @@ curl -fsSL https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/
 
 When `--system` and `--service` are combined, run the installer as root. It creates or reuses a dedicated unprivileged `opensui` system account (home `/var/lib/opensui`, nologin shell) and installs the system unit through `opensui service install --system --service-user opensui --start`. The system daemon must not run as root.
 
-The generated systemd unit is hardened with `NoNewPrivileges=yes`, `PrivateTmp=yes`, `UMask=0077`, `Restart=on-failure`, and `RestartSec=3`. The daemon binds to `127.0.0.1:4310` unless you deliberately pass `--allow-remote`.
+The generated systemd unit is hardened with `NoNewPrivileges=yes`, `PrivateTmp=yes`, `UMask=0077`, `Restart=on-failure`, and `RestartSec=3`. The daemon binds to `127.0.0.1:4310` by default; a non-loopback bind needs both `--bind <address>` and `--allow-remote`.
 
 ### 3.2 Provision built-in local stdio MCP apps (optional)
 
