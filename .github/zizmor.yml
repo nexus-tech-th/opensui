@@ -1,18 +1,19 @@
-# Temporary, line-exact suppressions for the pre-existing release workflow. The release
-# workflow is intentionally not reworked by the CI task; these known findings are reported
-# and removed when the release workflow is rebuilt in its follow-up task.
-rules:
-  artipacked:
-    ignore:
-      - release.yml:38:9
-      - release.yml:136:9
-      - release.yml:206:9
-      - release.yml:423:9
-  cache-poisoning:
-    ignore:
-      - release.yml:92:9
-      - release.yml:216:9
-      - release.yml:434:9
-  superfluous-actions:
-    ignore:
-      - release.yml:397:15
+# zizmor configuration. ci.yml passes this file explicitly with --config.
+#
+# The only exception is the self-repository audit on release.yml's two job-level reusable
+# workflow calls. It is ignored inline on exactly those two lines, so any new
+# self-repository use anywhere fails the audit until it is justified separately.
+# That audit (added in zizmor v1.30.0) prefers GitHub's `uses: $/...` self-repository
+# syntax over `uses: ./...`. `$/` cannot be used here yet: every released actionlint
+# (v1.7.12, the version ci.yml pins, is the newest) rejects it as a malformed reusable
+# workflow reference (upstream support PR rhysd/actionlint#732 is still open), so
+# switching to `$/` would fail the workflow-lint gate that guards every CI run.
+#
+# The risk the audit warns about does not apply to these two jobs: they are job-level
+# reusable workflow calls, which GitHub resolves while compiling the workflow, before
+# any step runs. There are no earlier steps in a caller job that could plant a rogue
+# file at the referenced path, unlike a step-level `uses: ./local/action` after checkout.
+# Both referenced workflows live in this repository and are pinned to the exact commit
+# being run by construction. When an actionlint release accepts `$/`, migrate the two
+# `uses:` lines in release.yml and delete this exception.
+rules: {}

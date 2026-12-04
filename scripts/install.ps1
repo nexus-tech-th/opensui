@@ -148,7 +148,9 @@ function Read-Sha256SumsStrict {
     )
 
     $found = $null
-    $lines = $Text -split "`r?`n", -1
+    # No max-substrings argument: PowerShell 7 reads a negative count as "split from the
+    # right", so the old `, -1` returned the whole manifest as one line and rejected it.
+    $lines = $Text -split '\r?\n'
     foreach ($line in $lines) {
         if ($line.Length -eq 0) { continue }
         if ($line -notmatch '^([0-9a-f]{64})  (.+)$') {
@@ -174,7 +176,9 @@ function Resolve-VersionFromSha256Sums {
 
     $resolved = $null
     $suffix = "-$TargetTriple.zip"
-    $lines = $Text -split "`r?`n", -1
+    # No max-substrings argument: PowerShell 7 reads a negative count as "split from the
+    # right", so the old `, -1` returned the whole manifest as one line and rejected it.
+    $lines = $Text -split '\r?\n'
     foreach ($line in $lines) {
         if ($line.Length -eq 0) { continue }
         if ($line -notmatch '^([0-9a-f]{64})  (.+)$') {

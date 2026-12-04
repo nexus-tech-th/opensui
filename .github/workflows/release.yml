@@ -6,94 +6,92 @@ on:
       - "v*.*.*"
   workflow_dispatch:
     inputs:
-      version:
-        description: "Release version (for example 0.1.0 or v0.1.0). Defaults to the workspace package version."
-        required: false
-        type: string
       build_desktop:
         description: "Build the optional unsigned macOS desktop DMG artifact."
         required: false
         default: false
         type: boolean
 
-# The release publication job needs contents:write. Every other job narrows
-# this token back to the minimum permission it needs.
-permissions:
-  contents: write
+# The workflow starts with no token permissions. Each job grants back only what it needs;
+# publish-release is the only job with contents:write.
+permissions: {}
 
 concurrency:
   group: opensui-release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
+  ci:
+    name: CI gate
+    uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository] job-level reusable call, see .github/zizmor.yml
+    with:
+      # The build matrix below builds and tests on macOS and Windows natively.
+      skip-cross-platform: true
+    permissions:
+      contents: read
+    # ci.yml groups reusable-run concurrency as ci-<github.sha>. The github context still
+    # describes this caller, so a main-branch CI run for the same commit shares that group.
+    # Outside pull_request events ci.yml sets cancel-in-progress=false, therefore this gate
+    # queues behind that independent run instead of cancelling it. That cannot deadlock:
+    # the already-running main CI job never waits for this release workflow. Pull requests
+    # use ci-<pr-number>, so they do not share the group.
+
   build-web-ui:
     name: Build Web UI
-    runs-on: ubuntu-24.04
+    needs: ci
+    runs-on: ubuntu-22.04
     permissions:
       contents: read
     outputs:
       version: ${{ steps.release-meta.outputs.version }}
       tag: ${{ steps.release-meta.outputs.tag }}
+      commit: ${{ steps.release-commit.outputs.commit }}
     steps:
       - name: Checkout
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Full history lets the tag-in-main check compare real ancestry. Credentials are
+          # used only for the read-only fetch and are not persisted in the checkout.
+          fetch-depth: 0
 
-      - name: Resolve release version
+      - name: Resolve release metadata
         id: release-meta
         shell: bash
         env:
-          INPUT_VERSION: ${{ github.event.inputs.version || '' }}
+          RELEASE_EVENT_NAME: ${{ github.event_name }}
+          RELEASE_GIT_REF: ${{ github.ref }}
+          RELEASE_GIT_REF_NAME: ${{ github.ref_name }}
+        run: scripts/release/resolve-release.sh "$RELEASE_EVENT_NAME" "$RELEASE_GIT_REF" "$RELEASE_GIT_REF_NAME" "$GITHUB_WORKSPACE"
+
+      - name: Record the commit being released
+        id: release-commit
+        shell: bash
+        # Dereference locally instead of trusting github.sha: for annotated tag pushes
+        # github.sha can be the tag object rather than the commit being released.
+        run: echo "commit=$(git rev-parse 'HEAD^{commit}')" >>"$GITHUB_OUTPUT"
+
+      - name: Verify tagged commit is contained in main
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_COMMIT: ${{ steps.release-commit.outputs.commit }}
         run: |
-          set -euo pipefail
-          raw="${INPUT_VERSION}"
-          workspace_version="$(awk '
-            /^\[workspace\.package\]/ { in_package = 1; next }
-            /^\[/ { in_package = 0 }
-            in_package && /^version = / {
-              gsub(/"/, "", $3)
-              print $3
-              exit
-            }
-          ' Cargo.toml)"
-          if [ -z "$workspace_version" ]; then
-            echo "Could not resolve [workspace.package].version from Cargo.toml" >&2
-            exit 1
-          fi
-          if [ -z "$raw" ]; then
-            case "$GITHUB_REF" in
-              refs/tags/v*)
-                raw="$GITHUB_REF_NAME"
-                ;;
-              *)
-                raw="$workspace_version"
-                ;;
-            esac
-          fi
-          version="${raw#v}"
-          semver_regex='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
-          if [[ ! "$version" =~ $semver_regex ]]; then
-            echo "Invalid release version '$raw'. Use semver such as 0.1.0 or v0.1.0." >&2
-            exit 1
-          fi
-          if [ "$version" != "$workspace_version" ]; then
-            echo "Release version '$version' does not match [workspace.package].version '$workspace_version' in Cargo.toml; refusing to publish divergent artifacts" >&2
-            exit 1
-          fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          scripts/release/fetch-main.sh
+          scripts/release/verify-tag-in-main.sh "$RELEASE_COMMIT" refs/remotes/origin/main
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 10.13.1
           run_install: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
-          cache: pnpm
-          cache-dependency-path: apps/web-ui/pnpm-lock.yaml
+          package-manager-cache: false
 
       - name: Install Web UI dependencies
         run: pnpm --dir apps/web-ui install --frozen-lockfile
@@ -102,7 +100,7 @@ jobs:
         run: pnpm --dir apps/web-ui build
 
       - name: Upload Web UI distribution
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: web-ui-dist
           path: apps/web-ui/dist
@@ -120,13 +118,13 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-24.04
+            os: ubuntu-22.04
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-24.04-arm
+            os: ubuntu-22.04-arm
           - target: aarch64-apple-darwin
             os: macos-15
           - target: x86_64-apple-darwin
-            os: macos-15
+            os: macos-15-intel
           - target: x86_64-pc-windows-msvc
             os: windows-2022
     env:
@@ -134,57 +132,46 @@ jobs:
       RELEASE_VERSION: ${{ needs.build-web-ui.outputs.version }}
     steps:
       - name: Checkout
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Download Web UI distribution
-        uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4.2.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: web-ui-dist
           path: apps/web-ui/dist
 
-      - name: Install Rust toolchain
+      - name: Install pinned Rust toolchain
         shell: bash
-        run: |
-          set -euo pipefail
-          rustup toolchain install 1.85.0 --profile minimal
-          rustup default 1.85.0
-          rustup target add --toolchain 1.85.0 "$TARGET"
-          rustc --version
-          cargo --version
+        run: scripts/release/install-rust-toolchain.sh "$TARGET"
 
       - name: Build self-contained OpenSUI binary
         shell: bash
-        run: |
-          set -euo pipefail
-          cargo build --release --locked --bin opensui --features embed-web-ui --target "$TARGET"
+        run: cargo build --release --locked --bin opensui --features embed-web-ui --target "$TARGET"
 
       - name: Package Unix archive
         if: runner.os != 'Windows'
-        id: package-unix
         shell: bash
-        run: |
-          set -euo pipefail
-          archive="opensui-v${RELEASE_VERSION}-${TARGET}.tar.gz"
-          mkdir -p dist stage
-          cp "target/${TARGET}/release/opensui" stage/opensui
-          chmod 0755 stage/opensui
-          tar -czf "dist/${archive}" -C stage opensui
-          echo "archive=${archive}" >> "$GITHUB_OUTPUT"
+        run: scripts/release/package-unix-archive.sh "target/${TARGET}/release/opensui" "$TARGET" "$RELEASE_VERSION" dist
 
       - name: Package Windows archive
         if: runner.os == 'Windows'
-        id: package-windows
         shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $archive = "opensui-v${env:RELEASE_VERSION}-${env:TARGET}.zip"
-          New-Item -ItemType Directory -Force -Path dist,stage | Out-Null
-          Copy-Item "target\${env:TARGET}\release\opensui.exe" "stage\opensui.exe"
-          Compress-Archive -Path "stage\opensui.exe" -DestinationPath "dist\$archive" -Force
-          "archive=$archive" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+        run: scripts/release/Package-WindowsArchive.ps1 -BinaryPath "target\${env:TARGET}\release\opensui.exe" -Target "${env:TARGET}" -Version "${env:RELEASE_VERSION}" -DistDir dist
+
+      - name: Check packaged Unix binary
+        if: runner.os != 'Windows'
+        shell: bash
+        run: scripts/release/check-binary.sh "dist/opensui-v${RELEASE_VERSION}-${TARGET}.tar.gz" "$RELEASE_VERSION" "$TARGET"
+
+      - name: Check packaged Windows binary
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: scripts/release/Check-Binary.ps1 -ArchivePath "dist\opensui-v${env:RELEASE_VERSION}-${env:TARGET}.zip" -Version "${env:RELEASE_VERSION}"
 
       - name: Upload CLI archive
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cli-${{ matrix.target }}
           path: dist/
@@ -204,31 +191,25 @@ jobs:
       RELEASE_VERSION: ${{ needs.build-web-ui.outputs.version }}
     steps:
       - name: Checkout
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 10.13.1
           run_install: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
-          cache: pnpm
-          cache-dependency-path: |
-            apps/web-ui/pnpm-lock.yaml
-            apps/desktop/pnpm-lock.yaml
+          package-manager-cache: false
 
-      - name: Install Rust toolchain
+      - name: Install pinned Rust toolchain
         shell: bash
-        run: |
-          set -euo pipefail
-          rustup toolchain install 1.85.0 --profile minimal
-          rustup default 1.85.0
-          rustc --version
-          cargo --version
+        run: scripts/release/install-rust-toolchain.sh
 
       - name: Install desktop build dependencies
         run: |
@@ -238,9 +219,7 @@ jobs:
 
       - name: Verify desktop bundle version
         shell: bash
-        run: |
-          set -euo pipefail
-          node -e 'const fs = require("node:fs"); const file = "apps/desktop/src-tauri/tauri.conf.json"; const config = JSON.parse(fs.readFileSync(file, "utf8")); if (config.version !== process.env.RELEASE_VERSION) { console.error(`desktop bundle version ${config.version} does not match release version ${process.env.RELEASE_VERSION}`); process.exit(1); }'
+        run: node scripts/release/verify_desktop_version.mjs
 
       - name: Build Tauri desktop DMG
         run: pnpm --dir apps/desktop build
@@ -248,40 +227,18 @@ jobs:
       - name: Package canonical DMG asset
         id: package-desktop
         shell: bash
-        run: |
-          set -euo pipefail
-          case "$(uname -m)" in
-            arm64|aarch64) desktop_arch=aarch64 ;;
-            x86_64|amd64) desktop_arch=x86_64 ;;
-            *) echo "unsupported macOS runner architecture: $(uname -m)" >&2; exit 1 ;;
-          esac
-          bundle_dir="apps/desktop/src-tauri/target/release/bundle/dmg"
-          if [ ! -d "$bundle_dir" ]; then
-            echo "Tauri build did not create DMG bundle directory $bundle_dir" >&2
-            exit 1
-          fi
-          dmg_count="$(find "$bundle_dir" -maxdepth 1 -type f -name '*.dmg' | wc -l | tr -d '[:space:]')"
-          if [ "$dmg_count" != "1" ]; then
-            echo "Tauri build must produce exactly one DMG under $bundle_dir (found $dmg_count)" >&2
-            exit 1
-          fi
-          dmg_path="$(find "$bundle_dir" -maxdepth 1 -type f -name '*.dmg' | sort | head -n 1)"
-          asset="opensui-desktop-v${RELEASE_VERSION}-${desktop_arch}-apple-darwin.dmg"
-          mkdir -p dist
-          cp "$dmg_path" "dist/$asset"
-          echo "asset=$asset" >> "$GITHUB_OUTPUT"
-          echo "packaged $dmg_path as dist/$asset"
+        run: scripts/release/package-desktop-dmg.sh apps/desktop/src-tauri/target/release/bundle/dmg "$RELEASE_VERSION" dist
 
       - name: Upload desktop DMG
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: desktop-macos-dmg
           path: dist/
           if-no-files-found: error
           retention-days: 1
 
-  publish-release:
-    name: Publish GitHub Release
+  stage-release:
+    name: Stage canonical release assets
     needs:
       - build-web-ui
       - build-cli
@@ -291,16 +248,25 @@ jobs:
           needs.build-web-ui.result == 'success' &&
           needs.build-cli.result == 'success' &&
           (needs.build-desktop.result == 'success' || needs.build-desktop.result == 'skipped') }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      version: ${{ steps.release-metadata.outputs.version }}
+      tag: ${{ steps.release-metadata.outputs.tag }}
+      desktop_asset: ${{ steps.release-metadata.outputs.desktop_asset }}
     env:
       RELEASE_VERSION: ${{ needs.build-web-ui.outputs.version }}
       RELEASE_TAG: ${{ needs.build-web-ui.outputs.tag }}
       DESKTOP_ASSET: ${{ needs.build-desktop.outputs.dmg_asset || '' }}
     steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Download CLI archives
-        uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4.2.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: cli-*
           path: release-assets
@@ -308,111 +274,254 @@ jobs:
 
       - name: Download desktop DMG
         if: needs.build-desktop.result == 'success'
-        uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4.2.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: desktop-macos-dmg
           path: release-assets
 
+      - name: Record release metadata
+        id: release-metadata
+        shell: bash
+        run: |
+          {
+            echo "version=$RELEASE_VERSION"
+            echo "tag=$RELEASE_TAG"
+            echo "desktop_asset=$DESKTOP_ASSET"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Validate archives and generate SHA256SUMS.txt
         shell: bash
         run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import hashlib
-          import os
-          import pathlib
-          import re
-          import sys
-          import tarfile
-          import zipfile
-
-          version = os.environ["RELEASE_VERSION"]
-          desktop_asset = os.environ.get("DESKTOP_ASSET", "")
-          root = pathlib.Path("release-assets")
-          expected = [
-              f"opensui-v{version}-x86_64-unknown-linux-gnu.tar.gz",
-              f"opensui-v{version}-aarch64-unknown-linux-gnu.tar.gz",
-              f"opensui-v{version}-aarch64-apple-darwin.tar.gz",
-              f"opensui-v{version}-x86_64-apple-darwin.tar.gz",
-              f"opensui-v{version}-x86_64-pc-windows-msvc.zip",
-          ]
-          errors = []
-          if desktop_asset:
-              if not re.fullmatch(
-                  rf"opensui-desktop-v{re.escape(version)}-(?:aarch64|x86_64)-apple-darwin\.dmg",
-                  desktop_asset,
-              ):
-                  errors.append(f"desktop asset has a non-canonical name: {desktop_asset!r}")
-              else:
-                  expected.append(desktop_asset)
-
-          for name in expected:
-              path = root / name
-              if not path.is_file():
-                  errors.append(f"missing release asset: {name}")
-                  continue
-              if name.endswith(".tar.gz"):
-                  with tarfile.open(path, "r:gz") as archive:
-                      names = [member.name for member in archive.getmembers()]
-                  if names != ["opensui"]:
-                      errors.append(f"{name} entries must be exactly ['opensui'], got {names!r}")
-              elif name.endswith(".zip"):
-                  with zipfile.ZipFile(path) as archive:
-                      names = archive.namelist()
-                  if names != ["opensui.exe"]:
-                      errors.append(f"{name} entries must be exactly ['opensui.exe'], got {names!r}")
-              elif name.endswith(".dmg"):
-                  if path.stat().st_size == 0:
-                      errors.append(f"{name} is empty")
-              else:
-                  errors.append(f"{name} is not a supported release asset type")
-
-          unexpected = sorted(
-              path.name
-              for path in root.iterdir()
-              if path.is_file() and path.name not in expected and path.name != "SHA256SUMS.txt"
-          )
-          if unexpected:
-              errors.append(f"unexpected files in release-assets: {unexpected!r}")
-
-          if errors:
-              for error in errors:
-                  print(f"error: {error}", file=sys.stderr)
-              sys.exit(1)
-
-          lines = []
-          for name in expected:
-              digest = hashlib.sha256((root / name).read_bytes()).hexdigest()
-              lines.append(f"{digest}  {name}")
-          (root / "SHA256SUMS.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-          for line in lines:
-              if not re.fullmatch(r"[0-9a-f]{64}  opensui(?:-desktop)?-v\S+", line):
-                  raise SystemExit(f"invalid SHA256SUMS line: {line!r}")
-          print(f"validated {len(expected)} canonical release artifacts and generated SHA256SUMS.txt")
-          PY
+          python3 scripts/release/validate_release_assets.py \
+            --assets-dir release-assets \
+            --version "$RELEASE_VERSION" \
+            --desktop-asset "$DESKTOP_ASSET" \
+            --write-manifest
           (cd release-assets && sha256sum --check SHA256SUMS.txt)
 
-      - name: Create or update GitHub Release
-        uses: softprops/action-gh-release@da05d552573ad5aba039eaac05058a918a7bf631 # v2.2.2
+      - name: Upload canonical release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          tag_name: ${{ env.RELEASE_TAG }}
-          name: OpenSUI ${{ env.RELEASE_TAG }}
-          generate_release_notes: true
-          prerelease: ${{ contains(env.RELEASE_VERSION, '-') }}
-          files: |
-            release-assets/*.tar.gz
-            release-assets/*.zip
-            release-assets/*.dmg
-            release-assets/SHA256SUMS.txt
+          name: canonical-release-assets
+          path: release-assets/
+          if-no-files-found: error
+          retention-days: 7
+
+  test-install-linux:
+    # Every job downstream of stage-release states its needs explicitly. The implicit
+    # success() also looks at skipped jobs further up the chain (build-desktop is usually
+    # skipped), which would silently skip these jobs, including publishing.
+    name: Installer smoke (Linux x64)
+    needs: stage-release
+    if: ${{ !cancelled() && needs.stage-release.result == 'success' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      RELEASE_VERSION: ${{ needs.stage-release.outputs.version }}
+      RELEASE_TAG: ${{ needs.stage-release.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download canonical release assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: canonical-release-assets
+          path: release-assets
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10.13.1
+          run_install: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Install Web UI smoke-test dependencies
+        run: pnpm --dir apps/web-ui install --frozen-lockfile
+
+      - name: Install Chromium headless shell
+        run: pnpm --dir apps/web-ui exec playwright-core install --with-deps chromium-headless-shell
+
+      - name: Run full installer and first-run smoke test
+        shell: bash
+        timeout-minutes: 10
+        env:
+          OPENSUI_SMOKE_ARCHIVE: ${{ github.workspace }}/release-assets/opensui-v${{ needs.stage-release.outputs.version }}-x86_64-unknown-linux-gnu.tar.gz
+        run: scripts/ci/smoke.sh
+
+      - name: Upload Linux smoke artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-linux-smoke-artifacts
+          path: target/ci-scratch/smoke/artifacts/
+          if-no-files-found: warn
+          retention-days: 7
+
+  test-install-macos:
+    name: Installer proof (macOS arm64)
+    needs: stage-release
+    if: ${{ !cancelled() && needs.stage-release.result == 'success' }}
+    runs-on: macos-15
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      RELEASE_TAG: ${{ needs.stage-release.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Download canonical release assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: canonical-release-assets
+          path: release-assets
+
+      - name: Test loopback install and daemon health
+        shell: bash
+        run: scripts/release/test-macos-installer.sh release-assets "$RELEASE_TAG"
+
+  test-install-windows:
+    name: Installer proof (Windows x64)
+    needs: stage-release
+    if: ${{ !cancelled() && needs.stage-release.result == 'success' }}
+    runs-on: windows-2022
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      RELEASE_TAG: ${{ needs.stage-release.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Download canonical release assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: canonical-release-assets
+          path: release-assets
+
+      - name: Test loopback install and daemon health
+        shell: pwsh
+        run: scripts/release/Test-WindowsInstaller.ps1 -AssetsDir release-assets -Version "$env:RELEASE_TAG"
+
+      # Most people run the README one-liner in Windows PowerShell 5.1, the default shell on
+      # Windows 10 and 11. It parses some things differently from PowerShell 7, so prove both.
+      # The harness itself needs PowerShell 7; only install.ps1 runs in 5.1.
+      - name: Test loopback install and daemon health (installer in Windows PowerShell 5.1)
+        shell: pwsh
+        run: scripts/release/Test-WindowsInstaller.ps1 -AssetsDir release-assets -Version "$env:RELEASE_TAG" -InstallerHost powershell
+
+  attest-release:
+    name: Attest release artifact provenance
+    needs: stage-release
+    if: ${{ !cancelled() && needs.stage-release.result == 'success' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download canonical release assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: canonical-release-assets
+          path: release-assets
+
+      - name: Attest canonical release artifacts
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: release-assets/SHA256SUMS.txt
+
+  publish-release:
+    name: Publish GitHub Release
+    needs:
+      - build-web-ui
+      - stage-release
+      - test-install-linux
+      - test-install-macos
+      - test-install-windows
+      - attest-release
+    if: >-
+      ${{ !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+          needs.build-web-ui.result == 'success' &&
+          needs.stage-release.result == 'success' &&
+          needs.test-install-linux.result == 'success' &&
+          needs.test-install-macos.result == 'success' &&
+          needs.test-install-windows.result == 'success' &&
+          needs.attest-release.result == 'success' }}
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    env:
+      RELEASE_VERSION: ${{ needs.stage-release.outputs.version }}
+      RELEASE_TAG: ${{ needs.stage-release.outputs.tag }}
+      DESKTOP_ASSET: ${{ needs.stage-release.outputs.desktop_asset || '' }}
+      RELEASE_COMMIT: ${{ needs.build-web-ui.outputs.commit }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Full history for the tag-in-main re-check just before publishing.
+          fetch-depth: 0
+
+      - name: Download canonical release assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: canonical-release-assets
+          path: release-assets
+
+      - name: Create draft, upload exact assets, verify, then publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/release/publish-release.sh release-assets
+
+  post-publish-verify:
+    name: Verify published release installers
+    needs: publish-release
+    if: ${{ !cancelled() && needs.publish-release.result == 'success' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    uses: ./.github/workflows/release-verify.yml # zizmor: ignore[self-repository] job-level reusable call, see .github/zizmor.yml
+    with:
+      tag: ${{ github.ref_name }}
+    permissions: {}
 
   publish-npm:
     name: Publish npm packages
     needs:
       - build-web-ui
       - publish-release
-    if: startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_NPM_PUBLISH == 'true'
-    runs-on: ubuntu-24.04
+    if: >-
+      ${{ !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_NPM_PUBLISH == 'true' &&
+          needs.build-web-ui.result == 'success' && needs.publish-release.result == 'success' }}
+    runs-on: ubuntu-22.04
     permissions:
       contents: read
       id-token: write
@@ -421,25 +530,27 @@ jobs:
       RELEASE_TAG: ${{ needs.build-web-ui.outputs.tag }}
     steps:
       - name: Checkout
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Download CLI archives
-        uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4.2.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: cli-*
           path: release-assets
           merge-multiple: true
 
       - name: Setup Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
+          package-manager-cache: false
           registry-url: https://registry.npmjs.org/
 
       - name: Generate platform npm packages
         shell: bash
         run: |
-          set -euo pipefail
           node scripts/generate-npm-platform-pkgs.mjs \
             --version "$RELEASE_VERSION" \
             --artifacts-dir release-assets \
@@ -447,67 +558,17 @@ jobs:
 
       - name: Synchronize package versions
         shell: bash
-        run: |
-          set -euo pipefail
-          node - <<'NODE'
-          const fs = require('node:fs');
-          const path = require('node:path');
-
-          const version = process.env.RELEASE_VERSION;
-          const rootPackagePath = path.join('packages', 'cli', 'package.json');
-          const rootPackage = JSON.parse(fs.readFileSync(rootPackagePath, 'utf8'));
-          rootPackage.version = version;
-          for (const name of Object.keys(rootPackage.optionalDependencies ?? {})) {
-            rootPackage.optionalDependencies[name] = version;
-          }
-          fs.writeFileSync(rootPackagePath, `${JSON.stringify(rootPackage, null, 2)}\n`);
-
-          const expectedPackages = new Set([
-            '@opensui/cli-linux-x64',
-            '@opensui/cli-linux-arm64',
-            '@opensui/cli-darwin-arm64',
-            '@opensui/cli-darwin-x64',
-            '@opensui/cli-win32-x64',
-          ]);
-          const packageDirs = [];
-          function walk(directory, depth) {
-            if (depth > 5) return;
-            for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-              if (entry.name === 'node_modules' || entry.name === '.git') continue;
-              const fullPath = path.join(directory, entry.name);
-              if (entry.isDirectory()) {
-                walk(fullPath, depth + 1);
-              } else if (entry.name === 'package.json') {
-                const pkg = JSON.parse(fs.readFileSync(fullPath, 'utf8'));
-                if (expectedPackages.has(pkg.name)) {
-                  pkg.version = version;
-                  fs.writeFileSync(fullPath, `${JSON.stringify(pkg, null, 2)}\n`);
-                  packageDirs.push(path.dirname(fullPath));
-                }
-              }
-            }
-          }
-          walk('.', 0);
-          packageDirs.sort();
-          if (packageDirs.length !== expectedPackages.size) {
-            throw new Error(`expected ${expectedPackages.size} generated platform packages, found ${packageDirs.length}: ${packageDirs.join(', ')}`);
-          }
-          fs.writeFileSync('platform-package-dirs.txt', `${packageDirs.join('\n')}\n`);
-          console.log(`prepared platform packages:\n${packageDirs.join('\n')}`);
-          NODE
+        run: node scripts/release/sync_npm_package_versions.mjs
 
       - name: Verify npm launcher version identity
         shell: bash
-        run: |
-          set -euo pipefail
-          node -e 'import("./packages/cli/lib/platform.mjs").then((m) => { const expected = process.env.RELEASE_VERSION; if (m.PACKAGE_VERSION !== expected) { console.error(`PACKAGE_VERSION ${m.PACKAGE_VERSION} does not match release version ${expected}`); process.exit(1); } console.log(`PACKAGE_VERSION matches release version ${expected}`); }).catch((error) => { console.error(error); process.exit(1); })'
+        run: node scripts/release/verify_npm_launcher_version.mjs
 
       - name: Publish platform packages
         shell: bash
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          set -euo pipefail
           while IFS= read -r package_dir; do
             echo "Publishing ${package_dir}"
             npm publish --provenance --access public "$package_dir"

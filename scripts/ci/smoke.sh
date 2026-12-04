@@ -18,6 +18,7 @@ TARGET_DIR=${CARGO_TARGET_DIR:-$ROOT_DIR/target}
 SCRATCH_ROOT=${OPENSUI_SMOKE_SCRATCH_ROOT:-$TARGET_DIR/ci-scratch/smoke}
 ARTIFACTS_DIR=${OPENSUI_SMOKE_ARTIFACTS_DIR:-$SCRATCH_ROOT/artifacts}
 BINARY=${OPENSUI_SMOKE_BINARY:-$TARGET_DIR/release/opensui}
+PREBUILT_ARCHIVE=${OPENSUI_SMOKE_ARCHIVE:-}
 TARGET_TRIPLE=x86_64-unknown-linux-gnu
 HTTP_PID=""
 DAEMON_PID=""
@@ -124,7 +125,11 @@ need_command timeout
 
 [[ "$(uname -s)" == Linux ]] || fail 'this smoke test packages the Linux x86_64 archive and must run on Linux'
 [[ "$(uname -m)" == x86_64 ]] || fail 'this smoke test installs the x86_64 archive and must run on x86_64'
-[[ -x "$BINARY" ]] || fail "release binary is missing or not executable: $BINARY (build it first)"
+if [[ -n "$PREBUILT_ARCHIVE" ]]; then
+    [[ -f "$PREBUILT_ARCHIVE" ]] || fail "prebuilt release archive is missing: $PREBUILT_ARCHIVE"
+else
+    [[ -x "$BINARY" ]] || fail "release binary is missing or not executable: $BINARY (build it first)"
+fi
 
 mkdir -p "$SCRATCH_ROOT" "$ARTIFACTS_DIR"
 RUN_SCRATCH=$(mktemp -d "$SCRATCH_ROOT/run.XXXXXX")
@@ -155,15 +160,25 @@ VERSION=$(awk '
 VERSION_TAG="v$VERSION"
 ARCHIVE_NAME="opensui-$VERSION_TAG-$TARGET_TRIPLE.tar.gz"
 
-printf 'smoke: packaging %s from %s\n' "$ARCHIVE_NAME" "$BINARY"
+if [[ -n "$PREBUILT_ARCHIVE" ]]; then
+    printf 'smoke: using prebuilt archive %s\n' "$PREBUILT_ARCHIVE"
+else
+    printf 'smoke: packaging %s from %s\n' "$ARCHIVE_NAME" "$BINARY"
+fi
 RELEASE_ROOT="$RUN_SCRATCH/release"
 VERSION_DIR="$RELEASE_ROOT/download/$VERSION_TAG"
 LATEST_DIR="$RELEASE_ROOT/latest/download"
 STAGE_DIR="$RUN_SCRATCH/stage"
 mkdir -p "$VERSION_DIR" "$LATEST_DIR" "$STAGE_DIR"
-cp "$BINARY" "$STAGE_DIR/opensui"
-chmod 0755 "$STAGE_DIR/opensui"
-tar -czf "$VERSION_DIR/$ARCHIVE_NAME" -C "$STAGE_DIR" opensui
+if [[ -n "$PREBUILT_ARCHIVE" ]]; then
+    [[ $(basename "$PREBUILT_ARCHIVE") == "$ARCHIVE_NAME" ]] ||
+        fail "prebuilt archive must be named $ARCHIVE_NAME, got $(basename "$PREBUILT_ARCHIVE")"
+    cp "$PREBUILT_ARCHIVE" "$VERSION_DIR/$ARCHIVE_NAME"
+else
+    cp "$BINARY" "$STAGE_DIR/opensui"
+    chmod 0755 "$STAGE_DIR/opensui"
+    tar -czf "$VERSION_DIR/$ARCHIVE_NAME" -C "$STAGE_DIR" opensui
+fi
 [[ $(tar -tzf "$VERSION_DIR/$ARCHIVE_NAME") == opensui ]] || fail 'archive entries are not exactly [opensui]'
 (
     cd "$VERSION_DIR"
