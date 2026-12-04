@@ -7,6 +7,14 @@ on:
       - main
   merge_group:
   workflow_call:
+    inputs:
+      skip-cross-platform:
+        description: >-
+          Skip the informational macOS/Windows check. The release workflow sets this because
+          it builds and tests on those platforms itself, and a cancelled macOS job (runner
+          capacity) must not stop a release whose real gate, Check, passed.
+        type: boolean
+        default: false
   workflow_dispatch:
 
 permissions:
@@ -338,6 +346,8 @@ jobs:
 
   cross-platform:
     name: Cross-platform build (${{ matrix.os }})
+    # On pull requests and pushes `inputs` is empty, so this is true and the job runs.
+    if: ${{ !inputs.skip-cross-platform }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     continue-on-error: true

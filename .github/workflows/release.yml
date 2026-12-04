@@ -24,6 +24,9 @@ jobs:
   ci:
     name: CI gate
     uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository] job-level reusable call, see .github/zizmor.yml
+    with:
+      # The build matrix below builds and tests on macOS and Windows natively.
+      skip-cross-platform: true
     permissions:
       contents: read
     # ci.yml groups reusable-run concurrency as ci-<github.sha>. The github context still
