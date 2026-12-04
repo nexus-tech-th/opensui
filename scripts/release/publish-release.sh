@@ -21,6 +21,7 @@ assets_dir=$1
 [[ -d "$assets_dir" ]] || fail "release asset directory does not exist: $assets_dir"
 [[ -n "${RELEASE_VERSION:-}" ]] || fail 'RELEASE_VERSION is required'
 [[ -n "${RELEASE_TAG:-}" ]] || fail 'RELEASE_TAG is required'
+[[ -n "${RELEASE_COMMIT:-}" ]] || fail 'RELEASE_COMMIT is required'
 [[ -n "${GH_TOKEN:-}" ]] || fail 'GH_TOKEN is required'
 need_command gh
 need_command python3
@@ -45,6 +46,10 @@ while IFS= read -r asset_name; do
     [[ -f "$assets_dir/$asset_name" ]] || fail "expected upload asset is missing: $assets_dir/$asset_name"
 done <"$expected_file"
 
+# The tag must still point at the commit this run built, and that commit must still be
+# in main. Checked again right before the release becomes public.
+scripts/release/verify-release-target.sh
+
 # --verify-tag requires the already-pushed tag. The release is created as a draft;
 # if any upload or comparison below fails, nothing public has been published.
 gh release create "$RELEASE_TAG" \
@@ -65,6 +70,8 @@ if [[ $RELEASE_VERSION == *-* ]]; then
 else
     release_kind=--latest
 fi
+
+scripts/release/verify-release-target.sh
 
 # This is deliberately the final mutation: a partial or mismatched asset set can
 # never become public because the draft flag is cleared only after exact verification.

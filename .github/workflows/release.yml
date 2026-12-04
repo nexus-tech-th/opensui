@@ -23,7 +23,7 @@ concurrency:
 jobs:
   ci:
     name: CI gate
-    uses: ./.github/workflows/ci.yml
+    uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository] job-level reusable call, see .github/zizmor.yml
     permissions:
       contents: read
     # ci.yml groups reusable-run concurrency as ci-<github.sha>. The github context still
@@ -42,6 +42,7 @@ jobs:
     outputs:
       version: ${{ steps.release-meta.outputs.version }}
       tag: ${{ steps.release-meta.outputs.tag }}
+      commit: ${{ steps.release-commit.outputs.commit }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -60,17 +61,22 @@ jobs:
           RELEASE_GIT_REF_NAME: ${{ github.ref_name }}
         run: scripts/release/resolve-release.sh "$RELEASE_EVENT_NAME" "$RELEASE_GIT_REF" "$RELEASE_GIT_REF_NAME" "$GITHUB_WORKSPACE"
 
+      - name: Record the commit being released
+        id: release-commit
+        shell: bash
+        # Dereference locally instead of trusting github.sha: for annotated tag pushes
+        # github.sha can be the tag object rather than the commit being released.
+        run: echo "commit=$(git rev-parse 'HEAD^{commit}')" >>"$GITHUB_OUTPUT"
+
       - name: Verify tagged commit is contained in main
         if: github.event_name == 'push'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_COMMIT: ${{ steps.release-commit.outputs.commit }}
         run: |
-          # Dereference locally instead of trusting github.sha: for annotated tag pushes
-          # github.sha can be the tag object rather than the commit being released.
-          release_commit=$(git rev-parse 'HEAD^{commit}')
           scripts/release/fetch-main.sh
-          scripts/release/verify-tag-in-main.sh "$release_commit" refs/remotes/origin/main
+          scripts/release/verify-tag-in-main.sh "$RELEASE_COMMIT" refs/remotes/origin/main
 
       - name: Setup pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -452,6 +458,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs:
+      - build-web-ui
       - stage-release
       - test-install-linux
       - test-install-macos
@@ -459,6 +466,7 @@ jobs:
       - attest-release
     if: >-
       ${{ !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+          needs.build-web-ui.result == 'success' &&
           needs.stage-release.result == 'success' &&
           needs.test-install-linux.result == 'success' &&
           needs.test-install-macos.result == 'success' &&
@@ -471,11 +479,14 @@ jobs:
       RELEASE_VERSION: ${{ needs.stage-release.outputs.version }}
       RELEASE_TAG: ${{ needs.stage-release.outputs.tag }}
       DESKTOP_ASSET: ${{ needs.stage-release.outputs.desktop_asset || '' }}
+      RELEASE_COMMIT: ${{ needs.build-web-ui.outputs.commit }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Full history for the tag-in-main re-check just before publishing.
+          fetch-depth: 0
 
       - name: Download canonical release assets
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -493,7 +504,7 @@ jobs:
     name: Verify published release installers
     needs: publish-release
     if: ${{ !cancelled() && needs.publish-release.result == 'success' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
-    uses: ./.github/workflows/release-verify.yml
+    uses: ./.github/workflows/release-verify.yml # zizmor: ignore[self-repository] job-level reusable call, see .github/zizmor.yml
     with:
       tag: ${{ github.ref_name }}
     permissions: {}

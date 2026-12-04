@@ -1,6 +1,8 @@
 # zizmor configuration. ci.yml passes this file explicitly with --config.
 #
-# The only exception is a narrow, audit-scoped ignore for self-repository in release.yml.
+# The only exception is the self-repository audit on release.yml's two job-level reusable
+# workflow calls. It is ignored inline on exactly those two lines, so any new
+# self-repository use anywhere fails the audit until it is justified separately.
 # That audit (added in zizmor v1.30.0) prefers GitHub's `uses: $/...` self-repository
 # syntax over `uses: ./...`. `$/` cannot be used here yet: every released actionlint
 # (v1.7.12, the version ci.yml pins, is the newest) rejects it as a malformed reusable
@@ -14,9 +16,4 @@
 # Both referenced workflows live in this repository and are pinned to the exact commit
 # being run by construction. When an actionlint release accepts `$/`, migrate the two
 # `uses:` lines in release.yml and delete this exception.
-rules:
-  self-repository:
-    ignore:
-      # Job-level reusable workflow calls only: the ci gate (ci.yml) and the
-      # post-publish installer verification (release-verify.yml).
-      - release.yml
+rules: {}
