@@ -16,7 +16,6 @@ chrono.workspace = true
 data-encoding.workspace = true
 ed25519-dalek.workspace = true
 futures-util.workspace = true
-hkdf.workspace = true
 opensui-db.workspace = true
 opensui-protocol.workspace = true
 rand.workspace = true
