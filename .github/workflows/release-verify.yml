@@ -1,0 +1,103 @@
+name: Release Verify
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "Published release tag to install and verify (for example v0.1.0)."
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Published release tag to install and verify (for example v0.1.0)."
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: opensui-release-verify-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  verify-published-install:
+    name: Published installer (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    permissions: {}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            family: unix
+          - os: macos-15
+            family: unix
+          - os: windows-2022
+            family: windows
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+    steps:
+      - name: Validate release tag (Unix)
+        if: matrix.family == 'unix'
+        shell: bash
+        run: |
+          set -euo pipefail
+          semver_regex='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if [[ ! "$RELEASE_TAG" =~ $semver_regex ]]; then
+            echo "Invalid release tag '$RELEASE_TAG'" >&2
+            exit 1
+          fi
+
+      - name: Install published release with README one-liner (Unix)
+        if: matrix.family == 'unix'
+        shell: bash
+        run: |
+          set -euo pipefail
+          install_prefix="$RUNNER_TEMP/opensui-install"
+          export OPENSUI_DATA_DIR="$RUNNER_TEMP/opensui-data"
+          curl -fsSL https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.sh |
+            sh -s -- --version "$RELEASE_TAG" --mode cli --no-service --no-modify-path --yes --prefix "$install_prefix"
+          version_output="$("$install_prefix/opensui" --version)"
+          expected="opensui ${RELEASE_TAG#v}"
+          if [[ "$version_output" != "$expected" ]]; then
+            echo "opensui --version printed '$version_output', expected '$expected'" >&2
+            exit 1
+          fi
+          printf 'published installer passed: %s\n' "$version_output"
+
+      - name: Validate release tag (Windows)
+        if: matrix.family == 'windows'
+        shell: pwsh
+        run: |
+          $tag = $env:RELEASE_TAG
+          if ($tag -notmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
+            throw "Invalid release tag '$tag'"
+          }
+
+      - name: Install published release with README one-liner (Windows)
+        if: matrix.family == 'windows'
+        shell: pwsh
+        run: |
+          $tag = $env:RELEASE_TAG
+          $installDir = Join-Path $env:RUNNER_TEMP 'opensui-install'
+          $env:OPENSUI_VERSION = $tag
+          $env:OPENSUI_INSTALL_MODE = 'cli'
+          $env:OPENSUI_INSTALL_DIR = $installDir
+          $env:OPENSUI_DATA_DIR = Join-Path $env:RUNNER_TEMP 'opensui-data'
+          $userPathBefore = [Environment]::GetEnvironmentVariable('Path', 'User')
+          try {
+            irm https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.ps1 | iex
+          } finally {
+            [Environment]::SetEnvironmentVariable('Path', $userPathBefore, 'User')
+          }
+          $binary = Join-Path $installDir 'opensui.exe'
+          $versionOutput = (& $binary --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) {
+            throw "opensui --version exited with code $LASTEXITCODE"
+          }
+          $expected = "opensui $($tag.TrimStart('v'))"
+          if ($versionOutput -ne $expected) {
+            throw "opensui --version printed '$versionOutput', expected '$expected'"
+          }
+          Write-Output "published installer passed: $versionOutput"
