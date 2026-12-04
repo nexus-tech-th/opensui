@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import pathlib
 import re
+import stat
 import sys
 import tarfile
 import zipfile
@@ -55,15 +56,26 @@ def validate_archive(path: pathlib.Path) -> str | None:
     name = path.name
     if name.endswith(".tar.gz"):
         with tarfile.open(path, "r:gz") as archive:
-            names = [member.name for member in archive.getmembers()]
+            members = archive.getmembers()
+        names = [member.name for member in members]
         if names != ["opensui"]:
             return f"{name} entries must be exactly ['opensui'], got {names!r}"
+        # A symlink, hard link, directory or device named "opensui" would pass the name
+        # check; the installers reject those, so a release must never ship one.
+        if not members[0].isreg():
+            return f"{name}: 'opensui' must be a regular file, not a link, directory or device"
         return None
     if name.endswith(".zip"):
         with zipfile.ZipFile(path) as archive:
-            names = archive.namelist()
+            infos = archive.infolist()
+        names = [info.filename for info in infos]
         if names != ["opensui.exe"]:
             return f"{name} entries must be exactly ['opensui.exe'], got {names!r}"
+        # Same rule as install.ps1: the Unix file type in the high bits must be "regular"
+        # or absent (Windows tools leave it 0). A symlink or directory entry is rejected.
+        file_type = stat.S_IFMT(infos[0].external_attr >> 16)
+        if infos[0].is_dir() or file_type not in (0, stat.S_IFREG):
+            return f"{name}: 'opensui.exe' must be a regular file"
         return None
     if name.endswith(".dmg"):
         if path.stat().st_size == 0:

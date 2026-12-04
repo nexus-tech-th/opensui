@@ -34,3 +34,7 @@ Thumbs.db
 .vscode/
 *.swp
 shots/
+
+# Python
+__pycache__/
+*.py[cod]
