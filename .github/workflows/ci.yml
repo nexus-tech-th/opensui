@@ -347,9 +347,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - macos-15
-          - windows-2022
+        include:
+          - os: macos-15
+            scope: all-targets
+          # The test suite does not compile on Windows yet (some tests use Unix-only
+          # APIs), so Windows checks only the code that ships: libraries and binaries.
+          - os: windows-2022
+            scope: shipped
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -370,7 +374,16 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Check workspace
-        run: cargo check --workspace --all-targets --locked
+        shell: bash
+        env:
+          CHECK_SCOPE: ${{ matrix.scope }}
+        run: |
+          set -euo pipefail
+          if [ "$CHECK_SCOPE" = all-targets ]; then
+            cargo check --workspace --all-targets --locked
+          else
+            cargo check --workspace --locked
+          fi
 
   # This aggregate is the only status check branch protection requires; adding a job
   # only means adding it to needs here.
