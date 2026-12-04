@@ -2,7 +2,10 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$AssetsDir,
-    [Parameter(Mandatory = $true)][string]$Version
+    [Parameter(Mandatory = $true)][string]$Version,
+    # The PowerShell that runs install.ps1. This harness needs PowerShell 7, but most people
+    # paste the README one-liner into Windows PowerShell 5.1, so the installer is tested there too.
+    [ValidateSet('pwsh', 'powershell')][string]$InstallerHost = 'pwsh'
 )
 
 Set-StrictMode -Version Latest
@@ -97,14 +100,26 @@ try {
 
     [Environment]::SetEnvironmentVariable('OPENSUI_INSTALL_BASE_URL', $baseUrl, 'Process')
     [Environment]::SetEnvironmentVariable('OPENSUI_DATA_DIR', $dataDir, 'Process')
+    $installerScript = Join-Path $repoRoot 'scripts\install.ps1'
     $global:LASTEXITCODE = 0
-    & (Join-Path $repoRoot 'scripts\install.ps1') `
-        -Version $Version `
-        -Mode cli `
-        -Prefix $installDir `
-        -NoService `
-        -NoModifyPath `
-        -Yes
+    if ($InstallerHost -eq 'powershell') {
+        # A separate Windows PowerShell 5.1 process; it inherits the process environment above.
+        & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $installerScript `
+            -Version $Version `
+            -Mode cli `
+            -Prefix $installDir `
+            -NoService `
+            -NoModifyPath `
+            -Yes
+    } else {
+        & $installerScript `
+            -Version $Version `
+            -Mode cli `
+            -Prefix $installDir `
+            -NoService `
+            -NoModifyPath `
+            -Yes
+    }
     if ($LASTEXITCODE -ne 0) {
         throw "install.ps1 failed with exit code $LASTEXITCODE"
     }

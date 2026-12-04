@@ -430,9 +430,10 @@ jobs:
 
       # Most people run the README one-liner in Windows PowerShell 5.1, the default shell on
       # Windows 10 and 11. It parses some things differently from PowerShell 7, so prove both.
-      - name: Test loopback install and daemon health (Windows PowerShell 5.1)
-        shell: powershell
-        run: scripts/release/Test-WindowsInstaller.ps1 -AssetsDir release-assets -Version "$env:RELEASE_TAG"
+      # The harness itself needs PowerShell 7; only install.ps1 runs in 5.1.
+      - name: Test loopback install and daemon health (installer in Windows PowerShell 5.1)
+        shell: pwsh
+        run: scripts/release/Test-WindowsInstaller.ps1 -AssetsDir release-assets -Version "$env:RELEASE_TAG" -InstallerHost powershell
 
   attest-release:
     name: Attest release artifact provenance
