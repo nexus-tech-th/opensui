@@ -2,20 +2,18 @@
 
 OpenSUI ships as a single self-contained `opensui` binary with the Web UI PWA embedded in release builds. You do **not** need Rust, Node.js, or pnpm on the machine that runs a released binary.
 
-If no tagged release has been published yet, use the [from-source installation](#7-from-source) path; the installers intentionally fail closed with a clear fallback message rather than installing an unverified binary.
-
 ## 1. One-command install matrix
 
 | Platform / use case | Command |
 | --- | --- |
 | macOS or Linux, automatic desktop/headless detection | `curl -fsSL https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.sh \| sh` |
 | Headless Linux server with systemd service | `curl -fsSL https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.sh \| sh -s -- --mode server --service` |
-| Windows PowerShell 5.1+ / pwsh 7+ | `irm https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.ps1 \| iex` |
-| npm global install | `npm i -g @opensui/cli` |
-| npm one-shot run | `npx @opensui/cli doctor` |
+| Windows PowerShell 5.1+ / pwsh 7+ (experimental; the test suite does not run on Windows yet) | `irm https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.ps1 \| iex` |
 | Homebrew (pre-tap) | Not published yet; see [Homebrew Packaging Template](#6-homebrew-packaging-template-pre-tap) |
-| Docker headless server | `docker compose up -d` from a checkout containing [docker-compose.yml](../docker-compose.yml) |
+| Docker headless server | From a checkout, but **not verified for v0.1.0**; see [Docker headless installation](#4-docker-headless-installation) |
 | From source | See [From source](#7-from-source) |
+
+The `@opensui/cli` npm package is not published for v0.1.0, so npm and npx installation are coming later rather than current install options.
 
 After installation, verify the binary:
 
@@ -32,9 +30,32 @@ When a source build has no embedded UI and no valid `OPENSUI_WEB_DIST` override,
 2. `<current executable directory>/../share/opensui/web-ui`
 3. `<OPENSUI_DATA_DIR>/web-ui`
 
+## First browser unlock
+
+Open `http://127.0.0.1:4310/` after starting the daemon. The first browser session is locked; the printed URL does not embed a sign-in token.
+
+In the same user environment as a foreground daemon or user service, run:
+
+```bash
+opensui doctor
+```
+
+`opensui doctor` prints the exact **Daemon token file** path without printing the token. Open that file and paste its contents into the unlock card. The token is exchanged once for an HttpOnly session cookie and is not saved in browser storage.
+
+Default token paths:
+
+| Daemon mode | Token path |
+| --- | --- |
+| Linux or macOS foreground/user service | `$HOME/.opensui/daemon.token` |
+| Windows foreground | `%USERPROFILE%\.opensui\daemon.token` |
+| Linux `--system` service | `/var/lib/opensui/daemon.token` |
+| Custom `--data-dir` or `OPENSUI_DATA_DIR` | `<that directory>/daemon.token` |
+
+A Linux `--system` service token is owned by the unprivileged `opensui` service account; read it with suitable administrator privileges. Do not paste the token into chat, issues, logs, or any public place.
+
 ## Day-1 Provider Sign-In (Zero Terminal Required)
 
-After the daemon is running, open the Web UI or desktop app and go to **Settings → Providers & Accounts**. Provider processes and secrets remain on the daemon host, while the browser or device-code portion of sign-in can happen on the phone, tablet, or computer you are actually holding. OpenSUI supports three sign-in paths:
+After the daemon is running, open the Web UI (or a source-built desktop shell) and go to **Settings → Providers & Accounts**. Provider processes and secrets remain on the daemon host, while the browser or device-code portion of sign-in can happen on the phone, tablet, or computer you are actually holding. OpenSUI supports three sign-in paths:
 
 ### 1. Browser OAuth / Device Code Login
 
@@ -239,47 +260,24 @@ Replace `<public-hostname>` with the exact DNS hostname clients use (for example
 
 Never expose `0.0.0.0:4310` directly on a public interface merely to make the port reachable. Prefer SSH, Tailscale Serve, or OpenSUI Connect.
 
-## 4. Docker headless installation
+## 4. Docker headless installation (not verified for v0.1.0)
 
-Build and start the container from a checkout:
+The repository contains a multi-stage [Dockerfile](../Dockerfile) and [docker-compose.yml](../docker-compose.yml) for a checkout-based headless deployment, but they are **not a verified install channel for v0.1.0**. A local build attempt fails in the Rust builder because the Dockerfile still uses Rust 1.85; the locked dependency graph already requires Rust 1.86–1.89, and the repository is only CI-tested with the pinned Rust 1.97.1 toolchain. No container reaches `/health`, so do not use `docker compose up -d` as a v0.1.0 installation command.
 
-```bash
-docker compose up -d --build
-docker compose ps
-curl -fsS http://127.0.0.1:4310/health
-```
+Use a release installer or the [from-source installation](#7-from-source) instead. Once the Docker toolchain is updated and a container health check is verified, this section can again document a supported compose command.
 
-The image is multi-stage:
+The existing compose design is worth preserving for that future verification pass: Linux host networking keeps the daemon loopback-only, the root filesystem is read-only, Linux capabilities are dropped, durable state is stored in the `opensui-data` volume at `/data`, and the container runs as non-root UID 10001.
 
-1. Node 22 builds `apps/web-ui/dist` with pnpm.
-2. Rust 1.85 builds `opensui` with `--release --locked --features embed-web-ui`.
-3. A small Debian runtime contains only the release binary plus `ca-certificates`, `git`, `bubblewrap`, and `curl`, running as non-root UID 10001.
+## 5. npm / npx installation (coming later)
 
-The compose file uses Linux host networking by default because Docker-published ports cannot reach a process bound to the container's own loopback interface. This preserves the safe `127.0.0.1:4310` daemon bind while making it available on the Docker host loopback. SSH tunnels, Tailscale Serve, and outbound OpenSUI Connect relays work without opening an inbound port.
-
-For Docker Desktop or a reverse-proxy network, follow the comments in [docker-compose.yml](../docker-compose.yml): remove `network_mode: host`, uncomment the host-loopback port mapping, and explicitly use:
-
-```bash
-opensui serve --bind 0.0.0.0:4310 --allow-remote --allowed-host <proxy-hostname>
-# or: OPENSUI_ALLOWED_HOSTS=<proxy-hostname> opensui serve --bind 0.0.0.0:4310 --allow-remote
-```
-
-Only use that non-loopback container bind behind a reverse proxy or controlled private network. The exact proxy hostname must be allowlisted because DNS-rebinding protection rejects non-loopback `Host` headers by default. The compose service uses a read-only root filesystem, drops all Linux capabilities, sets `no-new-privileges`, stores durable control-plane state in the `opensui-data` volume at `/data`, and restarts unless stopped.
-
-## 5. npm / npx installation
+`@opensui/cli` is not published for v0.1.0. These commands are planned for a later release but are not install commands today:
 
 ```bash
 npm i -g @opensui/cli
-opensui doctor
-```
-
-Or without installing globally:
-
-```bash
 npx @opensui/cli doctor
 ```
 
-`@opensui/cli` is a small Node launcher with zero runtime dependencies. It selects the correct optional platform package when available, otherwise downloads the canonical GitHub release archive, verifies it against `SHA256SUMS.txt`, caches it under `~/.opensui/bin`, and forwards your terminal signals and exit code to the native binary. Node.js 18 or newer is required for the launcher only; the underlying OpenSUI runtime is the native binary.
+Use the release installer or the [from-source installation](#7-from-source) instead.
 
 ## 6. Homebrew Packaging Template (Pre-Tap)
 
@@ -303,7 +301,7 @@ opensui service status
 
 ## 7. From source
 
-Use this path before the first tagged release or when developing OpenSUI itself:
+Use this path when developing OpenSUI itself or when you prefer to build rather than download a release archive. You need Rust **1.97 or newer**, Git, Node.js **20 or newer**, and pnpm. With rustup, the checkout's `rust-toolchain.toml` automatically selects the pinned Rust 1.97.1 toolchain.
 
 ```bash
 git clone https://github.com/nexus-tech-th/opensui.git
@@ -327,7 +325,7 @@ cp target/release/opensui "$HOME/.local/bin/opensui"
 chmod 0755 "$HOME/.local/bin/opensui"
 ```
 
-The universal installer can also attempt this path when given `--from-source`. A source build needs Rust, Git, Node.js, and pnpm; release-binary installations do not.
+The universal installer can also attempt this path when given `--from-source`. Release-binary installations do not need Rust, Node.js, or pnpm.
 
 ## 8. Upgrading
 
