@@ -97,6 +97,7 @@ try {
 
     [Environment]::SetEnvironmentVariable('OPENSUI_INSTALL_BASE_URL', $baseUrl, 'Process')
     [Environment]::SetEnvironmentVariable('OPENSUI_DATA_DIR', $dataDir, 'Process')
+    $global:LASTEXITCODE = 0
     & (Join-Path $repoRoot 'scripts\install.ps1') `
         -Version $Version `
         -Mode cli `
@@ -104,6 +105,9 @@ try {
         -NoService `
         -NoModifyPath `
         -Yes
+    if ($LASTEXITCODE -ne 0) {
+        throw "install.ps1 failed with exit code $LASTEXITCODE"
+    }
 
     $installBin = Join-Path $installDir 'opensui.exe'
     if (-not (Test-Path -LiteralPath $installBin -PathType Leaf)) {

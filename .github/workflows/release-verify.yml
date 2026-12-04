@@ -101,3 +101,33 @@ jobs:
             throw "opensui --version printed '$versionOutput', expected '$expected'"
           }
           Write-Output "published installer passed: $versionOutput"
+
+      # Most people paste the README one-liner into Windows PowerShell 5.1, the default
+      # shell on Windows 10 and 11, so verify the published release there too.
+      - name: Install published release with README one-liner (Windows PowerShell 5.1)
+        if: matrix.family == 'windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:RELEASE_TAG
+          $installDir = Join-Path $env:RUNNER_TEMP 'opensui-install-ps51'
+          $env:OPENSUI_VERSION = $tag
+          $env:OPENSUI_INSTALL_MODE = 'cli'
+          $env:OPENSUI_INSTALL_DIR = $installDir
+          $env:OPENSUI_DATA_DIR = Join-Path $env:RUNNER_TEMP 'opensui-data-ps51'
+          $userPathBefore = [Environment]::GetEnvironmentVariable('Path', 'User')
+          try {
+            irm https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.ps1 | iex
+          } finally {
+            [Environment]::SetEnvironmentVariable('Path', $userPathBefore, 'User')
+          }
+          $binary = Join-Path $installDir 'opensui.exe'
+          $versionOutput = (& $binary --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) {
+            throw "opensui --version exited with code $LASTEXITCODE"
+          }
+          $expected = "opensui $($tag.TrimStart('v'))"
+          if ($versionOutput -ne $expected) {
+            throw "opensui --version printed '$versionOutput', expected '$expected'"
+          }
+          Write-Output "published installer passed in Windows PowerShell 5.1: $versionOutput"
