@@ -43,8 +43,10 @@ export function UnlockCard() {
       {/* Centred when there is room; scrolls from the top when a short window cannot hold it. */}
       <div className="mx-auto flex min-h-full w-full max-w-md flex-col justify-center gap-3 px-4 py-5">
         <EmptyState title="Your daemon is locked" mascot="cozy" mood="NEEDS_YOU">
-          Open OpenSUI from the address that <code className="md-inline-code">opensui serve</code> prints to sign in automatically,
-          or paste the token from the <code className="md-inline-code">daemon.token</code> file in its data directory.
+          On the machine running OpenSUI, run <code className="md-inline-code">opensui doctor</code> as the same user.
+          It shows your <strong>Daemon token file</strong>: open it and paste the token here. A Linux{' '}
+          <code className="md-inline-code">--system</code> service keeps it in{' '}
+          <code className="md-inline-code">/var/lib/opensui/daemon.token</code> instead (read it with sudo).
         </EmptyState>
         {withheld && (
           <p role="alert" className="panel-error flex items-start gap-2 px-3 py-2.5 text-[13px] text-ink">

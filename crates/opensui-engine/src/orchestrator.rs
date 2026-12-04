@@ -716,6 +716,12 @@ struct GuardCleanupTestHook {
 }
 
 #[cfg(test)]
+struct DelegatedDriverTestHook {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[cfg(test)]
 #[derive(Clone)]
 struct PairingScanTestHook {
     before_insert_enter: Arc<tokio::sync::Barrier>,
@@ -803,6 +809,8 @@ pub struct OrchestratorEngine {
     lose_next_turn_commit_ack: AtomicBool,
     #[cfg(test)]
     guard_cleanup_test_hooks: std::sync::Mutex<HashMap<String, Arc<GuardCleanupTestHook>>>,
+    #[cfg(test)]
+    delegated_driver_test_hooks: std::sync::Mutex<HashMap<String, Arc<DelegatedDriverTestHook>>>,
     #[cfg(feature = "test-hooks")]
     playbook_setup_test_hooks: std::sync::Mutex<HashMap<String, Arc<PlaybookSetupTestHook>>>,
     #[cfg(feature = "test-hooks")]
@@ -1420,6 +1428,8 @@ impl OrchestratorEngine {
             lose_next_turn_commit_ack: AtomicBool::new(false),
             #[cfg(test)]
             guard_cleanup_test_hooks: std::sync::Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            delegated_driver_test_hooks: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "test-hooks")]
             playbook_setup_test_hooks: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "test-hooks")]
@@ -1906,6 +1916,34 @@ impl OrchestratorEngine {
             .lock()
             .expect("playbook step commit hooks lock")
             .get(run_id)
+            .cloned()
+    }
+
+    #[cfg(test)]
+    fn install_delegated_driver_test_hook(
+        &self,
+        client_request_id: &str,
+    ) -> Arc<DelegatedDriverTestHook> {
+        let hook = Arc::new(DelegatedDriverTestHook {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        self.delegated_driver_test_hooks
+            .lock()
+            .expect("delegated driver test hooks")
+            .insert(client_request_id.to_string(), Arc::clone(&hook));
+        hook
+    }
+
+    #[cfg(test)]
+    fn delegated_driver_test_hook(
+        &self,
+        client_request_id: &str,
+    ) -> Option<Arc<DelegatedDriverTestHook>> {
+        self.delegated_driver_test_hooks
+            .lock()
+            .expect("delegated driver test hooks")
+            .get(client_request_id)
             .cloned()
     }
 
@@ -6450,6 +6488,18 @@ impl OrchestratorEngine {
                 hook.child_driver_waiting.notify_one();
             }
         }
+        #[cfg(test)]
+        if claim.is_none() {
+            if let Some(hook) = task
+                .client_request_id
+                .as_deref()
+                .and_then(|request_id| self.delegated_driver_test_hook(request_id))
+            {
+                hook.entered.notify_one();
+                hook.release.notified().await;
+            }
+        }
+
         // A reclaimed job waits for any live verification of this same child.
         let slot = self.turn_slot(&task.child_thread_id);
         let _driver_guard = slot.delegated_driver.lock().await;
@@ -12618,6 +12668,7 @@ mod turn_guard_tests {
         let tmp = tempfile::tempdir().unwrap();
         let (db, engine, parent, controlled, _started_rx, _completed_rx) =
             controlled_delegation_fixture(&tmp).await;
+        let driver_gate = engine.install_delegated_driver_test_hook("driver-dispatch-cancel-race");
         let task = engine
             .spawn_delegated_task(
                 &parent.id,
@@ -12625,6 +12676,12 @@ mod turn_guard_tests {
             )
             .await
             .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            driver_gate.entered.notified(),
+        )
+        .await
+        .expect("automatic delegated driver did not reach the test gate");
         let child_slot = engine.turn_slot(&task.child_thread_id);
         let child_lease = child_slot.lease.clone().lock_owned().await;
         let start_id: String =
@@ -12683,6 +12740,7 @@ mod turn_guard_tests {
                 .await
                 .unwrap();
         assert_eq!(wake_members, 1);
+        driver_gate.release.notify_one();
     }
 
     async fn cancellation_then_controlled_provider_error_preserves_terminal(

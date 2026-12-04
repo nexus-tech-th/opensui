@@ -40,29 +40,26 @@ curl -fsSL https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/
 ```
 
 ```powershell
-# Windows PowerShell
+# Windows PowerShell — experimental in v0.1.0; the test suite does not run on Windows yet
 irm https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.ps1 | iex
 ```
 
 Other channels:
 
-```bash
-npm i -g @opensui/cli          # Codex-CLI-style npm wrapper
-npx @opensui/cli doctor        # one-shot machine check
-docker compose up -d           # from a repository checkout, for headless Docker
-```
+- **npm (coming later):** `npm i -g @opensui/cli` and `npx @opensui/cli doctor` are not available because the package is not published for v0.1.0.
+- **Docker:** a checkout-based compose file exists, but it is **not verified for v0.1.0**. Use a release installer or the source build instead; see [docs/INSTALL.md](docs/INSTALL.md#4-docker-headless-installation).
 
 ### Packaging Templates (Pre-Tap)
 
 [packaging/homebrew/opensui.rb](packaging/homebrew/opensui.rb) is a maintainer formula template prepared for the future `nexus-tech-th/tap` publication. It is **not** a published Homebrew tap yet, so `brew install nexus-tech-th/tap/opensui` is not a current one-line install command. Once the tap is live, maintainers can publish the formula after replacing its zero-filled SHA-256 placeholders with the real release checksums.
 
-The installer detects headless servers, containers, WSL, SSH sessions, and GUI desktops; `--mode auto|server|desktop|cli` can override it. After installation use `opensui service status`, `opensui update`, and `opensui uninstall` for the verified lifecycle. Read the full matrix, headless server playbook, Tailscale/Connect access patterns, security model, and fallback source build in [docs/INSTALL.md](docs/INSTALL.md).
+The installer detects headless servers, containers, WSL, SSH sessions, and GUI desktops; `--mode auto|server|desktop|cli` can override it. After installation use `opensui service status`, `opensui update`, and `opensui uninstall` for the service lifecycle. Read the full matrix, headless server playbook, Tailscale/Connect access patterns, security model, and fallback source build in [docs/INSTALL.md](docs/INSTALL.md).
 
 ## Prerequisites
 
 Required for building and developing the headless daemon and CLI from source:
 
-- Rust stable (workspace `rust-version` is **1.82** or newer)
+- Rust **1.97 or newer**. With rustup, the checkout's [rust-toolchain.toml](rust-toolchain.toml) automatically selects the pinned Rust 1.97.1 toolchain.
 - Git
 - Node.js **20+** and `pnpm` (only required to build or develop the web UI)
 
@@ -97,7 +94,7 @@ Then open:
 http://127.0.0.1:4310/
 ```
 
-The loopback web app is served by the daemon. The daemon also issues a same-site HttpOnly session cookie for browser use; API/WS access is still authenticated.
+The loopback web app is served by the daemon. The first browser session is locked; the printed URL does not embed a sign-in token. In a second terminal, run `cargo run -p opensui-cli -- doctor`, open the **Daemon token file** path it prints (by default `~/.opensui/daemon.token`), and paste that token into the unlock card. The token is exchanged once for a same-site HttpOnly session cookie; API/WS access remains authenticated.
 
 Check the machine at any time with:
 
@@ -146,13 +143,9 @@ Manual `cargo run -p opensui-cli -- serve ...` remains the simplest development 
 
 ## Daemon token and data directory
 
-By default OpenSUI stores local state in:
+By default OpenSUI stores local state in `$HOME/.opensui/` on Linux and macOS, and in `%USERPROFILE%\.opensui\` on native Windows. User services created by the installer use the same per-user directory. A Linux system service installed with `--system` uses `/var/lib/opensui`.
 
-```text
-~/.opensui/
-```
-
-Important files include:
+Important files in that data directory include (Linux/macOS paths shown):
 
 ```text
 ~/.opensui/state.sqlite       # WAL-mode control-plane database
@@ -288,6 +281,7 @@ Desktop-host verification is documented in [apps/desktop/README.md](apps/desktop
 ## Documentation
 
 - [Installation, Headless Server Playbook & Upgrade/Uninstall Lifecycle](docs/INSTALL.md)
+- [Security policy and private vulnerability reporting](SECURITY.md)
 - [Master Product, Architecture & 3-Year Startup Specification (v3.0)](docs/SPEC.md)
 - [UI/UX and 3D Sui Droplet Addendum](docs/UI_ADDENDUM.md)
 - [T3 Code Orchestrator V2 Research Notes](docs/RESEARCH_T3CODE.md)
