@@ -328,8 +328,7 @@ jobs:
         shell: bash
         run: |
           # No file arguments: actionlint finds every workflow (.yml and .yaml) itself and runs
-          # ShellCheck on all of them. .github/actionlint.yaml ignores only release.yml's
-          # intentional single-quoted Node one-liners (SC2016) until that workflow is reworked.
+          # ShellCheck on all of them, with no suppressions (see .github/actionlint.yaml).
           "$RUNNER_TEMP/bin/actionlint"
 
       - name: Run zizmor
