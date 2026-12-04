@@ -228,6 +228,10 @@ describe('UnlockCard', () => {
     workspace.current = { state: { refreshing: false }, unlockDaemon, refreshWorkspace: vi.fn() };
     render(<UnlockCard />);
     const field = screen.getByLabelText('Daemon access token') as HTMLInputElement;
+    expect(screen.getByText('opensui doctor')).toBeTruthy();
+    expect(screen.getByText('~/.opensui/daemon.token')).toBeTruthy();
+    expect(screen.getByText('/var/lib/opensui/daemon.token')).toBeTruthy();
+    expect(screen.queryByText(/sign in automatically/)).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
     expect(screen.getByText('Paste your daemon token first.')).toBeTruthy();
