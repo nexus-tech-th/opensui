@@ -529,36 +529,42 @@ impl OrchestratorEngine {
         canonical_path: &str,
         exclude_project_id: Option<&str>,
     ) -> EngineResult<()> {
-        let candidate_path = std::path::Path::new(canonical_path);
-        let candidate = match tokio::fs::canonicalize(candidate_path).await {
-            Ok(path) => crate::fs::strip_verbatim_prefix(path),
-            Err(_) => crate::fs::absolute_lexical(candidate_path),
-        };
-        for project in self.db().list_projects().await? {
-            if exclude_project_id.is_some_and(|exclude| exclude == project.id) {
-                continue;
-            }
-            let Some(raw_path) = project
-                .repo_path
-                .as_deref()
-                .filter(|path| !path.trim().is_empty())
-            else {
-                continue;
-            };
-            let stored_path = std::path::Path::new(raw_path);
-            let stored_canonical = match tokio::fs::canonicalize(stored_path).await {
-                Ok(path) => crate::fs::strip_verbatim_prefix(path),
-                Err(_) => crate::fs::absolute_lexical(stored_path),
-            };
-            if crate::fs::paths_equal(&candidate, &stored_canonical) {
-                return Err(EngineError::Coded(CodedEngineError::with_project_id(
-                    "project_path_taken",
-                    format!("Project “{}” already uses this folder.", project.name),
-                    project.id,
-                )));
-            }
-        }
-        Ok(())
+        let projects = self
+            .db()
+            .list_projects()
+            .await?
+            .into_iter()
+            .filter(|project| !exclude_project_id.is_some_and(|exclude| exclude == project.id))
+            .filter_map(|project| {
+                project
+                    .repo_path
+                    .filter(|path| !path.trim().is_empty())
+                    .map(|path| (project.id, project.name, path))
+            })
+            .collect::<Vec<_>>();
+        let candidate_path = canonical_path.to_string();
+        crate::fs::run_gated_fs(
+            self.fs_io_gate.clone(),
+            std::time::Duration::from_secs(5),
+            "OpenSUI couldn't validate that folder in time.",
+            move || {
+                let candidate =
+                    crate::fs::canonical_or_lexical(std::path::Path::new(&candidate_path));
+                for (project_id, project_name, raw_path) in projects {
+                    let stored_canonical =
+                        crate::fs::canonical_or_lexical(std::path::Path::new(&raw_path));
+                    if crate::fs::paths_equal(&candidate, &stored_canonical) {
+                        return Err(EngineError::Coded(CodedEngineError::with_project_id(
+                            "project_path_taken",
+                            format!("Project “{}” already uses this folder.", project_name),
+                            project_id,
+                        )));
+                    }
+                }
+                Ok(())
+            },
+        )
+        .await
     }
 
     pub async fn create_project(&self, req: CreateProjectRequest) -> EngineResult<ProjectRecord> {

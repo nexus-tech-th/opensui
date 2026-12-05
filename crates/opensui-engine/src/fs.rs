@@ -835,7 +835,7 @@ async fn acquire_fs_io_permit(
     }
 }
 
-async fn run_gated_fs<T, F>(
+pub(crate) async fn run_gated_fs<T, F>(
     gate: Arc<tokio::sync::Semaphore>,
     timeout_duration: Duration,
     timeout_message: &'static str,
