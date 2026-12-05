@@ -3025,7 +3025,7 @@ impl OrchestratorEngine {
                     .canonical_path
                     .as_deref()
                     .and_then(|path| crate::fs::nearest_git_worktree_info(Path::new(path)))
-                    .is_some_and(|info| crate::fs::is_special_file(&info.git_dir.join("HEAD")));
+                    .is_some_and(|info| crate::fs::git_head_may_block(&info.git_dir));
                 Ok((response, head_is_special))
             },
         )
@@ -3035,8 +3035,10 @@ impl OrchestratorEngine {
         // missing, the filesystem gate is busy, git hangs, or HEAD is a FIFO or device.
         if response.valid && !head_is_special {
             if let Some(canonical) = response.canonical_path.clone() {
-                if let Some((inside, branch)) =
-                    self.git_cli_worktree_answer(Path::new(&canonical)).await
+                let structural_branch = response.git_branch.clone();
+                if let Some((inside, branch)) = self
+                    .git_cli_worktree_answer(Path::new(&canonical), structural_branch)
+                    .await
                 {
                     response.is_git_repo = inside;
                     response.git_branch = if inside { branch } else { None };
@@ -3054,23 +3056,20 @@ impl OrchestratorEngine {
     /// Ask `git` whether `dir` is inside a work tree, and for its branch. Bounded by the shared
     /// filesystem gate and a short timeout; a git that hangs is killed when its future drops.
     /// `None` means git could not give an answer, so the caller keeps its structural one.
-    async fn git_cli_worktree_answer(&self, dir: &Path) -> Option<(bool, Option<String>)> {
+    async fn git_cli_worktree_answer(
+        &self,
+        dir: &Path,
+        structural_branch: Option<String>,
+    ) -> Option<(bool, Option<String>)> {
         let _permit = crate::fs::acquire_fs_io_permit(&self.fs_io_gate)
             .await
             .ok()?;
         match run_git_probe(dir, &["rev-parse", "--is-inside-work-tree"]).await? {
             GitProbe::Output(text) => match text.trim() {
                 "true" => {
-                    let branch =
-                        match run_git_probe(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"])
-                            .await
-                        {
-                            Some(GitProbe::Output(name)) => {
-                                Some(name.trim().to_string()).filter(|name| !name.is_empty())
-                            }
-                            _ => None,
-                        };
-                    Some((true, branch))
+                    let probe =
+                        run_git_probe(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await;
+                    Some((true, branch_from_probe(probe, structural_branch)))
                 }
                 "false" => Some((false, None)),
                 _ => None,
@@ -3078,6 +3077,19 @@ impl OrchestratorEngine {
             GitProbe::NotARepository => Some((false, None)),
             GitProbe::Failed => None,
         }
+    }
+}
+
+/// The branch to report once git has said "inside a work tree". A clean `symbolic-ref` answer
+/// wins; a failure means HEAD is detached (no branch); no answer at all (git hung or vanished)
+/// keeps the branch the structural walk read from HEAD.
+fn branch_from_probe(probe: Option<GitProbe>, structural_branch: Option<String>) -> Option<String> {
+    match probe {
+        Some(GitProbe::Output(name)) => {
+            Some(name.trim().to_string()).filter(|name| !name.is_empty())
+        }
+        Some(GitProbe::NotARepository | GitProbe::Failed) => None,
+        None => structural_branch,
     }
 }
 
@@ -3089,36 +3101,47 @@ enum GitProbe {
     Failed,
 }
 
-/// Run one read-only git query in `dir`. Variables that would point git at a different
-/// repository or inject configuration are removed; `None` means git is missing or timed out
-/// (in which case the child is killed when the dropped future releases it).
-async fn run_git_probe(dir: &Path, args: &[&str]) -> Option<GitProbe> {
+/// The command for one read-only git query in `dir`. It starts from an empty environment: only
+/// `PATH` (plus what Windows needs to start a process) is inherited, so nothing in the daemon's
+/// environment can redirect discovery (`GIT_DIR`, `GIT_CEILING_DIRECTORIES`, ...), inject or
+/// trust configuration (`GIT_CONFIG_*`, `HOME`, `XDG_CONFIG_HOME`), or write traces (`GIT_TRACE*`).
+/// System and global config are off, prompts and optional locks are off, and fsmonitor is off.
+fn git_probe_command(dir: &Path, args: &[&str]) -> tokio::process::Command {
     let mut command = tokio::process::Command::new("git");
+    command.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
+    #[cfg(windows)]
+    for name in ["SystemRoot", "WINDIR", "PATHEXT", "TEMP", "TMP", "ComSpec"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
     command
+        .env("LC_ALL", "C")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
         .arg("-C")
         .arg(dir)
         .args(["-c", "core.fsmonitor=false"])
         .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("LC_ALL", "C")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    for name in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_COMMON_DIR",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_NAMESPACE",
-        "GIT_CONFIG",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_CONFIG_COUNT",
-    ] {
-        command.env_remove(name);
-    }
+    command
+}
+
+/// Run one read-only git query in `dir`. `None` means git is missing or timed out (the child is
+/// killed when the dropped future releases it).
+async fn run_git_probe(dir: &Path, args: &[&str]) -> Option<GitProbe> {
+    let mut command = git_probe_command(dir, args);
     let output = match tokio::time::timeout(GIT_PROBE_TIMEOUT, command.output()).await {
         Ok(Ok(output)) => output,
         _ => return None,
@@ -3232,6 +3255,54 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn git_probe_starts_from_an_empty_environment() {
+        let command = git_probe_command(Path::new("/tmp"), &["rev-parse", "--is-inside-work-tree"]);
+        let mut names: Vec<String> = command
+            .as_std()
+            .get_envs()
+            .filter(|(_, value)| value.is_some())
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        let mut expected = vec![
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_NOSYSTEM",
+            "GIT_OPTIONAL_LOCKS",
+            "GIT_TERMINAL_PROMPT",
+            "LC_ALL",
+        ];
+        if std::env::var_os("PATH").is_some() {
+            expected.push("PATH");
+        }
+        expected.sort();
+        #[cfg(not(windows))]
+        assert_eq!(names, expected);
+        // Nothing else from the daemon's environment can reach git.
+        assert!(!names
+            .iter()
+            .any(|name| name == "HOME" || name.starts_with("GIT_DIR")));
+    }
+
+    #[test]
+    fn branch_probe_falls_back_only_when_git_gave_no_answer() {
+        let structural = Some("main".to_string());
+        assert_eq!(
+            branch_from_probe(
+                Some(GitProbe::Output("feature/x\n".into())),
+                structural.clone()
+            ),
+            Some("feature/x".to_string())
+        );
+        // A failed symbolic-ref means a detached HEAD: there is no branch to show.
+        assert_eq!(
+            branch_from_probe(Some(GitProbe::Failed), structural.clone()),
+            None
+        );
+        // Git hung or vanished: keep what the structural walk read from HEAD.
+        assert_eq!(branch_from_probe(None, structural.clone()), structural);
+    }
 
     #[test]
     fn managed_claude_snapshot_sanitizes_current_and_legacy_user_state() {

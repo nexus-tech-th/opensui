@@ -338,7 +338,8 @@ fn read_git_branch(git_dir: &Path) -> Option<String> {
     let first = head.lines().next()?.trim();
     let reference = first.strip_prefix("ref:")?.trim();
     let branch = reference.strip_prefix("refs/heads/")?.trim();
-    if branch.is_empty() {
+    // Reftable repositories keep `ref: refs/heads/.invalid` in HEAD as a placeholder.
+    if branch.is_empty() || branch == ".invalid" {
         None
     } else {
         Some(branch.to_string())
@@ -369,7 +370,9 @@ fn parse_git_int(value: &str) -> Option<i64> {
         digits.parse::<i64>().ok()?
     };
     let signed = if negative { -parsed } else { parsed };
-    signed.checked_mul(factor)
+    // Git reads boolean numbers as a C int: anything outside 32 bits is a bad value, not "true".
+    let scaled = signed.checked_mul(factor)?;
+    i32::try_from(scaled).ok().map(i64::from)
 }
 
 /// Whether a git directory's `config` sets `core.bare`. A bare repository has no work tree,
@@ -440,6 +443,9 @@ fn git_worktree_info(dir: &Path) -> Option<GitWorktreeInfo> {
         } else {
             dir.join(raw_path)
         };
+        if !fs::metadata(&git_dir).is_ok_and(|metadata| metadata.is_dir()) {
+            return None;
+        }
         return Some(GitWorktreeInfo {
             branch: read_git_branch(&git_dir),
             git_dir,
@@ -484,7 +490,8 @@ pub(crate) fn is_special_file(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileTypeExt;
-        fs::symlink_metadata(path).is_ok_and(|metadata| {
+        // Follow symlinks: git opens the target, so a link to a FIFO blocks just the same.
+        fs::metadata(path).is_ok_and(|metadata| {
             let kind = metadata.file_type();
             kind.is_fifo() || kind.is_char_device() || kind.is_block_device() || kind.is_socket()
         })
@@ -494,6 +501,43 @@ pub(crate) fn is_special_file(path: &Path) -> bool {
         let _ = path;
         false
     }
+}
+
+/// Whether running git against this git directory could block on a special file: HEAD itself,
+/// or the ref a textual HEAD points to (in the git directory or its common directory).
+pub(crate) fn git_head_may_block(git_dir: &Path) -> bool {
+    let head = git_dir.join("HEAD");
+    if is_special_file(&head) {
+        return true;
+    }
+    let Some(contents) = read_limited_string(&head, HEAD_READ_LIMIT) else {
+        return false;
+    };
+    let Some(reference) = contents
+        .lines()
+        .next()
+        .and_then(|line| line.trim().strip_prefix("ref:"))
+        .map(str::trim)
+        .filter(|reference| !reference.is_empty() && !reference.contains(".."))
+    else {
+        return false;
+    };
+    let mut candidates = vec![git_dir.join(reference)];
+    if let Some(common) = read_limited_string(&git_dir.join("commondir"), GIT_FILE_READ_LIMIT) {
+        let common = common.trim();
+        if !common.is_empty() {
+            let common = Path::new(common);
+            let common = if common.is_absolute() {
+                common.to_path_buf()
+            } else {
+                git_dir.join(common)
+            };
+            candidates.push(common.join(reference));
+        }
+    }
+    candidates
+        .iter()
+        .any(|candidate| is_special_file(candidate))
 }
 
 fn git_last_activity(git_dir: &Path) -> Option<DateTime<Utc>> {
@@ -1135,6 +1179,70 @@ mod tests {
         let plain = repo.join("src/.git/notes");
         fs::create_dir_all(&plain).unwrap();
         assert!(nearest_git_worktree_info(&plain).is_some());
+    }
+
+    #[test]
+    fn git_integers_use_a_32_bit_range_like_git_booleans() {
+        assert_eq!(parse_git_int("2147483647"), Some(2_147_483_647));
+        assert_eq!(parse_git_int("-2147483648"), Some(-2_147_483_648));
+        assert_eq!(parse_git_int("2147483648"), None);
+        assert_eq!(parse_git_int("2097152k"), None);
+        assert_eq!(parse_git_int("2g"), None);
+        assert_eq!(parse_git_int("1k"), Some(1024));
+        assert_eq!(parse_git_int("-0"), Some(0));
+        assert_eq!(parse_git_int("0x"), None);
+        assert_eq!(parse_git_int(""), None);
+        assert_eq!(parse_git_int(&"9".repeat(4096)), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_head_may_block_follows_symlinks_and_the_ref_head_points_to() {
+        let temp = tempfile::tempdir().unwrap();
+        let mkfifo = |path: &Path| {
+            assert!(std::process::Command::new("mkfifo")
+                .arg(path)
+                .status()
+                .unwrap()
+                .success());
+        };
+
+        // HEAD is a symlink to a FIFO.
+        let linked = temp.path().join("linked/.git");
+        fs::create_dir_all(&linked).unwrap();
+        mkfifo(&temp.path().join("fifo-target"));
+        std::os::unix::fs::symlink(temp.path().join("fifo-target"), linked.join("HEAD")).unwrap();
+        assert!(git_head_may_block(&linked));
+
+        // HEAD is text, but the branch ref it names is a FIFO.
+        let textual = temp.path().join("textual/.git");
+        fs::create_dir_all(textual.join("refs/heads")).unwrap();
+        fs::write(textual.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        mkfifo(&textual.join("refs/heads/main"));
+        assert!(git_head_may_block(&textual));
+
+        // An ordinary repository is safe to hand to git.
+        let plain = temp.path().join("plain/.git");
+        fs::create_dir_all(plain.join("refs/heads")).unwrap();
+        fs::write(plain.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(plain.join("refs/heads/main"), "0".repeat(40)).unwrap();
+        assert!(!git_head_may_block(&plain));
+    }
+
+    #[test]
+    fn reftable_placeholder_and_missing_gitfile_targets_are_not_branches_or_repos() {
+        let temp = tempfile::tempdir().unwrap();
+        let reftable = temp.path().join("reftable");
+        write_git_repo(&reftable, "ref: refs/heads/.invalid\n");
+        assert_eq!(
+            git_worktree_info(&reftable).map(|info| info.branch),
+            Some(None)
+        );
+
+        let orphan = temp.path().join("orphan");
+        fs::create_dir_all(&orphan).unwrap();
+        fs::write(orphan.join(".git"), "gitdir: ../missing-git-dir\n").unwrap();
+        assert!(git_worktree_info(&orphan).is_none());
     }
 
     #[test]
