@@ -3015,13 +3015,123 @@ impl OrchestratorEngine {
                 message: "path must be absolute".to_string(),
             });
         }
-        crate::fs::run_gated_fs(
+        let (mut response, head_is_special) = crate::fs::run_gated_fs(
             self.fs_io_gate.clone(),
             Duration::from_secs(5),
             "OpenSUI couldn't validate that folder in time.",
-            move || Ok(validate_directory_blocking(&raw)),
+            move || {
+                let response = validate_directory_blocking(&raw);
+                let head_is_special = response
+                    .canonical_path
+                    .as_deref()
+                    .and_then(|path| crate::fs::nearest_git_worktree_info(Path::new(path)))
+                    .is_some_and(|info| crate::fs::is_special_file(&info.git_dir.join("HEAD")));
+                Ok((response, head_is_special))
+            },
         )
-        .await
+        .await?;
+        // Git's own answer is exact for every repository layout (bare repos, core.bare values,
+        // gitfiles, core.worktree, reftable). The structural answer above stays when git is
+        // missing, the filesystem gate is busy, git hangs, or HEAD is a FIFO or device.
+        if response.valid && !head_is_special {
+            if let Some(canonical) = response.canonical_path.clone() {
+                if let Some((inside, branch)) =
+                    self.git_cli_worktree_answer(Path::new(&canonical)).await
+                {
+                    response.is_git_repo = inside;
+                    response.git_branch = if inside { branch } else { None };
+                    response.message = if inside {
+                        "valid git repository directory".to_string()
+                    } else {
+                        "valid directory (not a git repository)".to_string()
+                    };
+                }
+            }
+        }
+        Ok(response)
+    }
+
+    /// Ask `git` whether `dir` is inside a work tree, and for its branch. Bounded by the shared
+    /// filesystem gate and a short timeout; a git that hangs is killed when its future drops.
+    /// `None` means git could not give an answer, so the caller keeps its structural one.
+    async fn git_cli_worktree_answer(&self, dir: &Path) -> Option<(bool, Option<String>)> {
+        let _permit = crate::fs::acquire_fs_io_permit(&self.fs_io_gate)
+            .await
+            .ok()?;
+        match run_git_probe(dir, &["rev-parse", "--is-inside-work-tree"]).await? {
+            GitProbe::Output(text) => match text.trim() {
+                "true" => {
+                    let branch =
+                        match run_git_probe(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+                            .await
+                        {
+                            Some(GitProbe::Output(name)) => {
+                                Some(name.trim().to_string()).filter(|name| !name.is_empty())
+                            }
+                            _ => None,
+                        };
+                    Some((true, branch))
+                }
+                "false" => Some((false, None)),
+                _ => None,
+            },
+            GitProbe::NotARepository => Some((false, None)),
+            GitProbe::Failed => None,
+        }
+    }
+}
+
+const GIT_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+
+enum GitProbe {
+    Output(String),
+    NotARepository,
+    Failed,
+}
+
+/// Run one read-only git query in `dir`. Variables that would point git at a different
+/// repository or inject configuration are removed; `None` means git is missing or timed out
+/// (in which case the child is killed when the dropped future releases it).
+async fn run_git_probe(dir: &Path, args: &[&str]) -> Option<GitProbe> {
+    let mut command = tokio::process::Command::new("git");
+    command
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "core.fsmonitor=false"])
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    for name in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_NAMESPACE",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+    ] {
+        command.env_remove(name);
+    }
+    let output = match tokio::time::timeout(GIT_PROBE_TIMEOUT, command.output()).await {
+        Ok(Ok(output)) => output,
+        _ => return None,
+    };
+    if output.status.success() {
+        return Some(GitProbe::Output(
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+        ));
+    }
+    if String::from_utf8_lossy(&output.stderr).contains("not a git repository") {
+        Some(GitProbe::NotARepository)
+    } else {
+        Some(GitProbe::Failed)
     }
 }
 

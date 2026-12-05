@@ -345,6 +345,33 @@ fn read_git_branch(git_dir: &Path) -> Option<String> {
     }
 }
 
+/// Git's integer syntax for config values: an optional sign, a decimal, `0x` hex or leading-zero
+/// octal number, and an optional `k`, `m` or `g` unit suffix.
+fn parse_git_int(value: &str) -> Option<i64> {
+    let (number, factor) = match value.char_indices().last()? {
+        (index, 'k' | 'K') => (&value[..index], 1024_i64),
+        (index, 'm' | 'M') => (&value[..index], 1024 * 1024),
+        (index, 'g' | 'G') => (&value[..index], 1024 * 1024 * 1024),
+        _ => (value, 1),
+    };
+    let (negative, digits) = match number.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, number.strip_prefix('+').unwrap_or(number)),
+    };
+    let parsed = if let Some(hex) = digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+    {
+        i64::from_str_radix(hex, 16).ok()?
+    } else if digits.len() > 1 && digits.starts_with('0') {
+        i64::from_str_radix(&digits[1..], 8).ok()?
+    } else {
+        digits.parse::<i64>().ok()?
+    };
+    let signed = if negative { -parsed } else { parsed };
+    signed.checked_mul(factor)
+}
+
 /// Whether a git directory's `config` sets `core.bare`. A bare repository has no work tree,
 /// even when its directory happens to be named `.git`. Git booleans: a bare key is true,
 /// an empty value is false, and the last assignment wins.
@@ -385,7 +412,7 @@ fn git_dir_is_bare(git_dir: &Path) -> bool {
                     .trim_matches('"')
                     .to_ascii_lowercase();
                 matches!(value.as_str(), "true" | "yes" | "on")
-                    || value.parse::<i64>().is_ok_and(|number| number != 0)
+                    || parse_git_int(&value).is_some_and(|number| number != 0)
             }
         };
     }
@@ -430,7 +457,9 @@ fn is_git_directory(dir: &Path) -> bool {
 }
 
 /// The work tree containing `dir`, found the way `git rev-parse --is-inside-work-tree` discovers
-/// it. Walking up from `dir`, the nearest `.git` marker decides (a bare one means no work tree).
+/// it, without running git. `validate-dir` asks git itself first and uses this only when git is
+/// missing, busy, hung or unsafe to run; browse and discovery use the marker check directly.
+/// This walk is the structural approximation: Walking up from `dir`, the nearest `.git` marker decides (a bare one means no work tree).
 /// A directory that is itself a git directory (a bare repository, or the `.git` of a work tree)
 /// means `dir` is inside repository data, not a work tree. Unlike git, a malformed `.git`
 /// directory still stops the walk, so a folder is never attributed to an unrelated parent
@@ -447,6 +476,24 @@ pub(crate) fn nearest_git_worktree_info(dir: &Path) -> Option<GitWorktreeInfo> {
         }
     }
     None
+}
+
+/// Whether `path` is a FIFO, device or socket: opening or reading it can block forever, so
+/// tools such as `git` must not be pointed at a repository whose HEAD is one.
+pub(crate) fn is_special_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        fs::symlink_metadata(path).is_ok_and(|metadata| {
+            let kind = metadata.file_type();
+            kind.is_fifo() || kind.is_char_device() || kind.is_block_device() || kind.is_socket()
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 fn git_last_activity(git_dir: &Path) -> Option<DateTime<Utc>> {
@@ -902,7 +949,7 @@ pub(crate) fn validate_project_repo_path_blocking(
     utf8_path_string(&canonical).ok_or_else(|| invalid_path(INVALID_TEXT_PATH_MESSAGE))
 }
 
-async fn acquire_fs_io_permit(
+pub(crate) async fn acquire_fs_io_permit(
     gate: &Arc<tokio::sync::Semaphore>,
 ) -> EngineResult<tokio::sync::OwnedSemaphorePermit> {
     match tokio::time::timeout(FS_GATE_WAIT, gate.clone().acquire_owned()).await {
@@ -1102,6 +1149,12 @@ mod tests {
             ("[CORE]\n\tbare = on\n", true),
             ("[core]\n\tbare = 2\n", true),
             ("[core]\n\tbare = 0\n", false),
+            ("[core]\n\tbare = 0x1\n", true),
+            ("[core]\n\tbare = \"0x1\"\n", true),
+            ("[core]\n\tbare = 1k\n", true),
+            ("[core]\n\tbare = 00\n", false),
+            ("[core]\n\tbare = 0x0\n", false),
+            ("[core]\n\tbare = maybe\n", false),
         ];
         for (index, (config, expected)) in cases.iter().enumerate() {
             let git_dir = temp.path().join(format!("case-{index}"));
