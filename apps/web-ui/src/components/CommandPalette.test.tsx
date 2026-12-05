@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { useDialogFocus } from '../hooks/useDialogFocus';
 import { CommandPalette } from './CommandPalette';
 import { LeftRail } from './layout/LeftRail';
+import { AddProjectDialog } from '../features/projects/AddProjectDialog';
 import { agent, installFakeDaemon, json, renderWithWorkspace, text, thread, type FakeDaemon } from '../test/fake-daemon';
 
 let daemon: FakeDaemon;
@@ -61,6 +62,17 @@ describe('CommandPalette', () => {
     expect(await screen.findByText('LINE OA channel settings')).toBeTruthy();
     fireEvent.keyDown(window, { key: 'Enter' });
     await waitFor(() => expect(harness.value().state.activeView).toBe('settings'));
+  });
+
+  it('offers Add existing project and opens the shared dialog', async () => {
+    const harness = renderWithWorkspace(<><CommandPalette /><AddProjectDialog /></>);
+    await harness.ready('live');
+    await openPalette();
+    fireEvent.change(screen.getByLabelText('Search commands'), { target: { value: 'add existing' } });
+    expect(await screen.findByText('Add existing project…')).toBeTruthy();
+    fireEvent.keyDown(window, { key: 'Enter' });
+    await waitFor(() => expect(harness.value().state.addProjectOpen).toBe(true));
+    expect(await screen.findByRole('dialog', { name: 'Add a project' })).toBeTruthy();
   });
 
   it('executes instant actions such as Probe Quota Now', async () => {

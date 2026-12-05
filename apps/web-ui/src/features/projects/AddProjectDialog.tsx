@@ -54,13 +54,22 @@ function SkeletonRows({ label }: { label: string }) {
   return <div role="status" aria-label={label} className="grid gap-2">{[0, 1, 2].map((item) => <div key={item} className="h-14 animate-pulse rounded-xl bg-sunken" />)}</div>;
 }
 
-function ProjectFoundRow({ candidate, active, onOpen }: { candidate: ProjectCandidate; active: boolean; onOpen: () => void }) {
+function ProjectFoundRow({ candidate, active, onOpen, onMove }: { candidate: ProjectCandidate; active: boolean; onOpen: () => void; onMove: (delta: 1 | -1) => void }) {
   return (
     <button
       type="button"
       role="option"
       aria-selected={active}
       onClick={onOpen}
+      onKeyDown={(event) => {
+        if (event.key === 'ArrowDown') {
+          event.preventDefault();
+          onMove(1);
+        } else if (event.key === 'ArrowUp') {
+          event.preventDefault();
+          onMove(-1);
+        }
+      }}
       data-candidate-row
       className={cx('flex min-h-14 w-full items-center gap-3 rounded-xl border px-3 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-accent', active ? 'border-accent-line bg-accent-soft' : 'border-line bg-surface hover:border-line-strong hover:bg-hover')}
     >
@@ -160,11 +169,15 @@ export function AddProjectDialog() {
     }
   }, [fs]);
 
+  const scanRef = useRef(scan);
+  scanRef.current = scan;
   useEffect(() => {
     if (!open) return;
     reset();
-    void scan();
-  }, [open, reset, scan]);
+    void scanRef.current();
+    // Opening resets once. Later project-list updates (including the project just added) must not
+    // recreate the filesystem seam and wipe the Details or Done step mid-flow.
+  }, [open, reset]);
 
   const filteredCandidates = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -342,7 +355,7 @@ export function AddProjectDialog() {
 
   if (!open) return null;
 
-  const title = step === 'details' ? 'Project details' : step === 'done' ? `${createdProject?.name ?? 'Project'} is ready` : 'Add a project';
+  const title = step === 'details' ? 'Project details' : step === 'done' ? 'Project added' : 'Add a project';
 
   return createPortal(
     <div className="fixed inset-0 z-[78] flex items-end justify-center bg-slate-950/38 backdrop-blur-[2px] md:items-center md:p-6" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && closeAddProject()}>
@@ -418,7 +431,7 @@ export function AddProjectDialog() {
                     <div role="listbox" aria-label="Found projects" className="grid gap-1.5">
                       {filteredCandidates.map((candidate, index) => (
                         <div key={candidate.path} ref={(element) => { candidateRefs.current[index] = element?.querySelector('button') ?? null; }}>
-                          <ProjectFoundRow candidate={candidate} active={index === activeCandidate} onOpen={() => void chooseCandidate(candidate)} />
+                          <ProjectFoundRow candidate={candidate} active={index === activeCandidate} onOpen={() => void chooseCandidate(candidate)} onMove={moveCandidateFocus} />
                         </div>
                       ))}
                     </div>
@@ -469,7 +482,7 @@ export function AddProjectDialog() {
               ) : (
                 <form className="grid gap-3" onSubmit={(event) => { event.preventDefault(); void submit(); }}>
                   <label className="field-label">Project name
-                    <input ref={nameRef} required value={name} onChange={(event) => { setName(event.target.value); if (!slugTouched) setSlug(uniqueSlug(event.target.value, state.projects)); }} className="field h-11" />
+                    <input ref={nameRef} value={name} onChange={(event) => { setName(event.target.value); if (!slugTouched) setSlug(uniqueSlug(event.target.value, state.projects)); }} className="field h-11" />
                   </label>
                   <label className="field-label">Description <span className="font-normal text-ink-3">optional</span>
                     <textarea value={description} onChange={(event) => setDescription(event.target.value)} rows={2} placeholder="What should this team own?" className="field min-h-16" />
@@ -510,7 +523,7 @@ export function AddProjectDialog() {
 
                   <div className="flex flex-wrap justify-end gap-2 pt-1">
                     <button type="button" onClick={() => setStep('choose')} className="ghost-button h-10 px-3 text-sm max-md:min-h-11"><ArrowLeft className="size-4" /> Back</button>
-                    <button type="submit" disabled={submitting || !name.trim()} className="cute-button h-10 px-4 text-sm max-md:min-h-11">
+                    <button type="submit" disabled={submitting} className="cute-button h-10 px-4 text-sm max-md:min-h-11">
                       {submitting && <Loader2 className="size-4 animate-spin" />}
                       {isHomeFolder && !homeConfirmed ? 'I understand — continue' : 'Add project'}
                     </button>

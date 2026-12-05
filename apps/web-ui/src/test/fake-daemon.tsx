@@ -293,7 +293,7 @@ interface FakeFsDirectory {
 function seedFakeFilesystem(): Record<string, FakeFsDirectory> {
   const home = '/home/demo';
   return {
-    '/': { entries: [fsEntry('home', '/home'), fsEntry('workspace', '/workspace')] },
+    '/': { entries: [fsEntry('home', '/home'), fsEntry('workspace', '/workspace'), fsEntry('repo', '/repo')] },
     '/home': { entries: [fsEntry('demo', home)] },
     [home]: {
       entries: [
@@ -332,6 +332,9 @@ function seedFakeFilesystem(): Record<string, FakeFsDirectory> {
     '/workspace/opensui-mobile/app': { entries: [] },
     '/workspace/opensui-ops': { gitBranch: 'main', entries: [] },
     '/workspace/erp-modernization': { entries: [] },
+    '/repo': { entries: [fsEntry('service-api', '/repo/service-api', { is_git_repo: true, git_branch: 'main' })] },
+    '/repo/service-api': { gitBranch: 'main', entries: [] },
+    '/home/dev/code/service-api': { gitBranch: 'main', entries: [] },
   };
 }
 
@@ -469,7 +472,7 @@ export function createFakeDaemon() {
     if (directory.permissionDenied) throw Object.assign(new Error("OpenSUI can't open that folder (permission denied)."), { fsStatus: 403, fsCode: 'permission_denied' });
     if (parent === '/') throw Object.assign(new Error("OpenSUI can't create project folders at the filesystem root here."), { fsStatus: 400, fsCode: 'protected_path' });
     const name = body.name.trim().replace(/\s+/g, ' ');
-    if (!name || name === '.' || name === '..' || /[\/ ]/.test(name)) throw Object.assign(new Error('Use a simple folder name without slashes.'), { fsStatus: 400, fsCode: 'invalid_name' });
+    if (!name || name === '.' || name === '..' || /[\/\0]/.test(name)) throw Object.assign(new Error('Use a simple folder name without slashes.'), { fsStatus: 400, fsCode: 'invalid_name' });
     const path = `${parent === '/' ? '' : parent}/${name}`;
     if (data.fsDirs[path] || directory.entries.some((item) => item.name.toLowerCase() === name.toLowerCase())) {
       throw Object.assign(new Error('A folder with that name already exists.'), { fsStatus: 409, fsCode: 'already_exists' });

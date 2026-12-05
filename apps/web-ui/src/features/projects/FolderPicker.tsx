@@ -116,7 +116,7 @@ export function FolderPicker({
   const entries = current?.entries ?? [];
   const selectedEntry = entries.find((entry) => entry.path === selectedPath) ?? null;
   const selectedPick = current ? (selectedEntry ? entryToPick(selectedEntry, current) : currentToPick(current)) : null;
-  const pathHint = current ? permissionHint(current.path, error ?? '') : null;
+  const pathHint = permissionHint(typedPath || current?.path || '', error ?? '');
 
   const openEntry = useCallback((entry: DirEntryInfo) => {
     setMkdirOpen(false);

@@ -289,7 +289,7 @@ function FolderNodeView({ node, depth, open, toggle, interactions, knownAgentIds
 }) {
   const { state, openStudio } = useWorkspace();
   // The first two levels start open, so the workspace leaf is visible while grandchildren stay tucked away.
-  const expanded = open[node.id] ?? (depth < 2 || node.agentIds.length > 0);
+  const expanded = open[node.id] ?? (depth < 2 || node.agentIds.length > 0 || Boolean(node.project));
   const visibleCount = visibleAgentCountInFolder(node, knownAgentIds);
   const agents = node.agentIds
     .map((id) => state.agents.find((agent) => agent.id === id && !agent.hidden_at))

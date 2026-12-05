@@ -7,6 +7,7 @@ import {
   createDemoProjects,
 } from '../../lib/demo-data';
 import { agent, installFakeDaemon, json, renderWithWorkspace, thread, type FakeDaemon } from '../../test/fake-daemon';
+import { AddProjectDialog } from './AddProjectDialog';
 import { ProjectsView } from './ProjectsView';
 
 function seedProjects(daemon: FakeDaemon) {
@@ -27,11 +28,21 @@ function seedProjects(daemon: FakeDaemon) {
 }
 
 async function renderProjects(daemon: FakeDaemon) {
-  const harness = renderWithWorkspace(<ProjectsView />);
+  const harness = renderWithWorkspace(<><ProjectsView /><AddProjectDialog /></>);
   await harness.ready('live');
   await screen.findByRole('heading', { name: 'Team projects' });
   await screen.findByRole('button', { name: 'Select project Mobile Parity' });
   return harness;
+}
+
+async function choosePathInAddProject(path: string) {
+  fireEvent.click(screen.getByRole('button', { name: /^Add project$/ }));
+  const dialog = await screen.findByRole('dialog', { name: 'Add a project' });
+  const input = within(dialog).getByLabelText('Search found projects or paste a path');
+  fireEvent.change(input, { target: { value: path } });
+  await within(dialog).findByText(/press Enter to use it/);
+  fireEvent.keyDown(input, { key: 'Enter' });
+  return within(await screen.findByRole('dialog', { name: 'Project details' }));
 }
 
 async function openProjectDetail(name = 'Mobile Parity') {
@@ -70,15 +81,14 @@ describe('Team Projects workspace', () => {
     seedProjects(daemon);
     await renderProjects(daemon);
 
-    fireEvent.click(screen.getByRole('button', { name: /New project/ }));
-    const dialog = within(screen.getByRole('dialog', { name: 'New team project' }));
+    const dialog = await choosePathInAddProject('/workspace/erp-modernization');
     fireEvent.change(dialog.getByLabelText(/Project name/), { target: { value: 'ERP Modernization' } });
     fireEvent.change(dialog.getByLabelText(/Description/), { target: { value: 'Modernize checkout ERP flows.' } });
-    fireEvent.change(dialog.getByLabelText(/Repository path/), { target: { value: '/workspace/erp-modernization' } });
+    fireEvent.click(dialog.getByRole('button', { name: /More settings/ }));
     fireEvent.change(dialog.getByLabelText(/Routing aliases/), { target: { value: '@erp, checkout' } });
     fireEvent.change(dialog.getByLabelText(/^Tags/), { target: { value: 'erp, finance' } });
     fireEvent.change(dialog.getByLabelText(/Start confirmation policy/), { target: { value: 'confirm_when_unsure' } });
-    fireEvent.click(dialog.getByRole('button', { name: 'Create project' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Add project' }));
 
     await waitFor(() => expect(daemon.callsTo('POST', '/api/projects')).toHaveLength(1));
     const body = daemon.callsTo('POST', '/api/projects')[0].body as Record<string, unknown>;
@@ -107,33 +117,26 @@ describe('Team Projects workspace', () => {
     await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Mobile Parity' })).toBeNull());
     expect(document.activeElement).toBe(card);
 
-    const createButton = screen.getByRole('button', { name: /New project/ });
+    const createButton = screen.getByRole('button', { name: /^Add project$/ });
     createButton.focus();
     fireEvent.click(createButton);
-    const form = await screen.findByRole('dialog', { name: 'New team project' });
-    expect(document.activeElement).toBe(within(form).getByLabelText(/Project name/));
+    const form = await screen.findByRole('dialog', { name: 'Add a project' });
+    expect(document.activeElement).toBe(within(form).getByLabelText('Search found projects or paste a path'));
     fireEvent.keyDown(document, { key: 'Escape' });
-    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'New team project' })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Add a project' })).toBeNull());
     expect(document.activeElement).toBe(createButton);
   });
 
-  it('shows per-field validation and focuses the first invalid project field', async () => {
+  it('shows project-name validation and focuses the invalid field', async () => {
     const daemon = installFakeDaemon();
     seedProjects(daemon);
     await renderProjects(daemon);
 
-    fireEvent.click(screen.getByRole('button', { name: /New project/ }));
-    const dialog = within(await screen.findByRole('dialog', { name: 'New team project' }));
-    fireEvent.click(dialog.getByRole('button', { name: 'Create project' }));
+    const dialog = await choosePathInAddProject('/workspace/erp-modernization');
+    fireEvent.change(dialog.getByLabelText(/Project name/), { target: { value: '' } });
+    fireEvent.click(dialog.getByRole('button', { name: 'Add project' }));
     expect(await dialog.findByText('Give the project a warm, recognizable name.')).toBeTruthy();
-    expect(dialog.getByText(/Use an absolute repository path/)).toBeTruthy();
     expect(document.activeElement).toBe(dialog.getByLabelText(/Project name/));
-
-    fireEvent.change(dialog.getByLabelText(/Project name/), { target: { value: 'ERP checkout' } });
-    fireEvent.click(dialog.getByRole('button', { name: 'Create project' }));
-    await waitFor(() => expect(document.activeElement).toBe(dialog.getByLabelText(/Repository path/)));
-    expect(dialog.queryByText('Give the project a warm, recognizable name.')).toBeNull();
-    expect(dialog.getByText(/Use an absolute repository path/)).toBeTruthy();
   });
 
   it('assigns agents to the roster with roles and exactly one primary lead', async () => {
@@ -190,12 +193,12 @@ describe('Team Projects workspace', () => {
   it('demo mode renders fallback projects and saves roster/routing locally without network writes', async () => {
     const daemon = installFakeDaemon();
     daemon.setOffline(true);
-    const harness = renderWithWorkspace(<ProjectsView />);
+    const harness = renderWithWorkspace(<><ProjectsView /><AddProjectDialog /></>);
     await harness.ready('demo');
 
     const parity = await screen.findByRole('button', { name: 'Select project Mobile Parity' });
     expect(within(parity).getByText('@parity')).toBeTruthy();
-    expect(daemon.callsTo('GET', '/api/projects')).toHaveLength(0);
+    const projectReadsAfterDemoReady = daemon.callsTo('GET', '/api/projects').length;
 
     await openProjectDetail();
     fireEvent.click(await screen.findByLabelText('Assign Aqua to project'));
@@ -208,6 +211,7 @@ describe('Team Projects workspace', () => {
     fireEvent.click(screen.getByRole('button', { name: /Save LINE routing/ }));
     await waitFor(() => expect(within(screen.getByRole('button', { name: 'Select project Mobile Parity' })).getByText('Auto-start')).toBeTruthy());
     expect(daemon.callsTo('PATCH', '/api/projects/proj_parity')).toHaveLength(0);
+    expect(daemon.callsTo('GET', '/api/projects')).toHaveLength(projectReadsAfterDemoReady);
   });
 
   it('renders uppercase PENDING task_prompt and resolves it with selected_project_id', async () => {
@@ -244,20 +248,20 @@ describe('Team Projects workspace', () => {
     expect(await screen.findByText(/Project details could not be fully loaded/)).toBeTruthy();
   });
 
-  it('shows a warm empty state whose action opens the project form', async () => {
+  it('shows a warm empty state whose action opens the add-project flow', async () => {
     const daemon = installFakeDaemon();
-    const harness = renderWithWorkspace(<ProjectsView />);
+    const harness = renderWithWorkspace(<><ProjectsView /><AddProjectDialog /></>);
     await harness.ready('live');
 
     expect(await screen.findByText('No team projects yet')).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Create your first project' }));
-    expect(await screen.findByRole('dialog', { name: 'New team project' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Add your first project' }));
+    expect(await screen.findByRole('dialog', { name: 'Add a project' })).toBeTruthy();
   });
 
   it('surfaces project loading errors with a working retry action', async () => {
     const daemon = installFakeDaemon();
     daemon.on('GET /api/projects', () => json({ error: 'database unavailable' }, 500));
-    const harness = renderWithWorkspace(<ProjectsView />);
+    const harness = renderWithWorkspace(<><ProjectsView /><AddProjectDialog /></>);
     await harness.ready('live');
 
     expect(await screen.findByRole('alert')).toBeTruthy();
@@ -270,7 +274,7 @@ describe('Team Projects workspace', () => {
   it('uses clean upgrade copy without internal workstream codes when projects are unsupported', async () => {
     const daemon = installFakeDaemon();
     daemon.on('GET /api/projects', () => json({ error: 'not_found' }, 404));
-    const harness = renderWithWorkspace(<ProjectsView />);
+    const harness = renderWithWorkspace(<><ProjectsView /><AddProjectDialog /></>);
     await harness.ready('live');
     expect(await screen.findByText('This daemon does not expose the team projects API yet. Upgrade the daemon to manage team projects here.')).toBeTruthy();
     expect(document.body.textContent).not.toContain('LP-W4');

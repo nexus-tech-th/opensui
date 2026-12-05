@@ -1,6 +1,7 @@
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ChannelSummaryDto, QueuedMailboxMessageDto, TeammateMessageDto } from '../../types/protocol';
+import { createDemoProjects } from '../../lib/demo-data';
 import { agent, installFakeDaemon, json, renderWithWorkspace, thread, type FakeDaemon } from '../../test/fake-daemon';
 import { ChatHeader } from './ChatHeader';
 import { Composer } from './Composer';
@@ -326,9 +327,9 @@ describe('three-level folders', () => {
 
   it('creates, renames, and persists collapse state for custom folders in the sidebar', async () => {
     await renderLive(<Sidebar />);
-    fireEvent.click(screen.getByRole('button', { name: 'New folder' }));
+    fireEvent.click(screen.getByRole('button', { name: 'New group' }));
     fireEvent.change(screen.getByLabelText('Folder name'), { target: { value: '  Release   crew  ' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Create folder' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Create group' }));
 
     expect(await screen.findByRole('button', { name: /Collapse folder Release crew/ })).toBeTruthy();
     let stored = JSON.parse(window.localStorage.getItem('opensui.customFolders') ?? '[]') as Array<{ id: string; name: string; parentId: string | null }>;
@@ -348,6 +349,33 @@ describe('three-level folders', () => {
     fireEvent.click(screen.getByRole('button', { name: /Collapse folder Launch crew/ }));
     const openState = JSON.parse(window.localStorage.getItem('opensui.folderOpen') ?? '{}') as Record<string, boolean>;
     expect(openState[stored[0].id]).toBe(false);
+  });
+});
+
+describe('project folders in the sidebar', () => {
+  it('shows an empty project folder by project name and summons with project prefill', async () => {
+    daemon.data.agents = [];
+    daemon.data.projects = [{ ...createDemoProjects()[0], id: 'proj_empty', name: 'Tea Shop', repo_path: '/home/demo/projects/tea-shop' }];
+    const harness = await renderLive(<Sidebar />);
+
+    expect(await screen.findByRole('button', { name: /Collapse folder Tea Shop/ })).toBeTruthy();
+    const summon = screen.getByRole('button', { name: 'Summon a droplet here' });
+    expect(summon.textContent).toContain('Summon a droplet here');
+    fireEvent.click(summon);
+    expect(harness.value().state.studioOpen).toBe(true);
+    expect(harness.value().state.studioPrefill).toEqual({ workspacePath: '/home/demo/projects/tea-shop', projectId: 'proj_empty' });
+  });
+
+  it('labels a matching droplet workspace with the project name and keeps the summon action', async () => {
+    daemon.data.agents = [agent({ id: 'agent_shop', name: 'Shopkeeper', workspace_path: '/home/demo/projects/tea-shop', status: 'IDLE' })];
+    daemon.data.projects = [{ ...createDemoProjects()[0], id: 'proj_shop', name: 'Tea Shop', repo_path: '/home/demo/projects/tea-shop/' }];
+    const harness = await renderLive(<Sidebar />);
+
+    const folder = await screen.findByRole('button', { name: /Collapse folder Tea Shop/ });
+    expect(folder.getAttribute('title')).toBe('Tea Shop — /home/demo/projects/tea-shop');
+    expect(screen.getByText('Shopkeeper')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Summon a droplet in project Tea Shop' }));
+    expect(harness.value().state.studioPrefill).toEqual({ workspacePath: '/home/demo/projects/tea-shop', projectId: 'proj_shop' });
   });
 });
 

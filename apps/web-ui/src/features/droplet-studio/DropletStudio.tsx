@@ -31,7 +31,7 @@ import {
 } from '../../types/protocol';
 import { AcpRegistryPicker } from './AcpRegistryPicker';
 import { useProjectsList } from '../projects/useProjectsList';
-import { FolderPicker } from '../projects/FolderPicker';
+import { FolderPicker, type PickedFolder } from '../projects/FolderPicker';
 import { demoBrowseDir } from '../projects/demo-fs';
 import { useProviderInstances } from '../providers/useProviderInstances';
 
@@ -1071,31 +1071,43 @@ function StudioDialog() {
         </form>
       </div>
       {browseOpen && (
-        <div className="fixed inset-0 z-[92] flex items-end justify-center bg-slate-950/42 p-0 backdrop-blur-[2px] md:items-center md:p-6" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && setBrowseOpen(false)}>
-          <section role="dialog" aria-modal="true" aria-label="Browse workspace folders" className="card max-h-[88dvh] w-full overflow-y-auto rounded-t-[18px] p-4 shadow-2xl md:max-w-xl md:rounded-[14px]">
-            <div className="mb-3 flex items-start justify-between gap-3">
-              <div>
-                <h2 className="section-title">Choose a workspace folder</h2>
-                <p className="hint mt-1">Pick a real folder on the daemon's computer.</p>
-              </div>
-              <button type="button" onClick={() => setBrowseOpen(false)} aria-label="Close folder browser" className="ghost-button size-11 md:size-9"><X className="size-4" /></button>
-            </div>
-            <FolderPicker
-              compact
-              initialPath={workspacePath || undefined}
-              onCancel={() => setBrowseOpen(false)}
-              onPick={(picked) => {
-                setWorkspacePath(picked.path);
-                setBrowseOpen(false);
-                void validateWorkspacePath(picked.path);
-              }}
-            />
-          </section>
-        </div>
+        <StudioFolderPickerDialog
+          initialPath={workspacePath || undefined}
+          onClose={() => setBrowseOpen(false)}
+          onPick={(picked) => {
+            setWorkspacePath(picked.path);
+            setBrowseOpen(false);
+            void validateWorkspacePath(picked.path);
+          }}
+        />
       )}
     </div>
   );
 }
+
+function StudioFolderPickerDialog({ initialPath, onClose, onPick }: {
+  initialPath?: string;
+  onClose: () => void;
+  onPick: (picked: PickedFolder) => void;
+}) {
+  const pickerRef = useRef<HTMLElement>(null);
+  useDialogFocus(true, onClose, pickerRef);
+  return (
+    <div className="fixed inset-0 z-[92] flex items-end justify-center bg-slate-950/42 p-0 backdrop-blur-[2px] md:items-center md:p-6" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
+      <section ref={pickerRef} role="dialog" aria-modal="true" aria-labelledby="studio-folder-picker-title" className="card max-h-[88dvh] w-full overflow-y-auto rounded-t-[18px] p-4 shadow-2xl md:max-w-xl md:rounded-[14px]">
+        <div className="mb-3 flex items-start justify-between gap-3">
+          <div>
+            <h2 id="studio-folder-picker-title" className="section-title">Choose a workspace folder</h2>
+            <p className="hint mt-1">Pick a real folder on the daemon's computer.</p>
+          </div>
+          <button type="button" onClick={onClose} aria-label="Close folder browser" className="ghost-button size-11 md:size-9"><X className="size-4" /></button>
+        </div>
+        <FolderPicker compact initialPath={initialPath} onCancel={onClose} onPick={onPick} />
+      </section>
+    </div>
+  );
+}
+
 
 function StudioMessageDialog({ title, message, loading = false, summonNew = false }: { title: string; message: string; loading?: boolean; summonNew?: boolean }) {
   const { closeStudio, openStudio } = useWorkspace();
