@@ -326,12 +326,14 @@ const FIRST_STEPS = [
   'Review the latest diff and list the risks',
 ];
 
-/** First-run card. Every fact on it comes from the agent record or a daemon probe. */
-function FirstRunFitCard({ agent }: { agent: Agent }) {
+/** First-run card. Every fact on it comes from the agent and thread records or a daemon probe. */
+function FirstRunFitCard({ agent, thread }: { agent: Agent; thread: Thread }) {
   const { state, seedComposer } = useWorkspace();
   const provider = state.providers.find((item) => item.provider_id === agent.primary_provider);
+  // A project thread works in the project's folder, not the droplet's home workspace.
+  const workspace = (thread.project_id && thread.repo_path) || agent.workspace_path || 'not set';
   const facts = [
-    ['Workspace', agent.workspace_path || 'not set'],
+    ['Workspace', workspace],
     [
       'Provider',
       state.connectionMode === 'demo'
@@ -506,7 +508,7 @@ export function ChatStream() {
             </div>
           )}
           {/* Only claim a chat is empty once we know it is. */}
-          {empty && !loading && !loadError && agent && thread && <FirstRunFitCard agent={agent} />}
+          {empty && !loading && !loadError && agent && thread && <FirstRunFitCard agent={agent} thread={thread} />}
           <div className="flex flex-col gap-4" role="log" aria-label="Conversation" aria-live="polite" aria-relevant="additions">
             {groups.map((group) => (
               <div key={group.key} className={cx('flex flex-col', group.messages.length > 1 ? 'gap-1.5' : 'gap-4')}>

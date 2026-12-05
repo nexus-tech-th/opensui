@@ -36,6 +36,19 @@ describe('first-run empty state', () => {
   });
 });
 
+describe('ready-to-chat card', () => {
+  it('shows the project folder for a project thread instead of the droplet workspace', async () => {
+    daemon.data.agents = [agent({ workspace_path: '/home/dev/code/service-api' })];
+    daemon.data.threads = [thread({ project_id: 'prj_erp', repo_path: '/home/dev/code/erp', worktree_path: '/home/dev/code/erp', title: 'erp' })];
+    daemon.data.messages = { live_thread: [] };
+    const harness = renderWithWorkspace(<ChatStream />);
+    await harness.ready('live');
+    await waitFor(() => expect(screen.getByText(/is ready to chat/)).toBeTruthy());
+    expect(screen.getByText('/home/dev/code/erp')).toBeTruthy();
+    expect(screen.queryByText('/home/dev/code/service-api')).toBeNull();
+  });
+});
+
 describe('message type treatment and grouping', () => {
   it('groups only consecutive user or assistant messages inside the short time window', () => {
     const at = '2026-11-28T10:00:00.000Z';
