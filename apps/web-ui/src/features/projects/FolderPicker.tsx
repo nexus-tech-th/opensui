@@ -238,9 +238,6 @@ export function FolderPicker({
         event.preventDefault();
         if (current?.parent) void browse(current.parent);
       }
-    } else if ((event.key === 'Enter' || event.key === 'ArrowRight') && selectedEntry) {
-      event.preventDefault();
-      openEntry(selectedEntry);
     }
   };
 

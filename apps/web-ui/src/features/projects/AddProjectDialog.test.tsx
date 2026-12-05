@@ -38,6 +38,20 @@ function folderButton(name: string) {
   return button;
 }
 
+async function openProjectsInPicker() {
+  fireEvent.click(await screen.findByRole('button', { name: 'Browse folders…' }));
+  const list = await screen.findByRole('listbox', { name: 'Folders' });
+  fireEvent.doubleClick(await within(list).findByText('projects'));
+  expect(await within(list).findByText('tea-shop')).toBeTruthy();
+  return list;
+}
+
+async function settleBrowser() {
+  await act(async () => {
+    await new Promise((resolve) => window.setTimeout(resolve, 30));
+  });
+}
+
 describe('Add project flow', () => {
   it('renders, filters, keyboard-selects found projects, and opens an already-added project', async () => {
     const daemon = installFakeDaemon();
@@ -112,6 +126,58 @@ describe('Add project flow', () => {
     expect(await screen.findByText('Selected brand-new')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Use “brand-new”' }));
     expect(await screen.findByRole('dialog', { name: 'Project details' })).toBeTruthy();
+  });
+
+  it('does not open the selected row when Enter starts on the Use button', async () => {
+    const daemon = installFakeDaemon();
+    seedWorkspace(daemon);
+    await renderAddFlow(daemon);
+    await openProjectsInPicker();
+
+    fireEvent.click(folderButton('tea-shop'));
+    const useButton = screen.getByRole('button', { name: 'Use “tea-shop”' });
+    useButton.focus();
+    fireEvent.keyDown(useButton, { key: 'Enter' });
+    await settleBrowser();
+
+    expect(screen.queryByText('web')).toBeNull();
+    expect(screen.getByRole('listbox', { name: 'Folders' })).toBeTruthy();
+    fireEvent.click(useButton);
+    expect(await screen.findByRole('dialog', { name: 'Project details' })).toBeTruthy();
+  });
+
+  it('lets Enter in the typed-path input browse the typed path instead of opening the selected row', async () => {
+    const daemon = installFakeDaemon();
+    seedWorkspace(daemon);
+    await renderAddFlow(daemon);
+    const list = await openProjectsInPicker();
+
+    fireEvent.click(folderButton('tea-shop'));
+    const typed = screen.getByLabelText('Type or paste a folder path');
+    fireEvent.change(typed, { target: { value: '~' } });
+    fireEvent.keyDown(typed, { key: 'Enter' });
+
+    expect(await within(list).findByText('Documents')).toBeTruthy();
+    expect(screen.queryByText('web')).toBeNull();
+    expect((typed as HTMLInputElement).value).toBe('~');
+  });
+
+  it('leaves ArrowRight to the text caret while editing the typed path', async () => {
+    const daemon = installFakeDaemon();
+    seedWorkspace(daemon);
+    await renderAddFlow(daemon);
+    await openProjectsInPicker();
+
+    fireEvent.click(folderButton('tea-shop'));
+    const typed = screen.getByLabelText('Type or paste a folder path');
+    typed.focus();
+    fireEvent.change(typed, { target: { value: '~/projects-draft' } });
+    fireEvent.keyDown(typed, { key: 'ArrowRight' });
+    await settleBrowser();
+
+    expect((typed as HTMLInputElement).value).toBe('~/projects-draft');
+    expect(screen.queryByText('web')).toBeNull();
+    expect(folderButton('tea-shop')).toBeTruthy();
   });
 
   it('canonicalizes a symlinked picked folder and detects the already-added target', async () => {
