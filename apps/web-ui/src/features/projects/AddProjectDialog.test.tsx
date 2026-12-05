@@ -181,6 +181,38 @@ describe('Add project flow', () => {
     expect(typed.value).toBe('~/projects');
   });
 
+  it('drops a folder pick when the person navigates elsewhere before it resolves', async () => {
+    const daemon = installFakeDaemon();
+    seedWorkspace(daemon);
+    await renderAddFlow(daemon);
+    fireEvent.click(await screen.findByRole('button', { name: 'Browse folders…' }));
+    const list = await screen.findByRole('listbox', { name: 'Folders' });
+    expect(await within(list).findByText('Documents')).toBeTruthy();
+    fireEvent.click(folderButton('projects'));
+
+    const pending: Array<{ call: Parameters<FakeDaemon['builtIn']>[0]; resolve: (response: Response) => void }> = [];
+    daemon.on('POST /api/fs/browse', (call) => new Promise<Response>((resolve) => {
+      pending.push({ call, resolve });
+    }));
+    fireEvent.click(screen.getByRole('button', { name: 'Use “projects”' }));
+    await waitFor(() => expect(pending).toHaveLength(1));
+    fireEvent.doubleClick(folderButton('Downloads'));
+    await waitFor(() => expect(pending).toHaveLength(2));
+
+    // The pick answers first, but the person has already moved on to Downloads.
+    await act(async () => {
+      pending[0].resolve(daemon.builtIn(pending[0].call));
+    });
+    expect(screen.queryByRole('dialog', { name: 'Project details' })).toBeNull();
+    daemon.restore('POST /api/fs/browse');
+    await act(async () => {
+      pending[1].resolve(daemon.builtIn(pending[1].call));
+    });
+    await waitFor(() => expect((screen.getByLabelText('Type or paste a folder path') as HTMLInputElement).value).toBe('~/Downloads'));
+    expect(screen.queryByRole('dialog', { name: 'Project details' })).toBeNull();
+    expect((screen.getByRole('button', { name: /^Use “Downloads”/ }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
   it('drops a folder pick that resolves after the person pressed Back', async () => {
     const daemon = installFakeDaemon();
     seedWorkspace(daemon);

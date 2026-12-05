@@ -130,11 +130,15 @@ export function FolderPicker({
   const [pickBusy, setPickBusy] = useState(false);
   const [focusIndex, setFocusIndex] = useState(-1);
   const requestRef = useRef(0);
+  // Bumped when the picker starts navigating or unmounts, so a pick resolving late is dropped.
+  const pickGenerationRef = useRef(0);
   const listRef = useRef<HTMLDivElement>(null);
   const crumbsRef = useRef<HTMLDivElement>(null);
 
   const browse = useCallback(async (path?: string | null, hidden = showHidden) => {
     const request = ++requestRef.current;
+    pickGenerationRef.current += 1;
+    setPickBusy(false);
     const typedAtStart = typedPathRef.current;
     setLoading(true);
     setError(null);
@@ -177,10 +181,7 @@ export function FolderPicker({
     void browse(entry.path);
   }, [browse]);
 
-  // Bumped whenever the picker navigates or unmounts, so a pick resolving late is dropped.
-  const pickGenerationRef = useRef(0);
   useEffect(() => () => { pickGenerationRef.current += 1; }, []);
-  useEffect(() => { pickGenerationRef.current += 1; }, [current?.path]);
 
   const pickSelected = useCallback(async () => {
     if (!selectedPick) return;
