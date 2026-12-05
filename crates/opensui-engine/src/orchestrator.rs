@@ -854,6 +854,9 @@ pub struct OrchestratorEngine {
     pub(crate) connect_identity: IdentityKeypair,
     pub(crate) environment_id: String,
     pub(crate) cognition_root: PathBuf,
+    /// Explicit protected daemon-owned data root. The CLI wires this immediately
+    /// after construction; tests opt into the same protection explicitly.
+    pub(crate) opensui_data_dir: std::sync::RwLock<Option<PathBuf>>,
     pub(crate) acp_registry: std::sync::RwLock<Option<Arc<AcpRegistryManager>>>,
     daemon_token: String,
     pub(crate) boot_id: String,
@@ -915,6 +918,8 @@ pub struct OrchestratorEngine {
     /// Serializes operator PATCH/DELETE credential binding read-modify-write cycles.
     /// Network and subprocess MCP I/O deliberately occurs outside this lock.
     pub(crate) application_write_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes project path duplicate detection with project insertion/update.
+    pub(crate) project_write_lock: Arc<tokio::sync::Mutex<()>>,
     /// Serializes pre-reserved vault store tickets against background cleanup so a
     /// reconciliation worker can never interpret an in-flight reservation as abandonment.
     pub(crate) vault_recovery_lock: Arc<tokio::sync::Mutex<()>>,
@@ -1455,6 +1460,7 @@ impl OrchestratorEngine {
             connect_identity,
             environment_id,
             cognition_root,
+            opensui_data_dir: std::sync::RwLock::new(None),
             acp_registry: std::sync::RwLock::new(None),
             daemon_token: daemon_token
                 .filter(|v| v.len() >= 32)
@@ -1499,12 +1505,21 @@ impl OrchestratorEngine {
             turn_provider_credential_names: std::sync::Mutex::new(HashMap::new()),
             provider_credential_locks: std::sync::Mutex::new(HashMap::new()),
             application_write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            project_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             vault_recovery_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
     pub fn db(&self) -> &Database {
         &self.db
+    }
+
+    pub fn set_opensui_data_dir(&self, data_dir: PathBuf) {
+        *self.opensui_data_dir.write().unwrap() = Some(data_dir);
+    }
+
+    pub(crate) fn opensui_data_dir(&self) -> Option<PathBuf> {
+        self.opensui_data_dir.read().unwrap().clone()
     }
 
     pub fn providers(&self) -> &ProviderRegistry {

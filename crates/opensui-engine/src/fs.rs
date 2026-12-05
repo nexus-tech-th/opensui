@@ -1,0 +1,1256 @@
+use std::collections::VecDeque;
+use std::fs;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use opensui_protocol::{
+    BrowseDirRequest, BrowseDirResponse, DirEntryInfo, DiscoverProjectsResponse, MakeDirRequest,
+    MakeDirResponse, ProjectCandidate,
+};
+
+use crate::error::{CodedEngineError, EngineError, EngineResult};
+use crate::orchestrator::OrchestratorEngine;
+
+const BROWSE_ENTRY_CAP: usize = 2_000;
+const BROWSE_TIMEOUT: Duration = Duration::from_secs(5);
+const DISCOVER_MAX_DEPTH: usize = 4;
+const GIT_FILE_READ_LIMIT: u64 = 8 * 1024;
+const HEAD_READ_LIMIT: u64 = 4 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DiscoverBudgets {
+    pub wall_time: Duration,
+    pub max_dirs_visited: usize,
+    pub max_candidates: usize,
+}
+
+impl Default for DiscoverBudgets {
+    fn default() -> Self {
+        Self {
+            wall_time: Duration::from_secs(3),
+            max_dirs_visited: 25_000,
+            max_candidates: 300,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ExistingProjectPath {
+    pub id: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone)]
+struct GitWorktreeInfo {
+    git_dir: PathBuf,
+    branch: Option<String>,
+}
+
+fn coded(code: &'static str, message: impl Into<String>) -> EngineError {
+    EngineError::Coded(CodedEngineError::new(code, message))
+}
+
+fn invalid_path(message: impl Into<String>) -> EngineError {
+    coded("invalid_path", message)
+}
+
+fn folder_not_found() -> EngineError {
+    coded(
+        "folder_not_found",
+        "That folder doesn't exist on this computer.",
+    )
+}
+
+fn permission_denied() -> EngineError {
+    coded(
+        "permission_denied",
+        "OpenSUI can't open that folder (permission denied).",
+    )
+}
+
+fn io_path_error(err: &std::io::Error) -> EngineError {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => folder_not_found(),
+        std::io::ErrorKind::PermissionDenied => permission_denied(),
+        _ => invalid_path("Enter an absolute folder path on this computer."),
+    }
+}
+
+fn project_io_error(err: &std::io::Error) -> EngineError {
+    match err.kind() {
+        std::io::ErrorKind::PermissionDenied => coded(
+            "folder_not_found",
+            "OpenSUI can't open that folder (permission denied).",
+        ),
+        _ => folder_not_found(),
+    }
+}
+
+fn process_home_dir() -> Option<PathBuf> {
+    fn nonempty(value: Option<std::ffi::OsString>) -> Option<std::ffi::OsString> {
+        value.filter(|value| !value.as_os_str().is_empty())
+    }
+
+    if let Some(home) = nonempty(std::env::var_os("HOME")) {
+        return Some(PathBuf::from(home));
+    }
+    if let Some(home) = nonempty(std::env::var_os("USERPROFILE")) {
+        return Some(PathBuf::from(home));
+    }
+    let drive = nonempty(std::env::var_os("HOMEDRIVE"));
+    let path = nonempty(std::env::var_os("HOMEPATH"));
+    if let (Some(drive), Some(path)) = (drive, path) {
+        let mut home = PathBuf::from(drive);
+        home.push(path);
+        return Some(home);
+    }
+    None
+}
+
+pub(crate) fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix("\\\\?\\") {
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                return PathBuf::from(rest);
+            }
+        }
+        path
+    }
+    #[cfg(not(windows))]
+    {
+        path
+    }
+}
+
+fn canonicalize_path(path: &Path) -> Result<PathBuf, EngineError> {
+    fs::canonicalize(path)
+        .map(strip_verbatim_prefix)
+        .map_err(|err| io_path_error(&err))
+}
+
+fn canonicalize_existing(path: &Path) -> Option<PathBuf> {
+    fs::canonicalize(path).ok().map(strip_verbatim_prefix)
+}
+
+fn absolute_lexical(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = out.pop();
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+fn canonical_or_lexical(path: &Path) -> PathBuf {
+    canonicalize_existing(path).unwrap_or_else(|| absolute_lexical(path))
+}
+
+pub(crate) fn paths_equal(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        a.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn path_within(path: &Path, root: &Path) -> bool {
+    paths_equal(path, root) || path.starts_with(root)
+}
+
+fn display_path(path: &Path, home: Option<&Path>) -> String {
+    if let Some(home) = home {
+        if paths_equal(path, home) {
+            return "~".to_string();
+        }
+        if let Ok(rest) = path.strip_prefix(home) {
+            return format!("~{}{}", std::path::MAIN_SEPARATOR, rest.to_string_lossy());
+        }
+    }
+    path.to_string_lossy().to_string()
+}
+
+fn host_label() -> String {
+    for key in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Ok(value) = std::env::var(key) {
+            let value = value.trim();
+            if !value.is_empty() {
+                return value.to_string();
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(raw) = fs::read_to_string("/etc/hostname") {
+            if let Some(value) = raw.lines().next().map(str::trim).filter(|v| !v.is_empty()) {
+                return value.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn filesystem_roots() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        return (b'A'..=b'Z')
+            .map(|letter| format!("{}:\\", letter as char))
+            .filter(|root| Path::new(root).is_dir())
+            .collect();
+    }
+    #[cfg(not(windows))]
+    {
+        vec!["/".to_string()]
+    }
+}
+
+fn expand_user_path(
+    raw: &str,
+    home: Option<&Path>,
+    blank_means_home: bool,
+) -> Result<PathBuf, EngineError> {
+    if raw.contains('\0') {
+        return Err(invalid_path("Folder paths can't contain NUL bytes."));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        if blank_means_home {
+            return home.map(Path::to_path_buf).ok_or_else(|| {
+                invalid_path("OpenSUI can't determine this computer's home folder.")
+            });
+        }
+        return Err(invalid_path(
+            "Enter an absolute folder path on this computer.",
+        ));
+    }
+
+    let expanded = if trimmed == "~" {
+        home.map(Path::to_path_buf)
+            .ok_or_else(|| invalid_path("OpenSUI can't determine this computer's home folder."))?
+    } else if trimmed.starts_with('~') {
+        let unix_rest = trimmed.strip_prefix("~/");
+        let windows_rest = if cfg!(windows) {
+            trimmed.strip_prefix("~\\")
+        } else {
+            None
+        };
+        let Some(rest) = unix_rest.or(windows_rest) else {
+            return Err(invalid_path(
+                "Only \"~\" or \"~/folder\" home paths are supported.",
+            ));
+        };
+        if rest.starts_with('/') || rest.starts_with('\\') || Path::new(rest).is_absolute() {
+            return Err(invalid_path(
+                "Only \"~\" or \"~/folder\" home paths are supported.",
+            ));
+        }
+        #[cfg(windows)]
+        if rest.as_bytes().len() >= 2 && rest.as_bytes()[1] == b':' {
+            return Err(invalid_path(
+                "Only \"~\" or \"~/folder\" home paths are supported.",
+            ));
+        }
+        let home = home
+            .ok_or_else(|| invalid_path("OpenSUI can't determine this computer's home folder."))?;
+        if rest.is_empty() {
+            home.to_path_buf()
+        } else {
+            home.join(rest)
+        }
+    } else {
+        PathBuf::from(trimmed)
+    };
+
+    if !expanded.is_absolute() {
+        return Err(invalid_path(
+            "Enter an absolute folder path on this computer.",
+        ));
+    }
+    Ok(expanded)
+}
+
+fn read_limited_string(path: &Path, limit: u64) -> Option<String> {
+    let file = fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn parse_gitdir_file(contents: &str) -> Option<&str> {
+    contents.lines().find_map(|line| {
+        line.trim_start()
+            .strip_prefix("gitdir:")
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    })
+}
+
+fn read_git_branch(git_dir: &Path) -> Option<String> {
+    let head = read_limited_string(&git_dir.join("HEAD"), HEAD_READ_LIMIT)?;
+    let first = head.lines().next()?.trim();
+    let reference = first.strip_prefix("ref:")?.trim();
+    let branch = reference.strip_prefix("refs/heads/")?.trim();
+    if branch.is_empty() {
+        None
+    } else {
+        Some(branch.to_string())
+    }
+}
+
+fn git_worktree_info(dir: &Path) -> Option<GitWorktreeInfo> {
+    let dotgit = dir.join(".git");
+    let metadata = fs::metadata(&dotgit).ok()?;
+    if metadata.is_dir() {
+        return Some(GitWorktreeInfo {
+            branch: read_git_branch(&dotgit),
+            git_dir: dotgit,
+        });
+    }
+    if metadata.is_file() {
+        let contents = read_limited_string(&dotgit, GIT_FILE_READ_LIMIT)?;
+        let raw_gitdir = parse_gitdir_file(&contents)?;
+        let raw_path = PathBuf::from(raw_gitdir);
+        let git_dir = if raw_path.is_absolute() {
+            raw_path
+        } else {
+            dir.join(raw_path)
+        };
+        return Some(GitWorktreeInfo {
+            branch: read_git_branch(&git_dir),
+            git_dir,
+        });
+    }
+    None
+}
+
+fn git_last_activity(git_dir: &Path) -> Option<DateTime<Utc>> {
+    let mut newest: Option<std::time::SystemTime> = None;
+    for relative in ["HEAD", "index", "FETCH_HEAD", "logs/HEAD"] {
+        let Ok(metadata) = fs::metadata(git_dir.join(relative)) else {
+            continue;
+        };
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        if newest.is_none_or(|current| modified > current) {
+            newest = Some(modified);
+        }
+    }
+    newest.map(DateTime::<Utc>::from)
+}
+
+#[cfg(windows)]
+fn windows_hidden(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    metadata.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0
+}
+
+fn browse_dir_with_home(
+    req: BrowseDirRequest,
+    home: Option<&Path>,
+) -> EngineResult<BrowseDirResponse> {
+    let raw_path = req.path.as_deref().unwrap_or("");
+    let expanded = expand_user_path(raw_path, home, true)?;
+    let canonical = canonicalize_path(&expanded)?;
+    let metadata = fs::metadata(&canonical).map_err(|err| io_path_error(&err))?;
+    if !metadata.is_dir() {
+        return Err(coded(
+            "not_a_directory",
+            "That path is a file, not a folder.",
+        ));
+    }
+
+    let canonical_home = home.and_then(canonicalize_existing);
+    let mut entries = Vec::new();
+    let read_dir = fs::read_dir(&canonical).map_err(|err| io_path_error(&err))?;
+    for entry in read_dir {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let entry_path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let is_symlink = file_type.is_symlink();
+        let is_dir = if is_symlink {
+            fs::metadata(&entry_path)
+                .map(|metadata| metadata.is_dir())
+                .unwrap_or(false)
+        } else {
+            file_type.is_dir()
+        };
+        if !is_dir {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        #[cfg(windows)]
+        let hidden = {
+            let mut hidden = name.starts_with('.');
+            if let Ok(metadata) = entry.metadata() {
+                hidden = hidden || windows_hidden(&metadata);
+            }
+            hidden
+        };
+        #[cfg(not(windows))]
+        let hidden = name.starts_with('.');
+        if hidden && !req.show_hidden {
+            continue;
+        }
+        let git = git_worktree_info(&entry_path);
+        entries.push(DirEntryInfo {
+            name,
+            path: entry_path.to_string_lossy().to_string(),
+            is_git_repo: git.is_some(),
+            git_branch: git.as_ref().and_then(|info| info.branch.clone()),
+            is_symlink,
+            hidden,
+        });
+    }
+    entries.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    let truncated = entries.len() > BROWSE_ENTRY_CAP;
+    entries.truncate(BROWSE_ENTRY_CAP);
+
+    let git = git_worktree_info(&canonical);
+    Ok(BrowseDirResponse {
+        path: canonical.to_string_lossy().to_string(),
+        display_path: display_path(&canonical, canonical_home.as_deref()),
+        parent: canonical
+            .parent()
+            .map(|parent| parent.to_string_lossy().to_string()),
+        home: canonical_home
+            .as_ref()
+            .map(|home| home.to_string_lossy().to_string()),
+        roots: filesystem_roots(),
+        host_label: host_label(),
+        is_git_repo: git.is_some(),
+        git_branch: git.as_ref().and_then(|info| info.branch.clone()),
+        entries,
+        truncated,
+    })
+}
+
+fn discovery_skip_name(name: &str) -> bool {
+    if name.starts_with('.')
+        || matches!(
+            name,
+            "node_modules"
+                | "target"
+                | "vendor"
+                | "dist"
+                | "build"
+                | "out"
+                | "__pycache__"
+                | "venv"
+                | "Pods"
+                | "DerivedData"
+                | "snap"
+                | "go"
+        )
+    {
+        return true;
+    }
+    #[cfg(windows)]
+    if name.eq_ignore_ascii_case("AppData") {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    if matches!(
+        name,
+        "Library"
+            | "Applications"
+            | "Pictures"
+            | "Movies"
+            | "Music"
+            | "Public"
+            | "Desktop"
+            | "Documents"
+            | "Downloads"
+    ) {
+        return true;
+    }
+    false
+}
+
+fn project_candidate(
+    dir: &Path,
+    git: &GitWorktreeInfo,
+    home: &Path,
+    existing: &[(String, PathBuf)],
+) -> Option<ProjectCandidate> {
+    let canonical = canonicalize_existing(dir)?;
+    let name = canonical
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| canonical.to_string_lossy().to_string());
+    let existing_project_id = existing.iter().find_map(|(id, path)| {
+        if paths_equal(&canonical, path) {
+            Some(id.clone())
+        } else {
+            None
+        }
+    });
+    Some(ProjectCandidate {
+        name,
+        path: canonical.to_string_lossy().to_string(),
+        display_path: display_path(&canonical, Some(home)),
+        git_branch: git.branch.clone(),
+        last_activity_at: git_last_activity(&git.git_dir),
+        existing_project_id,
+    })
+}
+
+fn discover_projects_in_home(
+    home: Option<&Path>,
+    data_dir: Option<&Path>,
+    existing_project_paths: &[ExistingProjectPath],
+    budgets: DiscoverBudgets,
+) -> DiscoverProjectsResponse {
+    let host_label = host_label();
+    let empty = |roots_scanned| DiscoverProjectsResponse {
+        host_label: host_label.clone(),
+        roots_scanned,
+        candidates: Vec::new(),
+        truncated: false,
+    };
+    let Some(home) = home else {
+        return empty(Vec::new());
+    };
+    let Some(home) = canonicalize_existing(home) else {
+        return empty(Vec::new());
+    };
+    if !home.is_dir() {
+        return empty(Vec::new());
+    }
+
+    let data_root = data_dir.map(canonical_or_lexical);
+    let existing: Vec<(String, PathBuf)> = existing_project_paths
+        .iter()
+        .filter_map(|project| {
+            canonicalize_existing(Path::new(&project.path)).map(|path| (project.id.clone(), path))
+        })
+        .collect();
+    let started = Instant::now();
+    let mut visited = 0usize;
+    let mut truncated = false;
+    let mut candidates = Vec::new();
+    let mut queue = VecDeque::from([(home.clone(), 0usize)]);
+
+    while let Some((dir, depth)) = queue.pop_front() {
+        if started.elapsed() >= budgets.wall_time
+            || visited >= budgets.max_dirs_visited
+            || candidates.len() >= budgets.max_candidates
+        {
+            truncated = true;
+            break;
+        }
+        if depth > DISCOVER_MAX_DEPTH {
+            continue;
+        }
+        if let Some(data_root) = data_root.as_deref() {
+            if path_within(&dir, data_root) {
+                continue;
+            }
+        }
+        visited += 1;
+
+        if let Some(git) = git_worktree_info(&dir) {
+            if let Some(candidate) = project_candidate(&dir, &git, &home, &existing) {
+                candidates.push(candidate);
+            }
+            if candidates.len() >= budgets.max_candidates {
+                truncated = true;
+                break;
+            }
+            continue;
+        }
+        if depth >= DISCOVER_MAX_DEPTH {
+            continue;
+        }
+        let Ok(read_dir) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read_dir {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().to_string();
+            if discovery_skip_name(&name) {
+                continue;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() || !file_type.is_dir() {
+                continue;
+            }
+            let child = entry.path();
+            if let Some(data_root) = data_root.as_deref() {
+                if path_within(&child, data_root) {
+                    continue;
+                }
+            }
+            let child_depth = depth + 1;
+            if child_depth <= DISCOVER_MAX_DEPTH {
+                queue.push_back((child, child_depth));
+            }
+        }
+    }
+
+    candidates.sort_by(|a, b| {
+        b.last_activity_at
+            .cmp(&a.last_activity_at)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    DiscoverProjectsResponse {
+        host_label,
+        roots_scanned: vec![display_path(&home, Some(&home))],
+        candidates,
+        truncated,
+    }
+}
+
+fn validate_new_dir_name(name: &str) -> Result<&str, EngineError> {
+    let trimmed = name.trim();
+    let invalid = || {
+        coded(
+            "invalid_name",
+            "Enter a folder name without path separators or special characters.",
+        )
+    };
+    if trimmed.is_empty() || trimmed.len() > 255 || trimmed == "." || trimmed == ".." {
+        return Err(invalid());
+    }
+    if trimmed.chars().any(|ch| {
+        ch.is_control() || matches!(ch, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*')
+    }) {
+        return Err(invalid());
+    }
+    Ok(trimmed)
+}
+
+fn is_filesystem_root(path: &Path) -> bool {
+    path.parent().is_none()
+}
+
+fn protection_message(path: &Path, data_dir: Option<&Path>) -> Option<&'static str> {
+    if is_filesystem_root(path) {
+        return Some("A filesystem root can't be a project.");
+    }
+    if let Some(data_dir) = data_dir {
+        let data_root = canonical_or_lexical(data_dir);
+        if path_within(path, &data_root) {
+            return Some("OpenSUI's own data folder can't be a project.");
+        }
+    }
+    None
+}
+
+fn make_dir_with_home(
+    req: MakeDirRequest,
+    home: Option<&Path>,
+    data_dir: Option<&Path>,
+) -> EngineResult<MakeDirResponse> {
+    let name = validate_new_dir_name(&req.name)?.to_string();
+    let expanded_parent = expand_user_path(&req.parent, home, false)?;
+    let parent = canonicalize_path(&expanded_parent)?;
+    let metadata = fs::metadata(&parent).map_err(|err| io_path_error(&err))?;
+    if !metadata.is_dir() {
+        return Err(invalid_path("Choose an existing folder as the parent."));
+    }
+    if let Some(message) = protection_message(&parent, data_dir) {
+        return Err(coded("protected_path", message));
+    }
+
+    let target = parent.join(name);
+    fs::create_dir(&target).map_err(|err| match err.kind() {
+        std::io::ErrorKind::AlreadyExists => {
+            coded("already_exists", "A folder with that name already exists.")
+        }
+        std::io::ErrorKind::NotFound => folder_not_found(),
+        std::io::ErrorKind::PermissionDenied => permission_denied(),
+        _ => invalid_path("Enter an absolute folder path on this computer."),
+    })?;
+    let canonical = canonicalize_path(&target)?;
+    Ok(MakeDirResponse {
+        path: canonical.to_string_lossy().to_string(),
+    })
+}
+
+pub(crate) fn validate_project_repo_path_blocking(
+    raw: &str,
+    data_dir: Option<&Path>,
+) -> Result<String, EngineError> {
+    if raw.trim().is_empty() || raw.contains('\0') {
+        return Err(invalid_path(
+            "Enter an absolute folder path on this computer.",
+        ));
+    }
+    let path = PathBuf::from(raw);
+    if !path.is_absolute() {
+        return Err(invalid_path(
+            "Enter an absolute folder path on this computer.",
+        ));
+    }
+    let canonical = fs::canonicalize(&path)
+        .map(strip_verbatim_prefix)
+        .map_err(|err| project_io_error(&err))?;
+    let metadata = fs::metadata(&canonical).map_err(|err| project_io_error(&err))?;
+    if !metadata.is_dir() {
+        return Err(coded(
+            "not_a_directory",
+            "That path is a file, not a folder.",
+        ));
+    }
+    if let Some(message) = protection_message(&canonical, data_dir) {
+        return Err(coded("protected_path", message));
+    }
+    Ok(canonical.to_string_lossy().to_string())
+}
+
+pub(crate) async fn normalize_project_repo_path(
+    input: Option<String>,
+    data_dir: Option<PathBuf>,
+) -> EngineResult<Option<String>> {
+    let Some(raw) = input else {
+        return Ok(None);
+    };
+    if raw.trim().is_empty() {
+        // Blank path input is accepted for compatibility and means "no path supplied".
+        return Ok(None);
+    }
+    let canonical = tokio::task::spawn_blocking(move || {
+        validate_project_repo_path_blocking(&raw, data_dir.as_deref())
+    })
+    .await
+    .map_err(|_| EngineError::InvalidState("project path validation worker failed".into()))??;
+    Ok(Some(canonical))
+}
+
+impl OrchestratorEngine {
+    pub async fn browse_directory(&self, req: BrowseDirRequest) -> EngineResult<BrowseDirResponse> {
+        let home = process_home_dir();
+        let task = tokio::task::spawn_blocking(move || browse_dir_with_home(req, home.as_deref()));
+        match tokio::time::timeout(BROWSE_TIMEOUT, task).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(EngineError::InvalidState(
+                "folder browsing worker failed".into(),
+            )),
+            Err(_) => Err(coded(
+                "timeout",
+                "OpenSUI couldn't list that folder in time.",
+            )),
+        }
+    }
+
+    pub async fn discover_projects(&self) -> EngineResult<DiscoverProjectsResponse> {
+        self.discover_projects_with_budgets(DiscoverBudgets::default())
+            .await
+    }
+
+    pub(crate) async fn discover_projects_with_budgets(
+        &self,
+        budgets: DiscoverBudgets,
+    ) -> EngineResult<DiscoverProjectsResponse> {
+        let existing_project_paths = self
+            .db()
+            .list_projects()
+            .await?
+            .into_iter()
+            .filter_map(|project| {
+                project.repo_path.map(|path| ExistingProjectPath {
+                    id: project.id,
+                    path,
+                })
+            })
+            .collect::<Vec<_>>();
+        let home = process_home_dir();
+        let data_dir = self.opensui_data_dir();
+        tokio::task::spawn_blocking(move || {
+            discover_projects_in_home(
+                home.as_deref(),
+                data_dir.as_deref(),
+                &existing_project_paths,
+                budgets,
+            )
+        })
+        .await
+        .map_err(|_| EngineError::InvalidState("project discovery worker failed".into()))
+    }
+
+    pub async fn make_directory(&self, req: MakeDirRequest) -> EngineResult<MakeDirResponse> {
+        let home = process_home_dir();
+        let data_dir = self.opensui_data_dir();
+        tokio::task::spawn_blocking(move || {
+            make_dir_with_home(req, home.as_deref(), data_dir.as_deref())
+        })
+        .await
+        .map_err(|_| EngineError::InvalidState("folder creation worker failed".into()))?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_git_repo(path: &Path, head: &str) {
+        let git = path.join(".git");
+        fs::create_dir_all(&git).unwrap();
+        fs::write(git.join("HEAD"), head).unwrap();
+    }
+
+    fn coded_code(err: &EngineError) -> &'static str {
+        match err {
+            EngineError::Coded(coded) => coded.code,
+            other => panic!("expected coded error, got {other:?}"),
+        }
+    }
+
+    fn browse_request(path: Option<String>, show_hidden: bool) -> BrowseDirRequest {
+        BrowseDirRequest { path, show_hidden }
+    }
+
+    #[test]
+    fn browse_expands_home_and_lists_directories_only_sorted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(home.join("zulu")).unwrap();
+        fs::create_dir_all(home.join("Alpha")).unwrap();
+        fs::create_dir_all(home.join("middle")).unwrap();
+        fs::write(home.join("file.txt"), "not a directory").unwrap();
+
+        let response =
+            browse_dir_with_home(browse_request(Some("~".into()), false), Some(&home)).unwrap();
+        assert_eq!(
+            response.path,
+            fs::canonicalize(&home).unwrap().to_string_lossy()
+        );
+        assert_eq!(response.display_path, "~");
+        assert_eq!(
+            response
+                .entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Alpha", "middle", "zulu"]
+        );
+        assert!(!response.truncated);
+        assert_eq!(response.roots, vec!["/".to_string()]);
+    }
+
+    #[test]
+    fn browse_rejects_invalid_missing_and_file_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let file = home.join("file.txt");
+        fs::write(&file, "x").unwrap();
+
+        for path in ["relative/path", "~other", "~/\\escape"] {
+            let err = browse_dir_with_home(browse_request(Some(path.into()), false), Some(&home))
+                .unwrap_err();
+            assert_eq!(coded_code(&err), "invalid_path", "{path}");
+        }
+        let err = browse_dir_with_home(
+            browse_request(Some("/definitely/missing/opensui".into()), false),
+            Some(&home),
+        )
+        .unwrap_err();
+        assert_eq!(coded_code(&err), "folder_not_found");
+        let err = browse_dir_with_home(
+            browse_request(Some(file.to_string_lossy().to_string()), false),
+            Some(&home),
+        )
+        .unwrap_err();
+        assert_eq!(coded_code(&err), "not_a_directory");
+        let err = browse_dir_with_home(
+            browse_request(Some(format!("{}\0x", home.display())), false),
+            Some(&home),
+        )
+        .unwrap_err();
+        assert_eq!(coded_code(&err), "invalid_path");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn browse_reports_permission_denied_for_unreadable_directory() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let locked = tmp.path().join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let err = browse_dir_with_home(
+            browse_request(Some(locked.to_string_lossy().to_string()), false),
+            Some(tmp.path()),
+        )
+        .unwrap_err();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(coded_code(&err), "permission_denied");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn browse_filters_hidden_marks_symlinks_and_reads_git_metadata() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let root = home.join("browseroot");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(root.join("visible")).unwrap();
+        fs::create_dir_all(root.join(".hidden")).unwrap();
+        fs::create_dir_all(root.join("target-dir")).unwrap();
+        symlink(root.join("target-dir"), root.join("linked")).unwrap();
+        write_git_repo(&root.join("visible"), "ref: refs/heads/feature/browse\n");
+
+        let response = browse_dir_with_home(
+            browse_request(Some(root.to_string_lossy().to_string()), false),
+            Some(&home),
+        )
+        .unwrap();
+        assert!(!response.entries.iter().any(|entry| entry.name == ".hidden"));
+        let linked = response
+            .entries
+            .iter()
+            .find(|entry| entry.name == "linked")
+            .unwrap();
+        assert!(linked.is_symlink);
+        assert!(linked.path.ends_with("linked"));
+        let visible = response
+            .entries
+            .iter()
+            .find(|entry| entry.name == "visible")
+            .unwrap();
+        assert!(visible.is_git_repo);
+        assert_eq!(visible.git_branch.as_deref(), Some("feature/browse"));
+
+        let response = browse_dir_with_home(
+            browse_request(Some(root.to_string_lossy().to_string()), true),
+            Some(&home),
+        )
+        .unwrap();
+        let hidden = response
+            .entries
+            .iter()
+            .find(|entry| entry.name == ".hidden")
+            .unwrap();
+        assert!(hidden.hidden);
+    }
+
+    #[test]
+    fn browse_reads_git_dir_relative_gitfile_and_detached_head() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+
+        let repo = home.join("repo");
+        write_git_repo(&repo, "ref: refs/heads/main\n");
+        let response = browse_dir_with_home(
+            browse_request(Some(repo.to_string_lossy().to_string()), false),
+            Some(&home),
+        )
+        .unwrap();
+        assert!(response.is_git_repo);
+        assert_eq!(response.git_branch.as_deref(), Some("main"));
+
+        let linked_repo = home.join("linked-repo");
+        fs::create_dir_all(&linked_repo).unwrap();
+        let actual_git = home.join("actual-git");
+        fs::create_dir_all(&actual_git).unwrap();
+        fs::write(actual_git.join("HEAD"), "ref: refs/heads/worktree\n").unwrap();
+        fs::write(linked_repo.join(".git"), "gitdir: ../actual-git\n").unwrap();
+        let response = browse_dir_with_home(
+            browse_request(Some(linked_repo.to_string_lossy().to_string()), false),
+            Some(&home),
+        )
+        .unwrap();
+        assert!(response.is_git_repo);
+        assert_eq!(response.git_branch.as_deref(), Some("worktree"));
+
+        let detached = home.join("detached");
+        write_git_repo(&detached, "0123456789abcdef0123456789abcdef01234567\n");
+        let response = browse_dir_with_home(
+            browse_request(Some(detached.to_string_lossy().to_string()), false),
+            Some(&home),
+        )
+        .unwrap();
+        assert!(response.is_git_repo);
+        assert_eq!(response.git_branch, None);
+    }
+
+    #[test]
+    fn browse_caps_entries_at_two_thousand_after_case_insensitive_sort() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        for index in 0..2_005 {
+            fs::create_dir(home.join(format!("dir_{index:05}"))).unwrap();
+        }
+        let response =
+            browse_dir_with_home(browse_request(Some("~".into()), false), Some(&home)).unwrap();
+        assert!(response.truncated);
+        assert_eq!(response.entries.len(), 2_000);
+        assert_eq!(response.entries[0].name, "dir_00000");
+        assert_eq!(response.entries[1_999].name, "dir_01999");
+    }
+
+    fn mkdir_request(parent: &Path, name: &str) -> MakeDirRequest {
+        MakeDirRequest {
+            parent: parent.to_string_lossy().to_string(),
+            name: name.to_string(),
+        }
+    }
+
+    #[test]
+    fn mkdir_creates_exactly_one_directory_and_trims_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let parent = home.join("parent");
+        fs::create_dir_all(&parent).unwrap();
+        let response =
+            make_dir_with_home(mkdir_request(&parent, "  child  "), Some(&home), None).unwrap();
+        assert!(parent.join("child").is_dir());
+        assert_eq!(
+            response.path,
+            fs::canonicalize(parent.join("child"))
+                .unwrap()
+                .to_string_lossy()
+        );
+        let err =
+            make_dir_with_home(mkdir_request(&parent, "child"), Some(&home), None).unwrap_err();
+        assert_eq!(coded_code(&err), "already_exists");
+    }
+
+    #[test]
+    fn mkdir_rejects_every_invalid_name_class() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let mut names = vec![
+            "".to_string(),
+            "   ".to_string(),
+            ".".to_string(),
+            "..".to_string(),
+            "a/b".to_string(),
+            "a\\b".to_string(),
+            "a\0b".to_string(),
+            "line\nfeed".to_string(),
+            "x".repeat(256),
+        ];
+        for ch in ['<', '>', ':', '"', '|', '?', '*'] {
+            names.push(format!("a{ch}b"));
+        }
+        for name in names {
+            let err =
+                make_dir_with_home(mkdir_request(&home, &name), Some(&home), None).unwrap_err();
+            assert_eq!(coded_code(&err), "invalid_name", "{name:?}");
+        }
+    }
+
+    #[test]
+    fn mkdir_rejects_missing_file_and_protected_parents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let missing = home.join("missing");
+        let err =
+            make_dir_with_home(mkdir_request(&missing, "child"), Some(&home), None).unwrap_err();
+        assert_eq!(coded_code(&err), "folder_not_found");
+
+        let file = home.join("file");
+        fs::write(&file, "x").unwrap();
+        let err = make_dir_with_home(mkdir_request(&file, "child"), Some(&home), None).unwrap_err();
+        assert_eq!(coded_code(&err), "invalid_path");
+
+        let err = make_dir_with_home(
+            mkdir_request(Path::new("/"), "opensui-root-test"),
+            Some(&home),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(coded_code(&err), "protected_path");
+
+        let data = home.join("daemon-data");
+        fs::create_dir_all(&data).unwrap();
+        let err = make_dir_with_home(mkdir_request(&data, "child"), Some(&home), Some(&data))
+            .unwrap_err();
+        assert_eq!(coded_code(&err), "protected_path");
+    }
+
+    #[test]
+    fn discover_finds_repos_at_depths_one_through_four_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let depth1 = home.join("repo1");
+        let depth2 = home.join("a/repo2");
+        let depth3 = home.join("a/b/repo3");
+        let depth4 = home.join("a/b/c/repo4");
+        let depth5 = home.join("a/b/c/d/repo5");
+        for path in [&depth1, &depth2, &depth3, &depth4, &depth5] {
+            write_git_repo(path, "ref: refs/heads/main\n");
+        }
+
+        let response =
+            discover_projects_in_home(Some(&home), None, &[], DiscoverBudgets::default());
+        let paths = response
+            .candidates
+            .iter()
+            .map(|candidate| candidate.path.clone())
+            .collect::<Vec<_>>();
+        for expected in [&depth1, &depth2, &depth3, &depth4] {
+            let canonical = fs::canonicalize(expected)
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            assert!(
+                paths.contains(&canonical),
+                "missing {canonical} in {paths:?}"
+            );
+        }
+        let depth5 = fs::canonicalize(depth5)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert!(!paths.contains(&depth5));
+        assert!(!response.truncated);
+        assert_eq!(response.roots_scanned, vec!["~".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_honours_skip_lists_nested_repos_data_dir_and_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let outer = home.join("outer");
+        write_git_repo(&outer, "ref: refs/heads/main\n");
+        write_git_repo(&outer.join("inner"), "ref: refs/heads/inner\n");
+        write_git_repo(
+            &home.join("node_modules/skipped"),
+            "ref: refs/heads/skipped\n",
+        );
+        write_git_repo(&home.join("target/skipped"), "ref: refs/heads/skipped\n");
+        write_git_repo(&home.join(".hidden/skipped"), "ref: refs/heads/skipped\n");
+        let data = home.join("daemon-data");
+        write_git_repo(&data.join("inside"), "ref: refs/heads/skipped\n");
+        symlink(home.join("outer"), home.join("symlinked")).unwrap();
+        symlink(home.join("loop-b"), home.join("loop-a")).unwrap();
+        symlink(home.join("loop-a"), home.join("loop-b")).unwrap();
+
+        let response =
+            discover_projects_in_home(Some(&home), Some(&data), &[], DiscoverBudgets::default());
+        let paths = response
+            .candidates
+            .iter()
+            .map(|candidate| candidate.path.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(paths.len(), 1, "{paths:?}");
+        assert_eq!(
+            paths[0],
+            fs::canonicalize(&outer).unwrap().to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn discover_marks_existing_projects_budget_truncation_and_sort_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let older = home.join("older");
+        let newer = home.join("newer");
+        let no_activity = home.join("no-activity");
+        for path in [&older, &newer, &no_activity] {
+            write_git_repo(path, "ref: refs/heads/main\n");
+        }
+        std::thread::sleep(Duration::from_millis(15));
+        fs::write(older.join(".git/index"), "old").unwrap();
+        std::thread::sleep(Duration::from_millis(15));
+        fs::write(newer.join(".git/index"), "new").unwrap();
+        fs::remove_file(no_activity.join(".git/HEAD")).unwrap();
+
+        let newer_canonical = fs::canonicalize(&newer)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let response = discover_projects_in_home(
+            Some(&home),
+            None,
+            &[ExistingProjectPath {
+                id: "prj_existing".into(),
+                path: newer_canonical.clone(),
+            }],
+            DiscoverBudgets::default(),
+        );
+        assert_eq!(response.candidates.len(), 3);
+        assert_eq!(response.candidates[0].path, newer_canonical);
+        assert_eq!(
+            response.candidates[0].existing_project_id.as_deref(),
+            Some("prj_existing")
+        );
+        assert_eq!(response.candidates[1].name, "older");
+        assert_eq!(response.candidates[2].name, "no-activity");
+        assert!(response.candidates[2].last_activity_at.is_none());
+
+        let truncated = discover_projects_in_home(
+            Some(&home),
+            None,
+            &[],
+            DiscoverBudgets {
+                max_candidates: 1,
+                ..DiscoverBudgets::default()
+            },
+        );
+        assert!(truncated.truncated);
+        assert_eq!(truncated.candidates.len(), 1);
+
+        let visited_truncated = discover_projects_in_home(
+            Some(&home),
+            None,
+            &[],
+            DiscoverBudgets {
+                max_dirs_visited: 1,
+                ..DiscoverBudgets::default()
+            },
+        );
+        assert!(visited_truncated.truncated);
+    }
+}

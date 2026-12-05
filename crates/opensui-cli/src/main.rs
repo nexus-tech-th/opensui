@@ -643,6 +643,7 @@ async fn build_engine(
     // factory object performs no credential lookup or GitHub I/O; the posting worker resolves
     // credentials lazily outside every control-plane transaction. Non-daemon engine helpers
     // and tests intentionally leave the factory absent.
+    engine.set_opensui_data_dir(data_dir.to_path_buf());
     engine.install_forge_review_client_factory(std::sync::Arc::new(GitHubEnvReviewClientFactory));
     engine.attach_acp_registry(acp_manager);
     Ok(engine)

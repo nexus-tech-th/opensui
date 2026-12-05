@@ -27,7 +27,7 @@ use serde_json::{json, Value};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::error::{EngineError, EngineResult};
+use crate::error::{CodedEngineError, EngineError, EngineResult};
 use crate::orchestrator::OrchestratorEngine;
 
 pub const LINE_PLATFORM: &str = "line";
@@ -524,7 +524,48 @@ fn postback_choice_allowed(kind: &str, choice: LinePostbackChoice) -> bool {
 impl OrchestratorEngine {
     // ------------------------- Projects -------------------------
 
+    async fn ensure_project_path_available(
+        &self,
+        canonical_path: &str,
+        exclude_project_id: Option<&str>,
+    ) -> EngineResult<()> {
+        let candidate = std::path::PathBuf::from(canonical_path);
+        for project in self.db().list_projects().await? {
+            if exclude_project_id.is_some_and(|exclude| exclude == project.id) {
+                continue;
+            }
+            let Some(raw_path) = project
+                .repo_path
+                .as_deref()
+                .filter(|path| !path.trim().is_empty())
+            else {
+                continue;
+            };
+            let Ok(stored_canonical) =
+                tokio::fs::canonicalize(std::path::Path::new(raw_path)).await
+            else {
+                continue;
+            };
+            let stored_canonical = crate::fs::strip_verbatim_prefix(stored_canonical);
+            if crate::fs::paths_equal(&candidate, &stored_canonical) {
+                return Err(EngineError::Coded(CodedEngineError::with_project_id(
+                    "project_path_taken",
+                    format!("Project “{}” already uses this folder.", project.name),
+                    project.id,
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub async fn create_project(&self, req: CreateProjectRequest) -> EngineResult<ProjectRecord> {
+        let mut req = req;
+        let data_dir = self.opensui_data_dir();
+        req.repo_path = crate::fs::normalize_project_repo_path(req.repo_path, data_dir).await?;
+        let _write_guard = self.project_write_lock.lock().await;
+        if let Some(repo_path) = req.repo_path.as_deref() {
+            self.ensure_project_path_available(repo_path, None).await?;
+        }
         let project = self.db().create_project(req).await?;
         Ok(project)
     }
@@ -542,6 +583,14 @@ impl OrchestratorEngine {
         project_id: &str,
         req: UpdateProjectRequest,
     ) -> EngineResult<ProjectRecord> {
+        let mut req = req;
+        let data_dir = self.opensui_data_dir();
+        req.repo_path = crate::fs::normalize_project_repo_path(req.repo_path, data_dir).await?;
+        let _write_guard = self.project_write_lock.lock().await;
+        if let Some(repo_path) = req.repo_path.as_deref() {
+            self.ensure_project_path_available(repo_path, Some(project_id))
+                .await?;
+        }
         Ok(self.db().update_project(project_id, req).await?)
     }
 
@@ -2911,6 +2960,7 @@ mod tests {
 
     struct EngineFixture {
         _tmp: tempfile::TempDir,
+        _repo_tmp: tempfile::TempDir,
         db: Database,
         engine: Arc<OrchestratorEngine>,
         repo_path: String,
@@ -2918,7 +2968,8 @@ mod tests {
 
     async fn engine_fixture() -> EngineFixture {
         let tmp = tempfile::tempdir().unwrap();
-        let repo = tmp.path().join("repo");
+        let repo_tmp = tempfile::tempdir().unwrap();
+        let repo = repo_tmp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         let db = Database::connect_file(tmp.path().join("engine.db"))
             .await
@@ -2943,8 +2994,10 @@ mod tests {
             Some(vault),
             None,
         );
+        engine.set_opensui_data_dir(tmp.path().to_path_buf());
         EngineFixture {
             _tmp: tmp,
+            _repo_tmp: repo_tmp,
             db,
             engine,
             repo_path: repo.to_string_lossy().to_string(),
@@ -3710,6 +3763,203 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    fn create_project_req(slug: &str, repo_path: Option<String>) -> CreateProjectRequest {
+        CreateProjectRequest {
+            slug: slug.into(),
+            name: format!("Project {slug}"),
+            description: String::new(),
+            repo_path,
+            default_branch: "main".into(),
+            aliases: vec![],
+            tags: vec![],
+            default_access_policy: AccessPolicy::AskFirst,
+            start_confirmation_mode: ProjectStartConfirmationMode::AlwaysConfirm,
+        }
+    }
+
+    fn update_project_req(repo_path: Option<String>) -> UpdateProjectRequest {
+        UpdateProjectRequest {
+            slug: None,
+            name: None,
+            description: None,
+            repo_path,
+            default_branch: None,
+            aliases: None,
+            tags: None,
+            default_access_policy: None,
+            start_confirmation_mode: None,
+            archived: None,
+        }
+    }
+
+    fn coded_engine_error(err: &EngineError) -> &crate::error::CodedEngineError {
+        match err {
+            EngineError::Coded(coded) => coded,
+            other => panic!("expected coded error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn create_project_canonicalizes_symlinked_repo_path_and_accepts_blank_path() {
+        let fixture = engine_fixture().await;
+        let repo = std::path::PathBuf::from(&fixture.repo_path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let alias = repo.parent().unwrap().join("repo-alias");
+            symlink(&repo, &alias).unwrap();
+            let created = fixture
+                .engine
+                .create_project(create_project_req(
+                    "canonical",
+                    Some(alias.to_string_lossy().to_string()),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                created.repo_path.as_deref(),
+                Some(
+                    std::fs::canonicalize(&repo)
+                        .unwrap()
+                        .to_string_lossy()
+                        .as_ref()
+                )
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            let created = fixture
+                .engine
+                .create_project(create_project_req(
+                    "canonical",
+                    Some(format!("{}\\.", fixture.repo_path)),
+                ))
+                .await
+                .unwrap();
+            assert!(created.repo_path.is_some());
+        }
+
+        let blank = fixture
+            .engine
+            .create_project(create_project_req("blank", Some("   ".into())))
+            .await
+            .unwrap();
+        assert_eq!(blank.repo_path, None);
+    }
+
+    #[tokio::test]
+    async fn project_repo_path_rejects_invalid_missing_file_root_and_data_dir() {
+        let fixture = engine_fixture().await;
+        let data_root = fixture._tmp.path().to_path_buf();
+        let file_repo = std::path::PathBuf::from(&fixture.repo_path).join("file");
+        std::fs::write(&file_repo, "not a directory").unwrap();
+        let file_repo_text = file_repo.to_string_lossy().to_string();
+        let data_root_text = data_root.to_string_lossy().to_string();
+        let cases = [
+            ("relative/path", "invalid_path"),
+            ("/definitely/missing/opensui-project", "folder_not_found"),
+            (file_repo_text.as_str(), "not_a_directory"),
+            ("/", "protected_path"),
+            (data_root_text.as_str(), "protected_path"),
+        ];
+        for (index, (path, expected)) in cases.iter().enumerate() {
+            let err = fixture
+                .engine
+                .create_project(create_project_req(
+                    &format!("invalid-{index}"),
+                    Some((*path).to_string()),
+                ))
+                .await
+                .unwrap_err();
+            assert_eq!(coded_engine_error(&err).code, *expected, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn project_path_duplicate_detection_excludes_self_and_allows_archived_reuse() {
+        let fixture = engine_fixture().await;
+        let first = fixture
+            .engine
+            .create_project(create_project_req("first", Some(fixture.repo_path.clone())))
+            .await
+            .unwrap();
+
+        let err = fixture
+            .engine
+            .create_project(create_project_req(
+                "second",
+                Some(fixture.repo_path.clone()),
+            ))
+            .await
+            .unwrap_err();
+        let coded = coded_engine_error(&err);
+        assert_eq!(coded.code, "project_path_taken");
+        assert_eq!(coded.project_id.as_deref(), Some(first.id.as_str()));
+        assert!(coded.message.contains(&first.name));
+
+        let updated = fixture
+            .engine
+            .update_project(
+                &first.id,
+                update_project_req(Some(fixture.repo_path.clone())),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.repo_path.as_deref(), first.repo_path.as_deref());
+
+        fixture
+            .engine
+            .update_project(
+                &first.id,
+                UpdateProjectRequest {
+                    archived: Some(true),
+                    ..update_project_req(None)
+                },
+            )
+            .await
+            .unwrap();
+        fixture
+            .engine
+            .create_project(create_project_req(
+                "reuse-after-archive",
+                Some(fixture.repo_path.clone()),
+            ))
+            .await
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_project_creation_allows_only_one_symlink_duplicate() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = engine_fixture().await;
+        let repo = std::path::PathBuf::from(&fixture.repo_path);
+        let alias = repo.parent().unwrap().join("concurrent-alias");
+        symlink(&repo, &alias).unwrap();
+        let engine_a = fixture.engine.clone();
+        let engine_b = fixture.engine.clone();
+        let path_a = fixture.repo_path.clone();
+        let path_b = alias.to_string_lossy().to_string();
+        let (result_a, result_b) = tokio::join!(
+            async move {
+                engine_a
+                    .create_project(create_project_req("concurrent-a", Some(path_a)))
+                    .await
+            },
+            async move {
+                engine_b
+                    .create_project(create_project_req("concurrent-b", Some(path_b)))
+                    .await
+            }
+        );
+        let successes = usize::from(result_a.is_ok()) + usize::from(result_b.is_ok());
+        assert_eq!(successes, 1, "a={result_a:?} b={result_b:?}");
+        for result in [result_a, result_b].into_iter().flatten() {
+            assert!(result.repo_path.is_some());
+        }
     }
 
     #[test]
