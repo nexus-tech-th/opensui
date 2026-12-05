@@ -371,7 +371,15 @@ fn git_worktree_info(dir: &Path) -> Option<GitWorktreeInfo> {
 }
 
 pub(crate) fn nearest_git_worktree_info(dir: &Path) -> Option<GitWorktreeInfo> {
-    dir.ancestors().find_map(git_worktree_info)
+    for ancestor in dir.ancestors() {
+        let Ok(metadata) = fs::metadata(ancestor.join(".git")) else {
+            continue;
+        };
+        if metadata.is_dir() || metadata.is_file() {
+            return git_worktree_info(ancestor);
+        }
+    }
+    None
 }
 
 fn git_last_activity(git_dir: &Path) -> Option<DateTime<Utc>> {
