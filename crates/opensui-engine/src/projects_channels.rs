@@ -521,52 +521,118 @@ fn postback_choice_allowed(kind: &str, choice: LinePostbackChoice) -> bool {
     }
 }
 
+fn project_slug_taken(slug: &str) -> EngineError {
+    EngineError::Coded(CodedEngineError::with_slug(
+        "slug_taken",
+        format!(
+            "Another project already uses the short name “{}”.",
+            slug.trim()
+        ),
+        slug.trim(),
+    ))
+}
+
+fn is_project_slug_unique_error(err: &opensui_db::DbError) -> bool {
+    match err {
+        opensui_db::DbError::Sqlx(sqlx::Error::Database(db)) => {
+            db.is_unique_violation() && db.message().contains("projects.slug")
+        }
+        _ => false,
+    }
+}
+
+fn map_project_slug_error(err: opensui_db::DbError, slug: &str) -> EngineError {
+    if is_project_slug_unique_error(&err) {
+        project_slug_taken(slug)
+    } else {
+        err.into()
+    }
+}
+
 impl OrchestratorEngine {
     // ------------------------- Projects -------------------------
+
+    async fn ensure_project_slug_available(
+        &self,
+        slug: &str,
+        exclude_project_id: Option<&str>,
+    ) -> EngineResult<()> {
+        let slug = slug.trim();
+        if slug.is_empty() {
+            return Ok(());
+        }
+        if let Some(existing) = self.db().get_project_by_slug(slug).await? {
+            if !exclude_project_id.is_some_and(|exclude| exclude == existing.id) {
+                return Err(project_slug_taken(slug));
+            }
+        }
+        Ok(())
+    }
 
     async fn ensure_project_path_available(
         &self,
         canonical_path: &str,
         exclude_project_id: Option<&str>,
     ) -> EngineResult<()> {
-        let candidate = std::path::PathBuf::from(canonical_path);
-        for project in self.db().list_projects().await? {
-            if exclude_project_id.is_some_and(|exclude| exclude == project.id) {
-                continue;
-            }
-            let Some(raw_path) = project
-                .repo_path
-                .as_deref()
-                .filter(|path| !path.trim().is_empty())
-            else {
-                continue;
-            };
-            let Ok(stored_canonical) =
-                tokio::fs::canonicalize(std::path::Path::new(raw_path)).await
-            else {
-                continue;
-            };
-            let stored_canonical = crate::fs::strip_verbatim_prefix(stored_canonical);
-            if crate::fs::paths_equal(&candidate, &stored_canonical) {
-                return Err(EngineError::Coded(CodedEngineError::with_project_id(
-                    "project_path_taken",
-                    format!("Project “{}” already uses this folder.", project.name),
-                    project.id,
-                )));
-            }
-        }
-        Ok(())
+        let projects = self
+            .db()
+            .list_projects()
+            .await?
+            .into_iter()
+            .filter(|project| !exclude_project_id.is_some_and(|exclude| exclude == project.id))
+            .filter_map(|project| {
+                project
+                    .repo_path
+                    .filter(|path| !path.trim().is_empty())
+                    .map(|path| (project.id, project.name, path))
+            })
+            .collect::<Vec<_>>();
+        let candidate_path = canonical_path.to_string();
+        crate::fs::run_gated_fs(
+            self.fs_io_gate.clone(),
+            std::time::Duration::from_secs(5),
+            "OpenSUI couldn't validate that folder in time.",
+            move || {
+                let candidate =
+                    crate::fs::canonical_or_lexical(std::path::Path::new(&candidate_path));
+                for (project_id, project_name, raw_path) in projects {
+                    let stored_canonical =
+                        crate::fs::canonical_or_lexical(std::path::Path::new(&raw_path));
+                    if crate::fs::paths_equal(&candidate, &stored_canonical) {
+                        return Err(EngineError::Coded(CodedEngineError::with_project_id(
+                            "project_path_taken",
+                            format!("Project “{}” already uses this folder.", project_name),
+                            project_id,
+                        )));
+                    }
+                }
+                Ok(())
+            },
+        )
+        .await
     }
 
     pub async fn create_project(&self, req: CreateProjectRequest) -> EngineResult<ProjectRecord> {
         let mut req = req;
         let data_dir = self.opensui_data_dir();
-        req.repo_path = crate::fs::normalize_project_repo_path(req.repo_path, data_dir).await?;
+        req.repo_path = crate::fs::normalize_project_repo_path(
+            req.repo_path,
+            data_dir,
+            self.fs_io_gate.clone(),
+            true,
+        )
+        .await?;
         let _write_guard = self.project_write_lock.lock().await;
+        let slug = req.slug.trim().to_string();
+        self.ensure_project_slug_available(&slug, None).await?;
         if let Some(repo_path) = req.repo_path.as_deref() {
             self.ensure_project_path_available(repo_path, None).await?;
         }
-        let project = self.db().create_project(req).await?;
+        let project = self
+            .db()
+            .create_project(req)
+            .await
+            .map_err(|err| map_project_slug_error(err, &slug))?;
         Ok(project)
     }
 
@@ -585,13 +651,38 @@ impl OrchestratorEngine {
     ) -> EngineResult<ProjectRecord> {
         let mut req = req;
         let data_dir = self.opensui_data_dir();
-        req.repo_path = crate::fs::normalize_project_repo_path(req.repo_path, data_dir).await?;
+        req.repo_path = crate::fs::normalize_project_repo_path(
+            req.repo_path,
+            data_dir,
+            self.fs_io_gate.clone(),
+            false,
+        )
+        .await?;
         let _write_guard = self.project_write_lock.lock().await;
-        if let Some(repo_path) = req.repo_path.as_deref() {
-            self.ensure_project_path_available(repo_path, Some(project_id))
-                .await?;
+        let current = self.db().get_project(project_id).await?;
+        let effective_slug = req
+            .slug
+            .as_deref()
+            .unwrap_or(current.slug.as_str())
+            .trim()
+            .to_string();
+        self.ensure_project_slug_available(&effective_slug, Some(project_id))
+            .await?;
+        let effective_repo_path = req.repo_path.clone().or_else(|| current.repo_path.clone());
+        let effective_archived = req.archived.unwrap_or(current.archived);
+        if !effective_archived {
+            if let Some(repo_path) = effective_repo_path
+                .as_deref()
+                .filter(|path| !path.trim().is_empty())
+            {
+                self.ensure_project_path_available(repo_path, Some(project_id))
+                    .await?;
+            }
         }
-        Ok(self.db().update_project(project_id, req).await?)
+        self.db()
+            .update_project(project_id, req)
+            .await
+            .map_err(|err| map_project_slug_error(err, &effective_slug))
     }
 
     pub async fn delete_project(&self, project_id: &str) -> EngineResult<bool> {
@@ -606,6 +697,18 @@ impl OrchestratorEngine {
         Ok(self
             .db()
             .set_project_agents(project_id, assignments)
+            .await?)
+    }
+
+    pub async fn upsert_project_agent(
+        &self,
+        project_id: &str,
+        agent_id: &str,
+        req: UpsertProjectAgentRequest,
+    ) -> EngineResult<Vec<ProjectAgentAssignment>> {
+        Ok(self
+            .db()
+            .upsert_project_agent(project_id, agent_id, req)
             .await?)
     }
 
@@ -3850,6 +3953,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn update_project_rejects_present_blank_repo_path() {
+        let fixture = engine_fixture().await;
+        let project = fixture
+            .engine
+            .create_project(create_project_req("blank-update", None))
+            .await
+            .unwrap();
+        let err = fixture
+            .engine
+            .update_project(&project.id, update_project_req(Some("   ".into())))
+            .await
+            .unwrap_err();
+        assert_eq!(coded_engine_error(&err).code, "invalid_path");
+        assert_eq!(
+            fixture
+                .engine
+                .get_project(&project.id)
+                .await
+                .unwrap()
+                .repo_path,
+            None
+        );
+    }
+
+    #[tokio::test]
     async fn project_repo_path_rejects_invalid_missing_file_root_and_data_dir() {
         let fixture = engine_fixture().await;
         let data_root = fixture._tmp.path().to_path_buf();
@@ -3920,7 +4048,7 @@ mod tests {
             )
             .await
             .unwrap();
-        fixture
+        let reuse = fixture
             .engine
             .create_project(create_project_req(
                 "reuse-after-archive",
@@ -3928,6 +4056,153 @@ mod tests {
             ))
             .await
             .unwrap();
+
+        let err = fixture
+            .engine
+            .update_project(
+                &first.id,
+                UpdateProjectRequest {
+                    archived: Some(false),
+                    ..update_project_req(None)
+                },
+            )
+            .await
+            .unwrap_err();
+        let coded = coded_engine_error(&err);
+        assert_eq!(coded.code, "project_path_taken");
+        assert_eq!(coded.project_id.as_deref(), Some(reuse.id.as_str()));
+        assert!(
+            fixture
+                .engine
+                .get_project(&first.id)
+                .await
+                .unwrap()
+                .archived
+        );
+
+        fixture
+            .engine
+            .update_project(
+                &reuse.id,
+                UpdateProjectRequest {
+                    archived: Some(true),
+                    ..update_project_req(None)
+                },
+            )
+            .await
+            .unwrap();
+        let unarchived = fixture
+            .engine
+            .update_project(
+                &first.id,
+                UpdateProjectRequest {
+                    archived: Some(false),
+                    ..update_project_req(None)
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!unarchived.archived);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn duplicate_check_compares_uncanonicalizable_legacy_paths_lexically() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = engine_fixture().await;
+        let repo = std::path::PathBuf::from(&fixture.repo_path);
+        let parent = repo.parent().unwrap();
+        let dangling = parent.join("dangling-legacy-link");
+        symlink(parent.join("missing-target"), &dangling).unwrap();
+        let legacy_path = format!(
+            "{}/../{}",
+            dangling.display(),
+            repo.file_name().unwrap().to_string_lossy()
+        );
+        assert!(std::fs::canonicalize(&legacy_path).is_err());
+        let legacy = fixture
+            .db
+            .create_project(create_project_req("legacy", Some(legacy_path)))
+            .await
+            .unwrap();
+
+        let err = fixture
+            .engine
+            .create_project(create_project_req(
+                "new-active",
+                Some(fixture.repo_path.clone()),
+            ))
+            .await
+            .unwrap_err();
+        let coded = coded_engine_error(&err);
+        assert_eq!(coded.code, "project_path_taken");
+        assert_eq!(coded.project_id.as_deref(), Some(legacy.id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn project_slug_conflicts_are_coded_for_create_update_and_archived_projects() {
+        let fixture = engine_fixture().await;
+        let first = fixture
+            .engine
+            .create_project(create_project_req("shared-slug", None))
+            .await
+            .unwrap();
+
+        let err = fixture
+            .engine
+            .create_project(create_project_req("shared-slug", None))
+            .await
+            .unwrap_err();
+        let coded = coded_engine_error(&err);
+        assert_eq!(coded.code, "slug_taken");
+        assert_eq!(coded.slug.as_deref(), Some("shared-slug"));
+        assert_eq!(
+            coded.message,
+            "Another project already uses the short name “shared-slug”."
+        );
+
+        fixture
+            .engine
+            .update_project(
+                &first.id,
+                UpdateProjectRequest {
+                    archived: Some(true),
+                    ..UpdateProjectRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        let err = fixture
+            .engine
+            .create_project(create_project_req("shared-slug", None))
+            .await
+            .unwrap_err();
+        assert_eq!(coded_engine_error(&err).code, "slug_taken");
+
+        let second = fixture
+            .engine
+            .create_project(create_project_req("other-slug", None))
+            .await
+            .unwrap();
+        let err = fixture
+            .engine
+            .update_project(
+                &second.id,
+                UpdateProjectRequest {
+                    slug: Some("shared-slug".into()),
+                    ..UpdateProjectRequest::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        let coded = coded_engine_error(&err);
+        assert_eq!(coded.code, "slug_taken");
+        assert_eq!(coded.slug.as_deref(), Some("shared-slug"));
+        assert_eq!(
+            fixture.engine.get_project(&second.id).await.unwrap().slug,
+            "other-slug"
+        );
     }
 
     #[cfg(unix)]

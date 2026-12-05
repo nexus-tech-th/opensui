@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -15,6 +16,14 @@ use crate::orchestrator::OrchestratorEngine;
 
 const BROWSE_ENTRY_CAP: usize = 2_000;
 const BROWSE_TIMEOUT: Duration = Duration::from_secs(5);
+const DISCOVER_TIMEOUT: Duration = Duration::from_secs(6);
+const MKDIR_TIMEOUT: Duration = Duration::from_secs(5);
+const PROJECT_PATH_TIMEOUT: Duration = Duration::from_secs(5);
+const FS_GATE_WAIT: Duration = Duration::from_secs(2);
+const FS_BUSY_MESSAGE: &str =
+    "The daemon is still busy with an earlier folder scan. Try again in a moment.";
+const INVALID_TEXT_PATH_MESSAGE: &str =
+    "OpenSUI can't use this folder because its path isn't valid text.";
 const DISCOVER_MAX_DEPTH: usize = 4;
 const GIT_FILE_READ_LIMIT: u64 = 8 * 1024;
 const HEAD_READ_LIMIT: u64 = 4 * 1024;
@@ -137,7 +146,7 @@ fn canonicalize_existing(path: &Path) -> Option<PathBuf> {
     fs::canonicalize(path).ok().map(strip_verbatim_prefix)
 }
 
-fn absolute_lexical(path: &Path) -> PathBuf {
+pub(crate) fn absolute_lexical(path: &Path) -> PathBuf {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -160,7 +169,7 @@ fn absolute_lexical(path: &Path) -> PathBuf {
     out
 }
 
-fn canonical_or_lexical(path: &Path) -> PathBuf {
+pub(crate) fn canonical_or_lexical(path: &Path) -> PathBuf {
     canonicalize_existing(path).unwrap_or_else(|| absolute_lexical(path))
 }
 
@@ -181,16 +190,21 @@ fn path_within(path: &Path, root: &Path) -> bool {
     paths_equal(path, root) || path.starts_with(root)
 }
 
-fn display_path(path: &Path, home: Option<&Path>) -> String {
+fn display_path(path: &Path, home: Option<&Path>) -> Option<String> {
     if let Some(home) = home {
         if paths_equal(path, home) {
-            return "~".to_string();
+            return Some("~".to_string());
         }
         if let Ok(rest) = path.strip_prefix(home) {
-            return format!("~{}{}", std::path::MAIN_SEPARATOR, rest.to_string_lossy());
+            let rest = rest.to_str()?;
+            return Some(format!("~{}{}", std::path::MAIN_SEPARATOR, rest));
         }
     }
-    path.to_string_lossy().to_string()
+    path.to_str().map(str::to_string)
+}
+
+fn utf8_path_string(path: &Path) -> Option<String> {
+    path.to_str().map(str::to_string)
 }
 
 fn host_label() -> String {
@@ -235,8 +249,7 @@ fn expand_user_path(
     if raw.contains('\0') {
         return Err(invalid_path("Folder paths can't contain NUL bytes."));
     }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if raw.trim().is_empty() {
         if blank_means_home {
             return home.map(Path::to_path_buf).ok_or_else(|| {
                 invalid_path("OpenSUI can't determine this computer's home folder.")
@@ -247,13 +260,13 @@ fn expand_user_path(
         ));
     }
 
-    let expanded = if trimmed == "~" {
+    let expanded = if raw == "~" {
         home.map(Path::to_path_buf)
             .ok_or_else(|| invalid_path("OpenSUI can't determine this computer's home folder."))?
-    } else if trimmed.starts_with('~') {
-        let unix_rest = trimmed.strip_prefix("~/");
+    } else if raw.starts_with('~') {
+        let unix_rest = raw.strip_prefix("~/");
         let windows_rest = if cfg!(windows) {
-            trimmed.strip_prefix("~\\")
+            raw.strip_prefix("~\\")
         } else {
             None
         };
@@ -281,7 +294,7 @@ fn expand_user_path(
             home.join(rest)
         }
     } else {
-        PathBuf::from(trimmed)
+        PathBuf::from(raw)
     };
 
     if !expanded.is_absolute() {
@@ -293,7 +306,18 @@ fn expand_user_path(
 }
 
 fn read_limited_string(path: &Path, limit: u64) -> Option<String> {
-    let file = fs::File::open(path).ok()?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path).ok()?;
+    // fstat the opened handle rather than trusting path metadata from before the open.
+    if !file.metadata().ok()?.file_type().is_file() {
+        return None;
+    }
     let mut bytes = Vec::new();
     file.take(limit).read_to_end(&mut bytes).ok()?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
@@ -376,6 +400,9 @@ fn browse_dir_with_home(
     let raw_path = req.path.as_deref().unwrap_or("");
     let expanded = expand_user_path(raw_path, home, true)?;
     let canonical = canonicalize_path(&expanded)?;
+    if utf8_path_string(&canonical).is_none() {
+        return Err(invalid_path(INVALID_TEXT_PATH_MESSAGE));
+    }
     let metadata = fs::metadata(&canonical).map_err(|err| io_path_error(&err))?;
     if !metadata.is_dir() {
         return Err(coded(
@@ -406,7 +433,12 @@ fn browse_dir_with_home(
         if !is_dir {
             continue;
         }
-        let name = entry.file_name().to_string_lossy().to_string();
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Some(entry_path_text) = utf8_path_string(&entry_path) else {
+            continue;
+        };
         #[cfg(windows)]
         let hidden = {
             let mut hidden = name.starts_with('.');
@@ -423,7 +455,7 @@ fn browse_dir_with_home(
         let git = git_worktree_info(&entry_path);
         entries.push(DirEntryInfo {
             name,
-            path: entry_path.to_string_lossy().to_string(),
+            path: entry_path_text,
             is_git_repo: git.is_some(),
             git_branch: git.as_ref().and_then(|info| info.branch.clone()),
             is_symlink,
@@ -441,15 +473,17 @@ fn browse_dir_with_home(
     entries.truncate(BROWSE_ENTRY_CAP);
 
     let git = git_worktree_info(&canonical);
+    let Some(path) = utf8_path_string(&canonical) else {
+        return Err(invalid_path(INVALID_TEXT_PATH_MESSAGE));
+    };
+    let Some(display_path) = display_path(&canonical, canonical_home.as_deref()) else {
+        return Err(invalid_path(INVALID_TEXT_PATH_MESSAGE));
+    };
     Ok(BrowseDirResponse {
-        path: canonical.to_string_lossy().to_string(),
-        display_path: display_path(&canonical, canonical_home.as_deref()),
-        parent: canonical
-            .parent()
-            .map(|parent| parent.to_string_lossy().to_string()),
-        home: canonical_home
-            .as_ref()
-            .map(|home| home.to_string_lossy().to_string()),
+        path,
+        display_path,
+        parent: canonical.parent().and_then(utf8_path_string),
+        home: canonical_home.as_deref().and_then(utf8_path_string),
         roots: filesystem_roots(),
         host_label: host_label(),
         is_git_repo: git.is_some(),
@@ -510,8 +544,11 @@ fn project_candidate(
     let canonical = canonicalize_existing(dir)?;
     let name = canonical
         .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_else(|| canonical.to_string_lossy().to_string());
+        .and_then(|name| name.to_str())
+        .map(str::to_string)
+        .or_else(|| utf8_path_string(&canonical))?;
+    let path = utf8_path_string(&canonical)?;
+    let display_path = display_path(&canonical, Some(home))?;
     let existing_project_id = existing.iter().find_map(|(id, path)| {
         if paths_equal(&canonical, path) {
             Some(id.clone())
@@ -521,42 +558,57 @@ fn project_candidate(
     });
     Some(ProjectCandidate {
         name,
-        path: canonical.to_string_lossy().to_string(),
-        display_path: display_path(&canonical, Some(home)),
+        path,
+        display_path,
         git_branch: git.branch.clone(),
         last_activity_at: git_last_activity(&git.git_dir),
         existing_project_id,
     })
 }
 
-fn discover_projects_in_home(
+#[derive(Debug)]
+#[allow(dead_code)]
+struct DiscoveryScanOutcome {
+    response: DiscoverProjectsResponse,
+    peak_scheduled_dirs: usize,
+    visited_dirs: usize,
+}
+
+fn discover_projects_scan(
     home: Option<&Path>,
     data_dir: Option<&Path>,
     existing_project_paths: &[ExistingProjectPath],
     budgets: DiscoverBudgets,
-) -> DiscoverProjectsResponse {
+) -> DiscoveryScanOutcome {
     let host_label = host_label();
-    let empty = |roots_scanned| DiscoverProjectsResponse {
-        host_label: host_label.clone(),
-        roots_scanned,
-        candidates: Vec::new(),
-        truncated: false,
+    let empty = |roots_scanned: Vec<String>, truncated: bool| DiscoveryScanOutcome {
+        response: DiscoverProjectsResponse {
+            host_label: host_label.clone(),
+            roots_scanned,
+            candidates: Vec::new(),
+            truncated,
+        },
+        peak_scheduled_dirs: 0,
+        visited_dirs: 0,
     };
     let Some(home) = home else {
-        return empty(Vec::new());
+        return empty(Vec::new(), false);
     };
     let Some(home) = canonicalize_existing(home) else {
-        return empty(Vec::new());
+        return empty(Vec::new(), false);
     };
-    if !home.is_dir() {
-        return empty(Vec::new());
+    if !home.is_dir() || home.to_str().is_none() {
+        return empty(Vec::new(), false);
     }
 
     let data_root = data_dir.map(canonical_or_lexical);
     let existing: Vec<(String, PathBuf)> = existing_project_paths
         .iter()
-        .filter_map(|project| {
-            canonicalize_existing(Path::new(&project.path)).map(|path| (project.id.clone(), path))
+        .map(|project| {
+            (
+                project.id.clone(),
+                canonical_or_lexical(Path::new(&project.path)),
+            )
         })
         .collect();
     let started = Instant::now();
@@ -564,10 +616,11 @@ fn discover_projects_in_home(
     let mut truncated = false;
     let mut candidates = Vec::new();
     let mut queue = VecDeque::from([(home.clone(), 0usize)]);
+    let mut peak_scheduled_dirs = 1usize;
 
-    while let Some((dir, depth)) = queue.pop_front() {
+    'scan: while let Some((dir, depth)) = queue.pop_front() {
         if started.elapsed() >= budgets.wall_time
-            || visited >= budgets.max_dirs_visited
+            || budgets.max_dirs_visited == 0
             || candidates.len() >= budgets.max_candidates
         {
             truncated = true;
@@ -600,10 +653,17 @@ fn discover_projects_in_home(
             continue;
         };
         for entry in read_dir {
+            if started.elapsed() >= budgets.wall_time {
+                truncated = true;
+                break 'scan;
+            }
             let Ok(entry) = entry else {
                 continue;
             };
-            let name = entry.file_name().to_string_lossy().to_string();
+            let Ok(name) = entry.file_name().into_string() else {
+                // Protocol paths are UTF-8; non-representable entries are skipped rather than lossy.
+                continue;
+            };
             if discovery_skip_name(&name) {
                 continue;
             }
@@ -621,7 +681,13 @@ fn discover_projects_in_home(
             }
             let child_depth = depth + 1;
             if child_depth <= DISCOVER_MAX_DEPTH {
+                let scheduled_after_push = visited + queue.len() + 1;
+                if scheduled_after_push > budgets.max_dirs_visited {
+                    truncated = true;
+                    break 'scan;
+                }
                 queue.push_back((child, child_depth));
+                peak_scheduled_dirs = peak_scheduled_dirs.max(scheduled_after_push);
             }
         }
     }
@@ -633,12 +699,26 @@ fn discover_projects_in_home(
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.path.cmp(&b.path))
     });
-    DiscoverProjectsResponse {
-        host_label,
-        roots_scanned: vec![display_path(&home, Some(&home))],
-        candidates,
-        truncated,
+    let root_display = display_path(&home, Some(&home)).unwrap_or_else(|| "~".to_string());
+    DiscoveryScanOutcome {
+        response: DiscoverProjectsResponse {
+            host_label,
+            roots_scanned: vec![root_display],
+            candidates,
+            truncated,
+        },
+        peak_scheduled_dirs,
+        visited_dirs: visited,
     }
+}
+
+fn discover_projects_in_home(
+    home: Option<&Path>,
+    data_dir: Option<&Path>,
+    existing_project_paths: &[ExistingProjectPath],
+    budgets: DiscoverBudgets,
+) -> DiscoverProjectsResponse {
+    discover_projects_scan(home, data_dir, existing_project_paths, budgets).response
 }
 
 fn validate_new_dir_name(name: &str) -> Result<&str, EngineError> {
@@ -685,6 +765,9 @@ fn make_dir_with_home(
     let name = validate_new_dir_name(&req.name)?.to_string();
     let expanded_parent = expand_user_path(&req.parent, home, false)?;
     let parent = canonicalize_path(&expanded_parent)?;
+    if utf8_path_string(&parent).is_none() {
+        return Err(invalid_path(INVALID_TEXT_PATH_MESSAGE));
+    }
     let metadata = fs::metadata(&parent).map_err(|err| io_path_error(&err))?;
     if !metadata.is_dir() {
         return Err(invalid_path("Choose an existing folder as the parent."));
@@ -703,9 +786,10 @@ fn make_dir_with_home(
         _ => invalid_path("Enter an absolute folder path on this computer."),
     })?;
     let canonical = canonicalize_path(&target)?;
-    Ok(MakeDirResponse {
-        path: canonical.to_string_lossy().to_string(),
-    })
+    let Some(path) = utf8_path_string(&canonical) else {
+        return Err(invalid_path(INVALID_TEXT_PATH_MESSAGE));
+    };
+    Ok(MakeDirResponse { path })
 }
 
 pub(crate) fn validate_project_repo_path_blocking(
@@ -736,42 +820,80 @@ pub(crate) fn validate_project_repo_path_blocking(
     if let Some(message) = protection_message(&canonical, data_dir) {
         return Err(coded("protected_path", message));
     }
-    Ok(canonical.to_string_lossy().to_string())
+    utf8_path_string(&canonical).ok_or_else(|| invalid_path(INVALID_TEXT_PATH_MESSAGE))
+}
+
+async fn acquire_fs_io_permit(
+    gate: &Arc<tokio::sync::Semaphore>,
+) -> EngineResult<tokio::sync::OwnedSemaphorePermit> {
+    match tokio::time::timeout(FS_GATE_WAIT, gate.clone().acquire_owned()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        Ok(Err(_)) => Err(EngineError::InvalidState(
+            "filesystem I/O gate is closed".into(),
+        )),
+        Err(_) => Err(coded("timeout", FS_BUSY_MESSAGE)),
+    }
+}
+
+pub(crate) async fn run_gated_fs<T, F>(
+    gate: Arc<tokio::sync::Semaphore>,
+    timeout_duration: Duration,
+    timeout_message: &'static str,
+    work: F,
+) -> EngineResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> EngineResult<T> + Send + 'static,
+{
+    let permit = acquire_fs_io_permit(&gate).await?;
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    });
+    match tokio::time::timeout(timeout_duration, task).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err(EngineError::InvalidState("filesystem worker failed".into())),
+        Err(_) => Err(coded("timeout", timeout_message)),
+    }
 }
 
 pub(crate) async fn normalize_project_repo_path(
     input: Option<String>,
     data_dir: Option<PathBuf>,
+    gate: Arc<tokio::sync::Semaphore>,
+    blank_means_absent: bool,
 ) -> EngineResult<Option<String>> {
     let Some(raw) = input else {
         return Ok(None);
     };
     if raw.trim().is_empty() {
-        // Blank path input is accepted for compatibility and means "no path supplied".
-        return Ok(None);
+        if blank_means_absent {
+            return Ok(None);
+        }
+        return Err(invalid_path(
+            "Enter an absolute folder path on this computer.",
+        ));
     }
-    let canonical = tokio::task::spawn_blocking(move || {
-        validate_project_repo_path_blocking(&raw, data_dir.as_deref())
-    })
-    .await
-    .map_err(|_| EngineError::InvalidState("project path validation worker failed".into()))??;
+    let canonical = run_gated_fs(
+        gate,
+        PROJECT_PATH_TIMEOUT,
+        "OpenSUI couldn't validate that folder in time.",
+        move || validate_project_repo_path_blocking(&raw, data_dir.as_deref()),
+    )
+    .await?;
     Ok(Some(canonical))
 }
 
 impl OrchestratorEngine {
     pub async fn browse_directory(&self, req: BrowseDirRequest) -> EngineResult<BrowseDirResponse> {
         let home = process_home_dir();
-        let task = tokio::task::spawn_blocking(move || browse_dir_with_home(req, home.as_deref()));
-        match tokio::time::timeout(BROWSE_TIMEOUT, task).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(EngineError::InvalidState(
-                "folder browsing worker failed".into(),
-            )),
-            Err(_) => Err(coded(
-                "timeout",
-                "OpenSUI couldn't list that folder in time.",
-            )),
-        }
+        run_gated_fs(
+            self.fs_io_gate.clone(),
+            BROWSE_TIMEOUT,
+            "OpenSUI couldn't list that folder in time.",
+            move || browse_dir_with_home(req, home.as_deref()),
+        )
+        .await
     }
 
     pub async fn discover_projects(&self) -> EngineResult<DiscoverProjectsResponse> {
@@ -797,26 +919,32 @@ impl OrchestratorEngine {
             .collect::<Vec<_>>();
         let home = process_home_dir();
         let data_dir = self.opensui_data_dir();
-        tokio::task::spawn_blocking(move || {
-            discover_projects_in_home(
-                home.as_deref(),
-                data_dir.as_deref(),
-                &existing_project_paths,
-                budgets,
-            )
-        })
+        run_gated_fs(
+            self.fs_io_gate.clone(),
+            DISCOVER_TIMEOUT,
+            "OpenSUI couldn't scan for projects in time.",
+            move || {
+                Ok(discover_projects_in_home(
+                    home.as_deref(),
+                    data_dir.as_deref(),
+                    &existing_project_paths,
+                    budgets,
+                ))
+            },
+        )
         .await
-        .map_err(|_| EngineError::InvalidState("project discovery worker failed".into()))
     }
 
     pub async fn make_directory(&self, req: MakeDirRequest) -> EngineResult<MakeDirResponse> {
         let home = process_home_dir();
         let data_dir = self.opensui_data_dir();
-        tokio::task::spawn_blocking(move || {
-            make_dir_with_home(req, home.as_deref(), data_dir.as_deref())
-        })
+        run_gated_fs(
+            self.fs_io_gate.clone(),
+            MKDIR_TIMEOUT,
+            "OpenSUI couldn't create that folder in time.",
+            move || make_dir_with_home(req, home.as_deref(), data_dir.as_deref()),
+        )
         .await
-        .map_err(|_| EngineError::InvalidState("folder creation worker failed".into()))?
     }
 }
 
@@ -1252,5 +1380,171 @@ mod tests {
             },
         );
         assert!(visited_truncated.truncated);
+    }
+
+    #[test]
+    fn browse_and_mkdir_preserve_nonblank_whitespace_exactly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let exact = home.join("exact");
+        let exact_space = home.join("exact ");
+        fs::create_dir_all(exact.join("inside-normal")).unwrap();
+        fs::create_dir_all(exact_space.join("inside-space")).unwrap();
+
+        let response = browse_dir_with_home(
+            browse_request(Some(exact_space.to_string_lossy().to_string()), false),
+            Some(&home),
+        )
+        .unwrap();
+        assert_eq!(response.display_path, "~/exact ");
+        assert_eq!(
+            response
+                .entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["inside-space"]
+        );
+
+        let leading = format!(" {}", home.display());
+        let err =
+            browse_dir_with_home(browse_request(Some(leading), false), Some(&home)).unwrap_err();
+        assert_eq!(coded_code(&err), "invalid_path");
+
+        let response = make_dir_with_home(
+            mkdir_request(&exact_space, "created-in-exact-space"),
+            Some(&home),
+            None,
+        )
+        .unwrap();
+        assert!(exact_space.join("created-in-exact-space").is_dir());
+        assert_eq!(
+            response.path,
+            fs::canonicalize(exact_space.join("created-in-exact-space"))
+                .unwrap()
+                .to_string_lossy()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_git_head_is_repo_without_branch_and_reads_stay_prompt() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let repo = home.join("fifo-repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let fifo = repo.join(".git/HEAD");
+        let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+
+        let started = Instant::now();
+        for _ in 0..20 {
+            let response = browse_dir_with_home(
+                browse_request(Some(repo.to_string_lossy().to_string()), false),
+                Some(&home),
+            )
+            .unwrap();
+            assert!(response.is_git_repo);
+            assert_eq!(response.git_branch, None);
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "20 FIFO browses took {:?}",
+            started.elapsed()
+        );
+
+        let started = Instant::now();
+        for _ in 0..20 {
+            let response =
+                discover_projects_in_home(Some(&home), None, &[], DiscoverBudgets::default());
+            let candidate = response
+                .candidates
+                .iter()
+                .find(|candidate| candidate.name == "fifo-repo")
+                .unwrap();
+            assert_eq!(candidate.git_branch, None);
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "20 FIFO discoveries took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn discover_large_single_directory_enforces_inner_budgets_and_bounded_queue() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let wide = home.join("wide");
+        fs::create_dir_all(&wide).unwrap();
+        for index in 0..5_000 {
+            fs::create_dir(wide.join(format!("child-{index:05}"))).unwrap();
+        }
+
+        let started = Instant::now();
+        let outcome = discover_projects_scan(
+            Some(&home),
+            None,
+            &[],
+            DiscoverBudgets {
+                wall_time: Duration::from_millis(1),
+                max_dirs_visited: 25,
+                max_candidates: 300,
+            },
+        );
+        assert!(outcome.response.truncated);
+        assert!(
+            outcome.peak_scheduled_dirs <= 25,
+            "peak scheduled dirs {}",
+            outcome.peak_scheduled_dirs
+        );
+        assert!(outcome.visited_dirs <= 25);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "large scan took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_entries_are_skipped_and_canonical_outputs_are_rejected() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let bad_name = OsString::from_vec(b"bad-\xff".to_vec());
+        let bad_path = home.join(&bad_name);
+        write_git_repo(&bad_path, "ref: refs/heads/nonutf8\n");
+        fs::create_dir_all(home.join("visible")).unwrap();
+
+        let response =
+            browse_dir_with_home(browse_request(Some("~".into()), false), Some(&home)).unwrap();
+        assert_eq!(
+            response
+                .entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["visible"]
+        );
+        let response =
+            discover_projects_in_home(Some(&home), None, &[], DiscoverBudgets::default());
+        assert!(response.candidates.is_empty());
+
+        let alias = home.join("alias-to-nonutf8");
+        symlink(&bad_path, &alias).unwrap();
+        let err = validate_project_repo_path_blocking(&alias.to_string_lossy(), None).unwrap_err();
+        assert_eq!(coded_code(&err), "invalid_path");
+        assert!(err.to_string().contains("isn't valid text"));
+
+        let err =
+            make_dir_with_home(mkdir_request(&alias, "child"), Some(&home), None).unwrap_err();
+        assert_eq!(coded_code(&err), "invalid_path");
     }
 }

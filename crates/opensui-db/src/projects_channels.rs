@@ -340,6 +340,126 @@ impl Database {
         self.list_project_agents(project_id).await
     }
 
+    /// Atomically add one agent to a project team or update that agent's role. The
+    /// transaction itself is the concurrency boundary: concurrent single-agent upserts
+    /// must merge rather than replacing each other's roster entries.
+    pub async fn upsert_project_agent(
+        &self,
+        project_id: &str,
+        agent_id: &str,
+        req: UpsertProjectAgentRequest,
+    ) -> DbResult<Vec<ProjectAgentAssignment>> {
+        require_nonempty(agent_id, "project agent id")?;
+        let role = req
+            .role_in_project
+            .as_deref()
+            .unwrap_or("member")
+            .trim()
+            .to_string();
+        require_nonempty(&role, "project agent role")?;
+        let make_primary = req.is_primary.unwrap_or(false);
+        let make_primary_if_none = req.make_primary_if_none.unwrap_or(false);
+
+        let now = fmt_dt(Utc::now());
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let project_exists: Option<String> =
+            sqlx::query_scalar("SELECT id FROM projects WHERE id = ?")
+                .bind(project_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if project_exists.is_none() {
+            return Err(DbError::NotFound(format!("project {project_id}")));
+        }
+        let agent_exists: Option<String> = sqlx::query_scalar("SELECT id FROM agents WHERE id = ?")
+            .bind(agent_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if agent_exists.is_none() {
+            return Err(DbError::NotFound(format!("agent {agent_id}")));
+        }
+
+        let existing_primary: Option<i64> = sqlx::query_scalar(
+            "SELECT is_primary FROM project_agents WHERE project_id = ? AND agent_id = ?",
+        )
+        .bind(project_id)
+        .bind(agent_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let other_primary_count: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*) FROM project_agents
+            WHERE project_id = ? AND agent_id <> ? AND is_primary != 0
+            "#,
+        )
+        .bind(project_id)
+        .bind(agent_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let primary = if make_primary {
+            sqlx::query(
+                r#"
+                UPDATE project_agents
+                SET is_primary = 0
+                WHERE project_id = ? AND agent_id <> ? AND is_primary != 0
+                "#,
+            )
+            .bind(project_id)
+            .bind(agent_id)
+            .execute(&mut *tx)
+            .await?;
+            true
+        } else if existing_primary.is_some_and(|value| value != 0) {
+            true
+        } else {
+            make_primary_if_none && other_primary_count == 0
+        };
+
+        if existing_primary.is_some() {
+            sqlx::query(
+                r#"
+                UPDATE project_agents
+                SET role_in_project = ?, is_primary = ?
+                WHERE project_id = ? AND agent_id = ?
+                "#,
+            )
+            .bind(&role)
+            .bind(if primary { 1i64 } else { 0i64 })
+            .bind(project_id)
+            .bind(agent_id)
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            sqlx::query(
+                r#"
+                INSERT INTO project_agents (
+                    project_id, agent_id, role_in_project, is_primary, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                "#,
+            )
+            .bind(project_id)
+            .bind(agent_id)
+            .bind(&role)
+            .bind(if primary { 1i64 } else { 0i64 })
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        let rows = sqlx::query(
+            r#"
+            SELECT * FROM project_agents
+            WHERE project_id = ?
+            ORDER BY is_primary DESC, created_at ASC, agent_id ASC
+            "#,
+        )
+        .bind(project_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        rows.into_iter().map(row_to_project_agent).collect()
+    }
+
     pub async fn remove_project_agent(&self, project_id: &str, agent_id: &str) -> DbResult<bool> {
         let result =
             sqlx::query("DELETE FROM project_agents WHERE project_id = ? AND agent_id = ?")
@@ -2422,6 +2542,254 @@ mod tests {
             unchanged_project.repo_path,
             Some(format!("/repos/{}", project.slug))
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_single_agent_upserts_both_survive() {
+        let (_dir, db) = wal_test_db().await;
+        let project = db
+            .create_project(project_request("team-merge"))
+            .await
+            .unwrap();
+        let first = create_test_agent(&db, "team-first").await;
+        let second = create_test_agent(&db, "team-second").await;
+
+        let db_first = db.clone();
+        let db_second = db.clone();
+        let project_first = project.id.clone();
+        let project_second = project.id.clone();
+        let first_id = first.id.clone();
+        let second_id = second.id.clone();
+        let (first_result, second_result) = tokio::join!(
+            async move {
+                db_first
+                    .upsert_project_agent(
+                        &project_first,
+                        &first_id,
+                        UpsertProjectAgentRequest {
+                            role_in_project: Some("lead".into()),
+                            ..UpsertProjectAgentRequest::default()
+                        },
+                    )
+                    .await
+            },
+            async move {
+                db_second
+                    .upsert_project_agent(
+                        &project_second,
+                        &second_id,
+                        UpsertProjectAgentRequest {
+                            role_in_project: Some("reviewer".into()),
+                            ..UpsertProjectAgentRequest::default()
+                        },
+                    )
+                    .await
+            }
+        );
+        first_result.unwrap();
+        second_result.unwrap();
+
+        let roster = db.list_project_agents(&project.id).await.unwrap();
+        assert_eq!(roster.len(), 2);
+        assert!(roster
+            .iter()
+            .any(|row| row.agent_id == first.id && row.role_in_project == "lead"));
+        assert!(roster
+            .iter()
+            .any(|row| row.agent_id == second.id && row.role_in_project == "reviewer"));
+    }
+
+    #[tokio::test]
+    async fn reupsert_same_agent_changes_role_and_preserves_other_fields() {
+        let (_dir, db) = wal_test_db().await;
+        let project = db
+            .create_project(project_request("team-update"))
+            .await
+            .unwrap();
+        let target = create_test_agent(&db, "target").await;
+        let other = create_test_agent(&db, "other").await;
+        db.upsert_project_agent(
+            &project.id,
+            &other.id,
+            UpsertProjectAgentRequest {
+                role_in_project: Some("observer".into()),
+                ..UpsertProjectAgentRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+        let initial = db
+            .upsert_project_agent(
+                &project.id,
+                &target.id,
+                UpsertProjectAgentRequest {
+                    role_in_project: Some("lead".into()),
+                    is_primary: Some(true),
+                    ..UpsertProjectAgentRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        let initial_target = initial
+            .iter()
+            .find(|row| row.agent_id == target.id)
+            .unwrap()
+            .clone();
+        let initial_other = initial
+            .iter()
+            .find(|row| row.agent_id == other.id)
+            .unwrap()
+            .clone();
+
+        let updated = db
+            .upsert_project_agent(
+                &project.id,
+                &target.id,
+                UpsertProjectAgentRequest {
+                    role_in_project: Some("reviewer".into()),
+                    ..UpsertProjectAgentRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        let updated_target = updated
+            .iter()
+            .find(|row| row.agent_id == target.id)
+            .unwrap();
+        assert_eq!(updated_target.role_in_project, "reviewer");
+        assert!(updated_target.is_primary);
+        assert_eq!(updated_target.created_at, initial_target.created_at);
+        let updated_other = updated.iter().find(|row| row.agent_id == other.id).unwrap();
+        assert_eq!(updated_other, &initial_other);
+    }
+
+    #[tokio::test]
+    async fn upsert_primary_rules_are_atomic_and_exact() {
+        let (_dir, db) = wal_test_db().await;
+        let project = db
+            .create_project(project_request("team-primary"))
+            .await
+            .unwrap();
+        let first = create_test_agent(&db, "primary-first").await;
+        let second = create_test_agent(&db, "primary-second").await;
+
+        let roster = db
+            .upsert_project_agent(
+                &project.id,
+                &first.id,
+                UpsertProjectAgentRequest {
+                    make_primary_if_none: Some(true),
+                    ..UpsertProjectAgentRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            roster
+                .iter()
+                .find(|row| row.agent_id == first.id)
+                .unwrap()
+                .is_primary
+        );
+        assert_eq!(roster[0].role_in_project, "member");
+
+        let roster = db
+            .upsert_project_agent(
+                &project.id,
+                &second.id,
+                UpsertProjectAgentRequest {
+                    make_primary_if_none: Some(true),
+                    ..UpsertProjectAgentRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            !roster
+                .iter()
+                .find(|row| row.agent_id == second.id)
+                .unwrap()
+                .is_primary
+        );
+
+        let roster = db
+            .upsert_project_agent(
+                &project.id,
+                &second.id,
+                UpsertProjectAgentRequest {
+                    is_primary: Some(true),
+                    ..UpsertProjectAgentRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            roster
+                .iter()
+                .find(|row| row.agent_id == second.id)
+                .unwrap()
+                .is_primary
+        );
+        assert!(
+            !roster
+                .iter()
+                .find(|row| row.agent_id == first.id)
+                .unwrap()
+                .is_primary
+        );
+        assert_eq!(
+            roster.iter().filter(|row| row.is_primary).count(),
+            1,
+            "exactly one primary must remain"
+        );
+
+        let roster = db
+            .upsert_project_agent(
+                &project.id,
+                &first.id,
+                UpsertProjectAgentRequest {
+                    make_primary_if_none: Some(true),
+                    ..UpsertProjectAgentRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            !roster
+                .iter()
+                .find(|row| row.agent_id == first.id)
+                .unwrap()
+                .is_primary
+        );
+    }
+
+    #[tokio::test]
+    async fn upsert_project_agent_reports_missing_project_or_agent() {
+        let (_dir, db) = wal_test_db().await;
+        let project = db
+            .create_project(project_request("team-missing"))
+            .await
+            .unwrap();
+        let agent = create_test_agent(&db, "existing-agent").await;
+
+        let err = db
+            .upsert_project_agent(
+                "missing-project",
+                &agent.id,
+                UpsertProjectAgentRequest::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DbError::NotFound(message) if message == "project missing-project"));
+        let err = db
+            .upsert_project_agent(
+                &project.id,
+                "missing-agent",
+                UpsertProjectAgentRequest::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DbError::NotFound(message) if message == "agent missing-agent"));
     }
 
     #[tokio::test]

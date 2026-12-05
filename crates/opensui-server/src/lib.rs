@@ -23,8 +23,8 @@ use opensui_protocol::{
     AcpAgentConfigUpdateRequest, AgentStatus, AttentionKind, BrowseDirRequest, CreateAgentRequest,
     CreateLineChannelRequest, CreateProjectRequest, CreatedBy, DelegateTaskRequest, MakeDirRequest,
     ProjectAgentAssignmentInput, ProjectSummary, ProviderAuthMethod, QueueMode, UpdateAgentRequest,
-    UpdateLineChannelRequest, UpdateProjectRequest, UpdateThreadExecutionRequest, WorkState,
-    WsServerEvent,
+    UpdateLineChannelRequest, UpdateProjectRequest, UpdateThreadExecutionRequest,
+    UpsertProjectAgentRequest, WorkState, WsServerEvent,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -605,7 +605,7 @@ pub fn build_router_with_web_dist_and_allowed_hosts(
         .route("/api/projects/{project_id}/agents", put(set_project_agents))
         .route(
             "/api/projects/{project_id}/agents/{agent_id}",
-            delete(remove_project_agent),
+            put(upsert_project_agent).delete(remove_project_agent),
         )
         .route(
             "/api/channels/line",
@@ -3432,6 +3432,19 @@ async fn set_project_agents(
     Ok(Json(json!({ "agents": agents })))
 }
 
+async fn upsert_project_agent(
+    State(state): State<AppState>,
+    Path((project_id, agent_id)): Path<(String, String)>,
+    Json(req): Json<UpsertProjectAgentRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let agents = state
+        .engine
+        .upsert_project_agent(&project_id, &agent_id, req)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok(Json(json!({ "agents": agents })))
+}
+
 async fn remove_project_agent(
     State(state): State<AppState>,
     Path((project_id, agent_id)): Path<(String, String)>,
@@ -3905,7 +3918,7 @@ fn coded_status(code: &str, folder_not_found_status: StatusCode) -> StatusCode {
         "folder_not_found" => folder_not_found_status,
         "permission_denied" => StatusCode::FORBIDDEN,
         "timeout" => StatusCode::GATEWAY_TIMEOUT,
-        "already_exists" | "project_path_taken" => StatusCode::CONFLICT,
+        "already_exists" | "project_path_taken" | "slug_taken" => StatusCode::CONFLICT,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -3927,6 +3940,9 @@ fn typed_api_err(
     );
     if let Some(project_id) = &coded.project_id {
         body.insert("project_id".into(), json!(project_id));
+    }
+    if let Some(slug) = &coded.slug {
+        body.insert("slug".into(), json!(slug));
     }
     let mut response = (
         coded_status(coded.code, folder_not_found_status),
