@@ -12,6 +12,11 @@ import { useWorkspace, WorkspaceProvider, type ConnectionMode } from '../state/w
 import type {
   Agent,
   ApplicationCatalogEntry,
+  BrowseDirRequest,
+  BrowseDirResponse,
+  DirEntryInfo,
+  DiscoverProjectsResponse,
+  MakeDirRequest,
   ApplicationToolGrantSnapshot,
   AttentionItem,
   CreateApplicationRequest,
@@ -268,6 +273,103 @@ function isGithubDotComPostingTarget(pr: Pick<ForgePrSummaryDto, 'provider' | 'h
   return pr.provider?.toLowerCase() === 'github' && pr.host?.toLowerCase() === 'github.com';
 }
 
+function fsEntry(name: string, path: string, options: Partial<Omit<DirEntryInfo, 'name' | 'path'>> = {}): DirEntryInfo {
+  return {
+    name,
+    path,
+    is_git_repo: options.is_git_repo ?? false,
+    git_branch: options.git_branch ?? null,
+    is_symlink: options.is_symlink ?? false,
+    hidden: options.hidden ?? name.startsWith('.'),
+  };
+}
+
+interface FakeFsDirectory {
+  entries: DirEntryInfo[];
+  gitBranch?: string | null;
+  permissionDenied?: boolean;
+}
+
+function seedFakeFilesystem(): Record<string, FakeFsDirectory> {
+  const home = '/home/demo';
+  return {
+    '/': { entries: [fsEntry('home', '/home'), fsEntry('workspace', '/workspace')] },
+    '/home': { entries: [fsEntry('demo', home)] },
+    [home]: {
+      entries: [
+        fsEntry('projects', `${home}/projects`),
+        fsEntry('Documents', `${home}/Documents`),
+        fsEntry('Downloads', `${home}/Downloads`),
+        fsEntry('.config', `${home}/.config`),
+      ],
+    },
+    [`${home}/Documents`]: { entries: [], permissionDenied: true },
+    [`${home}/Downloads`]: { entries: [] },
+    [`${home}/.config`]: { entries: [] },
+    [`${home}/projects`]: {
+      entries: [
+        fsEntry('tea-shop', `${home}/projects/tea-shop`, { is_git_repo: true, git_branch: 'main' }),
+        fsEntry('open-cafe', `${home}/projects/open-cafe`, { is_git_repo: true, git_branch: 'develop' }),
+        fsEntry('plain-notes', `${home}/projects/plain-notes`),
+        fsEntry('.hidden-lab', `${home}/projects/.hidden-lab`, { is_git_repo: true, git_branch: 'experiment' }),
+      ],
+    },
+    [`${home}/projects/tea-shop`]: { gitBranch: 'main', entries: [fsEntry('web', `${home}/projects/tea-shop/web`), fsEntry('server', `${home}/projects/tea-shop/server`)] },
+    [`${home}/projects/tea-shop/web`]: { entries: [] },
+    [`${home}/projects/tea-shop/server`]: { entries: [] },
+    [`${home}/projects/open-cafe`]: { gitBranch: 'develop', entries: [fsEntry('app', `${home}/projects/open-cafe/app`)] },
+    [`${home}/projects/open-cafe/app`]: { entries: [] },
+    [`${home}/projects/plain-notes`]: { entries: [] },
+    [`${home}/projects/.hidden-lab`]: { gitBranch: 'experiment', entries: [] },
+    '/workspace': {
+      entries: [
+        fsEntry('opensui-mobile', '/workspace/opensui-mobile', { is_git_repo: true, git_branch: 'main' }),
+        fsEntry('opensui-ops', '/workspace/opensui-ops', { is_git_repo: true, git_branch: 'main' }),
+        fsEntry('erp-modernization', '/workspace/erp-modernization'),
+      ],
+    },
+    '/workspace/opensui-mobile': { gitBranch: 'main', entries: [fsEntry('app', '/workspace/opensui-mobile/app')] },
+    '/workspace/opensui-mobile/app': { entries: [] },
+    '/workspace/opensui-ops': { gitBranch: 'main', entries: [] },
+    '/workspace/erp-modernization': { entries: [] },
+  };
+}
+
+function normalizeFsPath(input: string | null | undefined, home = '/home/demo'): string {
+  const trimmed = (input ?? '').trim();
+  if (trimmed.includes('\0')) throw Object.assign(new Error('That path is not valid.'), { fsStatus: 400, fsCode: 'invalid_path' });
+  let value = trimmed || home;
+  if (value === '~') value = home;
+  else if (value.startsWith('~/')) value = `${home}/${value.slice(2)}`;
+  else if (value.startsWith('~')) throw Object.assign(new Error('OpenSUI can only browse your own home folder.'), { fsStatus: 400, fsCode: 'invalid_path' });
+  if (!value.startsWith('/')) throw Object.assign(new Error('Use an absolute path, or start with ~ for your home folder.'), { fsStatus: 400, fsCode: 'invalid_path' });
+  const parts: string[] = [];
+  for (const part of value.split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') parts.pop();
+    else parts.push(part);
+  }
+  return `/${parts.join('/')}`;
+}
+
+function fsError(error: unknown): { status: number; code: string; message: string } {
+  const candidate = error as { fsStatus?: number; fsCode?: string; message?: string };
+  return {
+    status: candidate.fsStatus ?? 500,
+    code: candidate.fsCode ?? 'fs_error',
+    message: candidate.message ?? 'Folder browsing failed.',
+  };
+}
+
+function fsErrorBody(error: unknown): Response {
+  const detail = fsError(error);
+  return json({ error: detail.code, message: detail.message }, detail.status);
+}
+
+function canonicalProjectPath(value: string): string {
+  return normalizeFsPath(value).replace(/[\\/]+$/, '') || '/';
+}
+
 export function createFakeDaemon() {
   const data = {
     providerInstances: [providerInstance()],
@@ -291,6 +393,7 @@ export function createFakeDaemon() {
     forgePrs: [pullRequest()],
     devices: [] as ConnectDeviceDto[],
     projects: [] as ProjectSummary[],
+    fsDirs: seedFakeFilesystem(),
     checkpoints: { live_thread: [checkpoint()] } as Record<string, TurnCheckpoint[]>,
     projectAgents: {} as Record<string, ProjectAgentAssignment[]>,
     lineChannels: [] as LineChannelRecord[],
@@ -309,6 +412,91 @@ export function createFakeDaemon() {
   // restore, or replacement rotate the id explicitly; everything the daemon answers —
   // HTTP responses and websocket hellos — is stamped with the current one.
   let bootId = 'boot-test-default';
+
+  const fsHome = '/home/demo';
+  const fsDisplayPath = (path: string) => path === fsHome ? '~' : path.startsWith(`${fsHome}/`) ? `~/${path.slice(fsHome.length + 1)}` : path;
+  const fsParent = (path: string) => {
+    if (path === '/') return null;
+    const index = path.lastIndexOf('/');
+    return index <= 0 ? '/' : path.slice(0, index);
+  };
+  const browseFs = (body: BrowseDirRequest): BrowseDirResponse => {
+    const path = normalizeFsPath(body.path, fsHome);
+    const directory = data.fsDirs[path];
+    if (!directory) throw Object.assign(new Error("That folder doesn't exist on this computer."), { fsStatus: 404, fsCode: 'folder_not_found' });
+    if (directory.permissionDenied) throw Object.assign(new Error("OpenSUI can't open that folder (permission denied)."), { fsStatus: 403, fsCode: 'permission_denied' });
+    const entries = [...directory.entries]
+      .filter((item) => body.show_hidden || !item.hidden)
+      .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+    return {
+      path,
+      display_path: fsDisplayPath(path),
+      parent: fsParent(path),
+      home: fsHome,
+      roots: ['/'],
+      host_label: 'fake-daemon',
+      is_git_repo: Object.prototype.hasOwnProperty.call(directory, 'gitBranch'),
+      git_branch: directory.gitBranch ?? null,
+      entries: entries.slice(0, 2_000),
+      truncated: entries.length > 2_000,
+    };
+  };
+  const discoverFsProjects = (): DiscoverProjectsResponse => {
+    const existing = new Map(data.projects.filter((project) => !project.archived_at && project.repo_path.trim()).map((project) => [canonicalProjectPath(project.repo_path), project.id]));
+    const activity: Record<string, string | null> = {
+      '/workspace/opensui-mobile': '2026-11-26T10:00:00.000Z',
+      '/workspace/opensui-ops': '2026-11-23T10:00:00.000Z',
+      '/home/demo/projects/tea-shop': '2026-11-28T09:00:00.000Z',
+      '/home/demo/projects/open-cafe': '2026-11-19T10:00:00.000Z',
+    };
+    const candidates = Object.entries(data.fsDirs)
+      .filter(([, directory]) => Object.prototype.hasOwnProperty.call(directory, 'gitBranch'))
+      .map(([path, directory]) => ({
+        name: path.split('/').filter(Boolean).pop() ?? path,
+        path,
+        display_path: fsDisplayPath(path),
+        git_branch: directory.gitBranch ?? null,
+        last_activity_at: activity[path] ?? null,
+        existing_project_id: existing.get(canonicalProjectPath(path)) ?? null,
+      }))
+      .sort((a, b) => (b.last_activity_at ?? '').localeCompare(a.last_activity_at ?? '') || a.name.localeCompare(b.name));
+    return { host_label: 'fake-daemon', roots_scanned: ['~', '/workspace'], candidates, truncated: false };
+  };
+  const makeFsDirectory = (body: MakeDirRequest): { path: string } => {
+    const parent = normalizeFsPath(body.parent, fsHome);
+    const directory = data.fsDirs[parent];
+    if (!directory) throw Object.assign(new Error("That folder doesn't exist on this computer."), { fsStatus: 404, fsCode: 'folder_not_found' });
+    if (directory.permissionDenied) throw Object.assign(new Error("OpenSUI can't open that folder (permission denied)."), { fsStatus: 403, fsCode: 'permission_denied' });
+    if (parent === '/') throw Object.assign(new Error("OpenSUI can't create project folders at the filesystem root here."), { fsStatus: 400, fsCode: 'protected_path' });
+    const name = body.name.trim().replace(/\s+/g, ' ');
+    if (!name || name === '.' || name === '..' || /[\/ ]/.test(name)) throw Object.assign(new Error('Use a simple folder name without slashes.'), { fsStatus: 400, fsCode: 'invalid_name' });
+    const path = `${parent === '/' ? '' : parent}/${name}`;
+    if (data.fsDirs[path] || directory.entries.some((item) => item.name.toLowerCase() === name.toLowerCase())) {
+      throw Object.assign(new Error('A folder with that name already exists.'), { fsStatus: 409, fsCode: 'already_exists' });
+    }
+    directory.entries.push(fsEntry(name, path));
+    data.fsDirs[path] = { entries: [] };
+    return { path };
+  };
+  const validateProjectRepoPath = (value: unknown, currentProjectId?: string): string | Response => {
+    if (value === undefined) return undefined as unknown as string;
+    const raw = String(value ?? '').trim();
+    if (!raw) return raw;
+    let canonical: string;
+    try {
+      canonical = canonicalProjectPath(raw);
+    } catch (error) {
+      const detail = fsError(error);
+      return json({ error: detail.code, message: detail.message }, 400);
+    }
+    if (canonical === '/' || canonical === '/home/demo/.opensui' || canonical.startsWith('/home/demo/.opensui/')) {
+      return json({ error: 'protected_path', message: "OpenSUI's own data folder can't be a project." }, 400);
+    }
+    if (!data.fsDirs[canonical]) return json({ error: 'folder_not_found', message: "That folder doesn't exist on this computer." }, 400);
+    const taken = data.projects.find((project) => project.id !== currentProjectId && !project.archived_at && project.repo_path.trim() && canonicalProjectPath(project.repo_path) === canonical);
+    if (taken) return json({ error: 'project_path_taken', message: `Project “${taken.name}” already uses this folder.`, project_id: taken.id }, 409);
+    return canonical;
+  };
 
   const builtIn = (call: RecordedCall): Response => {
     const path = call.path.split('?')[0];
@@ -355,7 +543,13 @@ export function createFakeDaemon() {
         });
       }
       if (call.method === 'PATCH') {
-        Object.assign(project, call.body ?? {}, { id: project.id, updated_at: now() });
+        const patchBody = { ...(call.body ?? {}) } as Record<string, unknown>;
+        if (Object.prototype.hasOwnProperty.call(patchBody, 'repo_path')) {
+          const validRepoPath = validateProjectRepoPath(patchBody.repo_path, projectId);
+          if (validRepoPath instanceof Response) return validRepoPath;
+          patchBody.repo_path = validRepoPath;
+        }
+        Object.assign(project, patchBody, { id: project.id, updated_at: now() });
         return json({ project });
       }
       if (call.method === 'DELETE') {
@@ -368,13 +562,15 @@ export function createFakeDaemon() {
       if (call.method === 'GET') return json({ projects: data.projects });
       if (call.method === 'POST') {
         const body = (call.body ?? {}) as Partial<ProjectSummary> & { name: string; repo_path: string };
+        const validRepoPath = validateProjectRepoPath(body.repo_path);
+        if (validRepoPath instanceof Response) return validRepoPath;
         const stamp = now();
         const project: ProjectSummary = {
           id: `proj_${data.projects.length + 1}`,
           name: body.name,
           slug: body.slug || slugify(body.name),
           description: body.description ?? null,
-          repo_path: body.repo_path,
+          repo_path: validRepoPath,
           default_branch: body.default_branch || 'main',
           aliases: body.aliases ?? [],
           tags: body.tags ?? [],
@@ -984,9 +1180,40 @@ export function createFakeDaemon() {
         return json(data.providers);
       case 'GET /api/agents':
         return json(data.agents);
+      case 'POST /api/fs/browse':
+        try {
+          return json(browseFs((call.body ?? {}) as BrowseDirRequest));
+        } catch (error) {
+          return fsErrorBody(error);
+        }
+      case 'POST /api/fs/discover-projects':
+        return json(discoverFsProjects());
+      case 'POST /api/fs/mkdir':
+        try {
+          return json(makeFsDirectory((call.body ?? {}) as MakeDirRequest), 201);
+        } catch (error) {
+          return fsErrorBody(error);
+        }
       case 'POST /api/fs/validate-dir': {
         const requested = String((call.body as { path?: string } | undefined)?.path ?? '');
-        return json({ valid: requested.startsWith('/'), exists: requested.startsWith('/'), is_dir: true, is_git_repo: requested.includes('service-api'), canonical_path: requested, git_branch: requested.includes('service-api') ? 'main' : null, message: requested.startsWith('/') ? 'Directory is ready.' : 'Use an absolute path.' });
+        let exists = false;
+        let canonical: string | null = null;
+        try {
+          canonical = normalizeFsPath(requested, fsHome);
+          exists = Boolean(data.fsDirs[canonical]);
+        } catch {
+          exists = false;
+        }
+        const git = canonical ? data.fsDirs[canonical] : undefined;
+        return json({
+          valid: requested.startsWith('/') && exists,
+          exists,
+          is_dir: exists,
+          is_git_repo: Boolean(git && Object.prototype.hasOwnProperty.call(git, 'gitBranch')),
+          canonical_path: canonical,
+          git_branch: git?.gitBranch ?? null,
+          message: requested.startsWith('/') ? (exists ? 'Directory is ready.' : "That folder doesn't exist on this computer.") : 'Use an absolute path.',
+        });
       }
       case 'POST /api/index/scan':
         return json({ repo_index_id: 'idx_fake', file_count: 12, symbol_count: 34, edge_count: 8, chunk_count: 20, recipe_count: 2, cache_hit: false });

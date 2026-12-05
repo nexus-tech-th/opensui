@@ -1,5 +1,5 @@
-import { api, isUnauthorizedError } from '../lib/api';
-import { createDemoWorkspace } from '../lib/demo-data';
+import { api, ApiError, isUnauthorizedError } from '../lib/api';
+import { createDemoProjects, createDemoWorkspace } from '../lib/demo-data';
 import { normalizeConnectDevice, normalizeMissionSummary, normalizeProviders } from '../lib/wire';
 import type {
   Agent,
@@ -10,6 +10,7 @@ import type {
   KnowledgeDirectiveDto,
   MissionSummaryDto,
   PlaybookSummaryDto,
+  ProjectSummary,
   ProviderCapability,
   QuotaCostsResponse,
   QuotaLimitsResponse,
@@ -27,6 +28,8 @@ export interface WorkspaceSnapshot {
   attention: AttentionItem[];
   missions: MissionSummaryDto[];
   playbooks: PlaybookSummaryDto[];
+  projects: ProjectSummary[];
+  projectsUnsupported: boolean;
   quotaLimits: QuotaLimitsResponse | null;
   quotaCosts: QuotaCostsResponse | null;
   knowledgeDirectives: KnowledgeDirectiveDto[];
@@ -44,6 +47,7 @@ export type PanelKey =
   | 'providers'
   | 'missions'
   | 'playbooks'
+  | 'projects'
   | 'quotaLimits'
   | 'quotaCosts'
   | 'knowledge'
@@ -61,6 +65,7 @@ export const PANEL_LABELS: Record<PanelKey, string> = {
   providers: 'provider status',
   missions: 'missions',
   playbooks: 'playbooks',
+  projects: 'team projects',
   quotaLimits: 'quota limits',
   quotaCosts: 'cost totals',
   knowledge: 'knowledge directives',
@@ -90,6 +95,17 @@ export const PANEL_LOADERS: Record<PanelKey, (client: WorkspaceApiClient) => Pro
     missions: list<unknown>(await client.listMissions(), 'missions').map((mission) => normalizeMissionSummary(mission)),
   }),
   playbooks: async (client) => ({ playbooks: list<PlaybookSummaryDto>(await client.listPlaybooks(), 'playbooks') }),
+  projects: async (client) => {
+    try {
+      const reply = await client.listProjects();
+      return { projects: list<ProjectSummary>(reply.projects ?? [], 'team projects'), projectsUnsupported: false };
+    } catch (error) {
+      if (error instanceof ApiError && (error.status === 404 || error.status === 405)) {
+        return { projects: [], projectsUnsupported: true };
+      }
+      throw error;
+    }
+  },
   quotaLimits: async (client) => {
     const reply = record<QuotaLimitsResponse>(await client.getQuotaLimits(), 'quota limits');
     return { quotaLimits: { ...reply, providers: list(reply.providers, 'quota limits') } };
@@ -126,6 +142,8 @@ export function createEmptySnapshot(): WorkspaceSnapshot {
     attention: [],
     missions: [],
     playbooks: [],
+    projects: [],
+    projectsUnsupported: false,
     quotaLimits: null,
     quotaCosts: null,
     knowledgeDirectives: [],
@@ -259,7 +277,7 @@ export async function fetchLiveWorkspaceSnapshot(
 }
 
 export function createDemoWorkspaceSnapshot(): WorkspaceSnapshot {
-  return createDemoWorkspace();
+  return { ...createDemoWorkspace(), projects: createDemoProjects(), projectsUnsupported: false };
 }
 
 export interface WorkspaceHydrationResult extends LiveSnapshotResult {
