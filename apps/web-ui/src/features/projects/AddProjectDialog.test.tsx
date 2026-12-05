@@ -334,7 +334,7 @@ describe('Add project flow', () => {
     await waitFor(() => expect(harness.value().state.activeView).toBe('home'));
   });
 
-  it('opens Studio prefilled and binding summon creates a project Main Chat and merges the roster', async () => {
+  it('opens Studio prefilled and binding summon creates a project Main Chat and atomically joins the roster', async () => {
     const daemon = installFakeDaemon();
     seedWorkspace(daemon);
     const harness = await renderAddFlow(daemon, { studio: true });
@@ -360,10 +360,17 @@ describe('Add project flow', () => {
 
     await waitFor(() => expect(daemon.callsTo('POST', '/api/threads')).toHaveLength(1));
     expect(daemon.callsTo('POST', '/api/threads')[0].body).toMatchObject({ project_id: createdProjectId, repo_path: '/workspace/erp-modernization' });
-    await waitFor(() => expect(daemon.callsTo('PUT', `/api/projects/${createdProjectId}/agents`)).toHaveLength(1));
-    const roster = daemon.callsTo('PUT', `/api/projects/${createdProjectId}/agents`)[0].body as { agents: Array<{ agent_id: string; is_primary: boolean }> };
-    expect(roster.agents.map((item) => item.agent_id)).toEqual(expect.arrayContaining(['agent_existing', expect.any(String)]));
-    expect(roster.agents.find((item) => item.agent_id === 'agent_existing')?.is_primary).toBe(true);
+    const createdAgentId = daemon.data.agents.at(-1)?.id ?? '';
+    await waitFor(() => expect(daemon.callsTo('PUT', `/api/projects/${createdProjectId}/agents/${createdAgentId}`)).toHaveLength(1));
+    expect(daemon.callsTo('PUT', `/api/projects/${createdProjectId}/agents`)).toHaveLength(0);
+    expect(daemon.callsTo('PUT', `/api/projects/${createdProjectId}/agents/${createdAgentId}`)[0].body).toEqual({
+      role_in_project: 'Mobile QA',
+      make_primary_if_none: true,
+    });
+    const roster = daemon.data.projectAgents[createdProjectId];
+    expect(roster.map((item) => item.agent_id)).toEqual(expect.arrayContaining(['agent_existing', createdAgentId]));
+    expect(roster.find((item) => item.agent_id === 'agent_existing')?.is_primary).toBe(true);
+    expect(roster.find((item) => item.agent_id === createdAgentId)).toMatchObject({ role_in_project: 'Mobile QA', is_primary: false });
     expect(harness.value().state.studioOpen).toBe(false);
   });
 

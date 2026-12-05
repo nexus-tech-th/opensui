@@ -1822,6 +1822,12 @@ export interface ProjectAgentAssignmentInput {
   is_primary: boolean;
 }
 
+export interface ProjectAgentUpsertRequest {
+  role_in_project?: string;
+  is_primary?: boolean;
+  make_primary_if_none?: boolean;
+}
+
 export type ThreadRecord = Thread;
 
 export interface ProjectDetailResponse {

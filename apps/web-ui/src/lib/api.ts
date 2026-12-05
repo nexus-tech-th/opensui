@@ -89,6 +89,7 @@ import type {
   ProjectAgentsResponse,
   ProjectAgentAssignment,
   ProjectAgentAssignmentInput,
+  ProjectAgentUpsertRequest,
   ProjectDetailResponse,
   ProjectResponse,
   ProjectSummary,
@@ -1245,6 +1246,12 @@ export const api = {
     project: normalizeProjectSummary(unwrapNamedValue(await patch<unknown>(`/api/projects/${encodeId(projectId)}`, body), 'project')),
   }),
   deleteProject: (projectId: string) => del<{ deleted: boolean }>(`/api/projects/${encodeId(projectId)}`),
+  upsertProjectAgent: async (projectId: string, agentId: string, body: ProjectAgentUpsertRequest = {}): Promise<ProjectAgentsResponse> => ({
+    agents: unwrapArray<ProjectAgentAssignment>(await request<unknown>(`/api/projects/${encodeId(projectId)}/agents/${encodeId(agentId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }), ['agents']),
+  }),
   setProjectAgents: async (projectId: string, agents: ProjectAgentAssignmentInput[]): Promise<ProjectAgentsResponse> => ({
     agents: unwrapArray<ProjectAgentAssignment>(await request<unknown>(`/api/projects/${encodeId(projectId)}/agents`, {
       method: 'PUT',

@@ -531,6 +531,34 @@ export function createFakeDaemon() {
     const projectAgentsRoute = /^\/api\/projects\/([^/]+)\/agents(?:\/([^/]+))?$/.exec(path);
     if (projectAgentsRoute) {
       const [, projectId, agentId] = projectAgentsRoute;
+      if (call.method === 'PUT' && agentId) {
+        const body = (call.body ?? {}) as { role_in_project?: string; is_primary?: boolean; make_primary_if_none?: boolean };
+        const stamp = now();
+        const roster = [...(data.projectAgents[projectId] ?? [])];
+        const index = roster.findIndex((assignment) => assignment.agent_id === agentId);
+        const existing = index >= 0 ? roster[index] : null;
+        const assignment: ProjectAgentAssignment = existing
+          ? { ...existing, role_in_project: body.role_in_project ?? existing.role_in_project, updated_at: stamp }
+          : {
+              project_id: projectId,
+              agent_id: agentId,
+              role_in_project: body.role_in_project ?? 'member',
+              is_primary: false,
+              created_at: stamp,
+              updated_at: stamp,
+            };
+        if (typeof body.is_primary === 'boolean') assignment.is_primary = body.is_primary;
+        if (assignment.is_primary) {
+          for (const item of roster) {
+            if (item.agent_id !== agentId) item.is_primary = false;
+          }
+        }
+        if (index >= 0) roster[index] = assignment;
+        else roster.push(assignment);
+        if (body.make_primary_if_none && !roster.some((item) => item.is_primary)) assignment.is_primary = true;
+        data.projectAgents[projectId] = roster;
+        return json({ agents: roster });
+      }
       if (call.method === 'PUT') {
         const body = (call.body ?? {}) as { agents?: Array<{ agent_id: string; role_in_project: string; is_primary: boolean }> };
         const stamp = now();

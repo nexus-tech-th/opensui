@@ -1435,24 +1435,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           if (input.projectId) {
             if (current.connectionMode === 'live') {
               try {
-                // Read the current roster first and write the merged list back: binding a new droplet
-                // must never drop people already assigned to the project team.
-                const detail = await api.getProject(input.projectId);
-                const existing = detail.agents ?? [];
-                if (!existing.some((assignment) => assignment.agent_id === agent.id)) {
-                  await api.setProjectAgents(input.projectId, [
-                    ...existing.map((assignment) => ({
-                      agent_id: assignment.agent_id,
-                      role_in_project: assignment.role_in_project,
-                      is_primary: assignment.is_primary,
-                    })),
-                    {
-                      agent_id: agent.id,
-                      role_in_project: input.roleTitle.trim() || 'Droplet',
-                      is_primary: existing.length === 0,
-                    },
-                  ]);
-                }
+                await api.upsertProjectAgent(input.projectId, agent.id, {
+                  role_in_project: input.roleTitle.trim() || 'Droplet',
+                  make_primary_if_none: true,
+                });
               } catch (error) {
                 notify(`${agent.name} is here, but joining the project team failed: ${describeError(error)}`, 'error');
               }
