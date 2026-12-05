@@ -27,6 +27,7 @@ const INVALID_TEXT_PATH_MESSAGE: &str =
 const DISCOVER_MAX_DEPTH: usize = 4;
 const GIT_FILE_READ_LIMIT: u64 = 8 * 1024;
 const HEAD_READ_LIMIT: u64 = 4 * 1024;
+const GIT_CONFIG_READ_LIMIT: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DiscoverBudgets {
@@ -344,10 +345,59 @@ fn read_git_branch(git_dir: &Path) -> Option<String> {
     }
 }
 
+/// Whether a git directory's `config` sets `core.bare`. A bare repository has no work tree,
+/// even when its directory happens to be named `.git`. Git booleans: a bare key is true,
+/// an empty value is false, and the last assignment wins.
+fn git_dir_is_bare(git_dir: &Path) -> bool {
+    let Some(config) = read_limited_string(&git_dir.join("config"), GIT_CONFIG_READ_LIMIT) else {
+        return false;
+    };
+    let mut in_core = false;
+    let mut bare = false;
+    for raw_line in config.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(header) = line.strip_prefix('[') {
+            let name = header.split(']').next().unwrap_or_default().trim();
+            in_core = name.eq_ignore_ascii_case("core");
+            continue;
+        }
+        if !in_core {
+            continue;
+        }
+        let (key, value) = match line.split_once('=') {
+            Some((key, value)) => (key.trim(), Some(value)),
+            None => (line, None),
+        };
+        if !key.eq_ignore_ascii_case("bare") {
+            continue;
+        }
+        bare = match value {
+            None => true,
+            Some(value) => {
+                let value = value
+                    .split(['#', ';'])
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .trim_matches('"')
+                    .to_ascii_lowercase();
+                matches!(value.as_str(), "true" | "yes" | "on" | "1")
+            }
+        };
+    }
+    bare
+}
+
 fn git_worktree_info(dir: &Path) -> Option<GitWorktreeInfo> {
     let dotgit = dir.join(".git");
     let metadata = fs::metadata(&dotgit).ok()?;
     if metadata.is_dir() {
+        if git_dir_is_bare(&dotgit) {
+            return None;
+        }
         return Some(GitWorktreeInfo {
             branch: read_git_branch(&dotgit),
             git_dir: dotgit,
@@ -370,7 +420,16 @@ fn git_worktree_info(dir: &Path) -> Option<GitWorktreeInfo> {
     None
 }
 
+/// The work tree containing `dir`, found like `git rev-parse --is-inside-work-tree`: the
+/// nearest `.git` marker decides (a bare one means no work tree), and a path inside a git
+/// directory itself (`.git`, its objects, a submodule's `modules/` entry) is never a work tree.
 pub(crate) fn nearest_git_worktree_info(dir: &Path) -> Option<GitWorktreeInfo> {
+    if dir
+        .components()
+        .any(|component| component.as_os_str() == std::ffi::OsStr::new(".git"))
+    {
+        return None;
+    }
     for ancestor in dir.ancestors() {
         let Ok(metadata) = fs::metadata(ancestor.join(".git")) else {
             continue;
@@ -968,6 +1027,58 @@ mod tests {
         let git = path.join(".git");
         fs::create_dir_all(&git).unwrap();
         fs::write(git.join("HEAD"), head).unwrap();
+    }
+
+    #[test]
+    fn bare_git_dirs_and_paths_inside_git_dirs_are_not_work_trees() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+
+        // A bare repository stored as `<container>/.git` (for example `git clone --bare url .git`).
+        let container = root.join("container");
+        write_git_repo(&container, "ref: refs/heads/main\n");
+        fs::write(
+            container.join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = true\n",
+        )
+        .unwrap();
+        fs::create_dir_all(container.join("docs")).unwrap();
+        assert!(git_worktree_info(&container).is_none());
+        assert!(nearest_git_worktree_info(&container).is_none());
+        assert!(nearest_git_worktree_info(&container.join("docs")).is_none());
+
+        // An ordinary repository: its work tree counts, its git directory does not.
+        let repo = root.join("repo");
+        write_git_repo(&repo, "ref: refs/heads/main\n");
+        fs::write(repo.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+        fs::create_dir_all(repo.join(".git/objects")).unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        assert_eq!(
+            nearest_git_worktree_info(&repo.join("src")).and_then(|info| info.branch),
+            Some("main".to_string())
+        );
+        assert!(nearest_git_worktree_info(&repo.join(".git")).is_none());
+        assert!(nearest_git_worktree_info(&repo.join(".git/objects")).is_none());
+    }
+
+    #[test]
+    fn git_bare_flag_follows_git_boolean_rules() {
+        let temp = tempfile::tempdir().unwrap();
+        let cases = [
+            ("[core]\n\tbare\n", true),
+            ("[core]\n\tbare =\n", false),
+            ("[core]\n\tBare = Yes ; comment\n", true),
+            ("[core]\n\tbare = true\n\tbare = false\n", false),
+            ("[remote \"origin\"]\n\tbare = true\n", false),
+            ("[CORE]\n\tbare = on\n", true),
+        ];
+        for (index, (config, expected)) in cases.iter().enumerate() {
+            let git_dir = temp.path().join(format!("case-{index}"));
+            fs::create_dir_all(&git_dir).unwrap();
+            fs::write(git_dir.join("config"), config).unwrap();
+            assert_eq!(git_dir_is_bare(&git_dir), *expected, "config {config:?}");
+        }
+        assert!(!git_dir_is_bare(&temp.path().join("missing")));
     }
 
     fn coded_code(err: &EngineError) -> &'static str {
