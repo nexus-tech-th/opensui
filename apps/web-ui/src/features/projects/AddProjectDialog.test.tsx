@@ -75,7 +75,9 @@ describe('Add project flow', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: 'Browse folders…' }));
     const list = await screen.findByRole('listbox', { name: 'Folders' });
-    expect(screen.getByRole('button', { name: 'Filesystem root' })).toBeTruthy();
+    // Inside the daemon user's home the path bar starts at ~ rather than the filesystem root.
+    expect(screen.getByRole('button', { name: 'Home folder' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Filesystem root' })).toBeNull();
     expect(screen.queryByText(/^Browsing /)).toBeNull();
     expect(await within(list).findByText('projects')).toBeTruthy();
 
@@ -89,6 +91,9 @@ describe('Add project flow', () => {
     expect(await within(list).findByText('tea-shop')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: /Go up one folder/ }));
     expect(await within(list).findByText('Documents')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /Go up one folder/ }));
+    expect(await screen.findByRole('button', { name: 'Filesystem root' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Home folder' })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: /Go to home folder/ }));
     expect(await within(list).findByText('projects')).toBeTruthy();
 
