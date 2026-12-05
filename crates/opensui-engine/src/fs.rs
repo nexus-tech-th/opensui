@@ -52,9 +52,9 @@ pub(crate) struct ExistingProjectPath {
 }
 
 #[derive(Debug, Clone)]
-struct GitWorktreeInfo {
-    git_dir: PathBuf,
-    branch: Option<String>,
+pub(crate) struct GitWorktreeInfo {
+    pub(crate) git_dir: PathBuf,
+    pub(crate) branch: Option<String>,
 }
 
 fn coded(code: &'static str, message: impl Into<String>) -> EngineError {
@@ -366,6 +366,18 @@ fn git_worktree_info(dir: &Path) -> Option<GitWorktreeInfo> {
             branch: read_git_branch(&git_dir),
             git_dir,
         });
+    }
+    None
+}
+
+pub(crate) fn nearest_git_worktree_info(dir: &Path) -> Option<GitWorktreeInfo> {
+    for ancestor in dir.ancestors() {
+        let Ok(metadata) = fs::metadata(ancestor.join(".git")) else {
+            continue;
+        };
+        if metadata.is_dir() || metadata.is_file() {
+            return git_worktree_info(ancestor);
+        }
     }
     None
 }

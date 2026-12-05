@@ -3015,86 +3015,84 @@ impl OrchestratorEngine {
                 message: "path must be absolute".to_string(),
             });
         }
-        let metadata = match tokio::fs::metadata(&raw).await {
-            Ok(metadata) => metadata,
-            Err(_) => {
-                return Ok(ValidateDirResponse {
-                    valid: false,
-                    exists: false,
-                    is_dir: false,
-                    is_git_repo: false,
-                    canonical_path: None,
-                    git_branch: None,
-                    message: "path does not exist".to_string(),
-                });
-            }
+        crate::fs::run_gated_fs(
+            self.fs_io_gate.clone(),
+            Duration::from_secs(5),
+            "OpenSUI couldn't validate that folder in time.",
+            move || Ok(validate_directory_blocking(&raw)),
+        )
+        .await
+    }
+}
+
+fn validate_directory_blocking(raw: &Path) -> ValidateDirResponse {
+    let missing = |message: &str| ValidateDirResponse {
+        valid: false,
+        exists: false,
+        is_dir: false,
+        is_git_repo: false,
+        canonical_path: None,
+        git_branch: None,
+        message: message.to_string(),
+    };
+    let metadata = match std::fs::metadata(raw) {
+        Ok(metadata) => metadata,
+        Err(_) => return missing("path does not exist"),
+    };
+    if !metadata.is_dir() {
+        return ValidateDirResponse {
+            valid: false,
+            exists: true,
+            is_dir: false,
+            is_git_repo: false,
+            canonical_path: None,
+            git_branch: None,
+            message: "path exists but is not a directory".to_string(),
         };
-        if !metadata.is_dir() {
-            return Ok(ValidateDirResponse {
+    }
+    let canonical = match std::fs::canonicalize(raw).map(crate::fs::strip_verbatim_prefix) {
+        Ok(path) => path,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return missing("path does not exist");
+        }
+        Err(_) => {
+            return ValidateDirResponse {
                 valid: false,
                 exists: true,
-                is_dir: false,
+                is_dir: true,
                 is_git_repo: false,
                 canonical_path: None,
                 git_branch: None,
-                message: "path exists but is not a directory".to_string(),
-            });
+                message: "path could not be validated".to_string(),
+            };
         }
-        let canonical = tokio::fs::canonicalize(&raw).await?;
-        let canonical_string = canonical.to_string_lossy().to_string();
-        let inside_work_tree = tokio::time::timeout(
-            Duration::from_secs(2),
-            tokio::process::Command::new("git")
-                .arg("-C")
-                .arg(&canonical)
-                .args(["rev-parse", "--is-inside-work-tree"])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .output(),
-        )
-        .await;
-        let is_git_repo = canonical.join(".git").exists()
-            || matches!(
-                inside_work_tree,
-                Ok(Ok(output)) if output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "true"
-            );
-        let mut git_branch = None;
-        if is_git_repo {
-            let branch = tokio::time::timeout(
-                Duration::from_secs(2),
-                tokio::process::Command::new("git")
-                    .arg("-C")
-                    .arg(&canonical)
-                    .args(["rev-parse", "--abbrev-ref", "HEAD"])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::null())
-                    .output(),
-            )
-            .await;
-            if let Ok(Ok(output)) = branch {
-                if output.status.success() {
-                    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                    if !text.is_empty() && text != "HEAD" {
-                        git_branch = Some(text);
-                    }
-                }
-            }
-        }
-        Ok(ValidateDirResponse {
-            valid: true,
+    };
+    let Some(canonical_string) = canonical.to_str().map(str::to_string) else {
+        return ValidateDirResponse {
+            valid: false,
             exists: true,
             is_dir: true,
-            is_git_repo,
-            canonical_path: Some(canonical_string),
-            git_branch,
-            message: if is_git_repo {
-                "valid git repository directory".to_string()
-            } else {
-                "valid directory (not a git repository)".to_string()
-            },
-        })
+            is_git_repo: false,
+            canonical_path: None,
+            git_branch: None,
+            message: "OpenSUI can't use this folder because its path isn't valid text.".to_string(),
+        };
+    };
+    let git = crate::fs::nearest_git_worktree_info(&canonical);
+    let is_git_repo = git.is_some();
+    let git_branch = git.and_then(|info| info.branch);
+    ValidateDirResponse {
+        valid: true,
+        exists: true,
+        is_dir: true,
+        is_git_repo,
+        canonical_path: Some(canonical_string),
+        git_branch,
+        message: if is_git_repo {
+            "valid git repository directory".to_string()
+        } else {
+            "valid directory (not a git repository)".to_string()
+        },
     }
 }
 
