@@ -453,7 +453,7 @@ export function createFakeDaemon() {
       '/home/demo/projects/open-cafe': '2026-11-19T10:00:00.000Z',
     };
     const candidates = Object.entries(data.fsDirs)
-      .filter(([, directory]) => Object.prototype.hasOwnProperty.call(directory, 'gitBranch'))
+      .filter(([path, directory]) => Object.prototype.hasOwnProperty.call(directory, 'gitBranch') && !(path.split('/').filter(Boolean).pop() ?? '').startsWith('.'))
       .map(([path, directory]) => ({
         name: path.split('/').filter(Boolean).pop() ?? path,
         path,

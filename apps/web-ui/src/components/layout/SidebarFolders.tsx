@@ -322,9 +322,11 @@ function FolderNodeView({ node, depth, open, toggle, interactions, knownAgentIds
           <Chevron className="size-3.5 shrink-0 text-ink-3" />
           <FolderGlyph className="size-3.5 shrink-0 text-ink-3" />
           <span className="truncate">{node.name}</span>
-          <span className="ml-auto text-[10.5px] text-ink-3 tabular-nums" aria-hidden>
-            {visibleCount}
-          </span>
+          {visibleCount > 0 && (
+            <span className="ml-auto text-[10.5px] text-ink-3 tabular-nums" aria-hidden>
+              {visibleCount}
+            </span>
+          )}
         </button>
         <span className="flex shrink-0 items-center opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 max-md:opacity-100 pointer-coarse:opacity-100">
           {node.project && agents.length > 0 && (
@@ -546,11 +548,11 @@ export function SidebarFolders({ baseFolders, providerLabel }: { baseFolders: Fo
   const hasVisibleFolders = folders.some((node) => folderHasVisibleContent(node, knownAgentIds));
 
   return (
-    <section aria-label="Folders">
+    <section aria-label="Projects">
       <div className="mt-4 mb-1 flex items-center gap-1 px-1.5">
         <button type="button" onClick={() => setTreeOpen((value) => !value)} aria-expanded={treeOpen} className="flex min-h-7 min-w-0 flex-1 items-center gap-1 rounded-md py-0.5 text-left hover:bg-hover max-md:min-h-11">
           {treeOpen ? <ChevronDown className="size-3 shrink-0 text-ink-3" /> : <ChevronRight className="size-3 shrink-0 text-ink-3" />}
-          <span className="eyebrow truncate">Folders</span>
+          <span className="eyebrow truncate">Projects</span>
           {organizedCount > 0 && <span className="ml-auto text-[11px] text-ink-3 tabular-nums">{organizedCount}</span>}
         </button>
         <button
@@ -564,10 +566,11 @@ export function SidebarFolders({ baseFolders, providerLabel }: { baseFolders: Fo
         <button
           type="button"
           onClick={() => startCreateFolder(null)}
-          className="ghost-button h-7 shrink-0 px-1.5 text-[11px] max-md:min-h-11 max-md:px-2.5"
-          title="Create a group for organising droplets in the sidebar; it does not touch your files"
+          aria-label="New group"
+          className="ghost-button grid size-7 shrink-0 place-items-center px-0 text-[11px] max-md:size-11"
+          title="New group: organises droplets in the sidebar; doesn't touch your files"
         >
-          <FolderPlus className="size-3.5" /> New group
+          <FolderPlus className="size-3.5" />
         </button>
       </div>
       <div className="sr-only" role="status" aria-live="polite">{announcement}</div>

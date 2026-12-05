@@ -75,6 +75,8 @@ describe('Add project flow', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: 'Browse folders…' }));
     const list = await screen.findByRole('listbox', { name: 'Folders' });
+    expect(screen.getByRole('button', { name: 'Filesystem root' })).toBeTruthy();
+    expect(screen.queryByText(/^Browsing /)).toBeNull();
     expect(await within(list).findByText('projects')).toBeTruthy();
 
     fireEvent.doubleClick(folderButton('projects'));
@@ -145,6 +147,31 @@ describe('Add project flow', () => {
       default_branch: 'main',
     });
     expect(await screen.findByText('tea-shop is ready')).toBeTruthy();
+  });
+
+  it('keeps discovery non-hidden, validates manual slugs, and keeps Done focused without a toast or empty roster section', async () => {
+    const daemon = installFakeDaemon();
+    daemon.data.agents = [];
+    daemon.data.projects = [];
+    daemon.data.threads = [];
+    await renderAddFlow(daemon);
+
+    expect(await screen.findByText('tea-shop')).toBeTruthy();
+    expect(screen.queryByText('.hidden-lab')).toBeNull();
+
+    const dialog = await pastePath('/home/demo/projects/tea-shop');
+    fireEvent.click(dialog.getByRole('button', { name: /More settings/ }));
+    fireEvent.change(dialog.getByLabelText('Slug'), { target: { value: 'Bad Slug' } });
+    fireEvent.click(dialog.getByRole('button', { name: 'Add project' }));
+    expect(await dialog.findByText('Use lowercase letters, numbers, and single hyphens.')).toBeTruthy();
+    expect(daemon.callsTo('POST', '/api/projects')).toHaveLength(0);
+
+    fireEvent.change(dialog.getByLabelText('Slug'), { target: { value: 'tea-shop' } });
+    fireEvent.click(dialog.getByRole('button', { name: 'Add project' }));
+    expect(await screen.findByText('tea-shop is ready')).toBeTruthy();
+    expect(screen.queryByText('Work here with an existing droplet')).toBeNull();
+    expect(screen.queryByText('No active droplets yet.')).toBeNull();
+    expect(screen.queryByText('Project “tea-shop” is ready.')).toBeNull();
   });
 
   it('warns and requires an extra confirmation before adding the whole home folder', async () => {

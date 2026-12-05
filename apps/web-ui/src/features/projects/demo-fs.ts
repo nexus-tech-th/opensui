@@ -180,7 +180,7 @@ export async function demoDiscoverProjects(projects: ProjectSummary[] = []): Pro
       .map((project) => [normalizeExistingPath(project.repo_path), project.id]),
   );
   const candidates = Object.entries(tree)
-    .filter(([, directory]) => isRepo(directory))
+    .filter(([path, directory]) => isRepo(directory) && !(path.split('/').filter(Boolean).pop() ?? '').startsWith('.'))
     .map(([path, directory]) => ({
       name: path.split('/').filter(Boolean).pop() ?? path,
       path,

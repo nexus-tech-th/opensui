@@ -2,11 +2,38 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { groupConversationMessages, MessageBubble } from './ChatStream';
 import { ChatStream } from './ChatStream';
+import { createDemoProjects } from '../../lib/demo-data';
 import { agent, installFakeDaemon, json, message, renderWithWorkspace, thread, type FakeDaemon } from '../../test/fake-daemon';
 
 let daemon: FakeDaemon;
 beforeEach(() => {
   daemon = installFakeDaemon();
+});
+
+describe('first-run empty state', () => {
+  async function renderEmpty({ projects = false }: { projects?: boolean } = {}) {
+    daemon.data.agents = [];
+    daemon.data.threads = [];
+    daemon.data.projects = projects ? structuredClone(createDemoProjects()) : [];
+    const harness = renderWithWorkspace(<ChatStream />);
+    await harness.ready('live');
+    return harness;
+  }
+
+  it('leads brand-new people with Add existing project', async () => {
+    await renderEmpty();
+    expect(screen.getByText('Start with your project')).toBeTruthy();
+    expect(screen.getByText('Add a folder you already work in, then summon a droplet to work there with you.')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Add existing project' }).className).toContain('cute-button');
+    expect(screen.getByRole('button', { name: /New Droplet/ }).className).toContain('outline-button');
+  });
+
+  it('leads with summoning once a project already exists', async () => {
+    await renderEmpty({ projects: true });
+    expect(screen.getByRole('heading', { name: 'Summon a droplet' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Summon a droplet' }).className).toContain('cute-button');
+    expect(screen.getByRole('button', { name: 'Add another project' }).className).toContain('outline-button');
+  });
 });
 
 describe('message type treatment and grouping', () => {

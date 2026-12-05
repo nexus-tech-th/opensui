@@ -358,7 +358,10 @@ describe('project folders in the sidebar', () => {
     daemon.data.projects = [{ ...createDemoProjects()[0], id: 'proj_empty', name: 'Tea Shop', repo_path: '/home/demo/projects/tea-shop' }];
     const harness = await renderLive(<Sidebar />);
 
-    expect(await screen.findByRole('button', { name: /Collapse folder Tea Shop/ })).toBeTruthy();
+    expect(screen.getByLabelText('Projects')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'New group' }).getAttribute('title')).toBe("New group: organises droplets in the sidebar; doesn't touch your files");
+    const projectFolder = await screen.findByRole('button', { name: /Collapse folder Tea Shop/ });
+    expect(within(projectFolder).queryByText('0')).toBeNull();
     const summon = screen.getByRole('button', { name: 'Summon a droplet here' });
     expect(summon.textContent).toContain('Summon a droplet here');
     fireEvent.click(summon);

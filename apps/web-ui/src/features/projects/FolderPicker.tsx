@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, ArrowUp, CornerLeftUp, Folder, FolderPlus, GitBranch, Home, Link2, Loader2, RefreshCw, Search, X } from 'lucide-react';
+import { ArrowLeft, ArrowUp, ChevronRight, CornerLeftUp, Folder, FolderPlus, GitBranch, Home, Link2, Loader2, RefreshCw, Search, X } from 'lucide-react';
 import { cx } from '../../lib/utils';
 import type { BrowseDirResponse, DirEntryInfo } from '../../types/protocol';
 import { describeFsError, useFsOperations } from './fs-operations';
@@ -191,37 +191,30 @@ export function FolderPicker({
           <div className="flex min-w-max items-center gap-1 text-xs">
             {current && breadcrumbs(current.path).map((part, index, all) => (
               <span key={part.path} className="flex items-center gap-1">
-                {index > 0 && <span className="text-ink-3">/</span>}
-                <button type="button" onClick={() => void browse(part.path)} className={cx('rounded px-1 py-0.5 font-mono hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent', index === all.length - 1 ? 'font-semibold text-ink' : 'text-ink-2')} aria-current={index === all.length - 1 ? 'location' : undefined}>{part.name}</button>
+                {index > 0 && <ChevronRight className="size-3 shrink-0 text-ink-3" aria-hidden />}
+                <button type="button" onClick={() => void browse(part.path)} aria-label={index === 0 ? 'Filesystem root' : undefined} className={cx('rounded px-1 py-0.5 font-mono hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent', index === all.length - 1 ? 'font-semibold text-ink' : 'text-ink-2')} aria-current={index === all.length - 1 ? 'location' : undefined}>{part.name}</button>
               </span>
             ))}
           </div>
         </div>
       </div>
 
-      <div className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto]">
-        <label className="field-label">
-          <span>Type or paste a path</span>
-          <span className="flex gap-1.5">
-            <input value={typedPath} onChange={(event) => setTypedPath(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); submitTyped(); } }} placeholder="~/projects/my-app" spellCheck={false} className="field h-10 min-w-0 flex-1 font-mono" aria-label="Type or paste a folder path" />
-            <button type="button" onClick={submitTyped} disabled={loading || !typedPath.trim()} className="outline-button h-10 px-3 text-xs max-md:min-h-11"><Search className="size-3.5" /> Open</button>
-          </span>
-        </label>
-        <label className="flex min-h-11 items-center gap-2 self-end rounded-lg border border-line bg-surface px-3 text-xs text-ink-2">
-          <input type="checkbox" checked={showHidden} onChange={toggleHidden} className="size-4 accent-accent" />
-          Show hidden folders
-        </label>
-      </div>
+      <label className="field-label">
+        <span>Type or paste a path</span>
+        <span className="flex gap-1.5">
+          <input value={typedPath} onChange={(event) => setTypedPath(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); submitTyped(); } }} placeholder="~/projects/my-app" spellCheck={false} className="field h-10 min-w-0 flex-1 font-mono" aria-label="Type or paste a folder path" />
+          <button type="button" onClick={submitTyped} disabled={loading || !typedPath.trim()} className="outline-button h-10 shrink-0 px-3 text-xs max-md:min-h-11"><Search className="size-3.5" /> Open</button>
+        </span>
+      </label>
 
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="min-w-0 text-xs text-ink-2">
-          {current?.host_label ? <span>Browsing <strong>{current.host_label}</strong></span> : <span>Browsing the daemon's computer</span>}
-          {current?.truncated && <span className="ml-2 text-warn">Only the first 2,000 folders are shown.</span>}
-        </div>
-        <div className="flex gap-1.5">
-          <button type="button" onClick={() => current && void browse(current.path)} disabled={loading || !current} className="ghost-button h-8 px-2 text-xs max-md:min-h-11"><RefreshCw className={cx('size-3.5', loading && 'animate-spin')} /> Refresh</button>
-          <button type="button" onClick={() => { setMkdirOpen((open) => !open); setMkdirError(null); }} disabled={!current} aria-expanded={mkdirOpen} className="outline-button h-8 px-2.5 text-xs max-md:min-h-11"><FolderPlus className="size-3.5" /> New folder</button>
-        </div>
+      {current?.truncated && <p className="text-xs text-warn">Only the first 2,000 folders are shown.</p>}
+      <div className="flex flex-nowrap items-center gap-1.5">
+        <label className="flex min-h-9 min-w-0 flex-1 items-center gap-1.5 rounded-lg border border-line bg-surface px-2 text-xs whitespace-nowrap text-ink-2 max-md:min-h-11">
+          <input type="checkbox" checked={showHidden} onChange={toggleHidden} className="size-4 shrink-0 accent-accent" />
+          <span className="truncate">Show hidden folders</span>
+        </label>
+        <button type="button" onClick={() => current && void browse(current.path)} disabled={loading || !current} className="ghost-button h-9 shrink-0 px-2 text-xs whitespace-nowrap max-md:min-h-11"><RefreshCw className={cx('size-3.5', loading && 'animate-spin')} /> Refresh</button>
+        <button type="button" onClick={() => { setMkdirOpen((open) => !open); setMkdirError(null); }} disabled={!current} aria-expanded={mkdirOpen} className="outline-button h-9 shrink-0 px-2 text-xs whitespace-nowrap max-md:min-h-11"><FolderPlus className="size-3.5" /> New folder</button>
       </div>
 
       {mkdirOpen && (

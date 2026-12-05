@@ -97,6 +97,7 @@ export function AddProjectDialog() {
   const dialogRef = useRef<HTMLElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const nameRef = useRef<HTMLInputElement>(null);
+  const slugRef = useRef<HTMLInputElement>(null);
   useDialogFocus(open, closeAddProject, dialogRef, searchRef);
   useDropletOccluder(dialogRef, open);
 
@@ -113,6 +114,7 @@ export function AddProjectDialog() {
   const [description, setDescription] = useState('');
   const [slug, setSlug] = useState('');
   const [slugTouched, setSlugTouched] = useState(false);
+  const [slugError, setSlugError] = useState<string | null>(null);
   const [defaultBranch, setDefaultBranch] = useState('main');
   const [aliases, setAliases] = useState('');
   const [tags, setTags] = useState('');
@@ -138,6 +140,7 @@ export function AddProjectDialog() {
     setDescription('');
     setSlug('');
     setSlugTouched(false);
+    setSlugError(null);
     setDefaultBranch('main');
     setAliases('');
     setTags('');
@@ -242,6 +245,7 @@ export function AddProjectDialog() {
     setName(picked.name === '/' ? 'Project' : picked.name);
     setSlug(uniqueSlug(picked.name, state.projects));
     setSlugTouched(false);
+    setSlugError(null);
     setDefaultBranch(picked.gitBranch || 'main');
     setFolderError(null);
     setHomeConfirmed(false);
@@ -299,6 +303,13 @@ export function AddProjectDialog() {
       nameRef.current?.focus();
       return;
     }
+    const cleanSlug = slug.trim() || uniqueSlug(name, state.projects);
+    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(cleanSlug)) {
+      setSlugError('Use lowercase letters, numbers, and single hyphens.');
+      setMoreOpen(true);
+      window.setTimeout(() => slugRef.current?.focus(), 0);
+      return;
+    }
     if (isHomeFolder && !homeConfirmed) {
       setHomeConfirmed(true);
       return;
@@ -308,7 +319,7 @@ export function AddProjectDialog() {
     try {
       const project = await createProject({
         name: name.trim(),
-        slug: slug.trim() || uniqueSlug(name, state.projects),
+        slug: cleanSlug,
         description: description.trim(),
         repo_path: folder.path,
         default_branch: defaultBranch.trim() || 'main',
@@ -318,7 +329,6 @@ export function AddProjectDialog() {
       });
       setCreatedProject(project);
       setStep('done');
-      notify(`Project “${project.name}” is ready.`, 'success');
     } catch (error) {
       if (error instanceof ApiError && error.status === 409 && error.code === 'project_path_taken') {
         void retryPanel('projects');
@@ -363,8 +373,8 @@ export function AddProjectDialog() {
         <div className="flex shrink-0 items-start justify-between gap-3 border-b border-line px-4 py-3 md:px-5">
           <div className="min-w-0">
             <h2 id="add-project-title" className="section-title">{title}</h2>
-            {step === 'choose' && <p className="hint mt-1">Pick a folder you already work in on <strong>{hostLabel}</strong>. Your files stay where they are.</p>}
-            {step === 'browse' && <p className="hint mt-1">Browse folders on <strong>{hostLabel}</strong>. Nothing is moved or copied.</p>}
+            {step === 'choose' && <p className="hint mt-1">Pick a folder you already work in on <strong className="inline-block max-w-full truncate align-bottom whitespace-nowrap" title={hostLabel}>{hostLabel}</strong>. Your files stay where they are.</p>}
+            {step === 'browse' && <p className="hint mt-1">Browse folders on <strong className="inline-block max-w-full truncate align-bottom whitespace-nowrap" title={hostLabel}>{hostLabel}</strong>. Nothing is moved or copied.</p>}
           </div>
           <button type="button" onClick={closeAddProject} aria-label="Close add project" className="ghost-button size-11 shrink-0 md:size-9"><X className="size-4" /></button>
         </div>
@@ -495,9 +505,12 @@ export function AddProjectDialog() {
                     {moreOpen && (
                       <div className="grid gap-3 border-t border-line p-3">
                         <div className="grid gap-3 sm:grid-cols-2">
-                          <label className="field-label">Slug
-                            <input value={slug} onChange={(event) => { setSlug(event.target.value); setSlugTouched(true); }} className="field h-11 font-mono" />
-                          </label>
+                          <div className="grid content-start gap-1.5">
+                            <label className="field-label">Slug
+                              <input ref={slugRef} value={slug} onChange={(event) => { setSlug(event.target.value); setSlugTouched(true); setSlugError(null); }} aria-invalid={Boolean(slugError)} aria-describedby={slugError ? 'add-project-slug-error' : undefined} className="field h-11 font-mono" />
+                            </label>
+                            {slugError && <span id="add-project-slug-error" className="text-[12px] font-medium text-bad">{slugError}</span>}
+                          </div>
                           <label className="field-label">Default branch
                             <input value={defaultBranch} onChange={(event) => setDefaultBranch(event.target.value)} className="field h-11 font-mono" />
                           </label>
@@ -541,9 +554,9 @@ export function AddProjectDialog() {
               </EmptyState>
               <div className="grid gap-2">
                 <button type="button" onClick={summonHere} className="cute-button h-11 justify-center px-4"><Plus className="size-4" /> Summon a droplet here</button>
-                <div className="grid gap-2 rounded-xl border border-line p-3">
-                  <p className="text-sm font-medium text-ink">Work here with an existing droplet</p>
-                  {activeDroplets.length === 0 ? <p className="hint">No active droplets yet.</p> : (
+                {activeDroplets.length > 0 && (
+                  <div className="grid gap-2 rounded-xl border border-line p-3">
+                    <p className="text-sm font-medium text-ink">Work here with an existing droplet</p>
                     <div className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto]">
                       <label className="sr-only" htmlFor="existing-droplet-project">Choose an existing droplet</label>
                       <select id="existing-droplet-project" value={existingDropletId} onChange={(event) => setExistingDropletId(event.target.value)} className="field h-11">
@@ -552,8 +565,8 @@ export function AddProjectDialog() {
                       </select>
                       <button type="button" disabled={!existingDropletId} onClick={() => void workWithExisting()} className="outline-button h-11 px-4 text-sm"><Bot className="size-4" /> Start project thread</button>
                     </div>
-                  )}
-                </div>
+                  </div>
+                )}
                 <div className="flex flex-wrap justify-end gap-2">
                   <button type="button" onClick={openCreatedProject} className="outline-button h-10 px-4 text-sm max-md:min-h-11">Open project</button>
                   <button type="button" onClick={closeAddProject} className="ghost-button h-10 px-4 text-sm max-md:min-h-11">Done</button>
