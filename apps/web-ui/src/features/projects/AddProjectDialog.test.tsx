@@ -128,6 +128,34 @@ describe('Add project flow', () => {
     expect(await screen.findByRole('dialog', { name: 'Project details' })).toBeTruthy();
   });
 
+  it('ignores a slow discovery scan started before close and reopen', async () => {
+    const daemon = installFakeDaemon();
+    seedWorkspace(daemon);
+    const pending: Array<{ call: Parameters<FakeDaemon['builtIn']>[0]; resolve: (response: Response) => void }> = [];
+    daemon.on('POST /api/fs/discover-projects', (call) => new Promise<Response>((resolve) => {
+      pending.push({ call, resolve });
+    }));
+    const harness = await renderAddFlow(daemon);
+    await waitFor(() => expect(pending).toHaveLength(1));
+
+    await act(async () => harness.value().closeAddProject());
+    await act(async () => harness.value().openAddProject());
+    await screen.findByRole('dialog', { name: 'Add a project' });
+    await waitFor(() => expect(pending).toHaveLength(2));
+
+    await act(async () => {
+      pending[0].resolve(daemon.builtIn(pending[0].call));
+    });
+    expect(screen.queryByText('tea-shop')).toBeNull();
+    expect(screen.getByLabelText('Looking for git projects')).toBeTruthy();
+
+    await act(async () => {
+      pending[1].resolve(daemon.builtIn(pending[1].call));
+    });
+    expect(await screen.findByText('tea-shop')).toBeTruthy();
+    expect(screen.queryByLabelText('Looking for git projects')).toBeNull();
+  });
+
   it('does not open the selected row when Enter starts on the Use button', async () => {
     const daemon = installFakeDaemon();
     seedWorkspace(daemon);

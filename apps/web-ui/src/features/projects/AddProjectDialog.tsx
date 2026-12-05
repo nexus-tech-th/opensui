@@ -127,11 +127,13 @@ export function AddProjectDialog() {
   const [createdProject, setCreatedProject] = useState<ProjectSummary | null>(null);
   const [existingDropletId, setExistingDropletId] = useState('');
   const candidateRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const discoveryGenerationRef = useRef(0);
 
   const reset = useCallback(() => {
     setStep('choose');
     setQuery('');
     setDiscovery(null);
+    setDiscoveryLoading(false);
     setDiscoveryError(null);
     setUnsupported(false);
     setPathStatus({ state: 'idle', text: '' });
@@ -156,13 +158,16 @@ export function AddProjectDialog() {
   }, []);
 
   const scan = useCallback(async () => {
+    const generation = ++discoveryGenerationRef.current;
     setDiscoveryLoading(true);
     setDiscoveryError(null);
     try {
       const result = await fs.discoverProjects();
+      if (generation !== discoveryGenerationRef.current) return;
       setDiscovery(result);
       setUnsupported(false);
     } catch (error) {
+      if (generation !== discoveryGenerationRef.current) return;
       if (isFolderBrowsingUnsupported(error)) {
         setUnsupported(true);
         setDiscovery(null);
@@ -170,12 +175,16 @@ export function AddProjectDialog() {
         setDiscoveryError(describeFsError(error));
       }
     } finally {
-      setDiscoveryLoading(false);
+      if (generation === discoveryGenerationRef.current) setDiscoveryLoading(false);
     }
   }, [fs]);
 
   const scanRef = useRef(scan);
   scanRef.current = scan;
+  useEffect(() => {
+    if (!open) discoveryGenerationRef.current += 1;
+  }, [open]);
+
   useEffect(() => {
     if (!open) return;
     reset();
