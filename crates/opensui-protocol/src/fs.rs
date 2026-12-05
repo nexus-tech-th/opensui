@@ -7,6 +7,7 @@ use ts_rs::TS;
 pub struct BrowseDirRequest {
     /// Absolute path, "~" or "~/sub/dir" ("~\\sub" on Windows). Absent or blank = daemon user's home.
     #[serde(default)]
+    #[ts(optional)]
     pub path: Option<String>,
     #[serde(default)]
     pub show_hidden: bool,
