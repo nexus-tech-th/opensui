@@ -369,10 +369,6 @@ function fsErrorBody(error: unknown): Response {
   return json({ error: detail.code, message: detail.message }, detail.status);
 }
 
-function canonicalProjectPath(value: string): string {
-  return normalizeFsPath(value).replace(/[\\/]+$/, '') || '/';
-}
-
 export function createFakeDaemon() {
   const data = {
     providerInstances: [providerInstance()],
@@ -397,6 +393,7 @@ export function createFakeDaemon() {
     devices: [] as ConnectDeviceDto[],
     projects: [] as ProjectSummary[],
     fsDirs: seedFakeFilesystem(),
+    fsLinks: {} as Record<string, string>,
     checkpoints: { live_thread: [checkpoint()] } as Record<string, TurnCheckpoint[]>,
     projectAgents: {} as Record<string, ProjectAgentAssignment[]>,
     lineChannels: [] as LineChannelRecord[],
@@ -423,8 +420,28 @@ export function createFakeDaemon() {
     const index = path.lastIndexOf('/');
     return index <= 0 ? '/' : path.slice(0, index);
   };
+  const resolveFsSymlinks = (input: string | null | undefined): string => {
+    const resolve = (raw: string | null | undefined, seen: Set<string>): string => {
+      const normalized = normalizeFsPath(raw, fsHome);
+      const parts = normalized.split('/').filter(Boolean);
+      let resolved = '';
+      for (const part of parts) {
+        const candidate = `${resolved}/${part}`;
+        const target = data.fsLinks[candidate];
+        if (!target) {
+          resolved = candidate;
+          continue;
+        }
+        if (seen.has(candidate)) throw Object.assign(new Error('That symbolic link loops.'), { fsStatus: 400, fsCode: 'invalid_path' });
+        resolved = resolve(target, new Set([...seen, candidate]));
+      }
+      return resolved || '/';
+    };
+    return resolve(input, new Set());
+  };
+  const canonicalFsPath = (value: string): string => resolveFsSymlinks(value).replace(/[\\/]+$/, '') || '/';
   const browseFs = (body: BrowseDirRequest): BrowseDirResponse => {
-    const path = normalizeFsPath(body.path, fsHome);
+    const path = resolveFsSymlinks(body.path);
     const directory = data.fsDirs[path];
     if (!directory) throw Object.assign(new Error("That folder doesn't exist on this computer."), { fsStatus: 404, fsCode: 'folder_not_found' });
     if (directory.permissionDenied) throw Object.assign(new Error("OpenSUI can't open that folder (permission denied)."), { fsStatus: 403, fsCode: 'permission_denied' });
@@ -445,7 +462,7 @@ export function createFakeDaemon() {
     };
   };
   const discoverFsProjects = (): DiscoverProjectsResponse => {
-    const existing = new Map(data.projects.filter((project) => !project.archived_at && project.repo_path.trim()).map((project) => [canonicalProjectPath(project.repo_path), project.id]));
+    const existing = new Map(data.projects.filter((project) => !project.archived_at && project.repo_path.trim()).map((project) => [canonicalFsPath(project.repo_path), project.id]));
     const activity: Record<string, string | null> = {
       '/workspace/opensui-mobile': '2026-11-26T10:00:00.000Z',
       '/workspace/opensui-ops': '2026-11-23T10:00:00.000Z',
@@ -460,13 +477,13 @@ export function createFakeDaemon() {
         display_path: fsDisplayPath(path),
         git_branch: directory.gitBranch ?? null,
         last_activity_at: activity[path] ?? null,
-        existing_project_id: existing.get(canonicalProjectPath(path)) ?? null,
+        existing_project_id: existing.get(canonicalFsPath(path)) ?? null,
       }))
       .sort((a, b) => (b.last_activity_at ?? '').localeCompare(a.last_activity_at ?? '') || a.name.localeCompare(b.name));
     return { host_label: 'fake-daemon', roots_scanned: ['~', '/workspace'], candidates, truncated: false };
   };
   const makeFsDirectory = (body: MakeDirRequest): { path: string } => {
-    const parent = normalizeFsPath(body.parent, fsHome);
+    const parent = resolveFsSymlinks(body.parent);
     const directory = data.fsDirs[parent];
     if (!directory) throw Object.assign(new Error("That folder doesn't exist on this computer."), { fsStatus: 404, fsCode: 'folder_not_found' });
     if (directory.permissionDenied) throw Object.assign(new Error("OpenSUI can't open that folder (permission denied)."), { fsStatus: 403, fsCode: 'permission_denied' });
@@ -487,7 +504,7 @@ export function createFakeDaemon() {
     if (!raw) return raw;
     let canonical: string;
     try {
-      canonical = canonicalProjectPath(raw);
+      canonical = canonicalFsPath(raw);
     } catch (error) {
       const detail = fsError(error);
       return json({ error: detail.code, message: detail.message }, 400);
@@ -496,7 +513,7 @@ export function createFakeDaemon() {
       return json({ error: 'protected_path', message: "OpenSUI's own data folder can't be a project." }, 400);
     }
     if (!data.fsDirs[canonical]) return json({ error: 'folder_not_found', message: "That folder doesn't exist on this computer." }, 400);
-    const taken = data.projects.find((project) => project.id !== currentProjectId && !project.archived_at && project.repo_path.trim() && canonicalProjectPath(project.repo_path) === canonical);
+    const taken = data.projects.find((project) => project.id !== currentProjectId && !project.archived_at && project.repo_path.trim() && canonicalFsPath(project.repo_path) === canonical);
     if (taken) return json({ error: 'project_path_taken', message: `Project “${taken.name}” already uses this folder.`, project_id: taken.id }, 409);
     return canonical;
   };
@@ -1202,7 +1219,7 @@ export function createFakeDaemon() {
         let exists = false;
         let canonical: string | null = null;
         try {
-          canonical = normalizeFsPath(requested, fsHome);
+          canonical = resolveFsSymlinks(requested);
           exists = Boolean(data.fsDirs[canonical]);
         } catch {
           exists = false;

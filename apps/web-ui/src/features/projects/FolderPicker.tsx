@@ -124,6 +124,7 @@ export function FolderPicker({
   const [mkdirName, setMkdirName] = useState('');
   const [mkdirError, setMkdirError] = useState<string | null>(null);
   const [mkdirBusy, setMkdirBusy] = useState(false);
+  const [pickBusy, setPickBusy] = useState(false);
   const [focusIndex, setFocusIndex] = useState(-1);
   const requestRef = useRef(0);
   const listRef = useRef<HTMLDivElement>(null);
@@ -170,6 +171,25 @@ export function FolderPicker({
     setMkdirOpen(false);
     void browse(entry.path);
   }, [browse]);
+
+  const pickSelected = useCallback(async () => {
+    if (!selectedPick) return;
+    if (!selectedEntry) {
+      onPick(selectedPick);
+      return;
+    }
+    setPickBusy(true);
+    try {
+      // Entries carry the path as displayed in their parent. Browsing the entry first lets the
+      // daemon resolve symlinks and normalize separators so projects always store canonical paths.
+      const result = await fs.browseDir({ path: selectedEntry.path });
+      onPick(currentToPick(result));
+    } catch (pickError) {
+      setError(describeFsError(pickError));
+    } finally {
+      setPickBusy(false);
+    }
+  }, [fs, onPick, selectedEntry, selectedPick]);
 
   const toggleHidden = useCallback(() => {
     const next = !showHidden;
@@ -329,7 +349,8 @@ export function FolderPicker({
         <p className="min-w-0 flex-1 truncate text-xs text-ink-2" title={selectedPick?.displayPath}>
           {selectedEntry ? `Selected ${selectedEntry.name}` : current ? `Use current folder ${current.display_path}` : 'Choose a folder'}
         </p>
-        <button type="button" disabled={!selectedPick || loading || Boolean(error)} onClick={() => selectedPick && onPick(selectedPick)} className="cute-button h-10 px-4 text-sm max-md:min-h-11">
+        <button type="button" disabled={!selectedPick || loading || pickBusy || Boolean(error)} onClick={() => void pickSelected()} className="cute-button h-10 px-4 text-sm max-md:min-h-11">
+          {pickBusy && <Loader2 className="size-4 animate-spin" />}
           Use “{selectedPick?.name ?? 'folder'}”
         </button>
       </div>

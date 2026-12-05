@@ -121,6 +121,7 @@ export function AddProjectDialog() {
   const [confirmationMode, setConfirmationMode] = useState<ProjectStartConfirmationMode>('always_confirm');
   const [moreOpen, setMoreOpen] = useState(false);
   const [folderError, setFolderError] = useState<string | null>(null);
+  const [takenProjectId, setTakenProjectId] = useState<string | null>(null);
   const [homeConfirmed, setHomeConfirmed] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [createdProject, setCreatedProject] = useState<ProjectSummary | null>(null);
@@ -147,6 +148,7 @@ export function AddProjectDialog() {
     setConfirmationMode('always_confirm');
     setMoreOpen(false);
     setFolderError(null);
+    setTakenProjectId(null);
     setHomeConfirmed(false);
     setSubmitting(false);
     setCreatedProject(null);
@@ -248,6 +250,7 @@ export function AddProjectDialog() {
     setSlugError(null);
     setDefaultBranch(picked.gitBranch || 'main');
     setFolderError(null);
+    setTakenProjectId(null);
     setHomeConfirmed(false);
     setMoreOpen(false);
     setStep('details');
@@ -279,8 +282,16 @@ export function AddProjectDialog() {
   const hostLabel = discovery?.host_label || folder?.hostLabel || "the daemon's computer";
   const existingProject = useMemo(() => {
     if (!folder) return null;
+    if (takenProjectId) {
+      const conflict = state.projects.find((project) => project.id === takenProjectId && !project.archived_at);
+      if (conflict) return conflict;
+    }
     return state.projects.find((project) => !project.archived_at && project.repo_path.trim() && samePath(project.repo_path, folder.path)) ?? null;
-  }, [folder, state.projects]);
+  }, [folder, state.projects, takenProjectId]);
+
+  useEffect(() => {
+    if (existingProject) setFolderError(null);
+  }, [existingProject]);
   const isHomeFolder = Boolean(folder?.home && samePath(folder.path, folder.home));
   const activeDroplets = state.agents.filter((agent) => !agent.hidden_at && agent.status !== 'PAUSED');
 
@@ -332,6 +343,7 @@ export function AddProjectDialog() {
     } catch (error) {
       if (error instanceof ApiError && error.status === 409 && error.code === 'project_path_taken') {
         void retryPanel('projects');
+        setTakenProjectId(error.projectId);
         setFolderError(error.message || 'A project already uses this folder.');
       } else {
         setFolderError(describeFsError(error));

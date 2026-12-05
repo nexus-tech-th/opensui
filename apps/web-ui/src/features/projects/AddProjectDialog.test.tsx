@@ -114,6 +114,31 @@ describe('Add project flow', () => {
     expect(await screen.findByRole('dialog', { name: 'Project details' })).toBeTruthy();
   });
 
+  it('canonicalizes a symlinked picked folder and detects the already-added target', async () => {
+    const daemon = installFakeDaemon();
+    seedWorkspace(daemon);
+    daemon.data.projects[0] = { ...daemon.data.projects[0], id: 'proj_tea', name: 'Tea Shop', slug: 'tea-shop', repo_path: '/home/demo/projects/tea-shop' };
+    daemon.data.fsDirs['/home/demo'].entries.push({ name: 'links', path: '/home/demo/links', is_git_repo: false, git_branch: null, is_symlink: false, hidden: false });
+    daemon.data.fsDirs['/home/demo/links'] = {
+      entries: [{ name: 'shop', path: '/home/demo/links/shop', is_git_repo: true, git_branch: 'main', is_symlink: true, hidden: false }],
+    };
+    daemon.data.fsLinks['/home/demo/links/shop'] = '/home/demo/projects/tea-shop';
+    await renderAddFlow(daemon);
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Browse folders…' }));
+    const list = await screen.findByRole('listbox', { name: 'Folders' });
+    fireEvent.doubleClick(await within(list).findByText('links'));
+    fireEvent.click(await within(list).findByText('shop'));
+    fireEvent.click(screen.getByRole('button', { name: 'Use “shop”' }));
+
+    const dialog = await screen.findByRole('dialog', { name: 'Project details' });
+    expect(await within(dialog).findByText('~/projects/tea-shop')).toBeTruthy();
+    expect(within(dialog).getByText(/Already added as/)).toBeTruthy();
+    expect(within(dialog).getByText('Tea Shop')).toBeTruthy();
+    expect(daemon.callsTo('POST', '/api/fs/browse').some((call) => (call.body as { path?: string }).path === '/home/demo/links/shop')).toBe(true);
+    expect(daemon.callsTo('POST', '/api/projects')).toHaveLength(0);
+  });
+
   it('shows folder browser errors with a macOS permission hint and folder-not-found copy', async () => {
     const daemon = installFakeDaemon();
     seedWorkspace(daemon);
@@ -215,7 +240,9 @@ describe('Add project flow', () => {
 
     const dialog = await pastePath('/workspace/erp-modernization');
     fireEvent.click(dialog.getByRole('button', { name: 'Add project' }));
-    expect(await dialog.findByText('Project “Shop” already uses this folder.')).toBeTruthy();
+    expect(await dialog.findByText(/Already added as/)).toBeTruthy();
+    expect(dialog.getByText('Mobile Parity')).toBeTruthy();
+    expect(dialog.getByRole('button', { name: 'Open project' })).toBeTruthy();
     expect(dialog.getByText('/workspace/erp-modernization')).toBeTruthy();
     await waitFor(() => expect(daemon.callsTo('GET', '/api/projects').length).toBeGreaterThan(1));
   });
