@@ -205,6 +205,7 @@ export type Action =
   | { type: 'set-thread-draft'; threadId: string; draft: string }
   | { type: 'upsert-agent'; agent: Agent }
   | { type: 'upsert-project'; project: ProjectSummary }
+  | { type: 'remove-project'; projectId: string }
   | { type: 'open-add-project' }
   | { type: 'close-add-project' }
   | { type: 'open-project-detail'; projectId: string }
@@ -648,6 +649,8 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
       };
     case 'upsert-project':
       return { ...state, projects: upsertById(state.projects, action.project), projectsUnsupported: false };
+    case 'remove-project':
+      return { ...state, projects: state.projects.filter((project) => project.id !== action.projectId) };
     case 'open-add-project':
       return { ...state, addProjectOpen: true, sidebarOpen: false };
     case 'close-add-project':

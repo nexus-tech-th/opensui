@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { api } from '../../lib/api';
+import { api, ApiError } from '../../lib/api';
 import { useWorkspace } from '../../state/workspace';
 import type { BrowseDirRequest, BrowseDirResponse, DiscoverProjectsResponse, MakeDirRequest, MakeDirResponse } from '../../types/protocol';
 import { demoBrowseDir, demoDiscoverProjects, demoMakeDir } from './demo-fs';
@@ -8,6 +8,14 @@ export interface FsOperations {
   browseDir: (request?: BrowseDirRequest) => Promise<BrowseDirResponse>;
   discoverProjects: () => Promise<DiscoverProjectsResponse>;
   makeDirectory: (request: MakeDirRequest) => Promise<MakeDirResponse>;
+}
+
+export function isFolderBrowsingUnsupported(error: unknown): boolean {
+  return error instanceof ApiError && (error.status === 405 || (error.status === 404 && error.code !== 'folder_not_found'));
+}
+
+export function describeFsError(error: unknown): string {
+  return error instanceof Error && error.message ? error.message : 'Folder browsing failed.';
 }
 
 /** One filesystem operations seam: a live daemon when connected, the canned tree in demo mode. */

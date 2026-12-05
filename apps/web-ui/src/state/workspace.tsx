@@ -188,6 +188,8 @@ interface WorkspaceContextValue {
   clearProjectDetailRequest: (nonce: number) => void;
   /** Creates a project and puts it in the shared workspace list. Errors are left to the caller. */
   createProject: (input: CreateProjectRequest) => Promise<ProjectSummary>;
+  upsertProject: (project: ProjectSummary) => void;
+  removeProject: (projectId: string) => void;
   unlockDaemon: (token: string, remember: boolean) => Promise<boolean>;
   signOut: () => Promise<boolean>;
   probeQuotaNow: () => Promise<boolean>;
@@ -792,6 +794,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     dispatch({ type: 'upsert-project', project });
     return project;
   }, []);
+  const upsertProject = useCallback((project: ProjectSummary) => dispatch({ type: 'upsert-project', project }), []);
+  const removeProject = useCallback((projectId: string) => dispatch({ type: 'remove-project', projectId }), []);
 
   const togglePin = useCallback((agentId: string) => {
     const current = effectivePinnedIds(stateRef.current);
@@ -2759,6 +2763,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       openProjectDetail,
       clearProjectDetailRequest,
       createProject,
+      upsertProject,
+      removeProject,
       unlockDaemon,
       signOut,
       probeQuotaNow,
@@ -2841,6 +2847,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       openProjectDetail,
       clearProjectDetailRequest,
       createProject,
+      upsertProject,
+      removeProject,
       unlockDaemon,
       signOut,
       probeQuotaNow,

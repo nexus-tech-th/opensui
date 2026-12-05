@@ -380,7 +380,7 @@ function NewMessagesPill({ count, activity, onJump }: { count: number; activity:
 }
 
 export function ChatStream() {
-  const { state, delegateReviewer, openStudio, createSideThread, retryThread, openThread, notify } = useWorkspace();
+  const { state, delegateReviewer, openStudio, openAddProject, createSideThread, retryThread, openThread, notify } = useWorkspace();
   const agent = state.agents.find((item) => item.id === state.selectedAgentId);
   const thread = state.threads.find((item) => item.id === state.selectedThreadId);
   const messages = useMemo(() => (thread ? state.messagesByThread[thread.id] ?? [] : []), [state.messagesByThread, thread]);
@@ -443,12 +443,17 @@ export function ChatStream() {
               title="Summon your first droplet"
               mascot="welcome"
               action={
-                <button type="button" onClick={() => openStudio(null)} className="cute-button h-9 px-4">
-                  <Plus className="size-4" aria-hidden /> New Droplet
-                </button>
+                <>
+                  <button type="button" onClick={() => openStudio(null)} className="cute-button h-9 px-4 max-md:min-h-11">
+                    <Plus className="size-4" aria-hidden /> New Droplet
+                  </button>
+                  <button type="button" onClick={openAddProject} className="outline-button h-9 px-4 max-md:min-h-11">
+                    Add existing project
+                  </button>
+                </>
               }
             >
-              Each droplet is a persistent teammate with its own workspace, model, and permissions.
+              Each droplet is a persistent teammate who works in a project folder, with its own model and permissions.
             </EmptyState>
           ))}
           {agent && !thread && (state.panelErrors.threads ? (

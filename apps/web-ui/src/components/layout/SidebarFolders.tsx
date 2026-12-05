@@ -1,5 +1,5 @@
 import { useMemo, useState, type DragEvent, type FormEvent, type KeyboardEvent } from 'react';
-import { ChevronDown, ChevronRight, Folder, FolderInput, FolderOpen, FolderPlus, GripVertical, Pencil, Pin, PinOff } from 'lucide-react';
+import { ChevronDown, ChevronRight, Folder, FolderInput, FolderOpen, FolderPlus, GripVertical, Pencil, Pin, PinOff, Plus } from 'lucide-react';
 import { cx, statusLabel, uid } from '../../lib/utils';
 import { effectivePinnedIds, useWorkspace } from '../../state/workspace';
 import type { Agent } from '../../types/protocol';
@@ -156,10 +156,10 @@ function FolderEditorForm({ editor, name, onNameChange, onSubmit, onCancel }: {
           className="field h-9 text-xs"
         />
       </label>
-      {create && <p className="hint mt-1.5">Saved on this device; workspace paths stay untouched.</p>}
+      {create && <p className="hint mt-1.5">Groups droplets in the sidebar. Doesn't touch your files.</p>}
       <div className="mt-2 flex gap-1.5">
         <button type="submit" disabled={!name.trim()} className="cute-button h-8 px-2.5 text-xs max-md:min-h-11">
-          {create ? 'Create folder' : 'Save name'}
+          {create ? 'Create group' : 'Save name'}
         </button>
         <button type="button" onClick={onCancel} className="outline-button h-8 px-2.5 text-xs max-md:min-h-11">Cancel</button>
       </div>
@@ -273,7 +273,7 @@ function visibleAgentCountInFolder(node: FolderNode, knownAgentIds: ReadonlySet<
 }
 
 function folderHasVisibleContent(node: FolderNode, knownAgentIds: ReadonlySet<string>): boolean {
-  return Boolean(node.custom)
+  return Boolean(node.custom || node.project)
     || node.agentIds.some((id) => knownAgentIds.has(id))
     || node.children.some((child) => folderHasVisibleContent(child, knownAgentIds));
 }
@@ -287,7 +287,7 @@ function FolderNodeView({ node, depth, open, toggle, interactions, knownAgentIds
   knownAgentIds: ReadonlySet<string>;
   providerLabel: (provider: string) => string;
 }) {
-  const { state } = useWorkspace();
+  const { state, openStudio } = useWorkspace();
   // The first two levels start open, so the workspace leaf is visible while grandchildren stay tucked away.
   const expanded = open[node.id] ?? (depth < 2 || node.agentIds.length > 0);
   const visibleCount = visibleAgentCountInFolder(node, knownAgentIds);
@@ -317,7 +317,7 @@ function FolderNodeView({ node, depth, open, toggle, interactions, knownAgentIds
           aria-expanded={expanded}
           aria-label={`${expanded ? 'Collapse' : 'Expand'} folder ${node.name}, ${visibleCount} teammate${visibleCount === 1 ? '' : 's'}`}
           className="ghost-button h-8 min-w-0 flex-1 justify-start gap-1.5 pr-1.5 text-ink-2 max-md:min-h-11"
-          title={node.name}
+          title={node.project ? `${node.project.name} — ${node.project.path}` : node.name}
         >
           <Chevron className="size-3.5 shrink-0 text-ink-3" />
           <FolderGlyph className="size-3.5 shrink-0 text-ink-3" />
@@ -327,6 +327,17 @@ function FolderNodeView({ node, depth, open, toggle, interactions, knownAgentIds
           </span>
         </button>
         <span className="flex shrink-0 items-center opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 max-md:opacity-100 pointer-coarse:opacity-100">
+          {node.project && agents.length > 0 && (
+            <button
+              type="button"
+              onClick={() => openStudio(null, { workspacePath: node.project?.path, projectId: node.project?.id })}
+              aria-label={`Summon a droplet in project ${node.project.name}`}
+              title="Summon a droplet here"
+              className="grid place-items-center rounded-full text-ink-3 transition-colors hover:bg-hover hover:text-ink size-6 max-md:size-11 pointer-coarse:size-11"
+            >
+              <Plus className="size-3.5" />
+            </button>
+          )}
           <button
             type="button"
             onClick={() => interactions.onCreateFolder(node.id)}
@@ -353,6 +364,16 @@ function FolderNodeView({ node, depth, open, toggle, interactions, knownAgentIds
       )}
       {expanded && (
         <div>
+          {node.project && agents.length === 0 && (
+            <button
+              type="button"
+              onClick={() => openStudio(null, { workspacePath: node.project?.path, projectId: node.project?.id })}
+              className="mx-1 mb-1 flex min-h-9 w-[calc(100%-0.5rem)] items-center gap-1.5 rounded-lg border border-dashed border-accent-line bg-accent-soft/55 px-2 text-left text-[11.5px] font-medium text-accent hover:bg-accent-soft max-md:min-h-11"
+              style={{ marginLeft: `${depth * 12 + 8}px`, width: `calc(100% - ${depth * 12 + 12}px)` }}
+            >
+              <Plus className="size-3.5 shrink-0" /> Summon a droplet here
+            </button>
+          )}
           {agents.map((agent) => (
             <FolderAgentRow key={`${node.id}-${agent.id}`} agent={agent} depth={depth} folderId={node.id} interactions={interactions} providerLabel={providerLabel} />
           ))}
@@ -369,7 +390,7 @@ function FolderNodeView({ node, depth, open, toggle, interactions, knownAgentIds
 }
 
 export function SidebarFolders({ baseFolders, providerLabel }: { baseFolders: FolderNode[]; providerLabel: (provider: string) => string }) {
-  const { state } = useWorkspace();
+  const { state, openAddProject } = useWorkspace();
   const [treeOpen, setTreeOpen] = useState(true);
   const [openFolders, setOpenFolders] = useState<Record<string, boolean>>(readOpenFolders);
   const [folderOverrides, setFolderOverrides] = useState<Record<string, string>>(readFolderOverrides);
@@ -459,7 +480,7 @@ export function SidebarFolders({ baseFolders, providerLabel }: { baseFolders: Fo
       writeJson(CUSTOM_FOLDERS_KEY, next);
       setCustomFolders(next);
       if (editor.parentId) expandFolder(editor.parentId);
-      setAnnouncement(`Folder ${name} created.`);
+      setAnnouncement(`Group ${name} created.`);
     } else {
       if (customFolders.some((folder) => folder.id === editor.folderId)) {
         const next = customFolders.map((folder) => (folder.id === editor.folderId ? { ...folder, name } : folder));
@@ -534,11 +555,19 @@ export function SidebarFolders({ baseFolders, providerLabel }: { baseFolders: Fo
         </button>
         <button
           type="button"
+          onClick={openAddProject}
+          className="ghost-button h-7 shrink-0 px-1.5 text-[11px] text-accent max-md:min-h-11 max-md:px-2.5"
+          title="Add an existing project folder"
+        >
+          <FolderOpen className="size-3.5" /> Add project
+        </button>
+        <button
+          type="button"
           onClick={() => startCreateFolder(null)}
           className="ghost-button h-7 shrink-0 px-1.5 text-[11px] max-md:min-h-11 max-md:px-2.5"
-          title="Create a folder for organising droplets on this device"
+          title="Create a group for organising droplets in the sidebar; it does not touch your files"
         >
-          <FolderPlus className="size-3.5" /> New folder
+          <FolderPlus className="size-3.5" /> New group
         </button>
       </div>
       <div className="sr-only" role="status" aria-live="polite">{announcement}</div>
@@ -554,18 +583,19 @@ export function SidebarFolders({ baseFolders, providerLabel }: { baseFolders: Fo
             <div className="mx-0.5 rounded-[12px] border border-dashed border-line-strong bg-surface/70 p-3">
               <div className="flex items-center gap-2 text-[13px] font-semibold text-ink">
                 <span className="grid size-8 place-items-center rounded-lg bg-accent-soft text-accent"><FolderOpen className="size-4" /></span>
-                No team folders yet
+                No projects yet
               </div>
               <p className="hint mt-2">
-                {state.agents.length === 0
-                  ? 'Summon a droplet and its workspace will appear here. You can prepare a folder for it now.'
-                  : organizedCount === 0 && state.agents.length > 0
-                    ? 'Everyone is already in Working Now or Pinned. Prepare a folder for teammates as they settle.'
-                    : 'Create a folder, then move droplets into it with the move menu or drag and drop.'}
+                Add a folder you already work in, then summon a droplet there. Groups only organise droplets in the sidebar and never touch your files.
               </p>
-              <button type="button" onClick={() => startCreateFolder(null)} className="outline-button mt-2.5 h-8 px-2.5 text-xs max-md:min-h-11">
-                <FolderPlus className="size-3.5" /> Create folder
-              </button>
+              <div className="mt-2.5 flex flex-wrap gap-1.5">
+                <button type="button" onClick={openAddProject} className="cute-button h-8 px-2.5 text-xs max-md:min-h-11">
+                  <FolderOpen className="size-3.5" /> Add existing project
+                </button>
+                <button type="button" onClick={() => startCreateFolder(null)} className="outline-button h-8 px-2.5 text-xs max-md:min-h-11" title="Groups droplets in the sidebar. Doesn't touch your files.">
+                  <FolderPlus className="size-3.5" /> New group
+                </button>
+              </div>
             </div>
           )}
         </div>

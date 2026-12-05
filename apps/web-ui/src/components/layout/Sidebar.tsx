@@ -11,7 +11,7 @@ import { PanelError } from '../ui/PanelError';
 import { StatusDot } from '../ui/primitives';
 import { ChannelsSection } from './ChannelsSection';
 import { NewThreadControl } from './ChatThreadControls';
-import { deriveWorkspaceFolders, type FolderNode } from './folders';
+import { annotateProjectFolders, deriveWorkspaceFolders, type FolderNode } from './folders';
 import { SidebarFolders } from './SidebarFolders';
 import { ThemeToggle } from './ThemeToggle';
 
@@ -369,9 +369,9 @@ export function Sidebar() {
     const representedIds = new Set([...workingAgentIds, ...pinnedIdSet]);
     const folderAgents = visibleAgents.filter((agent) => !representedIds.has(agent.id));
     return state.connectionMode === 'demo'
-      ? removeRepresentedAgents(demoFolderTree, representedIds)
-      : deriveWorkspaceFolders(folderAgents);
-  }, [state.connectionMode, state.agents, pinnedIds, workingAgents, visibleAgents]);
+      ? annotateProjectFolders(removeRepresentedAgents(demoFolderTree, representedIds), state.projects)
+      : deriveWorkspaceFolders(folderAgents, state.projects);
+  }, [state.connectionMode, state.agents, state.projects, pinnedIds, workingAgents, visibleAgents]);
   const providerLabel = useMemo(() => {
     const providers = state.providers;
     return (provider: string) => providerDisplayName(provider, providers);
