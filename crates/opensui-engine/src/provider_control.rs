@@ -3015,86 +3015,217 @@ impl OrchestratorEngine {
                 message: "path must be absolute".to_string(),
             });
         }
-        let metadata = match tokio::fs::metadata(&raw).await {
-            Ok(metadata) => metadata,
-            Err(_) => {
-                return Ok(ValidateDirResponse {
-                    valid: false,
-                    exists: false,
-                    is_dir: false,
-                    is_git_repo: false,
-                    canonical_path: None,
-                    git_branch: None,
-                    message: "path does not exist".to_string(),
-                });
-            }
-        };
-        if !metadata.is_dir() {
-            return Ok(ValidateDirResponse {
-                valid: false,
-                exists: true,
-                is_dir: false,
-                is_git_repo: false,
-                canonical_path: None,
-                git_branch: None,
-                message: "path exists but is not a directory".to_string(),
-            });
-        }
-        let canonical = tokio::fs::canonicalize(&raw).await?;
-        let canonical_string = canonical.to_string_lossy().to_string();
-        let inside_work_tree = tokio::time::timeout(
-            Duration::from_secs(2),
-            tokio::process::Command::new("git")
-                .arg("-C")
-                .arg(&canonical)
-                .args(["rev-parse", "--is-inside-work-tree"])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .output(),
+        let (mut response, head_is_special) = crate::fs::run_gated_fs(
+            self.fs_io_gate.clone(),
+            Duration::from_secs(5),
+            "OpenSUI couldn't validate that folder in time.",
+            move || {
+                let response = validate_directory_blocking(&raw);
+                let head_is_special = response
+                    .canonical_path
+                    .as_deref()
+                    .and_then(|path| crate::fs::nearest_git_worktree_info(Path::new(path)))
+                    .is_some_and(|info| crate::fs::git_head_may_block(&info.git_dir));
+                Ok((response, head_is_special))
+            },
         )
-        .await;
-        let is_git_repo = canonical.join(".git").exists()
-            || matches!(
-                inside_work_tree,
-                Ok(Ok(output)) if output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "true"
-            );
-        let mut git_branch = None;
-        if is_git_repo {
-            let branch = tokio::time::timeout(
-                Duration::from_secs(2),
-                tokio::process::Command::new("git")
-                    .arg("-C")
-                    .arg(&canonical)
-                    .args(["rev-parse", "--abbrev-ref", "HEAD"])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::null())
-                    .output(),
-            )
-            .await;
-            if let Ok(Ok(output)) = branch {
-                if output.status.success() {
-                    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                    if !text.is_empty() && text != "HEAD" {
-                        git_branch = Some(text);
-                    }
+        .await?;
+        // Git's own answer is exact for every repository layout (bare repos, core.bare values,
+        // gitfiles, core.worktree, reftable). The structural answer above stays when git is
+        // missing, the filesystem gate is busy, git hangs, or HEAD is a FIFO or device.
+        if response.valid && !head_is_special {
+            if let Some(canonical) = response.canonical_path.clone() {
+                let structural_branch = response.git_branch.clone();
+                if let Some((inside, branch)) = self
+                    .git_cli_worktree_answer(Path::new(&canonical), structural_branch)
+                    .await
+                {
+                    response.is_git_repo = inside;
+                    response.git_branch = if inside { branch } else { None };
+                    response.message = if inside {
+                        "valid git repository directory".to_string()
+                    } else {
+                        "valid directory (not a git repository)".to_string()
+                    };
                 }
             }
         }
-        Ok(ValidateDirResponse {
-            valid: true,
+        Ok(response)
+    }
+
+    /// Ask `git` whether `dir` is inside a work tree, and for its branch. Bounded by the shared
+    /// filesystem gate and a short timeout; a git that hangs is killed when its future drops.
+    /// `None` means git could not give an answer, so the caller keeps its structural one.
+    async fn git_cli_worktree_answer(
+        &self,
+        dir: &Path,
+        structural_branch: Option<String>,
+    ) -> Option<(bool, Option<String>)> {
+        let _permit = crate::fs::acquire_fs_io_permit(&self.fs_io_gate)
+            .await
+            .ok()?;
+        match run_git_probe(dir, &["rev-parse", "--is-inside-work-tree"]).await? {
+            GitProbe::Output(text) => match text.trim() {
+                "true" => {
+                    let probe =
+                        run_git_probe(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await;
+                    Some((true, branch_from_probe(probe, structural_branch)))
+                }
+                "false" => Some((false, None)),
+                _ => None,
+            },
+            GitProbe::NotARepository => Some((false, None)),
+            GitProbe::Failed => None,
+        }
+    }
+}
+
+/// The branch to report once git has said "inside a work tree". A clean `symbolic-ref` answer
+/// wins; a failure means HEAD is detached (no branch); no answer at all (git hung or vanished)
+/// keeps the branch the structural walk read from HEAD.
+fn branch_from_probe(probe: Option<GitProbe>, structural_branch: Option<String>) -> Option<String> {
+    match probe {
+        Some(GitProbe::Output(name)) => {
+            Some(name.trim().to_string()).filter(|name| !name.is_empty())
+        }
+        Some(GitProbe::NotARepository | GitProbe::Failed) => None,
+        None => structural_branch,
+    }
+}
+
+const GIT_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+
+enum GitProbe {
+    Output(String),
+    NotARepository,
+    Failed,
+}
+
+/// The command for one read-only git query in `dir`. It starts from an empty environment: only
+/// `PATH` (plus what Windows needs to start a process) is inherited, so nothing in the daemon's
+/// environment can redirect discovery (`GIT_DIR`, `GIT_CEILING_DIRECTORIES`, ...), inject or
+/// trust configuration (`GIT_CONFIG_*`, `HOME`, `XDG_CONFIG_HOME`), or write traces (`GIT_TRACE*`).
+/// System and global config are off, prompts and optional locks are off, and fsmonitor is off.
+fn git_probe_command(dir: &Path, args: &[&str]) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("git");
+    command.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
+    #[cfg(windows)]
+    for name in ["SystemRoot", "WINDIR", "PATHEXT", "TEMP", "TMP", "ComSpec"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    command
+        .env("LC_ALL", "C")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "core.fsmonitor=false"])
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    command
+}
+
+/// Run one read-only git query in `dir`. `None` means git is missing or timed out (the child is
+/// killed when the dropped future releases it).
+async fn run_git_probe(dir: &Path, args: &[&str]) -> Option<GitProbe> {
+    let mut command = git_probe_command(dir, args);
+    let output = match tokio::time::timeout(GIT_PROBE_TIMEOUT, command.output()).await {
+        Ok(Ok(output)) => output,
+        _ => return None,
+    };
+    if output.status.success() {
+        return Some(GitProbe::Output(
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+        ));
+    }
+    if String::from_utf8_lossy(&output.stderr).contains("not a git repository") {
+        Some(GitProbe::NotARepository)
+    } else {
+        Some(GitProbe::Failed)
+    }
+}
+
+fn validate_directory_blocking(raw: &Path) -> ValidateDirResponse {
+    let missing = |message: &str| ValidateDirResponse {
+        valid: false,
+        exists: false,
+        is_dir: false,
+        is_git_repo: false,
+        canonical_path: None,
+        git_branch: None,
+        message: message.to_string(),
+    };
+    let metadata = match std::fs::metadata(raw) {
+        Ok(metadata) => metadata,
+        Err(_) => return missing("path does not exist"),
+    };
+    if !metadata.is_dir() {
+        return ValidateDirResponse {
+            valid: false,
+            exists: true,
+            is_dir: false,
+            is_git_repo: false,
+            canonical_path: None,
+            git_branch: None,
+            message: "path exists but is not a directory".to_string(),
+        };
+    }
+    let canonical = match std::fs::canonicalize(raw).map(crate::fs::strip_verbatim_prefix) {
+        Ok(path) => path,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return missing("path does not exist");
+        }
+        Err(_) => {
+            return ValidateDirResponse {
+                valid: false,
+                exists: true,
+                is_dir: true,
+                is_git_repo: false,
+                canonical_path: None,
+                git_branch: None,
+                message: "path could not be validated".to_string(),
+            };
+        }
+    };
+    let Some(canonical_string) = canonical.to_str().map(str::to_string) else {
+        return ValidateDirResponse {
+            valid: false,
             exists: true,
             is_dir: true,
-            is_git_repo,
-            canonical_path: Some(canonical_string),
-            git_branch,
-            message: if is_git_repo {
-                "valid git repository directory".to_string()
-            } else {
-                "valid directory (not a git repository)".to_string()
-            },
-        })
+            is_git_repo: false,
+            canonical_path: None,
+            git_branch: None,
+            message: "OpenSUI can't use this folder because its path isn't valid text.".to_string(),
+        };
+    };
+    let git = crate::fs::nearest_git_worktree_info(&canonical);
+    let is_git_repo = git.is_some();
+    let git_branch = git.and_then(|info| info.branch);
+    ValidateDirResponse {
+        valid: true,
+        exists: true,
+        is_dir: true,
+        is_git_repo,
+        canonical_path: Some(canonical_string),
+        git_branch,
+        message: if is_git_repo {
+            "valid git repository directory".to_string()
+        } else {
+            "valid directory (not a git repository)".to_string()
+        },
     }
 }
 
@@ -3124,6 +3255,54 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn git_probe_starts_from_an_empty_environment() {
+        let command = git_probe_command(Path::new("/tmp"), &["rev-parse", "--is-inside-work-tree"]);
+        let mut names: Vec<String> = command
+            .as_std()
+            .get_envs()
+            .filter(|(_, value)| value.is_some())
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        let mut expected = vec![
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_NOSYSTEM",
+            "GIT_OPTIONAL_LOCKS",
+            "GIT_TERMINAL_PROMPT",
+            "LC_ALL",
+        ];
+        if std::env::var_os("PATH").is_some() {
+            expected.push("PATH");
+        }
+        expected.sort();
+        #[cfg(not(windows))]
+        assert_eq!(names, expected);
+        // Nothing else from the daemon's environment can reach git.
+        assert!(!names
+            .iter()
+            .any(|name| name == "HOME" || name.starts_with("GIT_DIR")));
+    }
+
+    #[test]
+    fn branch_probe_falls_back_only_when_git_gave_no_answer() {
+        let structural = Some("main".to_string());
+        assert_eq!(
+            branch_from_probe(
+                Some(GitProbe::Output("feature/x\n".into())),
+                structural.clone()
+            ),
+            Some("feature/x".to_string())
+        );
+        // A failed symbolic-ref means a detached HEAD: there is no branch to show.
+        assert_eq!(
+            branch_from_probe(Some(GitProbe::Failed), structural.clone()),
+            None
+        );
+        // Git hung or vanished: keep what the structural walk read from HEAD.
+        assert_eq!(branch_from_probe(None, structural.clone()), structural);
+    }
 
     #[test]
     fn managed_claude_snapshot_sanitizes_current_and_legacy_user_state() {

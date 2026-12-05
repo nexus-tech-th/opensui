@@ -13,6 +13,61 @@ use opensui_vault::VaultError;
 use opensui_worktree::{LockConflict, LockRekeyError, WorktreeError};
 use thiserror::Error;
 
+/// Stable machine-readable control-plane error for HTTP edges that contractualize
+/// an error code and human sentence instead of keyword-sniffing a plain-text error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodedEngineError {
+    pub code: &'static str,
+    pub message: String,
+    pub project_id: Option<String>,
+    pub slug: Option<String>,
+}
+
+impl CodedEngineError {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            project_id: None,
+            slug: None,
+        }
+    }
+
+    pub fn with_slug(
+        code: &'static str,
+        message: impl Into<String>,
+        slug: impl Into<String>,
+    ) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            project_id: None,
+            slug: Some(slug.into()),
+        }
+    }
+
+    pub fn with_project_id(
+        code: &'static str,
+        message: impl Into<String>,
+        project_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            project_id: Some(project_id.into()),
+            slug: None,
+        }
+    }
+}
+
+impl std::fmt::Display for CodedEngineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CodedEngineError {}
+
 #[derive(Debug, Error)]
 pub enum EngineError {
     #[error("database error: {0}")]
@@ -65,6 +120,8 @@ pub enum EngineError {
     CommandDenied(String),
     #[error("invalid state: {0}")]
     InvalidState(String),
+    #[error("{0}")]
+    Coded(#[from] CodedEngineError),
     #[error("conflict: {0}")]
     Conflict(String),
     #[error("pull request head moved while the review was being recorded; current head is {}", .current_head_sha.as_deref().unwrap_or("unknown"))]

@@ -57,6 +57,7 @@ describe('Wave 3 API wire contract', () => {
     { name: 'loads project detail', invoke: () => api.getProject('proj 1'), path: '/api/projects/proj%201', method: 'GET' },
     { name: 'updates a team project', invoke: () => api.updateProject('proj 1', { start_confirmation_mode: 'auto_start' }), path: '/api/projects/proj%201', method: 'PATCH', body: { start_confirmation_mode: 'auto_start' } },
     { name: 'deletes a team project', invoke: () => api.deleteProject('proj 1'), path: '/api/projects/proj%201', method: 'DELETE', body: {} },
+    { name: 'upserts one project agent atomically', invoke: () => api.upsertProjectAgent('proj 1', 'agent 1', { role_in_project: 'Lead', make_primary_if_none: true }), path: '/api/projects/proj%201/agents/agent%201', method: 'PUT', body: { role_in_project: 'Lead', make_primary_if_none: true } },
     { name: 'replaces a project roster', invoke: () => api.setProjectAgents('proj 1', projectAgentsBody), path: '/api/projects/proj%201/agents', method: 'PUT', body: { agents: projectAgentsBody } },
     { name: 'removes a project agent', invoke: () => api.removeProjectAgent('proj 1', 'agent 1'), path: '/api/projects/proj%201/agents/agent%201', method: 'DELETE', body: {} },
     { name: 'lists LINE OA channels', invoke: () => api.listLineChannels(), path: '/api/channels/line', method: 'GET' },
@@ -108,6 +109,15 @@ describe('Wave 3 API wire contract', () => {
     expect(init.headers).toMatchObject({ 'content-type': 'application/json' });
     if (method === 'GET' || method === 'DELETE') expect(init.body).toBeUndefined();
     else expect(init.body).toBe(JSON.stringify(body ?? {}));
+  });
+
+  it('carries structured slug conflict details on ApiError', async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ error: 'slug_taken', message: 'Project slug “tea-shop” is already used.', slug: 'tea-shop' }, 409));
+    const failure = (await api.createProject({ name: 'Tea Shop', repo_path: '/repo/tea-shop', slug: 'tea-shop' }).catch((error: unknown) => error)) as ApiError;
+    expect(failure).toBeInstanceOf(ApiError);
+    expect(failure.code).toBe('slug_taken');
+    expect(failure.slug).toBe('tea-shop');
+    expect(failure.message).toBe('Project slug “tea-shop” is already used.');
   });
 
   it('submits a secret to POST /api/secrets and returns only the opaque reference', async () => {

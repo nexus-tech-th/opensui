@@ -547,6 +547,8 @@ async fn projects_and_line_control_plane_end_to_end() {
     assert_eq!(project1["project"]["active_thread_count"], 0);
     assert_eq!(project1["project"]["bound_group_count"], 0);
 
+    let mobile_repo = format!("{}-mobile", fixture.repo_path);
+    std::fs::create_dir_all(&mobile_repo).unwrap();
     let (status, text, project2) = api(
         &fixture,
         reqwest::Method::POST,
@@ -555,7 +557,7 @@ async fn projects_and_line_control_plane_end_to_end() {
             "slug":"mobile",
             "name":"Mobile",
             "description":"mobile application client",
-            "repo_path":fixture.repo_path,
+            "repo_path":mobile_repo,
             "aliases":["app"],
             "tags":["mobile","ios","android"],
             "start_confirmation_mode":"auto_start"
@@ -630,11 +632,13 @@ async fn projects_and_line_control_plane_end_to_end() {
     assert_eq!(assignments2["agents"].as_array().unwrap().len(), 1);
     assert_eq!(assignments2["agents"][0]["role_in_project"], "owner");
 
+    let disposable_repo = format!("{}-disposable", fixture.repo_path);
+    std::fs::create_dir_all(&disposable_repo).unwrap();
     let (status, text, disposable) = api(
         &fixture,
         reqwest::Method::POST,
         "/api/projects",
-        Some(json!({"slug":"disposable","name":"Disposable","repo_path":fixture.repo_path})),
+        Some(json!({"slug":"disposable","name":"Disposable","repo_path":disposable_repo})),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{text}");

@@ -7,6 +7,7 @@ import { defaultDroplet } from '../lib/demo-data';
 import { cx } from '../lib/utils';
 import { useReducedMotion } from '../hooks/useReducedMotion';
 import { CssDroplet } from './sui-droplet-3d/CssDroplet';
+import { useDropletOccluder } from './sui-droplet-3d';
 import { pushLayer } from '../hooks/layerStack';
 
 type PaletteGroup = 'navigation' | 'actions' | 'agents' | 'threads' | 'missions';
@@ -141,7 +142,7 @@ function HintKey({ children }: { children: string }) {
 /** Global `Cmd/Ctrl+K` launcher. It stays entirely out of the tree when closed. */
 export function CommandPalette() {
   const workspace = useWorkspace();
-  const { state, setActiveView, selectAgent, selectThread, openThread, openStudio, setTheme, notify } = workspace;
+  const { state, setActiveView, selectAgent, selectThread, openThread, openStudio, openAddProject, setTheme, notify } = workspace;
   const reducedMotion = useReducedMotion();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -159,6 +160,7 @@ export function CommandPalette() {
     return () => layer.release();
   }, [open]);
   const dialogRef = useRef<HTMLElement>(null);
+  useDropletOccluder(dialogRef, open);
   const listRef = useRef<HTMLDivElement>(null);
   const restoreFocusRef = useRef<HTMLElement | null>(null);
   const openRef = useRef(false);
@@ -228,6 +230,15 @@ export function CommandPalette() {
         icon: Plus,
         group: 'actions',
         run: () => openStudio(null),
+      },
+      {
+        id: 'action:add-project',
+        title: 'Add existing project…',
+        subtitle: 'Find or browse to a project folder on the daemon',
+        keywords: 'add existing project folder repository browse import workspace',
+        icon: FolderKanban,
+        group: 'actions',
+        run: () => openAddProject(),
       },
       {
         id: 'action:theme',

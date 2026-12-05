@@ -11,6 +11,7 @@ The long-form product and architecture blueprint lives in [docs/SPEC.md](docs/SP
 
 The current daily-driver slice already includes:
 
+- **Bring the projects you already have:** **Add project** lists the git repositories already on the daemon host, or lets you browse to any folder. It adds the folder where it is, and you can then summon a droplet to work in it.
 - **Chat with Queue / Steer / Restart:** queue follow-ups first-in-first-out, steer the active turn, or restart with fresh provider context while keeping durable thread history.
 - **Provider Accounts Hub:** Settings → Providers & Accounts supports in-app browser OAuth, device-code sign-in, and vault-backed API keys rather than hand-editing daemon environment files.
 - **46-Agent ACP Registry:** sync, inspect, install, and auto-update the official cross-provider ACP agent catalog.
@@ -95,6 +96,8 @@ http://127.0.0.1:4310/
 ```
 
 The loopback web app is served by the daemon. The first browser session is locked; the printed URL does not embed a sign-in token. In a second terminal, run `cargo run -p opensui-cli -- doctor`, open the **Daemon token file** path it prints (by default `~/.opensui/daemon.token`), and paste that token into the unlock card. The token is exchanged once for a same-site HttpOnly session cookie; API/WS access remains authenticated.
+
+Next, choose **Add existing project** and pick a folder you already work in. OpenSUI lists the git repositories it finds on the daemon host, or you can browse to any folder. Then choose **Summon a droplet here**. See [Add your first project](docs/INSTALL.md#add-your-first-project).
 
 Check the machine at any time with:
 

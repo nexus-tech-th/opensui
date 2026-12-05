@@ -1416,6 +1416,23 @@ async fn acp_uninstall_config_and_validate_dir_cover_real_git_and_missing_paths(
     assert_eq!(valid["git_branch"], "main");
     assert!(valid["canonical_path"].as_str().unwrap().contains("repo"));
 
+    let subdir = fixture
+        .tmp
+        .path()
+        .join("repo/src")
+        .to_string_lossy()
+        .to_string();
+    let nested = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/fs/validate-dir",
+        Some(json!({"path":subdir})),
+        StatusCode::OK
+    );
+    assert_eq!(nested["valid"], true);
+    assert_eq!(nested["is_git_repo"], true);
+    assert_eq!(nested["git_branch"], "main");
+
     let missing = fixture
         .tmp
         .path()
@@ -1432,6 +1449,191 @@ async fn acp_uninstall_config_and_validate_dir_cover_real_git_and_missing_paths(
     assert_eq!(invalid["valid"], false);
     assert_eq!(invalid["exists"], false);
     assert_eq!(invalid["is_dir"], false);
+}
+
+#[cfg(unix)]
+fn run_git_in_test(args: &[&str]) -> bool {
+    std::process::Command::new("git")
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn validate_dir_follows_git_for_layouts_a_structural_check_cannot_judge() {
+    if !run_git_in_test(&["--version"]) {
+        return;
+    }
+    let fixture = fixture().await;
+    // To git, `core.bare = 0x1` means true: the folder is a bare repository, not a work tree.
+    let repo = fixture.tmp.path().join("hex-bare");
+    let repo_arg = repo.to_string_lossy().to_string();
+    assert!(run_git_in_test(&["init", "-q", "-b", "main", &repo_arg]));
+    assert!(run_git_in_test(&[
+        "-C",
+        &repo_arg,
+        "config",
+        "core.bare",
+        "0x1"
+    ]));
+    let response = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/fs/validate-dir",
+        Some(json!({"path":repo_arg})),
+        StatusCode::OK
+    );
+    assert_eq!(response["valid"], true);
+    assert_eq!(response["is_git_repo"], false, "{response}");
+    assert!(response["git_branch"].is_null());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn validate_dir_kills_a_hung_git_and_keeps_the_structural_answer() {
+    if !run_git_in_test(&["--version"]) {
+        return;
+    }
+    let fixture = fixture().await;
+    // A FIFO config makes git block forever while it sets up the repository.
+    let repo = fixture.tmp.path().join("hung-config");
+    let repo_arg = repo.to_string_lossy().to_string();
+    assert!(run_git_in_test(&["init", "-q", "-b", "main", &repo_arg]));
+    std::fs::remove_file(repo.join(".git/config")).unwrap();
+    let output = std::process::Command::new("mkfifo")
+        .arg(repo.join(".git/config"))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+
+    let started = std::time::Instant::now();
+    let response = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/fs/validate-dir",
+        Some(json!({"path":repo_arg})),
+        StatusCode::OK
+    );
+    let elapsed = started.elapsed();
+    assert_eq!(response["valid"], true);
+    assert_eq!(response["is_git_repo"], true, "{response}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(4),
+        "hung git was not cut off: {elapsed:?}"
+    );
+    // The killed git must not linger as a child of the daemon.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let children = direct_child_processes();
+        if children.is_empty() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "validate-dir left child processes behind: {children:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+#[cfg(unix)]
+fn direct_child_processes() -> Vec<String> {
+    let pid = std::process::id().to_string();
+    let mut children = Vec::new();
+    for entry in std::fs::read_dir("/proc").unwrap() {
+        let entry = entry.unwrap();
+        let Some(proc_pid) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if proc_pid.parse::<u32>().is_err() {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some((_, rest)) = stat.rsplit_once(") ") else {
+            continue;
+        };
+        let fields = rest.split_whitespace().collect::<Vec<_>>();
+        if fields.get(1) == Some(&pid.as_str()) {
+            let cmdline = std::fs::read_to_string(entry.path().join("cmdline"))
+                .unwrap_or_default()
+                .replace('\0', " ");
+            children.push(format!("{proc_pid}:{}", cmdline.trim()));
+        }
+    }
+    children
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn validate_dir_fifo_head_is_prompt_and_leaves_no_child_processes() {
+    let fixture = fixture().await;
+    let repo = fixture.tmp.path().join("fifo-repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    let fifo = repo.join(".git/HEAD");
+    let output = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+
+    let started = std::time::Instant::now();
+    let response = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/fs/validate-dir",
+        Some(json!({"path":repo.to_string_lossy().to_string()})),
+        StatusCode::OK
+    );
+    let elapsed = started.elapsed();
+    assert_eq!(response["valid"], true);
+    assert_eq!(response["is_git_repo"], true);
+    assert!(response["git_branch"].is_null());
+    assert!(
+        elapsed < std::time::Duration::from_secs(1),
+        "FIFO validation took {elapsed:?}: {response}"
+    );
+    assert_eq!(
+        direct_child_processes(),
+        Vec::<String>::new(),
+        "validate-dir left child processes behind"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn validate_dir_non_utf8_canonical_path_is_invalid_without_lossy_output() {
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::symlink;
+
+    let fixture = fixture().await;
+    let target = std::path::PathBuf::from(std::ffi::OsString::from_vec(
+        b"validate-nonutf-\xff".to_vec(),
+    ));
+    let target = fixture.tmp.path().join(target);
+    std::fs::create_dir_all(&target).unwrap();
+    let link = fixture.tmp.path().join("valid-link-to-nonutf");
+    symlink(&target, &link).unwrap();
+
+    let response = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/fs/validate-dir",
+        Some(json!({"path":link.to_string_lossy().to_string()})),
+        StatusCode::OK
+    );
+    assert_eq!(response["valid"], false);
+    assert_eq!(response["exists"], true);
+    assert_eq!(response["is_dir"], true);
+    assert!(response["canonical_path"].is_null());
+    assert_eq!(
+        response["message"],
+        "OpenSUI can't use this folder because its path isn't valid text."
+    );
 }
 
 #[tokio::test]

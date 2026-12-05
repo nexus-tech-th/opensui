@@ -21,6 +21,7 @@ import type {
   MissionSummaryDto,
   NotificationWebhookDto,
   PlaybookSummaryDto,
+  ProjectSummary,
   Thread,
   ThreadMessage,
   WikiPageSummaryDto,
@@ -91,6 +92,11 @@ export interface PairingSessionEnd {
   approvedAttentionId: string | null;
 }
 
+export interface StudioPrefill {
+  workspacePath?: string | null;
+  projectId?: string | null;
+}
+
 export interface WorkspaceState {
   connectionMode: ConnectionMode;
   connectionNote: string | null;
@@ -110,6 +116,8 @@ export interface WorkspaceState {
   missionDagsById: Record<string, MissionDagDto>;
   takeovers: HumanTakeoverDto[];
   playbooks: PlaybookSummaryDto[];
+  projects: ProjectSummary[];
+  projectsUnsupported: boolean;
   wikiPages: WikiPageSummaryDto[];
   acpRegistry: AcpRegistryCatalogDto | null;
   notificationWebhooks: NotificationWebhookDto[];
@@ -156,9 +164,12 @@ export interface WorkspaceState {
   studioOpen: boolean;
   /** Agent being edited, or `null` when summoning a new droplet. */
   studioAgentId: string | null;
+  studioPrefill: StudioPrefill | null;
   studioDirty: boolean;
   studioCloseGuardOpen: boolean;
   pendingStudioCloseHash: string | null;
+  addProjectOpen: boolean;
+  projectDetailRequest: { projectId: string; nonce: number } | null;
   notices: Notice[];
 }
 
@@ -181,7 +192,7 @@ export type Action =
   | { type: 'set-backdrop'; backdrop: BackdropKey }
   | { type: 'set-pinned'; agentIds: string[] }
   | { type: 'set-sidebar-open'; open: boolean }
-  | { type: 'open-studio'; agentId: string | null }
+  | { type: 'open-studio'; agentId: string | null; prefill?: StudioPrefill | null }
   | { type: 'set-studio-dirty'; dirty: boolean }
   | { type: 'request-close-studio'; hash: string | null }
   | { type: 'cancel-close-studio' }
@@ -193,6 +204,12 @@ export type Action =
   | { type: 'seed-composer'; text: string; nonce: number }
   | { type: 'set-thread-draft'; threadId: string; draft: string }
   | { type: 'upsert-agent'; agent: Agent }
+  | { type: 'upsert-project'; project: ProjectSummary }
+  | { type: 'remove-project'; projectId: string }
+  | { type: 'open-add-project' }
+  | { type: 'close-add-project' }
+  | { type: 'open-project-detail'; projectId: string }
+  | { type: 'clear-project-detail-request'; nonce: number }
   | { type: 'upsert-thread'; thread: Thread }
   | { type: 'upsert-message'; message: ThreadMessage }
   | { type: 'viewer-sent' }
@@ -251,6 +268,8 @@ export function createInitialWorkspaceState(): WorkspaceState {
     missionDagsById: {},
     takeovers: [],
     playbooks: [],
+    projects: [],
+    projectsUnsupported: false,
     wikiPages: [],
     acpRegistry: null,
     notificationWebhooks: [],
@@ -288,9 +307,12 @@ export function createInitialWorkspaceState(): WorkspaceState {
     sidebarOpen: false,
     studioOpen: false,
     studioAgentId: null,
+    studioPrefill: null,
     studioDirty: false,
     studioCloseGuardOpen: false,
     pendingStudioCloseHash: null,
+    addProjectOpen: false,
+    projectDetailRequest: null,
     notices: [],
   };
 }
@@ -305,6 +327,8 @@ export function snapshotFromState(state: WorkspaceState): WorkspaceSnapshot {
     attention: state.attention,
     missions: state.missions,
     playbooks: state.playbooks,
+    projects: state.projects,
+    projectsUnsupported: state.projectsUnsupported,
     quotaLimits: state.quotaLimits,
     quotaCosts: state.quotaCosts,
     knowledgeDirectives: state.knowledgeDirectives,
@@ -566,6 +590,7 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
         ...state,
         studioOpen: true,
         studioAgentId: action.agentId,
+        studioPrefill: action.agentId === null ? action.prefill ?? null : null,
         studioDirty: false,
         studioCloseGuardOpen: false,
         pendingStudioCloseHash: null,
@@ -582,13 +607,13 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
           pendingStudioCloseHash: action.hash ?? state.pendingStudioCloseHash,
         };
       }
-      return { ...state, studioOpen: false, studioCloseGuardOpen: false, studioDirty: false };
+      return { ...state, studioOpen: false, studioCloseGuardOpen: false, studioDirty: false, studioPrefill: null };
     case 'cancel-close-studio':
       return { ...state, studioCloseGuardOpen: false, pendingStudioCloseHash: null };
     case 'clear-pending-studio-close':
       return state.pendingStudioCloseHash === null ? state : { ...state, pendingStudioCloseHash: null };
     case 'close-studio':
-      return { ...state, studioOpen: false, studioDirty: false, studioCloseGuardOpen: false };
+      return { ...state, studioOpen: false, studioDirty: false, studioCloseGuardOpen: false, studioPrefill: null };
     case 'push-notice': {
       const others = state.notices.filter(
         (notice) => notice.message !== action.notice.message || notice.tone !== action.notice.tone,
@@ -622,6 +647,23 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
         agents: upsertById(state.agents, action.agent),
         selectedAgentId: state.selectedAgentId ?? action.agent.id,
       };
+    case 'upsert-project':
+      return { ...state, projects: upsertById(state.projects, action.project), projectsUnsupported: false };
+    case 'remove-project':
+      return { ...state, projects: state.projects.filter((project) => project.id !== action.projectId) };
+    case 'open-add-project':
+      return { ...state, addProjectOpen: true, sidebarOpen: false };
+    case 'close-add-project':
+      return { ...state, addProjectOpen: false };
+    case 'open-project-detail':
+      return {
+        ...state,
+        activeView: 'projects',
+        sidebarOpen: false,
+        projectDetailRequest: { projectId: action.projectId, nonce: Date.now() },
+      };
+    case 'clear-project-detail-request':
+      return state.projectDetailRequest?.nonce === action.nonce ? { ...state, projectDetailRequest: null } : state;
     case 'upsert-thread':
       return { ...state, threads: upsertById(state.threads, action.thread) };
     case 'upsert-message': {

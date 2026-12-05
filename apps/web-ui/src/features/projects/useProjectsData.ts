@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { createDemoExternalChatGroups, createDemoProjectAssignments, createDemoProjects, createOfflineProject } from '../../lib/demo-data';
-import { api, ApiError } from '../../lib/api';
+import { createDemoExternalChatGroups, createDemoProjectAssignments } from '../../lib/demo-data';
+import { api } from '../../lib/api';
 import { isoNow } from '../../lib/utils';
 import { useWorkspace } from '../../state/workspace';
 import type {
@@ -26,7 +26,7 @@ function describe(error: unknown): string {
   return error instanceof Error && error.message ? error.message : 'Project request failed';
 }
 
-function normalizeDetail(projectId: string, detail?: Partial<ProjectDetailState>): ProjectDetailState {
+function normalizeDetail(detail?: Partial<ProjectDetailState>): ProjectDetailState {
   return {
     agents: detail?.agents ?? [],
     bound_groups: detail?.bound_groups ?? [],
@@ -35,17 +35,19 @@ function normalizeDetail(projectId: string, detail?: Partial<ProjectDetailState>
   };
 }
 
+/**
+ * Project summaries are owned by the workspace shell so the Projects page, sidebar and Studio all
+ * see the same list. This hook adds the detail panel data and project mutations on top of that list.
+ */
 export function useProjectsData() {
-  const { state, notify } = useWorkspace();
-  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const workspace = useWorkspace();
+  const { state, notify, retryPanel } = workspace;
+  const projects = state.projects;
   const [details, setDetails] = useState<Record<string, ProjectDetailState>>({});
   const [demoAssignments, setDemoAssignments] = useState<Record<string, ProjectAgentAssignment[]>>(() => createDemoProjectAssignments());
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [unsupported, setUnsupported] = useState(false);
+  const [detailsLoading, setDetailsLoading] = useState(false);
   const [busy, setBusy] = useState<Record<string, boolean>>({});
   const busyRef = useRef(new Set<string>());
-  const demoSeededRef = useRef(false);
   const mountedRef = useRef(true);
   const demoGroups = useMemo(() => createDemoExternalChatGroups(), []);
 
@@ -62,54 +64,33 @@ export function useProjectsData() {
     setBusy((current) => ({ ...current, [key]: value }));
   }, []);
 
-  const load = useCallback(async () => {
-    if (state.connectionMode === 'connecting' || state.connectionMode === 'locked') return;
-    if (state.connectionMode === 'demo') {
-      if (!demoSeededRef.current) {
-        demoSeededRef.current = true;
-        setProjects(createDemoProjects());
-        setDemoAssignments(createDemoProjectAssignments());
-      }
-      setError(null);
-      setUnsupported(false);
-      return;
-    }
-
-    setLoading(true);
+  const loadDetails = useCallback(async () => {
+    if (state.connectionMode !== 'live') return;
+    setDetailsLoading(true);
     try {
-      const reply = await api.listProjects();
-      const summaries = reply.projects ?? [];
-      const entries = await Promise.all(summaries.map(async (project) => {
+      const entries = await Promise.all(projects.map(async (project) => {
         try {
           const detail = await api.getProject(project.id);
-          return [project.id, normalizeDetail(project.id, detail)] as const;
+          return [project.id, normalizeDetail(detail)] as const;
         } catch (detailError) {
-          return [project.id, normalizeDetail(project.id, { error: describe(detailError) })] as const;
+          return [project.id, normalizeDetail({ error: describe(detailError) })] as const;
         }
       }));
-      if (!mountedRef.current) return;
-      setProjects(summaries);
-      setDetails(Object.fromEntries(entries));
-      setError(null);
-      setUnsupported(false);
-    } catch (loadError) {
-      if (!mountedRef.current) return;
-      if (loadError instanceof ApiError && loadError.status === 404) {
-        setProjects([]);
-        setDetails({});
-        setError(null);
-        setUnsupported(true);
-      } else {
-        setError(describe(loadError));
-      }
+      if (mountedRef.current) setDetails(Object.fromEntries(entries));
     } finally {
-      if (mountedRef.current) setLoading(false);
+      if (mountedRef.current) setDetailsLoading(false);
     }
-  }, [state.connectionMode]);
+  }, [projects, state.connectionMode]);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    void loadDetails();
+  }, [loadDetails]);
+
+  const load = useCallback(async () => {
+    const loaded = await retryPanel('projects');
+    if (loaded) await loadDetails();
+    return loaded;
+  }, [loadDetails, retryPanel]);
 
   const detailFor = useCallback((projectId: string | null | undefined): ProjectDetailState => {
     if (!projectId) return EMPTY_DETAIL;
@@ -139,24 +120,14 @@ export function useProjectsData() {
   }, [markBusy, notify]);
 
   const createProject = useCallback(async (input: CreateProjectRequest): Promise<ProjectSummary | null> =>
-    runMutation('create-project', `Project “${input.name}” created.`, async () => {
-      if (state.connectionMode === 'live') {
-        const reply = await api.createProject(input);
-        setProjects((current) => [reply.project, ...current.filter((project) => project.id !== reply.project.id)]);
-        setDetails((current) => ({ ...current, [reply.project.id]: EMPTY_DETAIL }));
-        return reply.project;
-      }
-      const project = createOfflineProject(input);
-      setProjects((current) => [project, ...current]);
-      setDemoAssignments((current) => ({ ...current, [project.id]: [] }));
-      return project;
-    }), [runMutation, state.connectionMode]);
+    runMutation('create-project', `Project “${input.name}” created.`, () => workspace.createProject(input)),
+    [runMutation, workspace]);
 
   const updateProject = useCallback(async (projectId: string, input: UpdateProjectRequest): Promise<ProjectSummary | null> =>
     runMutation(`project:${projectId}:update`, 'Project routing saved.', async () => {
       if (state.connectionMode === 'live') {
         const reply = await api.updateProject(projectId, input);
-        setProjects((current) => current.map((project) => project.id === projectId ? reply.project : project));
+        workspace.upsertProject(reply.project);
         return reply.project;
       }
       const existing = projects.find((project) => project.id === projectId);
@@ -169,15 +140,17 @@ export function useProjectsData() {
         tags: input.tags ?? existing.tags,
         updated_at: isoNow(),
       };
-      setProjects((current) => current.map((project) => project.id === projectId ? updated : project));
+      workspace.upsertProject(updated);
       return updated;
-    }), [projects, runMutation, state.connectionMode]);
+    }), [projects, runMutation, state.connectionMode, workspace]);
 
   const saveProjectAgents = useCallback(async (projectId: string, assignments: ProjectAgentAssignmentInput[]): Promise<boolean> => {
     const result = await runMutation(`project:${projectId}:agents`, 'Project team roster saved.', async () => {
       if (state.connectionMode === 'live') {
         const reply = await api.setProjectAgents(projectId, assignments);
         setDetails((current) => ({ ...current, [projectId]: { ...(current[projectId] ?? EMPTY_DETAIL), agents: reply.agents ?? [] } }));
+        const existing = projects.find((project) => project.id === projectId);
+        if (existing) workspace.upsertProject({ ...existing, agent_count: (reply.agents ?? []).length, updated_at: isoNow() });
         return reply.agents ?? [];
       }
       const now = isoNow();
@@ -190,11 +163,12 @@ export function useProjectsData() {
         updated_at: now,
       }));
       setDemoAssignments((current) => ({ ...current, [projectId]: rows }));
-      setProjects((current) => current.map((project) => project.id === projectId ? { ...project, agent_count: rows.length, updated_at: now } : project));
+      const existing = projects.find((project) => project.id === projectId);
+      if (existing) workspace.upsertProject({ ...existing, agent_count: rows.length, updated_at: now });
       return rows;
     });
     return result !== null;
-  }, [runMutation, state.connectionMode]);
+  }, [projects, runMutation, state.connectionMode, workspace]);
 
   const removeProjectAgent = useCallback(async (projectId: string, agentId: string): Promise<boolean> => {
     const result = await runMutation(`project:${projectId}:agents`, 'Agent removed from project.', async () => {
@@ -213,15 +187,20 @@ export function useProjectsData() {
           [projectId]: (current[projectId] ?? []).filter((assignment) => assignment.agent_id !== agentId),
         }));
       }
+      const existing = projects.find((project) => project.id === projectId);
+      if (existing) {
+        const count = Math.max(0, (existing.agent_count ?? 0) - 1);
+        workspace.upsertProject({ ...existing, agent_count: count, updated_at: isoNow() });
+      }
       return true;
     });
     return result === true;
-  }, [runMutation, state.connectionMode]);
+  }, [projects, runMutation, state.connectionMode, workspace]);
 
   const deleteProject = useCallback(async (projectId: string): Promise<boolean> => {
     const result = await runMutation(`project:${projectId}:delete`, 'Project deleted.', async () => {
       if (state.connectionMode === 'live') await api.deleteProject(projectId);
-      setProjects((current) => current.filter((project) => project.id !== projectId));
+      workspace.removeProject(projectId);
       setDetails((current) => {
         const next = { ...current };
         delete next[projectId];
@@ -235,14 +214,14 @@ export function useProjectsData() {
       return true;
     });
     return result === true;
-  }, [runMutation, state.connectionMode]);
+  }, [runMutation, state.connectionMode, workspace]);
 
   return {
     projects,
     detailFor,
-    loading,
-    error,
-    unsupported,
+    loading: Boolean(state.retryingPanels.projects) || detailsLoading,
+    error: state.panelErrors.projects ?? null,
+    unsupported: state.projectsUnsupported,
     busy,
     reload: load,
     createProject,

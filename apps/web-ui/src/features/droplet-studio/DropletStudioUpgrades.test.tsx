@@ -1,4 +1,4 @@
-import { act, fireEvent, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { HashRouteSync } from '../../App';
 import { agent, installFakeDaemon, json, renderWithWorkspace, type FakeDaemon } from '../../test/fake-daemon';
@@ -79,6 +79,21 @@ describe('Droplet Studio execution upgrades', () => {
     await waitFor(() => expect(daemon.callsTo('POST', '/api/fs/validate-dir')).toHaveLength(1));
     expect(daemon.callsTo('POST', '/api/fs/validate-dir')[0].body).toEqual({ path: '/home/dev/code/service-api' });
     expect(await screen.findByText(/Git repo \(main\)/)).toBeTruthy();
+  });
+
+  it('browses daemon folders, fills the workspace path, and validates the pick', async () => {
+    await openStudio(null);
+    fireEvent.click(screen.getByRole('button', { name: 'Browse…' }));
+    const picker = await screen.findByRole('dialog', { name: 'Choose a workspace folder' });
+    const typed = within(picker).getByLabelText('Type or paste a folder path');
+    fireEvent.change(typed, { target: { value: '/home/dev/code/service-api' } });
+    fireEvent.keyDown(typed, { key: 'Enter' });
+    fireEvent.click(await within(picker).findByRole('button', { name: 'Use “service-api”' }));
+
+    await waitFor(() => expect((screen.getByLabelText(/Workspace path/) as HTMLInputElement).value).toBe('/home/dev/code/service-api'));
+    expect(await screen.findByText(/Git repo \(main\)/)).toBeTruthy();
+    expect(daemon.callsTo('POST', '/api/fs/browse').length).toBeGreaterThan(0);
+    expect(daemon.callsTo('POST', '/api/fs/validate-dir').at(-1)?.body).toEqual({ path: '/home/dev/code/service-api' });
   });
 
   it('archives only after confirmation and restores archived droplets', async () => {

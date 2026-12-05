@@ -260,6 +260,20 @@ fn default_project_agent_role() -> String {
     "member".to_string()
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct UpsertProjectAgentRequest {
+    #[serde(default)]
+    #[ts(optional)]
+    pub role_in_project: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub is_primary: Option<bool>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub make_primary_if_none: Option<bool>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct ProjectAgentAssignment {
