@@ -3865,13 +3865,13 @@ struct ValidateDirBody {
 async fn validate_directory(
     State(state): State<AppState>,
     Json(body): Json<ValidateDirBody>,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
+) -> Result<Response, Response> {
     let response = state
         .engine
         .validate_directory(&body.path)
         .await
-        .map_err(|e| api_err(&state, e))?;
-    Ok(Json(response))
+        .map_err(|e| fs_api_err(&state, e))?;
+    Ok(Json(response).into_response())
 }
 
 async fn browse_directory(
