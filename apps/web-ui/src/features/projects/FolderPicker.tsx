@@ -15,11 +15,16 @@ export interface PickedFolder {
 }
 
 function folderName(path: string): string {
-  return path.split('/').filter(Boolean).pop() ?? path;
+  return path.split(/[\\/]+/).filter(Boolean).pop() ?? path;
+}
+
+function pathSeparator(path: string): '/' | '\\' {
+  return /^[A-Za-z]:\\|^\\\\/.test(path) ? '\\' : '/';
 }
 
 function joinDisplay(displayPath: string, name: string): string {
-  return `${displayPath.replace(/[\\/]+$/, '')}/${name}`;
+  const separator = displayPath.includes('\\') && !displayPath.includes('/') ? '\\' : '/';
+  return `${displayPath.replace(/[\\/]+$/, '')}${separator}${name}`;
 }
 
 function entryToPick(entry: DirEntryInfo, current: BrowseDirResponse): PickedFolder {
@@ -47,10 +52,46 @@ function currentToPick(current: BrowseDirResponse): PickedFolder {
   };
 }
 
-function breadcrumbs(path: string): Array<{ name: string; path: string }> {
-  const parts = path.split('/').filter(Boolean);
-  const rows = parts.map((name, index) => ({ name, path: `/${parts.slice(0, index + 1).join('/')}` }));
-  return [{ name: '/', path: '/' }, ...rows];
+interface Crumb {
+  name: string;
+  path: string;
+  label?: string;
+}
+
+/**
+ * Breadcrumb segments for the folder being shown. Folders inside the daemon user's home start at
+ * "~" so real paths stay short; other folders start at the filesystem (or drive) root.
+ */
+export function breadcrumbs(path: string, home: string | null = null): Crumb[] {
+  const separator = pathSeparator(path);
+  const trim = (value: string) => (value.length <= 1 || /^[A-Za-z]:\\$/.test(value) ? value : value.replace(/[\\/]+$/, ''));
+  const cleanPath = trim(path);
+  const cleanHome = home ? trim(home) : null;
+  const sameText = (a: string, b: string) => (separator === '\\' ? a.toLowerCase() === b.toLowerCase() : a === b);
+  if (cleanHome && cleanHome.length > 1) {
+    const prefix = cleanHome + separator;
+    if (sameText(cleanPath, cleanHome) || sameText(cleanPath.slice(0, prefix.length), prefix)) {
+      const rest = cleanPath.slice(cleanHome.length).split(/[\\/]+/).filter(Boolean);
+      return [
+        { name: '~', path: cleanHome, label: 'Home folder' },
+        ...rest.map((name, index) => ({ name, path: [cleanHome, ...rest.slice(0, index + 1)].join(separator) })),
+      ];
+    }
+  }
+  if (separator === '\\') {
+    const root = /^([A-Za-z]:\\|\\\\[^\\]+\\[^\\]+\\?)/.exec(cleanPath)?.[1] ?? '';
+    const rootPath = root && !root.endsWith('\\') ? `${root}\\` : root;
+    const parts = cleanPath.slice(root.length).split('\\').filter(Boolean);
+    return [
+      { name: rootPath || '\\', path: rootPath || '\\', label: 'Drive root' },
+      ...parts.map((name, index) => ({ name, path: `${rootPath}${parts.slice(0, index + 1).join('\\')}` })),
+    ];
+  }
+  const parts = cleanPath.split('/').filter(Boolean);
+  return [
+    { name: '/', path: '/', label: 'Filesystem root' },
+    ...parts.map((name, index) => ({ name, path: `/${parts.slice(0, index + 1).join('/')}` })),
+  ];
 }
 
 function permissionHint(path: string, error: string): string | null {
@@ -86,6 +127,7 @@ export function FolderPicker({
   const [focusIndex, setFocusIndex] = useState(-1);
   const requestRef = useRef(0);
   const listRef = useRef<HTMLDivElement>(null);
+  const crumbsRef = useRef<HTMLDivElement>(null);
 
   const browse = useCallback(async (path?: string | null, hidden = showHidden) => {
     const request = ++requestRef.current;
@@ -112,6 +154,12 @@ export function FolderPicker({
     // The first open is deliberately independent: later typed paths navigate explicitly.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    // Long paths scroll inside the bar; keep the folder being shown in view.
+    const bar = crumbsRef.current;
+    if (bar) bar.scrollLeft = bar.scrollWidth;
+  }, [current?.path]);
 
   const entries = current?.entries ?? [];
   const selectedEntry = entries.find((entry) => entry.path === selectedPath) ?? null;
@@ -182,17 +230,17 @@ export function FolderPicker({
   };
 
   return (
-    <div className="grid min-h-0 gap-3" onKeyDown={onListKeyDown}>
-      <div className="flex flex-wrap items-center gap-1.5">
+    <div className="grid min-h-0 min-w-0 grid-cols-[minmax(0,1fr)] gap-3" onKeyDown={onListKeyDown}>
+      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
         {onCancel && <button type="button" onClick={onCancel} className="ghost-button h-9 px-2 text-xs max-md:min-h-11"><ArrowLeft className="size-4" /> Back</button>}
         <button type="button" onClick={() => current?.parent && void browse(current.parent)} disabled={!current?.parent || loading} className="outline-button h-9 px-2.5 text-xs max-md:min-h-11" aria-label="Go up one folder"><ArrowUp className="size-4" /> Up</button>
         <button type="button" onClick={() => void browse(current?.home ?? undefined)} disabled={loading} className="outline-button h-9 px-2.5 text-xs max-md:min-h-11" aria-label="Go to home folder"><Home className="size-4" /> Home</button>
-        <div className="min-w-0 flex-1 overflow-x-auto rounded-lg border border-line bg-sunken px-2 py-1.5" aria-label="Current folder path">
+        <div ref={crumbsRef} className="min-w-0 flex-1 basis-48 overflow-x-auto rounded-lg border border-line bg-sunken px-2 py-1.5" aria-label="Current folder path">
           <div className="flex min-w-max items-center gap-1 text-xs">
-            {current && breadcrumbs(current.path).map((part, index, all) => (
+            {current && breadcrumbs(current.path, current.home).map((part, index, all) => (
               <span key={part.path} className="flex items-center gap-1">
                 {index > 0 && <ChevronRight className="size-3 shrink-0 text-ink-3" aria-hidden />}
-                <button type="button" onClick={() => void browse(part.path)} aria-label={index === 0 ? 'Filesystem root' : undefined} className={cx('rounded px-1 py-0.5 font-mono hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent', index === all.length - 1 ? 'font-semibold text-ink' : 'text-ink-2')} aria-current={index === all.length - 1 ? 'location' : undefined}>{part.name}</button>
+                <button type="button" onClick={() => void browse(part.path)} aria-label={part.label} className={cx('rounded px-1 py-0.5 font-mono hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent', index === all.length - 1 ? 'font-semibold text-ink' : 'text-ink-2')} aria-current={index === all.length - 1 ? 'location' : undefined}>{part.name}</button>
               </span>
             ))}
           </div>

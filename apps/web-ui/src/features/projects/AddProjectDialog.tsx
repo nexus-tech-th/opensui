@@ -42,7 +42,7 @@ function folderFromPathPreview(path: string, displayPath: string, gitBranch: str
   return {
     path: clean,
     displayPath,
-    name: clean.split('/').filter(Boolean).pop() ?? clean,
+    name: clean.split(/[\\/]+/).filter(Boolean).pop() ?? clean,
     isGitRepo,
     gitBranch,
     home,
@@ -272,7 +272,7 @@ export function AddProjectDialog() {
         hostLabel: result.host_label,
       });
     } catch {
-      chooseFolder(folderFromPathPreview(candidate.path, candidate.display_path, candidate.git_branch, Boolean(candidate.git_branch), discovery?.host_label ?? "the daemon's computer"));
+      chooseFolder(folderFromPathPreview(candidate.path, candidate.display_path, candidate.git_branch, true, discovery?.host_label ?? "the daemon's computer"));
     }
   }, [chooseFolder, closeAddProject, discovery, fs, openProjectDetail]);
 
@@ -549,7 +549,7 @@ export function AddProjectDialog() {
           {step === 'done' && createdProject && (
             <div className="grid gap-4">
               <EmptyState title={`${createdProject.name} is ready`} mascot="calm" mood="IDLE">
-                <span className="block truncate font-mono text-xs" title={createdProject.repo_path}>{createdProject.repo_path}</span>
+                <span className="block truncate font-mono text-xs" title={createdProject.repo_path}>{folder && samePath(folder.path, createdProject.repo_path) ? folder.displayPath : createdProject.repo_path}</span>
                 Your files stayed exactly where they were.
               </EmptyState>
               <div className="grid gap-2">
