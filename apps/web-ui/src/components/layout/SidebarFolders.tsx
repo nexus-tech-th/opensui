@@ -595,8 +595,8 @@ export function SidebarFolders({ baseFolders, providerLabel }: { baseFolders: Fo
                 <button type="button" onClick={openAddProject} className="cute-button h-8 px-2.5 text-xs max-md:min-h-11">
                   <FolderOpen className="size-3.5" /> Add existing project
                 </button>
-                <button type="button" onClick={() => startCreateFolder(null)} className="outline-button h-8 px-2.5 text-xs max-md:min-h-11" title="Groups droplets in the sidebar. Doesn't touch your files.">
-                  <FolderPlus className="size-3.5" /> New group
+                <button type="button" onClick={() => startCreateFolder(null)} aria-label="New group" className="outline-button grid size-8 place-items-center px-0 text-xs max-md:size-11" title="New group: organises droplets in the sidebar; doesn't touch your files">
+                  <FolderPlus className="size-3.5" />
                 </button>
               </div>
             </div>
