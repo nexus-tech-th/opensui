@@ -102,6 +102,21 @@ export function sweepDroplets(): void {
   });
 }
 
+/**
+ * Returns the full-viewport fixed backdrop that owns a modal panel. Registering that backdrop — rather
+ * than only the panel — keeps the single shared WebGL canvas from repainting background droplets over
+ * the dimmed mobile/desktop scrim, while droplets inside the panel remain eligible because the backdrop
+ * contains them.
+ */
+export function dropletBarrierFor(element: HTMLElement): HTMLElement {
+  const parent = element.parentElement;
+  if (!parent || typeof window === 'undefined') return element;
+  if (window.getComputedStyle(parent).position !== 'fixed') return element;
+  const rect = parent.getBoundingClientRect();
+  const coversViewport = rect.left <= 1 && rect.top <= 1 && rect.right >= window.innerWidth - 1 && rect.bottom >= window.innerHeight - 1;
+  return coversViewport ? parent : element;
+}
+
 export function registerDroplet(record: DropletRecord): () => void {
   droplets.add(record);
   return () => {
@@ -125,6 +140,6 @@ export function useDropletOccluder(ref: RefObject<HTMLElement | null>, active = 
   useEffect(() => {
     const element = ref.current;
     if (!active || !element) return;
-    return registerOccluder(element);
+    return registerOccluder(dropletBarrierFor(element));
   }, [ref, active]);
 }

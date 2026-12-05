@@ -7,6 +7,7 @@ import { defaultDroplet } from '../lib/demo-data';
 import { cx } from '../lib/utils';
 import { useReducedMotion } from '../hooks/useReducedMotion';
 import { CssDroplet } from './sui-droplet-3d/CssDroplet';
+import { useDropletOccluder } from './sui-droplet-3d';
 import { pushLayer } from '../hooks/layerStack';
 
 type PaletteGroup = 'navigation' | 'actions' | 'agents' | 'threads' | 'missions';
@@ -159,6 +160,7 @@ export function CommandPalette() {
     return () => layer.release();
   }, [open]);
   const dialogRef = useRef<HTMLElement>(null);
+  useDropletOccluder(dialogRef, open);
   const listRef = useRef<HTMLDivElement>(null);
   const restoreFocusRef = useRef<HTMLElement | null>(null);
   const openRef = useRef(false);
