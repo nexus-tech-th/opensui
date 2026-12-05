@@ -257,7 +257,7 @@ export function FolderPicker({
             {current && breadcrumbs(current.path, current.home).map((part, index, all) => (
               <span key={part.path} className="flex items-center gap-1">
                 {index > 0 && <ChevronRight className="size-3 shrink-0 text-ink-3" aria-hidden />}
-                <button type="button" onClick={() => void browse(part.path)} aria-label={part.label} className={cx('rounded px-1 py-0.5 font-mono hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent', index === all.length - 1 ? 'font-semibold text-ink' : 'text-ink-2')} aria-current={index === all.length - 1 ? 'location' : undefined}>{part.name}</button>
+                <button type="button" onClick={() => void browse(part.path)} aria-label={part.label} className={cx('inline-flex shrink-0 items-center justify-center rounded px-1 py-0.5 font-mono hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent max-md:min-h-11 max-md:min-w-11 max-md:px-2', index === all.length - 1 ? 'font-semibold text-ink' : 'text-ink-2')} aria-current={index === all.length - 1 ? 'location' : undefined}>{part.name}</button>
               </span>
             ))}
           </div>
