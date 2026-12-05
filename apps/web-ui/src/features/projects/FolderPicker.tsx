@@ -172,22 +172,30 @@ export function FolderPicker({
     void browse(entry.path);
   }, [browse]);
 
+  // Bumped whenever the picker navigates or unmounts, so a pick resolving late is dropped.
+  const pickGenerationRef = useRef(0);
+  useEffect(() => () => { pickGenerationRef.current += 1; }, []);
+  useEffect(() => { pickGenerationRef.current += 1; }, [current?.path]);
+
   const pickSelected = useCallback(async () => {
     if (!selectedPick) return;
     if (!selectedEntry) {
       onPick(selectedPick);
       return;
     }
+    const generation = ++pickGenerationRef.current;
     setPickBusy(true);
     try {
       // Entries carry the path as displayed in their parent. Browsing the entry first lets the
       // daemon resolve symlinks and normalize separators so projects always store canonical paths.
       const result = await fs.browseDir({ path: selectedEntry.path });
+      if (generation !== pickGenerationRef.current) return;
       onPick(currentToPick(result));
     } catch (pickError) {
+      if (generation !== pickGenerationRef.current) return;
       setError(describeFsError(pickError));
     } finally {
-      setPickBusy(false);
+      if (generation === pickGenerationRef.current) setPickBusy(false);
     }
   }, [fs, onPick, selectedEntry, selectedPick]);
 

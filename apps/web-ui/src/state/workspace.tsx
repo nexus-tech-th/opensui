@@ -1432,6 +1432,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
                 })();
           dispatch({ type: 'upsert-thread', thread });
           dispatch({ type: 'select-agent', agentId: agent.id });
+          let teamJoinFailed = false;
           if (input.projectId) {
             if (current.connectionMode === 'live') {
               try {
@@ -1440,6 +1441,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
                   make_primary_if_none: true,
                 });
               } catch (error) {
+                teamJoinFailed = true;
                 notify(`${agent.name} is here, but joining the project team failed: ${describeError(error)}`, 'error');
               }
             } else {
@@ -1452,7 +1454,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
               }
             }
           }
-          notify(`${agent.name} splashed into the workspace!`, 'success');
+          if (!teamJoinFailed) notify(`${agent.name} splashed into the workspace!`, 'success');
         } catch (error) {
           dispatch({ type: 'select-agent', agentId: agent.id });
           fail(`${agent.name} was summoned, but its Main Chat could not be created`, error);

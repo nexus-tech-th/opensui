@@ -156,6 +156,29 @@ describe('Add project flow', () => {
     expect(screen.queryByLabelText('Looking for git projects')).toBeNull();
   });
 
+  it('drops a folder pick that resolves after the person pressed Back', async () => {
+    const daemon = installFakeDaemon();
+    seedWorkspace(daemon);
+    await renderAddFlow(daemon);
+    await openProjectsInPicker();
+    fireEvent.click(folderButton('tea-shop'));
+
+    const pending: Array<{ call: Parameters<FakeDaemon['builtIn']>[0]; resolve: (response: Response) => void }> = [];
+    daemon.on('POST /api/fs/browse', (call) => new Promise<Response>((resolve) => {
+      pending.push({ call, resolve });
+    }));
+    fireEvent.click(screen.getByRole('button', { name: 'Use “tea-shop”' }));
+    await waitFor(() => expect(pending).toHaveLength(1));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+    await screen.findByRole('button', { name: 'Browse folders…' });
+    await act(async () => {
+      pending[0].resolve(daemon.builtIn(pending[0].call));
+    });
+    expect(screen.queryByRole('dialog', { name: 'Project details' })).toBeNull();
+    expect(screen.getByRole('dialog', { name: 'Add a project' })).toBeTruthy();
+  });
+
   it('does not open the selected row when Enter starts on the Use button', async () => {
     const daemon = installFakeDaemon();
     seedWorkspace(daemon);
@@ -449,6 +472,37 @@ describe('Add project flow', () => {
     expect(roster.find((item) => item.agent_id === 'agent_existing')?.is_primary).toBe(true);
     expect(roster.find((item) => item.agent_id === createdAgentId)).toMatchObject({ role_in_project: 'Mobile QA', is_primary: false });
     expect(harness.value().state.studioOpen).toBe(false);
+  });
+
+  it('reports only the failure when the summoned droplet cannot join the project team', async () => {
+    const daemon = installFakeDaemon();
+    seedWorkspace(daemon);
+    const harness = await renderAddFlow(daemon, { studio: true });
+
+    const dialog = await pastePath('/workspace/erp-modernization');
+    fireEvent.click(dialog.getByRole('button', { name: 'Add project' }));
+    expect(await screen.findByText(/is ready/)).toBeTruthy();
+    const createdProjectId = daemon.data.projects.at(-1)?.id ?? '';
+    fireEvent.click(screen.getByRole('button', { name: 'Summon a droplet here' }));
+
+    const studio = await screen.findByRole('dialog', { name: /3D Droplet Studio/ });
+    fireEvent.change(within(studio).getByLabelText('Name'), { target: { value: 'Nami' } });
+    fireEvent.change(within(studio).getByLabelText('Role title'), { target: { value: 'Mobile QA' } });
+    fireEvent.click(within(studio).getByRole('tab', { name: /^Policy & instructions/ }));
+    fireEvent.change(within(studio).getByLabelText('Standing instructions'), { target: { value: 'Keep the project healthy.' } });
+    // The daemon refuses the team join for the new droplet (for example, the project was just deleted).
+    daemon.on('POST /api/agents', async (call) => {
+      const response = await daemon.builtIn(call);
+      const createdAgentId = daemon.data.agents.at(-1)?.id ?? '';
+      daemon.on(`PUT /api/projects/${createdProjectId}/agents/${createdAgentId}`, () => json({ error: 'not_found', message: 'Project not found' }, 404));
+      return response;
+    });
+    await act(async () => {
+      fireEvent.click(within(studio).getByRole('button', { name: 'Summon droplet' }));
+    });
+
+    await waitFor(() => expect(harness.value().state.notices.some((notice) => /joining the project team failed/.test(notice.message))).toBe(true));
+    expect(harness.value().state.notices.some((notice) => /splashed into the workspace/.test(notice.message))).toBe(false);
   });
 
   it('falls back to validate-dir with clear copy when the daemon does not support browsing', async () => {

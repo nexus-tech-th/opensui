@@ -19,6 +19,7 @@ function looksLikePath(value: string): boolean {
 }
 
 function trimTrailingSeparators(path: string): string {
+  if (/^[A-Za-z]:[\\/]*$/.test(path)) return `${path.slice(0, 2)}\\`;
   return path.replace(/[\\/]+$/, '') || path;
 }
 
