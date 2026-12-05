@@ -53,6 +53,21 @@ Default token paths:
 
 A Linux `--system` service token is owned by the unprivileged `opensui` service account; read it with suitable administrator privileges. Do not paste the token into chat, issues, logs, or any public place.
 
+## Add your first project
+
+OpenSUI works in folders you already have. After you unlock, choose **Add existing project**. It is on the empty chat screen, in the sidebar, on the Projects page, and in the command palette.
+
+- **Found on this computer** lists the git repositories in the daemon user's home folder, up to four levels deep. The scan skips:
+  - hidden folders;
+  - dependency and build folders such as `node_modules` and `target`;
+  - repositories inside other repositories;
+  - on macOS, Desktop, Documents, Downloads and the media folders, so a background scan never triggers a macOS privacy prompt. Browse into those folders yourself instead.
+- **Browse folders…** walks the folders of the machine running the daemon. You can also paste a path such as `~/code/app`, or create a new folder for a fresh project.
+
+The folders always belong to the machine running the daemon. That may not be the device your browser runs on, for example when you connect through an SSH tunnel. Your files stay where they are: OpenSUI moves and copies nothing.
+
+After adding a project, choose **Summon a droplet here** to start working in that folder. A folder can belong to only one active project, and OpenSUI's own data folder cannot be a project.
+
 ## Day-1 Provider Sign-In (Zero Terminal Required)
 
 After the daemon is running, open the Web UI (or a source-built desktop shell) and go to **Settings → Providers & Accounts**. Provider processes and secrets remain on the daemon host, while the browser or device-code portion of sign-in can happen on the phone, tablet, or computer you are actually holding. OpenSUI supports three sign-in paths:
