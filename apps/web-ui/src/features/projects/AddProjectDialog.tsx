@@ -219,15 +219,7 @@ export function AddProjectDialog() {
           if (!unsupported) {
             const result = await fs.browseDir({ path: value, show_hidden: true });
             if (cancelled) return;
-            const picked: PickedFolder = {
-              path: result.path,
-              displayPath: result.display_path,
-              name: result.path.split('/').filter(Boolean).pop() ?? result.path,
-              isGitRepo: result.is_git_repo,
-              gitBranch: result.git_branch,
-              home: result.home,
-              hostLabel: result.host_label,
-            };
+            const picked = folderFromPathPreview(result.path, result.display_path, result.git_branch, result.is_git_repo, result.host_label, result.home);
             setPathStatus({ state: 'valid', text: result.is_git_repo ? `Git repo · ${result.git_branch ?? 'detached'}` : 'Folder', folder: picked });
           } else {
             const result = await api.validateDir(value);

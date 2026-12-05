@@ -250,6 +250,27 @@ describe('Add project flow', () => {
     expect(await screen.findByText("That folder doesn't exist on this computer.")).toBeTruthy();
   });
 
+  it('uses the leaf folder name from a pasted Windows path', async () => {
+    const daemon = installFakeDaemon();
+    seedWorkspace(daemon);
+    daemon.on('POST /api/fs/browse', () => json({
+      path: 'C:\\Users\\Demo\\win-shop',
+      display_path: 'C:\\Users\\Demo\\win-shop',
+      parent: 'C:\\Users\\Demo',
+      home: 'C:\\Users\\Demo',
+      roots: ['C:\\'],
+      host_label: 'windows-daemon',
+      is_git_repo: true,
+      git_branch: 'main',
+      entries: [],
+      truncated: false,
+    }));
+    await renderAddFlow(daemon);
+
+    const dialog = await pastePath('C:\\Users\\Demo\\win-shop');
+    expect((dialog.getByLabelText(/Project name/) as HTMLInputElement).value).toBe('win-shop');
+  });
+
   it('prefills details, makes the slug unique, carries the branch, and creates the project', async () => {
     const daemon = installFakeDaemon();
     seedWorkspace(daemon);
