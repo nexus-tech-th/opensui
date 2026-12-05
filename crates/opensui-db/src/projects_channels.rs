@@ -350,14 +350,14 @@ impl Database {
         req: UpsertProjectAgentRequest,
     ) -> DbResult<Vec<ProjectAgentAssignment>> {
         require_nonempty(agent_id, "project agent id")?;
-        let role = req
+        let supplied_role = req
             .role_in_project
             .as_deref()
-            .unwrap_or("member")
-            .trim()
-            .to_string();
-        require_nonempty(&role, "project agent role")?;
-        let make_primary = req.is_primary.unwrap_or(false);
+            .map(str::trim)
+            .map(str::to_string);
+        if let Some(role) = supplied_role.as_deref() {
+            require_nonempty(role, "project agent role")?;
+        }
         let make_primary_if_none = req.make_primary_if_none.unwrap_or(false);
 
         let now = fmt_dt(Utc::now());
@@ -378,13 +378,17 @@ impl Database {
             return Err(DbError::NotFound(format!("agent {agent_id}")));
         }
 
-        let existing_primary: Option<i64> = sqlx::query_scalar(
-            "SELECT is_primary FROM project_agents WHERE project_id = ? AND agent_id = ?",
+        let existing = sqlx::query(
+            "SELECT role_in_project, is_primary FROM project_agents WHERE project_id = ? AND agent_id = ?",
         )
         .bind(project_id)
         .bind(agent_id)
         .fetch_optional(&mut *tx)
         .await?;
+        let existing_role = existing
+            .as_ref()
+            .map(|row| row.get::<String, _>("role_in_project"));
+        let existing_primary = existing.as_ref().map(|row| row.get::<i64, _>("is_primary"));
         let other_primary_count: i64 = sqlx::query_scalar(
             r#"
             SELECT COUNT(*) FROM project_agents
@@ -396,26 +400,32 @@ impl Database {
         .fetch_one(&mut *tx)
         .await?;
 
-        let primary = if make_primary {
-            sqlx::query(
-                r#"
-                UPDATE project_agents
-                SET is_primary = 0
-                WHERE project_id = ? AND agent_id <> ? AND is_primary != 0
-                "#,
-            )
-            .bind(project_id)
-            .bind(agent_id)
-            .execute(&mut *tx)
-            .await?;
-            true
-        } else if existing_primary.is_some_and(|value| value != 0) {
-            true
-        } else {
-            make_primary_if_none && other_primary_count == 0
+        let mut primary = match req.is_primary {
+            Some(true) => {
+                sqlx::query(
+                    r#"
+                    UPDATE project_agents
+                    SET is_primary = 0
+                    WHERE project_id = ? AND agent_id <> ? AND is_primary != 0
+                    "#,
+                )
+                .bind(project_id)
+                .bind(agent_id)
+                .execute(&mut *tx)
+                .await?;
+                true
+            }
+            Some(false) => false,
+            None => existing_primary.is_some_and(|value| value != 0),
         };
+        if !primary && make_primary_if_none && other_primary_count == 0 {
+            primary = true;
+        }
+        let role = supplied_role
+            .or(existing_role)
+            .unwrap_or_else(|| "member".to_string());
 
-        if existing_primary.is_some() {
+        if existing.is_some() {
             sqlx::query(
                 r#"
                 UPDATE project_agents
@@ -2661,6 +2671,39 @@ mod tests {
         assert_eq!(updated_target.created_at, initial_target.created_at);
         let updated_other = updated.iter().find(|row| row.agent_id == other.id).unwrap();
         assert_eq!(updated_other, &initial_other);
+
+        let unchanged = db
+            .upsert_project_agent(
+                &project.id,
+                &target.id,
+                UpsertProjectAgentRequest::default(),
+            )
+            .await
+            .unwrap();
+        let unchanged_target = unchanged
+            .iter()
+            .find(|row| row.agent_id == target.id)
+            .unwrap();
+        assert_eq!(unchanged_target.role_in_project, "reviewer");
+        assert!(unchanged_target.is_primary);
+
+        let promoted = db
+            .upsert_project_agent(
+                &project.id,
+                &other.id,
+                UpsertProjectAgentRequest {
+                    is_primary: Some(true),
+                    ..UpsertProjectAgentRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        let promoted_other = promoted
+            .iter()
+            .find(|row| row.agent_id == other.id)
+            .unwrap();
+        assert_eq!(promoted_other.role_in_project, "observer");
+        assert!(promoted_other.is_primary);
     }
 
     #[tokio::test]
@@ -2760,6 +2803,66 @@ mod tests {
                 .find(|row| row.agent_id == first.id)
                 .unwrap()
                 .is_primary
+        );
+
+        let roster = db
+            .upsert_project_agent(
+                &project.id,
+                &second.id,
+                UpsertProjectAgentRequest {
+                    is_primary: Some(false),
+                    ..UpsertProjectAgentRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            !roster
+                .iter()
+                .find(|row| row.agent_id == second.id)
+                .unwrap()
+                .is_primary
+        );
+        assert_eq!(roster.iter().filter(|row| row.is_primary).count(), 0);
+
+        let roster = db
+            .upsert_project_agent(
+                &project.id,
+                &second.id,
+                UpsertProjectAgentRequest {
+                    make_primary_if_none: Some(true),
+                    ..UpsertProjectAgentRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            roster
+                .iter()
+                .find(|row| row.agent_id == second.id)
+                .unwrap()
+                .is_primary
+        );
+
+        let roster = db
+            .upsert_project_agent(
+                &project.id,
+                &second.id,
+                UpsertProjectAgentRequest {
+                    is_primary: Some(false),
+                    make_primary_if_none: Some(true),
+                    ..UpsertProjectAgentRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            roster
+                .iter()
+                .find(|row| row.agent_id == second.id)
+                .unwrap()
+                .is_primary,
+            "make_primary_if_none must run after the explicit demotion"
         );
     }
 

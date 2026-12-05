@@ -269,6 +269,30 @@ async fn single_agent_upsert_is_atomic_and_preserves_roster_membership() {
     assert_eq!(third_status, StatusCode::OK, "{third_body}");
     assert_eq!(fourth_status, StatusCode::OK, "{fourth_body}");
 
+    let (status, body) = request(
+        &fixture.router,
+        Method::PUT,
+        &upsert_path(&third),
+        bearer(),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(assignment(&body, &third)["role_in_project"], "third-role");
+
+    let (status, body) = request(
+        &fixture.router,
+        Method::PUT,
+        &upsert_path(&fourth),
+        bearer(),
+        Some(json!({"is_primary":true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(assignment(&body, &fourth)["role_in_project"], "fourth-role");
+    assert_eq!(assignment(&body, &fourth)["is_primary"], true);
+    assert_eq!(assignment(&body, &first)["is_primary"], false);
+
     let (status, project) = request(
         &fixture.router,
         Method::GET,
