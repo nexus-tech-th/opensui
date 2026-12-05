@@ -920,6 +920,8 @@ pub struct OrchestratorEngine {
     pub(crate) application_write_lock: Arc<tokio::sync::Mutex<()>>,
     /// Serializes project path duplicate detection with project insertion/update.
     pub(crate) project_write_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Bounds uncancellable blocking filesystem scans spawned by folder/project control-plane operations.
+    pub(crate) fs_io_gate: Arc<tokio::sync::Semaphore>,
     /// Serializes pre-reserved vault store tickets against background cleanup so a
     /// reconciliation worker can never interpret an in-flight reservation as abandonment.
     pub(crate) vault_recovery_lock: Arc<tokio::sync::Mutex<()>>,
@@ -1506,6 +1508,7 @@ impl OrchestratorEngine {
             provider_credential_locks: std::sync::Mutex::new(HashMap::new()),
             application_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             project_write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            fs_io_gate: Arc::new(tokio::sync::Semaphore::new(4)),
             vault_recovery_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }

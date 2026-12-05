@@ -391,6 +391,9 @@ async fn fs_routes_and_project_path_contract_are_enforced() {
         Some(json!({"repo_path":"   "})),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(project_json(&body)["repo_path"], repo_path);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body,
+        json!({"error":"invalid_path","message":"Enter an absolute folder path on this computer."})
+    );
 }
