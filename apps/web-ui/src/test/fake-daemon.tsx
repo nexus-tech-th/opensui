@@ -528,6 +528,10 @@ export function createFakeDaemon() {
     }
     const now = () => new Date().toISOString();
     const slugify = (value: string) => value.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'project';
+    const slugTakenResponse = (slug: string, currentProjectId?: string): Response | null => {
+      const taken = data.projects.find((project) => project.id !== currentProjectId && project.slug === slug);
+      return taken ? json({ error: 'slug_taken', message: `Project slug “${slug}” is already used.`, slug }, 409) : null;
+    };
     const projectAgentsRoute = /^\/api\/projects\/([^/]+)\/agents(?:\/([^/]+))?$/.exec(path);
     if (projectAgentsRoute) {
       const [, projectId, agentId] = projectAgentsRoute;
@@ -592,6 +596,10 @@ export function createFakeDaemon() {
       }
       if (call.method === 'PATCH') {
         const patchBody = { ...(call.body ?? {}) } as Record<string, unknown>;
+        if (typeof patchBody.slug === 'string') {
+          const slugTaken = slugTakenResponse(patchBody.slug, projectId);
+          if (slugTaken) return slugTaken;
+        }
         if (Object.prototype.hasOwnProperty.call(patchBody, 'repo_path')) {
           const validRepoPath = validateProjectRepoPath(patchBody.repo_path, projectId);
           if (validRepoPath instanceof Response) return validRepoPath;
@@ -612,11 +620,14 @@ export function createFakeDaemon() {
         const body = (call.body ?? {}) as Partial<ProjectSummary> & { name: string; repo_path: string };
         const validRepoPath = validateProjectRepoPath(body.repo_path);
         if (validRepoPath instanceof Response) return validRepoPath;
+        const requestedSlug = body.slug || slugify(body.name);
+        const slugTaken = slugTakenResponse(requestedSlug);
+        if (slugTaken) return slugTaken;
         const stamp = now();
         const project: ProjectSummary = {
           id: `proj_${data.projects.length + 1}`,
           name: body.name,
-          slug: body.slug || slugify(body.name),
+          slug: requestedSlug,
           description: body.description ?? null,
           repo_path: validRepoPath,
           default_branch: body.default_branch || 'main',

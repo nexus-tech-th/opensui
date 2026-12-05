@@ -28,13 +28,24 @@ function samePath(left: string, right: string): boolean {
 
 function uniqueSlug(base: string, projects: ProjectSummary[]): string {
   const root = slugify(base, 'project');
-  const used = new Set(projects.filter((project) => !project.archived_at).map((project) => project.slug));
+  const used = new Set(projects.map((project) => project.slug));
   if (!used.has(root)) return root;
   for (let index = 2; index < 500; index += 1) {
     const candidate = `${root}-${index}`;
     if (!used.has(candidate)) return candidate;
   }
   return `${root}-${Date.now().toString(36)}`;
+}
+
+function nextFreeSlugAfterConflict(takenSlug: string, projects: ProjectSummary[]): string {
+  const taken = slugify(takenSlug, 'project');
+  const used = new Set(projects.map((project) => project.slug));
+  used.add(taken);
+  const suffixed = /^(.*)-(\d+)$/.exec(taken);
+  const stem = suffixed?.[1] || taken;
+  let index = suffixed ? Number(suffixed[2]) + 1 : 2;
+  while (used.has(`${stem}-${index}`) && index < 500) index += 1;
+  return `${stem}-${index}`;
 }
 
 function folderFromPathPreview(path: string, displayPath: string, gitBranch: string | null, isGitRepo: boolean, hostLabel: string, home: string | null = null): PickedFolder {
@@ -328,6 +339,7 @@ export function AddProjectDialog() {
     }
     setSubmitting(true);
     setFolderError(null);
+    setSlugError(null);
     try {
       const project = await createProject({
         name: name.trim(),
@@ -346,6 +358,13 @@ export function AddProjectDialog() {
         void retryPanel('projects');
         setTakenProjectId(error.projectId);
         setFolderError(error.message || 'A project already uses this folder.');
+      } else if (error instanceof ApiError && error.status === 409 && error.code === 'slug_taken') {
+        const conflictSlug = error.slug || cleanSlug;
+        setSlug(nextFreeSlugAfterConflict(conflictSlug, state.projects));
+        setSlugTouched(true);
+        setSlugError(error.message || 'That slug is already used by another project.');
+        setMoreOpen(true);
+        window.setTimeout(() => slugRef.current?.focus(), 0);
       } else {
         setFolderError(describeFsError(error));
       }

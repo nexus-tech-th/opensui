@@ -111,6 +111,15 @@ describe('Wave 3 API wire contract', () => {
     else expect(init.body).toBe(JSON.stringify(body ?? {}));
   });
 
+  it('carries structured slug conflict details on ApiError', async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ error: 'slug_taken', message: 'Project slug “tea-shop” is already used.', slug: 'tea-shop' }, 409));
+    const failure = (await api.createProject({ name: 'Tea Shop', repo_path: '/repo/tea-shop', slug: 'tea-shop' }).catch((error: unknown) => error)) as ApiError;
+    expect(failure).toBeInstanceOf(ApiError);
+    expect(failure.code).toBe('slug_taken');
+    expect(failure.slug).toBe('tea-shop');
+    expect(failure.message).toBe('Project slug “tea-shop” is already used.');
+  });
+
   it('submits a secret to POST /api/secrets and returns only the opaque reference', async () => {
     fetchMock.mockResolvedValue(jsonResponse({ secret_ref: 'opensui-secret://sec_1', name: 'browserstack' }, 201));
     const reply = await api.createSecret({ name: 'browserstack', value: 'hunter2-raw', scope_thread_id: 't1' });

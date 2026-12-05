@@ -319,6 +319,34 @@ describe('Add project flow', () => {
     expect(screen.queryByText('Project “tea-shop” is ready.')).toBeNull();
   });
 
+  it('opens More settings and prefills the next free slug after a slug_taken conflict', async () => {
+    const daemon = installFakeDaemon();
+    seedWorkspace(daemon);
+    const base = daemon.data.projects[0];
+    daemon.data.projects.push(
+      { ...base, id: 'proj_archived_shop', name: 'Archived Shop', slug: 'tea-shop', archived_at: '2026-11-01T00:00:00.000Z' },
+      { ...base, id: 'proj_archived_shop_2', name: 'Archived Shop 2', slug: 'tea-shop-2', archived_at: '2026-11-02T00:00:00.000Z' },
+    );
+    await renderAddFlow(daemon);
+
+    const dialog = await pastePath('/workspace/erp-modernization');
+    fireEvent.click(dialog.getByRole('button', { name: /More settings/ }));
+    fireEvent.change(dialog.getByLabelText('Slug'), { target: { value: 'tea-shop' } });
+    fireEvent.click(dialog.getByRole('button', { name: /More settings/ }));
+    expect(dialog.getByRole('button', { name: /More settings/ }).getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(dialog.getByRole('button', { name: 'Add project' }));
+
+    expect(await dialog.findByText('Project slug “tea-shop” is already used.')).toBeTruthy();
+    expect(dialog.getByRole('button', { name: /More settings/ }).getAttribute('aria-expanded')).toBe('true');
+    expect((dialog.getByLabelText('Slug') as HTMLInputElement).value).toBe('tea-shop-3');
+    expect(dialog.getByLabelText('Slug').getAttribute('aria-invalid')).toBe('true');
+
+    fireEvent.click(dialog.getByRole('button', { name: 'Add project' }));
+    expect(await screen.findByText(/is ready/)).toBeTruthy();
+    expect(daemon.callsTo('POST', '/api/projects')).toHaveLength(2);
+    expect(daemon.callsTo('POST', '/api/projects')[1].body).toMatchObject({ slug: 'tea-shop-3' });
+  });
+
   it('warns and requires an extra confirmation before adding the whole home folder', async () => {
     const daemon = installFakeDaemon();
     seedWorkspace(daemon);

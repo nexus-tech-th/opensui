@@ -168,6 +168,9 @@ export class ApiError extends Error {
   /** The conflicting project id carried by `project_path_taken` responses. */
   public projectId: string | null = null;
 
+  /** The conflicting slug carried by `slug_taken` responses. */
+  public slug: string | null = null;
+
   get unauthorized(): boolean {
     return this.status === 401 || this.status === 403;
   }
@@ -180,16 +183,18 @@ export function isUnauthorizedError(error: unknown): boolean {
 const MAX_ERROR_LENGTH = 400;
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
-function readErrorDetails(body: string, status: number, statusText: string, redactSecrets?: string[]): { message: string; code: string | null; projectId: string | null } {
+function readErrorDetails(body: string, status: number, statusText: string, redactSecrets?: string[]): { message: string; code: string | null; projectId: string | null; slug: string | null } {
   let code: string | null = null;
   let projectId: string | null = null;
+  let slug: string | null = null;
   let message = body;
   try {
-    const parsed = JSON.parse(body) as { message?: unknown; error?: unknown; project_id?: unknown };
+    const parsed = JSON.parse(body) as { message?: unknown; error?: unknown; project_id?: unknown; slug?: unknown };
     const candidate = typeof parsed.message === 'string' ? parsed.message : parsed.error;
     if (typeof candidate === 'string') message = candidate === 'not_found' ? 'Not found on this daemon' : candidate;
     if (typeof parsed.error === 'string') code = parsed.error;
     if (typeof parsed.project_id === 'string') projectId = parsed.project_id;
+    if (typeof parsed.slug === 'string') slug = parsed.slug;
   } catch {
     // Plain-text error bodies are used as they are.
   }
@@ -200,7 +205,7 @@ function readErrorDetails(body: string, status: number, statusText: string, reda
       cleaned = scrubSecret(cleaned, secret);
     }
   }
-  return { message: cleaned.slice(0, MAX_ERROR_LENGTH), code, projectId };
+  return { message: cleaned.slice(0, MAX_ERROR_LENGTH), code, projectId, slug };
 }
 
 function opaqueSecretError(status: number, fallback: string): ApiError {
@@ -590,11 +595,12 @@ async function request<T>(path: string, init?: RequestInit, options: SendOptions
     // The error code belongs to THIS response alone: a suppressed body is never parsed, so no
     // stale code from an unrelated earlier request can leak into this error.
     const details = options.suppressErrorBody
-      ? { message: `Request failed (HTTP ${response.status})`, code: null, projectId: null }
+      ? { message: `Request failed (HTTP ${response.status})`, code: null, projectId: null, slug: null }
       : readErrorDetails(body, response.status, response.statusText, options.redactSecrets);
     const error = new ApiError(details.message, response.status);
     error.code = details.code;
     error.projectId = details.projectId;
+    error.slug = details.slug;
     if (error.status === 401 || csrfRejected) {
       // A later central rehydrate must probe the daemon again rather than reusing stale auth memory
       // or a rejected memory-only bearer token. Ordinary permission/scope 403s are operation
