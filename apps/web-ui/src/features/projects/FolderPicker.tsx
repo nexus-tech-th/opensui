@@ -120,6 +120,9 @@ export function FolderPicker({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [typedPath, setTypedPath] = useState(initialPath ?? '');
+  // Mirrors the path field so a finishing browse can tell whether the person typed meanwhile.
+  const typedPathRef = useRef(typedPath);
+  typedPathRef.current = typedPath;
   const [mkdirOpen, setMkdirOpen] = useState(false);
   const [mkdirName, setMkdirName] = useState('');
   const [mkdirError, setMkdirError] = useState<string | null>(null);
@@ -132,13 +135,15 @@ export function FolderPicker({
 
   const browse = useCallback(async (path?: string | null, hidden = showHidden) => {
     const request = ++requestRef.current;
+    const typedAtStart = typedPathRef.current;
     setLoading(true);
     setError(null);
     try {
       const result = await fs.browseDir({ path: path ?? undefined, show_hidden: hidden });
       if (request !== requestRef.current) return;
       setCurrent(result);
-      setTypedPath(result.display_path);
+      // Show where we landed, unless the person started typing another path meanwhile.
+      setTypedPath((typed) => (typed === typedAtStart ? result.display_path : typed));
       setSelectedPath(null);
       setFocusIndex(-1);
       setMkdirError(null);

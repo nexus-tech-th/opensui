@@ -156,6 +156,31 @@ describe('Add project flow', () => {
     expect(screen.queryByLabelText('Looking for git projects')).toBeNull();
   });
 
+  it('keeps a path the person is typing when the first folder listing arrives late', async () => {
+    const daemon = installFakeDaemon();
+    seedWorkspace(daemon);
+    await renderAddFlow(daemon);
+    const pending: Array<{ call: Parameters<FakeDaemon['builtIn']>[0]; resolve: (response: Response) => void }> = [];
+    daemon.on('POST /api/fs/browse', (call) => {
+      if (pending.length === 0) return new Promise<Response>((resolve) => { pending.push({ call, resolve }); });
+      return daemon.builtIn(call);
+    });
+    fireEvent.click(await screen.findByRole('button', { name: 'Browse folders…' }));
+    await waitFor(() => expect(pending).toHaveLength(1));
+
+    const typed = screen.getByLabelText('Type or paste a folder path') as HTMLInputElement;
+    fireEvent.change(typed, { target: { value: '~/projects' } });
+    await act(async () => {
+      pending[0].resolve(daemon.builtIn(pending[0].call));
+    });
+    expect(typed.value).toBe('~/projects');
+
+    fireEvent.keyDown(typed, { key: 'Enter' });
+    const list = screen.getByRole('listbox', { name: 'Folders' });
+    expect(await within(list).findByText('tea-shop')).toBeTruthy();
+    expect(typed.value).toBe('~/projects');
+  });
+
   it('drops a folder pick that resolves after the person pressed Back', async () => {
     const daemon = installFakeDaemon();
     seedWorkspace(daemon);
