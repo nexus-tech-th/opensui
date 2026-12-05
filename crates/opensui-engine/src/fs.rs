@@ -27,7 +27,7 @@ const INVALID_TEXT_PATH_MESSAGE: &str =
 const DISCOVER_MAX_DEPTH: usize = 4;
 const GIT_FILE_READ_LIMIT: u64 = 8 * 1024;
 const HEAD_READ_LIMIT: u64 = 4 * 1024;
-const GIT_CONFIG_READ_LIMIT: u64 = 64 * 1024;
+const GIT_CONFIG_READ_LIMIT: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DiscoverBudgets {
@@ -384,7 +384,8 @@ fn git_dir_is_bare(git_dir: &Path) -> bool {
                     .trim()
                     .trim_matches('"')
                     .to_ascii_lowercase();
-                matches!(value.as_str(), "true" | "yes" | "on" | "1")
+                matches!(value.as_str(), "true" | "yes" | "on")
+                    || value.parse::<i64>().is_ok_and(|number| number != 0)
             }
         };
     }
@@ -420,22 +421,29 @@ fn git_worktree_info(dir: &Path) -> Option<GitWorktreeInfo> {
     None
 }
 
-/// The work tree containing `dir`, found like `git rev-parse --is-inside-work-tree`: the
-/// nearest `.git` marker decides (a bare one means no work tree), and a path inside a git
-/// directory itself (`.git`, its objects, a submodule's `modules/` entry) is never a work tree.
+/// Whether `dir` is itself a git directory: a bare repository (`project.git`) or a work tree's
+/// `.git`. This is the structural part of git's own check: `HEAD` plus `objects/` and `refs/`.
+fn is_git_directory(dir: &Path) -> bool {
+    fs::symlink_metadata(dir.join("HEAD")).is_ok()
+        && fs::metadata(dir.join("objects")).is_ok_and(|metadata| metadata.is_dir())
+        && fs::metadata(dir.join("refs")).is_ok_and(|metadata| metadata.is_dir())
+}
+
+/// The work tree containing `dir`, found the way `git rev-parse --is-inside-work-tree` discovers
+/// it. Walking up from `dir`, the nearest `.git` marker decides (a bare one means no work tree).
+/// A directory that is itself a git directory (a bare repository, or the `.git` of a work tree)
+/// means `dir` is inside repository data, not a work tree. Unlike git, a malformed `.git`
+/// directory still stops the walk, so a folder is never attributed to an unrelated parent
+/// repository.
 pub(crate) fn nearest_git_worktree_info(dir: &Path) -> Option<GitWorktreeInfo> {
-    if dir
-        .components()
-        .any(|component| component.as_os_str() == std::ffi::OsStr::new(".git"))
-    {
-        return None;
-    }
     for ancestor in dir.ancestors() {
-        let Ok(metadata) = fs::metadata(ancestor.join(".git")) else {
-            continue;
-        };
-        if metadata.is_dir() || metadata.is_file() {
-            return git_worktree_info(ancestor);
+        if let Ok(metadata) = fs::metadata(ancestor.join(".git")) {
+            if metadata.is_dir() || metadata.is_file() {
+                return git_worktree_info(ancestor);
+            }
+        }
+        if is_git_directory(ancestor) {
+            return None;
         }
     }
     None
@@ -1029,36 +1037,57 @@ mod tests {
         fs::write(git.join("HEAD"), head).unwrap();
     }
 
+    /// A minimal but structurally real git directory: HEAD, objects/ and refs/.
+    fn write_real_git_dir(git_dir: &Path, bare: bool) {
+        fs::create_dir_all(git_dir.join("objects")).unwrap();
+        fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+        fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            git_dir.join("config"),
+            format!("[core]\n\trepositoryformatversion = 0\n\tbare = {bare}\n"),
+        )
+        .unwrap();
+    }
+
     #[test]
     fn bare_git_dirs_and_paths_inside_git_dirs_are_not_work_trees() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
+        let branch = |dir: &Path| nearest_git_worktree_info(dir).and_then(|info| info.branch);
 
         // A bare repository stored as `<container>/.git` (for example `git clone --bare url .git`).
         let container = root.join("container");
-        write_git_repo(&container, "ref: refs/heads/main\n");
-        fs::write(
-            container.join(".git/config"),
-            "[core]\n\trepositoryformatversion = 0\n\tbare = true\n",
-        )
-        .unwrap();
+        write_real_git_dir(&container.join(".git"), true);
         fs::create_dir_all(container.join("docs")).unwrap();
         assert!(git_worktree_info(&container).is_none());
         assert!(nearest_git_worktree_info(&container).is_none());
         assert!(nearest_git_worktree_info(&container.join("docs")).is_none());
+        assert!(nearest_git_worktree_info(&container.join(".git/objects")).is_none());
 
         // An ordinary repository: its work tree counts, its git directory does not.
         let repo = root.join("repo");
-        write_git_repo(&repo, "ref: refs/heads/main\n");
-        fs::write(repo.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
-        fs::create_dir_all(repo.join(".git/objects")).unwrap();
+        write_real_git_dir(&repo.join(".git"), false);
         fs::create_dir_all(repo.join("src")).unwrap();
-        assert_eq!(
-            nearest_git_worktree_info(&repo.join("src")).and_then(|info| info.branch),
-            Some("main".to_string())
-        );
+        assert_eq!(branch(&repo.join("src")), Some("main".to_string()));
         assert!(nearest_git_worktree_info(&repo.join(".git")).is_none());
         assert!(nearest_git_worktree_info(&repo.join(".git/objects")).is_none());
+
+        // A bare repository not named `.git`, nested inside another work tree.
+        let nested_bare = repo.join("vendor/mirror.git");
+        write_real_git_dir(&nested_bare, true);
+        assert!(nearest_git_worktree_info(&nested_bare).is_none());
+        assert!(nearest_git_worktree_info(&nested_bare.join("refs/heads")).is_none());
+
+        // A checkout whose own root folder is named `.git` is still a work tree.
+        let odd_root = root.join("odd/.git");
+        write_real_git_dir(&odd_root.join(".git"), false);
+        fs::create_dir_all(odd_root.join("src")).unwrap();
+        assert_eq!(branch(&odd_root.join("src")), Some("main".to_string()));
+
+        // A plain folder that merely happens to be called `.git` inside a work tree.
+        let plain = repo.join("src/.git/notes");
+        fs::create_dir_all(&plain).unwrap();
+        assert!(nearest_git_worktree_info(&plain).is_some());
     }
 
     #[test]
@@ -1071,6 +1100,8 @@ mod tests {
             ("[core]\n\tbare = true\n\tbare = false\n", false),
             ("[remote \"origin\"]\n\tbare = true\n", false),
             ("[CORE]\n\tbare = on\n", true),
+            ("[core]\n\tbare = 2\n", true),
+            ("[core]\n\tbare = 0\n", false),
         ];
         for (index, (config, expected)) in cases.iter().enumerate() {
             let git_dir = temp.path().join(format!("case-{index}"));
