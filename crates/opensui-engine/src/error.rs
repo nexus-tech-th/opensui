@@ -20,6 +20,7 @@ pub struct CodedEngineError {
     pub code: &'static str,
     pub message: String,
     pub project_id: Option<String>,
+    pub slug: Option<String>,
 }
 
 impl CodedEngineError {
@@ -28,6 +29,20 @@ impl CodedEngineError {
             code,
             message: message.into(),
             project_id: None,
+            slug: None,
+        }
+    }
+
+    pub fn with_slug(
+        code: &'static str,
+        message: impl Into<String>,
+        slug: impl Into<String>,
+    ) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            project_id: None,
+            slug: Some(slug.into()),
         }
     }
 
@@ -40,6 +55,7 @@ impl CodedEngineError {
             code,
             message: message.into(),
             project_id: Some(project_id.into()),
+            slug: None,
         }
     }
 }

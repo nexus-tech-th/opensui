@@ -521,8 +521,53 @@ fn postback_choice_allowed(kind: &str, choice: LinePostbackChoice) -> bool {
     }
 }
 
+fn project_slug_taken(slug: &str) -> EngineError {
+    EngineError::Coded(CodedEngineError::with_slug(
+        "slug_taken",
+        format!(
+            "Another project already uses the short name “{}”.",
+            slug.trim()
+        ),
+        slug.trim(),
+    ))
+}
+
+fn is_project_slug_unique_error(err: &opensui_db::DbError) -> bool {
+    match err {
+        opensui_db::DbError::Sqlx(sqlx::Error::Database(db)) => {
+            db.is_unique_violation() && db.message().contains("projects.slug")
+        }
+        _ => false,
+    }
+}
+
+fn map_project_slug_error(err: opensui_db::DbError, slug: &str) -> EngineError {
+    if is_project_slug_unique_error(&err) {
+        project_slug_taken(slug)
+    } else {
+        err.into()
+    }
+}
+
 impl OrchestratorEngine {
     // ------------------------- Projects -------------------------
+
+    async fn ensure_project_slug_available(
+        &self,
+        slug: &str,
+        exclude_project_id: Option<&str>,
+    ) -> EngineResult<()> {
+        let slug = slug.trim();
+        if slug.is_empty() {
+            return Ok(());
+        }
+        if let Some(existing) = self.db().get_project_by_slug(slug).await? {
+            if !exclude_project_id.is_some_and(|exclude| exclude == existing.id) {
+                return Err(project_slug_taken(slug));
+            }
+        }
+        Ok(())
+    }
 
     async fn ensure_project_path_available(
         &self,
@@ -578,10 +623,16 @@ impl OrchestratorEngine {
         )
         .await?;
         let _write_guard = self.project_write_lock.lock().await;
+        let slug = req.slug.trim().to_string();
+        self.ensure_project_slug_available(&slug, None).await?;
         if let Some(repo_path) = req.repo_path.as_deref() {
             self.ensure_project_path_available(repo_path, None).await?;
         }
-        let project = self.db().create_project(req).await?;
+        let project = self
+            .db()
+            .create_project(req)
+            .await
+            .map_err(|err| map_project_slug_error(err, &slug))?;
         Ok(project)
     }
 
@@ -609,6 +660,14 @@ impl OrchestratorEngine {
         .await?;
         let _write_guard = self.project_write_lock.lock().await;
         let current = self.db().get_project(project_id).await?;
+        let effective_slug = req
+            .slug
+            .as_deref()
+            .unwrap_or(current.slug.as_str())
+            .trim()
+            .to_string();
+        self.ensure_project_slug_available(&effective_slug, Some(project_id))
+            .await?;
         let effective_repo_path = req.repo_path.clone().or_else(|| current.repo_path.clone());
         let effective_archived = req.archived.unwrap_or(current.archived);
         if !effective_archived {
@@ -620,7 +679,10 @@ impl OrchestratorEngine {
                     .await?;
             }
         }
-        Ok(self.db().update_project(project_id, req).await?)
+        self.db()
+            .update_project(project_id, req)
+            .await
+            .map_err(|err| map_project_slug_error(err, &effective_slug))
     }
 
     pub async fn delete_project(&self, project_id: &str) -> EngineResult<bool> {
@@ -635,6 +697,18 @@ impl OrchestratorEngine {
         Ok(self
             .db()
             .set_project_agents(project_id, assignments)
+            .await?)
+    }
+
+    pub async fn upsert_project_agent(
+        &self,
+        project_id: &str,
+        agent_id: &str,
+        req: UpsertProjectAgentRequest,
+    ) -> EngineResult<Vec<ProjectAgentAssignment>> {
+        Ok(self
+            .db()
+            .upsert_project_agent(project_id, agent_id, req)
             .await?)
     }
 
@@ -4064,6 +4138,71 @@ mod tests {
         let coded = coded_engine_error(&err);
         assert_eq!(coded.code, "project_path_taken");
         assert_eq!(coded.project_id.as_deref(), Some(legacy.id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn project_slug_conflicts_are_coded_for_create_update_and_archived_projects() {
+        let fixture = engine_fixture().await;
+        let first = fixture
+            .engine
+            .create_project(create_project_req("shared-slug", None))
+            .await
+            .unwrap();
+
+        let err = fixture
+            .engine
+            .create_project(create_project_req("shared-slug", None))
+            .await
+            .unwrap_err();
+        let coded = coded_engine_error(&err);
+        assert_eq!(coded.code, "slug_taken");
+        assert_eq!(coded.slug.as_deref(), Some("shared-slug"));
+        assert_eq!(
+            coded.message,
+            "Another project already uses the short name “shared-slug”."
+        );
+
+        fixture
+            .engine
+            .update_project(
+                &first.id,
+                UpdateProjectRequest {
+                    archived: Some(true),
+                    ..UpdateProjectRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        let err = fixture
+            .engine
+            .create_project(create_project_req("shared-slug", None))
+            .await
+            .unwrap_err();
+        assert_eq!(coded_engine_error(&err).code, "slug_taken");
+
+        let second = fixture
+            .engine
+            .create_project(create_project_req("other-slug", None))
+            .await
+            .unwrap();
+        let err = fixture
+            .engine
+            .update_project(
+                &second.id,
+                UpdateProjectRequest {
+                    slug: Some("shared-slug".into()),
+                    ..UpdateProjectRequest::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        let coded = coded_engine_error(&err);
+        assert_eq!(coded.code, "slug_taken");
+        assert_eq!(coded.slug.as_deref(), Some("shared-slug"));
+        assert_eq!(
+            fixture.engine.get_project(&second.id).await.unwrap().slug,
+            "other-slug"
+        );
     }
 
     #[cfg(unix)]
