@@ -277,7 +277,22 @@ export async function fetchLiveWorkspaceSnapshot(
 }
 
 export function createDemoWorkspaceSnapshot(): WorkspaceSnapshot {
-  return { ...createDemoWorkspace(), projects: createDemoProjects(), projectsUnsupported: false };
+  const snapshot = { ...createDemoWorkspace(), projects: createDemoProjects(), projectsUnsupported: false };
+  // `?demo=empty` is the offline first-run scenario: it keeps provider/catalog fixtures useful for
+  // exploring the product, but starts without teammates, threads, or projects so onboarding is real.
+  const emptyFirstRun = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('demo') === 'empty';
+  if (!emptyFirstRun) return snapshot;
+  return {
+    ...snapshot,
+    agents: [],
+    threads: [],
+    messagesByThread: {},
+    delegationsByThread: {},
+    attention: [],
+    missions: [],
+    playbooks: [],
+    projects: [],
+  };
 }
 
 export interface WorkspaceHydrationResult extends LiveSnapshotResult {

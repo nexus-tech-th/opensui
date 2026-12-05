@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { Archive, ArrowDown, ArrowUp, Copy, FolderKanban, FolderOpen, Loader2, Plus, RotateCcw, Save, ShieldCheck, Trash2, X } from 'lucide-react';
 import { DropletView } from '../../components/sui-droplet-3d';
 import { CssDroplet } from '../../components/sui-droplet-3d/CssDroplet';
@@ -1092,7 +1093,7 @@ function StudioFolderPickerDialog({ initialPath, onClose, onPick }: {
 }) {
   const pickerRef = useRef<HTMLElement>(null);
   useDialogFocus(true, onClose, pickerRef);
-  return (
+  return createPortal(
     <div className="fixed inset-0 z-[92] flex items-end justify-center bg-slate-950/42 p-0 backdrop-blur-[2px] md:items-center md:p-6" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
       <section ref={pickerRef} role="dialog" aria-modal="true" aria-labelledby="studio-folder-picker-title" className="card max-h-[88dvh] w-full overflow-y-auto rounded-t-[18px] p-4 shadow-2xl md:max-w-xl md:rounded-[14px]">
         <div className="mb-3 flex items-start justify-between gap-3">
@@ -1104,7 +1105,8 @@ function StudioFolderPickerDialog({ initialPath, onClose, onPick }: {
         </div>
         <FolderPicker compact initialPath={initialPath} onCancel={onClose} onPick={onPick} />
       </section>
-    </div>
+    </div>,
+    document.body,
   );
 }
 

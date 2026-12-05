@@ -358,7 +358,7 @@ export function AddProjectDialog() {
   const title = step === 'details' ? 'Project details' : step === 'done' ? 'Project added' : 'Add a project';
 
   return createPortal(
-    <div className="fixed inset-0 z-[78] flex items-end justify-center bg-slate-950/38 backdrop-blur-[2px] md:items-center md:p-6" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && closeAddProject()}>
+    <div className="fixed inset-0 z-[58] flex items-end justify-center bg-slate-950/38 backdrop-blur-[2px] md:items-center md:p-6" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && closeAddProject()}>
       <section ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="add-project-title" className="card studio-dialog flex max-h-[92dvh] w-full min-h-0 flex-col overflow-hidden rounded-t-[20px] shadow-2xl md:max-w-2xl md:rounded-[14px]">
         <div className="flex shrink-0 items-start justify-between gap-3 border-b border-line px-4 py-3 md:px-5">
           <div className="min-w-0">

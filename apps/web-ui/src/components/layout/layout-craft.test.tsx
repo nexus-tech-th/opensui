@@ -366,6 +366,16 @@ describe('project folders in the sidebar', () => {
     expect(harness.value().state.studioPrefill).toEqual({ workspacePath: '/home/demo/projects/tea-shop', projectId: 'proj_empty' });
   });
 
+  it('updates the demo sidebar when a project is added', async () => {
+    daemon.setOffline(true);
+    const harness = renderWithWorkspace(<Sidebar />);
+    await harness.ready('demo');
+    act(() => {
+      harness.value().upsertProject({ ...createDemoProjects()[0], id: 'proj_new', name: 'New Bakery', repo_path: '/home/demo/projects/new-bakery' });
+    });
+    expect(await screen.findByRole('button', { name: /Collapse folder New Bakery/ })).toBeTruthy();
+  });
+
   it('labels a matching droplet workspace with the project name and keeps the summon action', async () => {
     daemon.data.agents = [agent({ id: 'agent_shop', name: 'Shopkeeper', workspace_path: '/home/demo/projects/tea-shop', status: 'IDLE' })];
     daemon.data.projects = [{ ...createDemoProjects()[0], id: 'proj_shop', name: 'Tea Shop', repo_path: '/home/demo/projects/tea-shop/' }];
