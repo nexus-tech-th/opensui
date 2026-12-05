@@ -6,7 +6,7 @@ import { DropletView } from '../sui-droplet-3d';
 
 const MASCOTS = {
   welcome: defaultDroplet,
-  calm: { ...defaultDroplet, material: 'jelly_slime', primary_color: '#3fd8ad', core_glow_color: '#d4fff2', accent_color: '#12a37a', shape: 'chubby_mochi', resting_expression: 'calm_zen' },
+  calm: { ...defaultDroplet, material: 'plush_felt', primary_color: '#3fd8ad', core_glow_color: '#d4fff2', accent_color: '#12a37a', shape: 'chubby_mochi', resting_expression: 'calm_zen' },
   curious: { ...defaultDroplet, primary_color: '#a996fb', core_glow_color: '#efe9ff', accent_color: '#7c66ea', shape: 'rain_spirit', resting_expression: 'curious' },
   cozy: { ...defaultDroplet, material: 'plush_felt', primary_color: '#fba8c8', core_glow_color: '#fff0f6', accent_color: '#e9679c', shape: 'chubby_mochi', resting_expression: 'shy' },
 } satisfies Record<string, SuiDropletConfig>;

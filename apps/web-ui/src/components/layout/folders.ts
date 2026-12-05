@@ -1,5 +1,5 @@
 import { pathSegments } from '../../lib/wire';
-import type { Agent } from '../../types/protocol';
+import type { Agent, ProjectSummary } from '../../types/protocol';
 
 export interface FolderNode {
   id: string;
@@ -8,6 +8,8 @@ export interface FolderNode {
   children: FolderNode[];
   /** Viewer-created organisational folder, rather than a folder derived from a workspace path. */
   custom?: boolean;
+  /** Team project whose canonical repository folder is this workspace leaf. */
+  project?: { id: string; name: string; path: string };
 }
 
 export interface FlatFolder {
@@ -40,32 +42,76 @@ function folderChain(parts: string[]): string[] {
  * grandparent directory → parent directory → workspace folder → the droplets working there.
  * Shorter paths simply produce a shallower tree.
  */
-export function deriveWorkspaceFolders(agents: Agent[]): FolderNode[] {
+function insertWorkspacePath(roots: FolderNode[], rawPath: string): { leaf: FolderNode | null; parts: string[] } {
+  const parts = pathSegments(rawPath);
+  const chain = folderChain(parts);
+  const prefix = parts.slice(0, Math.max(0, parts.length - chain.length));
+  let siblings = roots;
+  let leaf: FolderNode | null = null;
+
+  for (let index = 0; index < chain.length; index += 1) {
+    const name = chain[index];
+    const consumed = [...prefix, ...chain.slice(0, index + 1)].join('/');
+    const leafFolder = index === chain.length - 1;
+    const id = `${leafFolder ? 'ws' : 'dir'}:${consumed || name}`;
+    let node = siblings.find((item) => item.id === id);
+    if (!node) {
+      node = { id, name, agentIds: [], children: [] };
+      siblings.push(node);
+    }
+    if (leafFolder) leaf = node;
+    siblings = node.children;
+  }
+  return { leaf, parts };
+}
+
+function sameWorkspacePath(left: string, right: string): boolean {
+  return left.replace(/[\/]+$/, '') === right.replace(/[\/]+$/, '');
+}
+
+function attachProject(roots: FolderNode[], project: ProjectSummary): void {
+  const repoPath = project.repo_path.trim();
+  if (!repoPath || project.archived_at) return;
+  const { leaf } = insertWorkspacePath(roots, repoPath);
+  if (!leaf) return;
+  leaf.project = { id: project.id, name: project.name, path: repoPath.replace(/[\/]+$/, '') || repoPath };
+  leaf.name = project.name;
+}
+
+/** Add project names and metadata to a folder tree whose workspace ids came from deriveWorkspaceFolders. */
+export function annotateProjectFolders(nodes: FolderNode[], projects: ProjectSummary[]): FolderNode[] {
+  const cloned = nodes.map((node) => ({
+    ...node,
+    agentIds: [...node.agentIds],
+    children: annotateProjectFolders(node.children, projects),
+  }));
+  for (const project of projects) {
+    const repoPath = project.repo_path.trim();
+    if (!repoPath || project.archived_at) continue;
+    const parts = pathSegments(repoPath);
+    const leafId = `ws:${parts.join('/')}`;
+    const leaf = findFolderById(cloned, leafId);
+    if (leaf && sameWorkspacePath(parts.join('/'), pathSegments(leaf.project?.path ?? repoPath).join('/'))) {
+      leaf.project = { id: project.id, name: project.name, path: repoPath.replace(/[\/]+$/, '') || repoPath };
+      leaf.name = project.name;
+    }
+  }
+  return sortFolderTree(cloned);
+}
+
+/**
+ * Live folders come from real workspace paths, at most three levels deep:
+ * grandparent directory → parent directory → workspace folder → the droplets working there.
+ * Projects with repository paths join the same leaf nodes even before any droplet works there.
+ */
+export function deriveWorkspaceFolders(agents: Agent[], projects: ProjectSummary[] = []): FolderNode[] {
   const roots: FolderNode[] = [];
   for (const agent of agents) {
     if (agent.hidden_at) continue;
-    const parts = pathSegments(agent.workspace_path);
-    const chain = folderChain(parts);
-    const prefix = parts.slice(0, Math.max(0, parts.length - chain.length));
-    let siblings = roots;
-    let leaf: FolderNode | null = null;
-
-    for (let index = 0; index < chain.length; index += 1) {
-      const name = chain[index];
-      const consumed = [...prefix, ...chain.slice(0, index + 1)].join('/');
-      const leafFolder = index === chain.length - 1;
-      const id = `${leafFolder ? 'ws' : 'dir'}:${consumed || name}`;
-      let node = siblings.find((item) => item.id === id);
-      if (!node) {
-        node = { id, name, agentIds: [], children: [] };
-        siblings.push(node);
-      }
-      if (leafFolder) leaf = node;
-      siblings = node.children;
-    }
-
+    const { leaf } = insertWorkspacePath(roots, agent.workspace_path);
     leaf?.agentIds.push(agent.id);
   }
+  for (const project of projects) attachProject(roots, project);
   return sortFolderTree(roots);
 }
 
@@ -114,6 +160,7 @@ function cloneWithRenames(nodes: FolderNode[], renamedFolders: Record<string, st
     ...node,
     name: renamedFolders[node.id]?.trim() || node.name,
     agentIds: [...node.agentIds],
+    project: node.project ? { ...node.project } : undefined,
     children: cloneWithRenames(node.children, renamedFolders),
   }));
 }

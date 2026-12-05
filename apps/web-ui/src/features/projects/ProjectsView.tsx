@@ -6,7 +6,6 @@ import { useWorkspace } from '../../state/workspace';
 import { PendingLineActionsBanner, usePendingLineActions } from './line-actions';
 import { ProjectCard } from './ProjectCard';
 import { ProjectDetailSheet } from './ProjectDetailSheet';
-import { ProjectFormDialog } from './ProjectFormDialog';
 import { useProjectsData } from './useProjectsData';
 
 function ProjectCardsSkeleton() {
@@ -36,12 +35,11 @@ function ProjectCardsSkeleton() {
 }
 
 export function ProjectsView() {
-  const { state } = useWorkspace();
+  const { state, openAddProject, clearProjectDetailRequest } = useWorkspace();
   const controller = useProjectsData();
   const lineActions = usePendingLineActions();
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [detailOpen, setDetailOpen] = useState(false);
-  const [createOpen, setCreateOpen] = useState(false);
 
   useEffect(() => {
     if (selectedProjectId && !controller.projects.some((project) => project.id === selectedProjectId)) {
@@ -49,6 +47,14 @@ export function ProjectsView() {
       setDetailOpen(false);
     }
   }, [controller.projects, selectedProjectId]);
+
+  useEffect(() => {
+    const request = state.projectDetailRequest;
+    if (!request) return;
+    setSelectedProjectId(request.projectId);
+    setDetailOpen(true);
+    clearProjectDetailRequest(request.nonce);
+  }, [state.projectDetailRequest, clearProjectDetailRequest]);
 
   const selectedProject = controller.projects.find((project) => project.id === selectedProjectId) ?? null;
   const selectedDetail = controller.detailFor(selectedProject?.id);
@@ -59,15 +65,6 @@ export function ProjectsView() {
     setSelectedProjectId(projectId);
     setDetailOpen(true);
   };
-  const createAndOpenProject = async (input: Parameters<typeof controller.createProject>[0]) => {
-    const created = await controller.createProject(input);
-    if (created) {
-      setSelectedProjectId(created.id);
-      setDetailOpen(true);
-    }
-    return created;
-  };
-
   return (
     <Page width="max-w-[1220px]">
       <PageHeader
@@ -77,7 +74,7 @@ export function ProjectsView() {
           <>
             <Stat value={controller.projects.length} label={projectCountLabel} />
             <Stat value={lineActions.actions.length} label={lineCountLabel} tone={lineActions.actions.length ? 'warn' : undefined} />
-            <button type="button" onClick={() => setCreateOpen(true)} className="cute-button min-h-11"><Plus className="size-4" /> New project</button>
+            <button type="button" onClick={openAddProject} className="cute-button min-h-11"><Plus className="size-4" /> Add project</button>
           </>
         }
       />
@@ -105,9 +102,9 @@ export function ProjectsView() {
 
       {!controller.loading && controller.projects.length === 0 && !controller.unsupported && !controller.error ? (
         <EmptyState title="No team projects yet" mascot="welcome" mood="ROUTINE_CHECKING">
-          Create the first project home, then assign droplets and bind LINE groups to it.
+          Add a folder you already work in, then assign droplets and bind LINE groups to it.
           <div className="mt-3">
-            <button type="button" onClick={() => setCreateOpen(true)} className="cute-button min-h-11"><Plus className="size-4" /> Create your first project</button>
+            <button type="button" onClick={openAddProject} className="cute-button min-h-11"><Plus className="size-4" /> Add your first project</button>
           </div>
         </EmptyState>
       ) : controller.projects.length > 0 ? (
@@ -136,7 +133,6 @@ export function ProjectsView() {
         onSaveAgents={controller.saveProjectAgents}
         onUpdate={controller.updateProject}
       />
-      <ProjectFormDialog open={createOpen} busy={Boolean(controller.busy['create-project'])} onClose={() => setCreateOpen(false)} onCreate={createAndOpenProject} />
     </Page>
   );
 }

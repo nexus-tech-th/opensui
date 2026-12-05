@@ -41,6 +41,11 @@ import type {
   CreateSecretRequest,
   CreateSecretRequestInput,
   CreateSecretResponse,
+  BrowseDirRequest,
+  BrowseDirResponse,
+  DiscoverProjectsResponse,
+  MakeDirRequest,
+  MakeDirResponse,
   DelegateTaskRequest,
   DelegatedTask,
   ExternalChatGroupRecord,
@@ -159,6 +164,9 @@ export class ApiError extends Error {
   /** The server's structured `error` code, when the body carried one. */
   public code: string | null = null;
 
+  /** The conflicting project id carried by `project_path_taken` responses. */
+  public projectId: string | null = null;
+
   get unauthorized(): boolean {
     return this.status === 401 || this.status === 403;
   }
@@ -171,14 +179,16 @@ export function isUnauthorizedError(error: unknown): boolean {
 const MAX_ERROR_LENGTH = 400;
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
-function readErrorDetails(body: string, status: number, statusText: string, redactSecrets?: string[]): { message: string; code: string | null } {
+function readErrorDetails(body: string, status: number, statusText: string, redactSecrets?: string[]): { message: string; code: string | null; projectId: string | null } {
   let code: string | null = null;
+  let projectId: string | null = null;
   let message = body;
   try {
-    const parsed = JSON.parse(body) as { message?: unknown; error?: unknown };
+    const parsed = JSON.parse(body) as { message?: unknown; error?: unknown; project_id?: unknown };
     const candidate = typeof parsed.message === 'string' ? parsed.message : parsed.error;
     if (typeof candidate === 'string') message = candidate === 'not_found' ? 'Not found on this daemon' : candidate;
     if (typeof parsed.error === 'string') code = parsed.error;
+    if (typeof parsed.project_id === 'string') projectId = parsed.project_id;
   } catch {
     // Plain-text error bodies are used as they are.
   }
@@ -189,7 +199,7 @@ function readErrorDetails(body: string, status: number, statusText: string, reda
       cleaned = scrubSecret(cleaned, secret);
     }
   }
-  return { message: cleaned.slice(0, MAX_ERROR_LENGTH), code };
+  return { message: cleaned.slice(0, MAX_ERROR_LENGTH), code, projectId };
 }
 
 function opaqueSecretError(status: number, fallback: string): ApiError {
@@ -579,10 +589,11 @@ async function request<T>(path: string, init?: RequestInit, options: SendOptions
     // The error code belongs to THIS response alone: a suppressed body is never parsed, so no
     // stale code from an unrelated earlier request can leak into this error.
     const details = options.suppressErrorBody
-      ? { message: `Request failed (HTTP ${response.status})`, code: null }
+      ? { message: `Request failed (HTTP ${response.status})`, code: null, projectId: null }
       : readErrorDetails(body, response.status, response.statusText, options.redactSecrets);
     const error = new ApiError(details.message, response.status);
     error.code = details.code;
+    error.projectId = details.projectId;
     if (error.status === 401 || csrfRejected) {
       // A later central rehydrate must probe the daemon again rather than reusing stale auth memory
       // or a rejected memory-only bearer token. Ordinary permission/scope 403s are operation
@@ -1155,6 +1166,9 @@ export const api = {
   logoutProviderInstance: (id: string) =>
     post<{ instance: ProviderInstance }>(`/api/provider-instances/${encodeId(id)}/logout`),
   validateDir: (path: string) => post<ValidateDirResponse>('/api/fs/validate-dir', { path }),
+  browseDir: (body: BrowseDirRequest = {}) => post<BrowseDirResponse>('/api/fs/browse', body),
+  discoverProjects: () => post<DiscoverProjectsResponse>('/api/fs/discover-projects', {}),
+  makeDirectory: (body: MakeDirRequest) => post<MakeDirResponse>('/api/fs/mkdir', body),
 
   listApplications: () =>
     request<{ applications: InstalledApplication[]; catalog: ApplicationCatalogEntry[] }>('/api/applications'),

@@ -23,6 +23,7 @@ import {
   createDemoPairingSession,
   createDemoRouteDecision,
   createOfflineAgent,
+  createOfflineProject,
   createOfflineMission,
   createOfflinePlaybook,
   demoPinnedAgentIds,
@@ -59,6 +60,7 @@ import type {
   CreateMissionRequest,
   CreateNotificationWebhookRequest,
   CreatePlaybookRequest,
+  CreateProjectRequest,
   DelegatedTask,
   DelegateTaskRequest,
   ExecutionRole,
@@ -72,6 +74,7 @@ import type {
   ModelTarget,
   PlaybookRunResponseDto,
   PlaybookSummaryDto,
+  ProjectSummary,
   RouterDecisionDto,
   RouterRouteRequest,
   RunPlaybookRequest,
@@ -102,6 +105,7 @@ import {
   type PendingSend,
   type ThemeKey,
   type ViewKey,
+  type StudioPrefill,
   type WorkspaceState,
 } from './workspace-reducer';
 
@@ -127,6 +131,7 @@ export interface SummonInput {
   model: string;
   executionRole: ExecutionRole;
   workspacePath: string;
+  projectId?: string | null;
   accessPolicy: AccessPolicy;
   reasoningEffort?: string;
   backupModels?: ModelTarget[];
@@ -136,6 +141,8 @@ export interface SummonInput {
 export interface CreateSideThreadOptions {
   projectId?: string | null;
   repoPath?: string | null;
+  /** Internal override used after the caller has just selected a droplet in the same user gesture. */
+  agentId?: string | null;
 }
 
 interface PrGuideLoadTrailing {
@@ -164,7 +171,7 @@ interface WorkspaceContextValue {
   setBackdrop: (backdrop: BackdropKey) => void;
   setSidebarOpen: (open: boolean) => void;
   /** `null` summons a new droplet; an id edits that droplet. */
-  openStudio: (agentId: string | null) => void;
+  openStudio: (agentId: string | null, prefill?: StudioPrefill) => void;
   closeStudio: () => void;
   requestCloseStudio: (hash?: string | null) => void;
   cancelStudioCloseGuard: () => void;
@@ -175,6 +182,14 @@ interface WorkspaceContextValue {
   notify: (message: string, tone?: NoticeTone) => void;
   dismissNotice: (id: number) => void;
   refreshWorkspace: () => Promise<void>;
+  openAddProject: () => void;
+  closeAddProject: () => void;
+  openProjectDetail: (projectId: string) => void;
+  clearProjectDetailRequest: (nonce: number) => void;
+  /** Creates a project and puts it in the shared workspace list. Errors are left to the caller. */
+  createProject: (input: CreateProjectRequest) => Promise<ProjectSummary>;
+  upsertProject: (project: ProjectSummary) => void;
+  removeProject: (projectId: string) => void;
   unlockDaemon: (token: string, remember: boolean) => Promise<boolean>;
   signOut: () => Promise<boolean>;
   probeQuotaNow: () => Promise<boolean>;
@@ -760,7 +775,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     dispatch({ type: 'set-backdrop', backdrop });
   }, []);
   const setSidebarOpen = useCallback((open: boolean) => dispatch({ type: 'set-sidebar-open', open }), []);
-  const openStudio = useCallback((agentId: string | null) => dispatch({ type: 'open-studio', agentId }), []);
+  const openStudio = useCallback((agentId: string | null, prefill?: StudioPrefill) => dispatch({ type: 'open-studio', agentId, prefill }), []);
   const closeStudio = useCallback(() => dispatch({ type: 'close-studio' }), []);
   const requestCloseStudio = useCallback((hash: string | null = null) => dispatch({ type: 'request-close-studio', hash }), []);
   const cancelStudioCloseGuard = useCallback(() => dispatch({ type: 'cancel-close-studio' }), []);
@@ -768,6 +783,19 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const setStudioDirty = useCallback((dirty: boolean) => dispatch({ type: 'set-studio-dirty', dirty }), []);
   const dismissNotice = useCallback((id: number) => dispatch({ type: 'dismiss-notice', id }), []);
   const seedComposer = useCallback((text: string) => dispatch({ type: 'seed-composer', text, nonce: Date.now() }), []);
+  const openAddProject = useCallback(() => dispatch({ type: 'open-add-project' }), []);
+  const closeAddProject = useCallback(() => dispatch({ type: 'close-add-project' }), []);
+  const openProjectDetail = useCallback((projectId: string) => dispatch({ type: 'open-project-detail', projectId }), []);
+  const clearProjectDetailRequest = useCallback((nonce: number) => dispatch({ type: 'clear-project-detail-request', nonce }), []);
+  const createProject = useCallback(async (input: CreateProjectRequest): Promise<ProjectSummary> => {
+    const project = stateRef.current.connectionMode === 'live'
+      ? (await api.createProject(input)).project
+      : createOfflineProject(input);
+    dispatch({ type: 'upsert-project', project });
+    return project;
+  }, []);
+  const upsertProject = useCallback((project: ProjectSummary) => dispatch({ type: 'upsert-project', project }), []);
+  const removeProject = useCallback((projectId: string) => dispatch({ type: 'remove-project', projectId }), []);
 
   const togglePin = useCallback((agentId: string) => {
     const current = effectivePinnedIds(stateRef.current);
@@ -1269,7 +1297,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const createSideThread = useCallback(
     async (title?: string, options?: CreateSideThreadOptions): Promise<Thread | null> => {
       const current = stateRef.current;
-      const agent = current.agents.find((item) => item.id === current.selectedAgentId);
+      const agent = current.agents.find((item) => item.id === (options?.agentId ?? current.selectedAgentId));
       if (!agent) return null;
       const base = current.threads.find((item) => item.id === current.selectedThreadId && item.agent_id === agent.id);
       const projectId = options?.projectId ?? null;
@@ -1388,10 +1416,56 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         try {
           const thread =
             current.connectionMode === 'live'
-              ? await api.createThread({ agent_id: agent.id, title: 'Main Chat', repo_path: agent.workspace_path })
-              : makeDemoThread(agent, 'Main Chat', null);
+              ? await api.createThread({
+                  agent_id: agent.id,
+                  title: 'Main Chat',
+                  repo_path: agent.workspace_path,
+                  project_id: input.projectId ?? null,
+                  provider: agent.primary_provider,
+                  provider_instance_id: agent.primary_provider_instance_id ?? null,
+                  model: agent.primary_model,
+                  reasoning_effort: agent.reasoning_effort,
+                })
+              : (() => {
+                  const demoThread = makeDemoThread(agent, 'Main Chat', null);
+                  return input.projectId ? { ...demoThread, project_id: input.projectId } : demoThread;
+                })();
           dispatch({ type: 'upsert-thread', thread });
           dispatch({ type: 'select-agent', agentId: agent.id });
+          if (input.projectId) {
+            if (current.connectionMode === 'live') {
+              try {
+                // Read the current roster first and write the merged list back: binding a new droplet
+                // must never drop people already assigned to the project team.
+                const detail = await api.getProject(input.projectId);
+                const existing = detail.agents ?? [];
+                if (!existing.some((assignment) => assignment.agent_id === agent.id)) {
+                  await api.setProjectAgents(input.projectId, [
+                    ...existing.map((assignment) => ({
+                      agent_id: assignment.agent_id,
+                      role_in_project: assignment.role_in_project,
+                      is_primary: assignment.is_primary,
+                    })),
+                    {
+                      agent_id: agent.id,
+                      role_in_project: input.roleTitle.trim() || 'Droplet',
+                      is_primary: existing.length === 0,
+                    },
+                  ]);
+                }
+              } catch (error) {
+                notify(`${agent.name} is here, but joining the project team failed: ${describeError(error)}`, 'error');
+              }
+            } else {
+              const project = stateRef.current.projects.find((item) => item.id === input.projectId);
+              if (project) {
+                dispatch({
+                  type: 'upsert-project',
+                  project: { ...project, agent_count: (project.agent_count ?? 0) + 1, updated_at: isoNow() },
+                });
+              }
+            }
+          }
           notify(`${agent.name} splashed into the workspace!`, 'success');
         } catch (error) {
           dispatch({ type: 'select-agent', agentId: agent.id });
@@ -2684,6 +2758,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       notify,
       dismissNotice,
       refreshWorkspace: hydrateWorkspace,
+      openAddProject,
+      closeAddProject,
+      openProjectDetail,
+      clearProjectDetailRequest,
+      createProject,
+      upsertProject,
+      removeProject,
       unlockDaemon,
       signOut,
       probeQuotaNow,
@@ -2761,6 +2842,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       notify,
       dismissNotice,
       hydrateWorkspace,
+      openAddProject,
+      closeAddProject,
+      openProjectDetail,
+      clearProjectDetailRequest,
+      createProject,
+      upsertProject,
+      removeProject,
       unlockDaemon,
       signOut,
       probeQuotaNow,

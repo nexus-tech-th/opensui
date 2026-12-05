@@ -401,7 +401,7 @@ describe('clean live mode', () => {
     daemon.data.missions = [];
     daemon.data.forgePrs = [];
     await renderLive(<><Sidebar /><ChatStream /><MissionsView /><PlaybooksView /><QuotaDashboard /><SettingsView /></>);
-    expect(screen.getByText('Summon your first droplet')).toBeTruthy();
+    expect(screen.getByText('Start with your project')).toBeTruthy();
     expect(screen.getByText('No missions yet')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Create your first mission' })).toBeTruthy();
     expect(screen.getByText('No playbooks yet')).toBeTruthy();

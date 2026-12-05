@@ -1,0 +1,302 @@
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { describe, expect, it } from 'vitest';
+import { createDemoProjects } from '../../lib/demo-data';
+import { agent, installFakeDaemon, json, renderWithWorkspace, thread, type FakeDaemon } from '../../test/fake-daemon';
+import { DropletStudio } from '../droplet-studio/DropletStudio';
+import { AddProjectDialog } from './AddProjectDialog';
+
+function seedWorkspace(daemon: FakeDaemon) {
+  daemon.data.agents = [agent({ id: 'agent_kori', name: 'Kori', role_title: 'Backend Lead' })];
+  daemon.data.projects = structuredClone(createDemoProjects());
+  daemon.data.threads = [];
+  daemon.data.projectAgents = {
+    proj_parity: [{ project_id: 'proj_parity', agent_id: 'agent_kori', role_in_project: 'Lead', is_primary: true }],
+  };
+}
+
+async function renderAddFlow(daemon: FakeDaemon, { studio = false }: { studio?: boolean } = {}) {
+  const harness = renderWithWorkspace(<><AddProjectDialog />{studio && <DropletStudio />}</>);
+  await harness.ready('live');
+  await act(async () => harness.value().openAddProject());
+  await screen.findByRole('dialog', { name: 'Add a project' });
+  return harness;
+}
+
+async function pastePath(path: string) {
+  const dialog = await screen.findByRole('dialog', { name: 'Add a project' });
+  const input = within(dialog).getByLabelText('Search found projects or paste a path');
+  fireEvent.change(input, { target: { value: path } });
+  await within(dialog).findByText(/press Enter to use it/);
+  fireEvent.keyDown(input, { key: 'Enter' });
+  return within(await screen.findByRole('dialog', { name: 'Project details' }));
+}
+
+function folderButton(name: string) {
+  const list = screen.getByRole('listbox', { name: 'Folders' });
+  const button = within(list).getByText(name, { exact: true }).closest('button');
+  if (!button) throw new Error(`folder row not found: ${name}`);
+  return button;
+}
+
+describe('Add project flow', () => {
+  it('renders, filters, keyboard-selects found projects, and opens an already-added project', async () => {
+    const daemon = installFakeDaemon();
+    seedWorkspace(daemon);
+    const harness = await renderAddFlow(daemon);
+
+    expect(await screen.findByText('tea-shop')).toBeTruthy();
+    expect(screen.getByText('~/projects/tea-shop')).toBeTruthy();
+    expect(screen.getAllByText(/main/).length).toBeGreaterThan(0);
+    expect(screen.getByText(/Found on fake-daemon/)).toBeTruthy();
+
+    const input = screen.getByLabelText('Search found projects or paste a path');
+    fireEvent.change(input, { target: { value: 'cafe' } });
+    expect(screen.queryByText('tea-shop')).toBeNull();
+    expect(screen.getByText('open-cafe')).toBeTruthy();
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    await waitFor(() => expect(screen.getByRole('option', { name: /open-cafe/ }).getAttribute('aria-selected')).toBe('true'));
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(await screen.findByRole('dialog', { name: 'Project details' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+
+    fireEvent.change(screen.getByLabelText('Search found projects or paste a path'), { target: { value: 'mobile' } });
+    const added = await screen.findByRole('option', { name: /opensui-mobile/ });
+    expect(within(added).getByText('Added')).toBeTruthy();
+    fireEvent.click(added);
+    await waitFor(() => expect(harness.value().state.projectDetailRequest?.projectId).toBe('proj_parity'));
+    expect(harness.value().state.activeView).toBe('projects');
+    expect(screen.queryByRole('dialog', { name: 'Add a project' })).toBeNull();
+  });
+
+  it('browses by mouse and keyboard, toggles hidden folders, creates a folder, and selects it', async () => {
+    const daemon = installFakeDaemon();
+    seedWorkspace(daemon);
+    await renderAddFlow(daemon);
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Browse folders…' }));
+    const list = await screen.findByRole('listbox', { name: 'Folders' });
+    expect(screen.getByRole('button', { name: 'Filesystem root' })).toBeTruthy();
+    expect(screen.queryByText(/^Browsing /)).toBeNull();
+    expect(await within(list).findByText('projects')).toBeTruthy();
+
+    fireEvent.doubleClick(folderButton('projects'));
+    expect(await within(list).findByText('tea-shop')).toBeTruthy();
+    fireEvent.click(folderButton('tea-shop'));
+    fireEvent.keyDown(folderButton('tea-shop'), { key: 'ArrowRight' });
+    expect(await within(list).findByText('web')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'projects' }));
+    expect(await within(list).findByText('tea-shop')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /Go up one folder/ }));
+    expect(await within(list).findByText('Documents')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /Go to home folder/ }));
+    expect(await within(list).findByText('projects')).toBeTruthy();
+
+    const browseCallsBefore = daemon.callsTo('POST', '/api/fs/browse').length;
+    fireEvent.click(screen.getByLabelText('Show hidden folders'));
+    await within(list).findByText('.config');
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/fs/browse').length).toBeGreaterThan(browseCallsBefore));
+    expect(daemon.callsTo('POST', '/api/fs/browse').at(-1)?.body).toMatchObject({ path: '/home/demo', show_hidden: true });
+
+    fireEvent.doubleClick(folderButton('projects'));
+    fireEvent.click(await screen.findByRole('button', { name: /New folder/ }));
+    fireEvent.change(screen.getByLabelText('New folder name'), { target: { value: 'brand-new' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create folder' }));
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/fs/mkdir')).toHaveLength(1));
+    expect(daemon.callsTo('POST', '/api/fs/mkdir')[0].body).toEqual({ parent: '/home/demo/projects', name: 'brand-new' });
+    expect(await screen.findByText('Selected brand-new')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Use “brand-new”' }));
+    expect(await screen.findByRole('dialog', { name: 'Project details' })).toBeTruthy();
+  });
+
+  it('shows folder browser errors with a macOS permission hint and folder-not-found copy', async () => {
+    const daemon = installFakeDaemon();
+    seedWorkspace(daemon);
+    await renderAddFlow(daemon);
+    fireEvent.click(await screen.findByRole('button', { name: 'Browse folders…' }));
+
+    const typed = await screen.findByLabelText('Type or paste a folder path');
+    fireEvent.change(typed, { target: { value: '~/Documents' } });
+    fireEvent.keyDown(typed, { key: 'Enter' });
+    expect(await screen.findByText(/permission denied/)).toBeTruthy();
+    expect(screen.getByText(/macOS.*Files and Folders access/)).toBeTruthy();
+
+    fireEvent.change(typed, { target: { value: '/missing-nowhere' } });
+    fireEvent.keyDown(typed, { key: 'Enter' });
+    expect(await screen.findByText("That folder doesn't exist on this computer.")).toBeTruthy();
+  });
+
+  it('prefills details, makes the slug unique, carries the branch, and creates the project', async () => {
+    const daemon = installFakeDaemon();
+    seedWorkspace(daemon);
+    daemon.data.projects[0] = { ...daemon.data.projects[0], slug: 'tea-shop', repo_path: '/workspace/opensui-mobile' };
+    await renderAddFlow(daemon);
+
+    const dialog = await pastePath('/home/demo/projects/tea-shop');
+    expect((dialog.getByLabelText(/Project name/) as HTMLInputElement).value).toBe('tea-shop');
+    fireEvent.click(dialog.getByRole('button', { name: /More settings/ }));
+    expect((dialog.getByLabelText('Slug') as HTMLInputElement).value).toBe('tea-shop-2');
+    expect((dialog.getByLabelText('Default branch') as HTMLInputElement).value).toBe('main');
+    fireEvent.click(dialog.getByRole('button', { name: 'Add project' }));
+
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/projects')).toHaveLength(1));
+    expect(daemon.callsTo('POST', '/api/projects')[0].body).toMatchObject({
+      name: 'tea-shop',
+      slug: 'tea-shop-2',
+      repo_path: '/home/demo/projects/tea-shop',
+      default_branch: 'main',
+    });
+    expect(await screen.findByText('tea-shop is ready')).toBeTruthy();
+  });
+
+  it('keeps discovery non-hidden, validates manual slugs, and keeps Done focused without a toast or empty roster section', async () => {
+    const daemon = installFakeDaemon();
+    daemon.data.agents = [];
+    daemon.data.projects = [];
+    daemon.data.threads = [];
+    await renderAddFlow(daemon);
+
+    expect(await screen.findByText('tea-shop')).toBeTruthy();
+    expect(screen.queryByText('.hidden-lab')).toBeNull();
+
+    const dialog = await pastePath('/home/demo/projects/tea-shop');
+    fireEvent.click(dialog.getByRole('button', { name: /More settings/ }));
+    fireEvent.change(dialog.getByLabelText('Slug'), { target: { value: 'Bad Slug' } });
+    fireEvent.click(dialog.getByRole('button', { name: 'Add project' }));
+    expect(await dialog.findByText('Use lowercase letters, numbers, and single hyphens.')).toBeTruthy();
+    expect(daemon.callsTo('POST', '/api/projects')).toHaveLength(0);
+
+    fireEvent.change(dialog.getByLabelText('Slug'), { target: { value: 'tea-shop' } });
+    fireEvent.click(dialog.getByRole('button', { name: 'Add project' }));
+    expect(await screen.findByText('tea-shop is ready')).toBeTruthy();
+    expect(screen.queryByText('Work here with an existing droplet')).toBeNull();
+    expect(screen.queryByText('No active droplets yet.')).toBeNull();
+    expect(screen.queryByText('Project “tea-shop” is ready.')).toBeNull();
+  });
+
+  it('warns and requires an extra confirmation before adding the whole home folder', async () => {
+    const daemon = installFakeDaemon();
+    seedWorkspace(daemon);
+    await renderAddFlow(daemon);
+
+    const dialog = await pastePath('~');
+    expect(dialog.getByText(/whole home folder/)).toBeTruthy();
+    fireEvent.click(dialog.getByRole('button', { name: 'I understand — continue' }));
+    expect(daemon.callsTo('POST', '/api/projects')).toHaveLength(0);
+    fireEvent.click(dialog.getByRole('button', { name: 'Add project' }));
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/projects')).toHaveLength(1));
+    expect(daemon.callsTo('POST', '/api/projects')[0].body).toMatchObject({ repo_path: '/home/demo' });
+  });
+
+  it('shows duplicates before submit and handles a project_path_taken conflict', async () => {
+    const daemon = installFakeDaemon();
+    seedWorkspace(daemon);
+    daemon.data.projects[0] = { ...daemon.data.projects[0], repo_path: '/home/demo/projects/tea-shop' };
+    await renderAddFlow(daemon);
+
+    let dialog = await pastePath('/home/demo/projects/tea-shop/');
+    expect(await dialog.findByText(/Already added as/)).toBeTruthy();
+    fireEvent.click(dialog.getByRole('button', { name: 'Open project' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    await act(async () => installFakeDaemon().data);
+  });
+
+  it('handles a 409 project_path_taken response without losing the chosen folder', async () => {
+    const daemon = installFakeDaemon();
+    seedWorkspace(daemon);
+    daemon.on('POST /api/projects', () => json({ error: 'project_path_taken', message: 'Project “Shop” already uses this folder.', project_id: 'proj_parity' }, 409));
+    await renderAddFlow(daemon);
+
+    const dialog = await pastePath('/workspace/erp-modernization');
+    fireEvent.click(dialog.getByRole('button', { name: 'Add project' }));
+    expect(await dialog.findByText('Project “Shop” already uses this folder.')).toBeTruthy();
+    expect(dialog.getByText('/workspace/erp-modernization')).toBeTruthy();
+    await waitFor(() => expect(daemon.callsTo('GET', '/api/projects').length).toBeGreaterThan(1));
+  });
+
+  it('creates a project thread for an existing droplet from the done step', async () => {
+    const daemon = installFakeDaemon();
+    seedWorkspace(daemon);
+    const harness = await renderAddFlow(daemon);
+
+    const dialog = await pastePath('/workspace/erp-modernization');
+    fireEvent.click(dialog.getByRole('button', { name: 'Add project' }));
+    expect(await screen.findByText(/is ready/)).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Choose an existing droplet'), { target: { value: 'agent_kori' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Start project thread' }));
+
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/threads')).toHaveLength(1));
+    const createdProjectId = daemon.data.projects.at(-1)?.id;
+    expect(daemon.callsTo('POST', '/api/threads')[0].body).toMatchObject({
+      agent_id: 'agent_kori',
+      project_id: createdProjectId,
+      repo_path: '/workspace/erp-modernization',
+    });
+    await waitFor(() => expect(harness.value().state.activeView).toBe('home'));
+  });
+
+  it('opens Studio prefilled and binding summon creates a project Main Chat and merges the roster', async () => {
+    const daemon = installFakeDaemon();
+    seedWorkspace(daemon);
+    const harness = await renderAddFlow(daemon, { studio: true });
+
+    const dialog = await pastePath('/workspace/erp-modernization');
+    fireEvent.click(dialog.getByRole('button', { name: 'Add project' }));
+    expect(await screen.findByText(/is ready/)).toBeTruthy();
+    // Simulate a teammate who joined the new project between creation and summoning; the roster write must not drop them.
+    const createdProjectId = daemon.data.projects.at(-1)?.id ?? '';
+    daemon.data.projectAgents[createdProjectId] = [{ project_id: createdProjectId, agent_id: 'agent_existing', role_in_project: 'Reviewer', is_primary: true }];
+    fireEvent.click(screen.getByRole('button', { name: 'Summon a droplet here' }));
+
+    const studio = await screen.findByRole('dialog', { name: /3D Droplet Studio/ });
+    expect((within(studio).getByLabelText(/Workspace path/) as HTMLInputElement).value).toBe('/workspace/erp-modernization');
+    expect(within(studio).getByText(/will join/)).toBeTruthy();
+    fireEvent.change(within(studio).getByLabelText('Name'), { target: { value: 'Nami' } });
+    fireEvent.change(within(studio).getByLabelText('Role title'), { target: { value: 'Mobile QA' } });
+    fireEvent.click(within(studio).getByRole('tab', { name: /^Policy & instructions/ }));
+    fireEvent.change(within(studio).getByLabelText('Standing instructions'), { target: { value: 'Keep the project healthy.' } });
+    await act(async () => {
+      fireEvent.click(within(studio).getByRole('button', { name: 'Summon droplet' }));
+    });
+
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/threads')).toHaveLength(1));
+    expect(daemon.callsTo('POST', '/api/threads')[0].body).toMatchObject({ project_id: createdProjectId, repo_path: '/workspace/erp-modernization' });
+    await waitFor(() => expect(daemon.callsTo('PUT', `/api/projects/${createdProjectId}/agents`)).toHaveLength(1));
+    const roster = daemon.callsTo('PUT', `/api/projects/${createdProjectId}/agents`)[0].body as { agents: Array<{ agent_id: string; is_primary: boolean }> };
+    expect(roster.agents.map((item) => item.agent_id)).toEqual(expect.arrayContaining(['agent_existing', expect.any(String)]));
+    expect(roster.agents.find((item) => item.agent_id === 'agent_existing')?.is_primary).toBe(true);
+    expect(harness.value().state.studioOpen).toBe(false);
+  });
+
+  it('falls back to validate-dir with clear copy when the daemon does not support browsing', async () => {
+    const daemon = installFakeDaemon();
+    seedWorkspace(daemon);
+    daemon.on('POST /api/fs/discover-projects', () => json({}, 404));
+    daemon.on('POST /api/fs/browse', () => json({}, 404));
+    await renderAddFlow(daemon);
+
+    expect(await screen.findByText('Folder browsing needs a newer daemon.')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Browse folders…' })).toBeNull();
+    const input = screen.getByLabelText('Search found projects or paste a path');
+    fireEvent.change(input, { target: { value: '/home/dev/code/service-api' } });
+    await screen.findByText(/press Enter to use it/);
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/fs/validate-dir')).toHaveLength(1));
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(await screen.findByRole('dialog', { name: 'Project details' })).toBeTruthy();
+  });
+
+  it('uses the canned offline tree in demo mode without filesystem network calls', async () => {
+    const daemon = installFakeDaemon();
+    daemon.setOffline(true);
+    const harness = renderWithWorkspace(<AddProjectDialog />);
+    await harness.ready('demo');
+    await act(async () => harness.value().openAddProject());
+
+    expect(await screen.findByText('tea-shop')).toBeTruthy();
+    const before = daemon.callsTo('POST', '/api/fs/discover-projects').length;
+    fireEvent.click(screen.getByRole('button', { name: 'Browse folders…' }));
+    expect(await screen.findByRole('listbox', { name: 'Folders' })).toBeTruthy();
+    expect(daemon.callsTo('POST', '/api/fs/discover-projects')).toHaveLength(before);
+  });
+});

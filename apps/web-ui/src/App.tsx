@@ -10,6 +10,7 @@ import { DropletSuspendContext, SharedDropletCanvas } from './components/sui-dro
 import { ToastStack } from './components/ui/ToastStack';
 import { DeskPetView } from './features/desk-pet/DeskPetView';
 import { DropletStudio } from './features/droplet-studio/DropletStudio';
+import { AddProjectDialog } from './features/projects/AddProjectDialog';
 import { hashForRoute, parseHashRoute, routeFromWorkspace } from './lib/router';
 import { applyDocumentTheme } from './lib/theme';
 import { useWorkspace, WorkspaceProvider, type ConnectionMode, type ViewKey } from './state/workspace';
@@ -175,6 +176,7 @@ function Shell() {
         </div>
         {/* At the shell level so the backdrop covers the rail and sidebar too. */}
         <ErrorBoundary label="Droplet Studio" overlay onDismiss={closeStudio}><DropletStudio /></ErrorBoundary>
+        <ErrorBoundary label="Add project" overlay><AddProjectDialog /></ErrorBoundary>
         <ToastStack />
         <CommandPalette />
         <SharedDropletCanvas eventSource={rootRef as unknown as RefObject<HTMLElement>} />

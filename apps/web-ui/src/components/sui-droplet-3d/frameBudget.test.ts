@@ -10,7 +10,7 @@ import {
   visibleDropletCount,
 } from './frameBudget';
 import { gazeAngles, gazeFor, MAX_PITCH, MAX_YAW, setPointerForTests } from './pointer';
-import { computeClip, intersectBoxes, isCovered } from './viewRegistry';
+import { computeClip, dropletBarrierFor, intersectBoxes, isCovered } from './viewRegistry';
 import * as THREE from 'three';
 import { EYE_STYLES } from './eyes';
 import { createDropletGeometry, frontSurfaceZ, getDropletGeometry, getEyePlacement, getMiniDropGeometry } from './geometry';
@@ -124,6 +124,19 @@ describe('clipping the shared canvas to the DOM', () => {
     expect(computeClip(elementAt(box(10, 80, 54, 124)), [scroller], viewport)).toEqual(box(10, 100, 54, 124));
     expect(computeClip(elementAt(box(10, 40, 54, 84)), [scroller], viewport)).toBeNull();
     expect(intersectBoxes(box(0, 0, 10, 10), box(10, 0, 20, 10))).toBeNull();
+  });
+
+  it('uses a modal panel\'s viewport-covering fixed backdrop as the droplet barrier', () => {
+    const backdrop = document.createElement('div');
+    const panel = document.createElement('section');
+    backdrop.style.position = 'fixed';
+    backdrop.getBoundingClientRect = () => ({ left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight, width: window.innerWidth, height: window.innerHeight, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+    backdrop.appendChild(panel);
+    document.body.appendChild(backdrop);
+    expect(dropletBarrierFor(panel)).toBe(backdrop);
+    backdrop.getBoundingClientRect = () => ({ left: 20, top: 20, right: 200, bottom: 200, width: 180, height: 180, x: 20, y: 20, toJSON: () => ({}) }) as DOMRect;
+    expect(dropletBarrierFor(panel)).toBe(panel);
+    backdrop.remove();
   });
 
   it('stands down under a popover, but not under its own container', () => {

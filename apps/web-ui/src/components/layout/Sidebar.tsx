@@ -11,7 +11,7 @@ import { PanelError } from '../ui/PanelError';
 import { StatusDot } from '../ui/primitives';
 import { ChannelsSection } from './ChannelsSection';
 import { NewThreadControl } from './ChatThreadControls';
-import { deriveWorkspaceFolders, type FolderNode } from './folders';
+import { annotateProjectFolders, deriveWorkspaceFolders, type FolderNode } from './folders';
 import { SidebarFolders } from './SidebarFolders';
 import { ThemeToggle } from './ThemeToggle';
 
@@ -59,6 +59,14 @@ function removeRepresentedAgents(nodes: FolderNode[], representedIds: ReadonlySe
     agentIds: node.agentIds.filter((id) => !representedIds.has(id)),
     children: removeRepresentedAgents(node.children, representedIds),
   }));
+}
+
+function collectAgentIds(nodes: FolderNode[], into = new Set<string>()): Set<string> {
+  for (const node of nodes) {
+    node.agentIds.forEach((id) => into.add(id));
+    collectAgentIds(node.children, into);
+  }
+  return into;
 }
 
 const DRAWER_MEDIA_QUERY = 'not all and (min-width: 1100px)';
@@ -368,10 +376,14 @@ export function Sidebar() {
     // Working Now and Pinned are presence views, not duplicates inside the organisational tree.
     const representedIds = new Set([...workingAgentIds, ...pinnedIdSet]);
     const folderAgents = visibleAgents.filter((agent) => !representedIds.has(agent.id));
-    return state.connectionMode === 'demo'
-      ? removeRepresentedAgents(demoFolderTree, representedIds)
-      : deriveWorkspaceFolders(folderAgents);
-  }, [state.connectionMode, state.agents, pinnedIds, workingAgents, visibleAgents]);
+    const dynamicTree = deriveWorkspaceFolders(folderAgents, state.projects);
+    if (state.connectionMode !== 'demo' || visibleAgents.length === 0) return dynamicTree;
+    // Demo mode keeps its curated team/group example, but newly added projects and any droplets
+    // outside that example still come from live workspace paths rather than freezing the sidebar.
+    const curatedTree = annotateProjectFolders(removeRepresentedAgents(demoFolderTree, representedIds), state.projects);
+    const curatedAgentIds = collectAgentIds(demoFolderTree);
+    return [...curatedTree, ...removeRepresentedAgents(dynamicTree, curatedAgentIds)];
+  }, [state.connectionMode, state.agents, state.projects, pinnedIds, workingAgents, visibleAgents]);
   const providerLabel = useMemo(() => {
     const providers = state.providers;
     return (provider: string) => providerDisplayName(provider, providers);

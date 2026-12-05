@@ -1,4 +1,5 @@
 import { useEffect, useRef, type RefObject } from 'react';
+import { dropletBarrierFor, registerOccluder } from '../components/sui-droplet-3d/viewRegistry';
 import { pushLayer } from './layerStack';
 
 const FOCUSABLE =
@@ -21,6 +22,7 @@ export function useDialogFocus(
     if (!open) return;
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const layer = pushLayer();
+    const releaseDropletBarrier = dialog.current ? registerOccluder(dropletBarrierFor(dialog.current)) : undefined;
     // Hidden controls (a `md:hidden` close button, a collapsed section) must not anchor the Tab loop.
     const focusables = () =>
       Array.from(dialog.current?.querySelectorAll<HTMLElement>(FOCUSABLE) ?? []).filter(
@@ -55,6 +57,7 @@ export function useDialogFocus(
     document.addEventListener('keydown', onKeyDown);
     return () => {
       document.removeEventListener('keydown', onKeyDown);
+      releaseDropletBarrier?.();
       layer.release();
       if (opener?.isConnected) opener.focus();
     };

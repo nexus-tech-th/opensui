@@ -556,6 +556,59 @@ export interface ProviderAuthSessionPublic {
   error: string | null;
 }
 
+export interface BrowseDirRequest {
+  /** Absolute path, "~" or "~/sub/dir". Absent or blank means the daemon user's home. */
+  path?: string | null;
+  show_hidden?: boolean;
+}
+
+export interface BrowseDirResponse {
+  path: string;
+  display_path: string;
+  parent: string | null;
+  home: string | null;
+  roots: string[];
+  host_label: string;
+  is_git_repo: boolean;
+  git_branch: string | null;
+  entries: DirEntryInfo[];
+  truncated: boolean;
+}
+
+export interface DirEntryInfo {
+  name: string;
+  path: string;
+  is_git_repo: boolean;
+  git_branch: string | null;
+  is_symlink: boolean;
+  hidden: boolean;
+}
+
+export interface DiscoverProjectsResponse {
+  host_label: string;
+  roots_scanned: string[];
+  candidates: ProjectCandidate[];
+  truncated: boolean;
+}
+
+export interface ProjectCandidate {
+  name: string;
+  path: string;
+  display_path: string;
+  git_branch: string | null;
+  last_activity_at: string | null;
+  existing_project_id: string | null;
+}
+
+export interface MakeDirRequest {
+  parent: string;
+  name: string;
+}
+
+export interface MakeDirResponse {
+  path: string;
+}
+
 export interface ValidateDirResponse {
   valid: boolean;
   exists: boolean;

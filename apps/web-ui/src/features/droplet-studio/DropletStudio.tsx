@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
-import { Archive, ArrowDown, ArrowUp, Copy, FolderKanban, Loader2, Plus, RotateCcw, Save, ShieldCheck, Trash2, X } from 'lucide-react';
+import { createPortal } from 'react-dom';
+import { Archive, ArrowDown, ArrowUp, Copy, FolderKanban, FolderOpen, Loader2, Plus, RotateCcw, Save, ShieldCheck, Trash2, X } from 'lucide-react';
 import { DropletView } from '../../components/sui-droplet-3d';
 import { CssDroplet } from '../../components/sui-droplet-3d/CssDroplet';
 import { PanelError } from '../../components/ui/PanelError';
@@ -31,6 +32,8 @@ import {
 } from '../../types/protocol';
 import { AcpRegistryPicker } from './AcpRegistryPicker';
 import { useProjectsList } from '../projects/useProjectsList';
+import { FolderPicker, type PickedFolder } from '../projects/FolderPicker';
+import { demoBrowseDir } from '../projects/demo-fs';
 import { useProviderInstances } from '../providers/useProviderInstances';
 
 const shapes: Array<{ key: DropletShape; label: string; hint: string }> = [
@@ -298,6 +301,7 @@ function ArchivedDropletsSection() {
 function StudioDialog() {
   const { state, closeStudio, requestCloseStudio, cancelStudioCloseGuard, setStudioDirty, openStudio, summonDroplet, updateAgent, refreshWorkspace, notify } = useWorkspace();
   const editing = state.agents.find((agent) => agent.id === state.studioAgentId) ?? null;
+  const prefill = editing ? null : state.studioPrefill;
   const preferred = defaultProvider(state.providers);
 
   const [config, setConfig] = useState<SuiDropletConfig>(editing?.droplet_config ?? defaultDroplet);
@@ -306,7 +310,9 @@ function StudioDialog() {
   const [roleTitle, setRoleTitle] = useState(editing?.role_title ?? '');
   const [prompt, setPrompt] = useState(editing?.standing_instructions ?? '');
   const [executionRole, setExecutionRole] = useState<ExecutionRole>(editing?.execution_role ?? 'SPECIALIST');
-  const [workspacePath, setWorkspacePath] = useState(editing?.workspace_path ?? '');
+  const [workspacePath, setWorkspacePath] = useState(editing?.workspace_path ?? prefill?.workspacePath ?? '');
+  const [selectedProjectId, setSelectedProjectId] = useState(prefill?.projectId ?? '');
+  const [browseOpen, setBrowseOpen] = useState(false);
   const [accessPolicy, setAccessPolicy] = useState<AccessPolicy>(editing?.access_policy ?? 'ASK_FIRST');
   // `null` means "follow the daemon's default" until the viewer picks something.
   const [chosenProvider, setChosenProvider] = useState<string | null>(editing?.primary_provider ?? null);
@@ -420,18 +426,24 @@ function StudioDialog() {
     selectStudioTab('core');
   };
 
-  const validateWorkspacePath = async () => {
-    const path = workspacePath.trim();
-    if (!isAbsoluteWorkspacePath(path)) {
+  const validateWorkspacePath = async (overridePath?: string) => {
+    const path = (overridePath ?? workspacePath).trim();
+    if (!isAbsoluteWorkspacePath(path) && !path.startsWith('~')) {
       setValidation({ tone: 'bad', text: 'Use an absolute path before validating.' });
-      return;
-    }
-    if (state.connectionMode !== 'live') {
-      setValidation({ tone: 'warn', text: 'Demo mode cannot inspect the daemon filesystem.' });
       return;
     }
     setValidatingPath(true);
     try {
+      if (state.connectionMode !== 'live') {
+        const result = await demoBrowseDir({ path, show_hidden: true });
+        setValidation({
+          tone: 'good',
+          text: result.is_git_repo
+            ? `Git repo (${result.git_branch ?? 'unknown branch'}) · ${result.display_path}`
+            : `Valid directory · ${result.display_path}`,
+        });
+        return;
+      }
       const result = await api.validateDir(path);
       setValidation({
         tone: result.valid ? 'good' : 'bad',
@@ -510,6 +522,7 @@ function StudioDialog() {
       model: model.trim(),
       executionRole,
       workspacePath: workspacePath.trim(),
+      projectId: selectedProjectId || null,
       accessPolicy,
       reasoningEffort: effort,
       backupModels,
@@ -672,8 +685,9 @@ function StudioDialog() {
                     <label className="field-label">
                       <span>Project quick-fill <span className={optional}>optional</span></span>
                       <select
-                        value=""
+                        value={selectedProjectId}
                         onChange={(event) => {
+                          setSelectedProjectId(event.target.value);
                           const project = projects.projects.find((item) => item.id === event.target.value);
                           if (project) setWorkspacePath(project.repo_path);
                         }}
@@ -689,7 +703,12 @@ function StudioDialog() {
                       {projects.loading ? 'Loading projects…' : projects.unsupported ? 'Project quick-fill needs a newer daemon.' : projects.projects.length === 0 ? 'No projects yet — enter the path below.' : 'Fills the workspace path.'}
                     </div>
                   </div>
-                  <div className="mt-2 grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
+                  {selectedProjectId && (
+                    <p className="mt-2 rounded-lg bg-accent-soft px-3 py-2 text-xs text-accent">
+                      This droplet will join <strong>{projects.projects.find((project) => project.id === selectedProjectId)?.name ?? 'the selected project'}</strong> and start its Main Chat there.
+                    </p>
+                  )}
+                  <div className="mt-2 grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto_auto] sm:items-end">
                     <label className="field-label">
                       <span className="flex items-center gap-1.5">Workspace path <RequiredTag /> <span className={optional}>on the daemon host</span></span>
                       <input
@@ -705,6 +724,9 @@ function StudioDialog() {
                         className="field min-h-11 font-mono md:text-[12.5px]!"
                       />
                     </label>
+                    <button type="button" onClick={() => setBrowseOpen(true)} className="outline-button h-10 px-3 text-xs max-md:min-h-11 max-sm:w-full">
+                      <FolderOpen className="size-3.5" /> Browse…
+                    </button>
                     <button type="button" onClick={() => void validateWorkspacePath()} disabled={validatingPath || !workspacePath.trim()} className="outline-button h-10 px-3 text-xs max-md:min-h-11 max-sm:w-full">
                       {validatingPath ? <Loader2 className="size-3.5 animate-spin" /> : <ShieldCheck className="size-3.5" />}
                       {validatingPath ? 'Validating…' : 'Validate path'}
@@ -1049,9 +1071,45 @@ function StudioDialog() {
           </footer>
         </form>
       </div>
+      {browseOpen && (
+        <StudioFolderPickerDialog
+          initialPath={workspacePath || undefined}
+          onClose={() => setBrowseOpen(false)}
+          onPick={(picked) => {
+            setWorkspacePath(picked.path);
+            setBrowseOpen(false);
+            void validateWorkspacePath(picked.path);
+          }}
+        />
+      )}
     </div>
   );
 }
+
+function StudioFolderPickerDialog({ initialPath, onClose, onPick }: {
+  initialPath?: string;
+  onClose: () => void;
+  onPick: (picked: PickedFolder) => void;
+}) {
+  const pickerRef = useRef<HTMLElement>(null);
+  useDialogFocus(true, onClose, pickerRef);
+  return createPortal(
+    <div className="fixed inset-0 z-[92] flex items-end justify-center bg-slate-950/42 p-0 backdrop-blur-[2px] md:items-center md:p-6" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
+      <section ref={pickerRef} role="dialog" aria-modal="true" aria-labelledby="studio-folder-picker-title" className="card max-h-[88dvh] w-full overflow-y-auto rounded-t-[18px] p-4 shadow-2xl md:max-w-xl md:rounded-[14px]">
+        <div className="mb-3 flex items-start justify-between gap-3">
+          <div>
+            <h2 id="studio-folder-picker-title" className="section-title">Choose a workspace folder</h2>
+            <p className="hint mt-1">Pick a real folder on the daemon's computer.</p>
+          </div>
+          <button type="button" onClick={onClose} aria-label="Close folder browser" className="ghost-button size-11 md:size-9"><X className="size-4" /></button>
+        </div>
+        <FolderPicker compact initialPath={initialPath} onCancel={onClose} onPick={onPick} />
+      </section>
+    </div>,
+    document.body,
+  );
+}
+
 
 function StudioMessageDialog({ title, message, loading = false, summonNew = false }: { title: string; message: string; loading?: boolean; summonNew?: boolean }) {
   const { closeStudio, openStudio } = useWorkspace();
