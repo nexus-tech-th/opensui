@@ -20,8 +20,8 @@ use opensui_engine::provider_control::{
 use opensui_engine::{EngineError, OrchestratorEngine, ReviewHeadExpectation};
 use opensui_mcp::{JsonRpcRequest, McpServer};
 use opensui_protocol::{
-    AcpAgentConfigUpdateRequest, AgentStatus, AttentionKind, CreateAgentRequest,
-    CreateLineChannelRequest, CreateProjectRequest, CreatedBy, DelegateTaskRequest,
+    AcpAgentConfigUpdateRequest, AgentStatus, AttentionKind, BrowseDirRequest, CreateAgentRequest,
+    CreateLineChannelRequest, CreateProjectRequest, CreatedBy, DelegateTaskRequest, MakeDirRequest,
     ProjectAgentAssignmentInput, ProjectSummary, ProviderAuthMethod, QueueMode, UpdateAgentRequest,
     UpdateLineChannelRequest, UpdateProjectRequest, UpdateThreadExecutionRequest, WorkState,
     WsServerEvent,
@@ -422,6 +422,9 @@ fn split_host_port(value: &str) -> Option<(String, Option<u16>)> {
     Some((host.to_ascii_lowercase(), port))
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ContractErrorResponse;
+
 #[derive(Clone)]
 pub struct AppState {
     pub engine: Arc<OrchestratorEngine>,
@@ -545,6 +548,9 @@ pub fn build_router_with_web_dist_and_allowed_hosts(
             post(logout_provider_instance),
         )
         .route("/api/fs/validate-dir", post(validate_directory))
+        .route("/api/fs/browse", post(browse_directory))
+        .route("/api/fs/discover-projects", post(discover_projects))
+        .route("/api/fs/mkdir", post(make_directory))
         .route("/api/agents", get(list_agents).post(create_agent))
         .route("/api/agents/pause-all", post(pause_all_agents))
         .route(
@@ -1017,7 +1023,13 @@ async fn loopback_security_middleware(
     let mut response = next.run(req).await;
 
     // Unknown API paths must be machine-readable 404s, never the SPA shell with status 200.
-    if path.starts_with("/api/") && response.status() == StatusCode::NOT_FOUND {
+    if path.starts_with("/api/")
+        && response.status() == StatusCode::NOT_FOUND
+        && response
+            .extensions()
+            .get::<ContractErrorResponse>()
+            .is_none()
+    {
         response = json_error(StatusCode::NOT_FOUND, "not_found");
     }
 
@@ -3334,15 +3346,15 @@ async fn list_projects(
 async fn create_project(
     State(state): State<AppState>,
     Json(req): Json<CreateProjectRequest>,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
+) -> Result<Response, Response> {
     let project = state
         .engine
         .create_project(req)
         .await
-        .map_err(|e| api_err(&state, e))?;
+        .map_err(|err| project_api_err(&state, err))?;
     let summary = project_summary_json(&state.engine, &project.id)
         .await
-        .map_err(|e| api_err(&state, e))?;
+        .map_err(|err| project_api_err(&state, err))?;
     Ok((StatusCode::CREATED, Json(json!({ "project": summary }))).into_response())
 }
 
@@ -3379,16 +3391,16 @@ async fn update_project(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
     Json(req): Json<UpdateProjectRequest>,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
+) -> Result<Response, Response> {
     state
         .engine
         .update_project(&project_id, req)
         .await
-        .map_err(|e| api_err(&state, e))?;
+        .map_err(|err| project_api_err(&state, err))?;
     let project = project_summary_json(&state.engine, &project_id)
         .await
-        .map_err(|e| api_err(&state, e))?;
-    Ok(Json(json!({ "project": project })))
+        .map_err(|err| project_api_err(&state, err))?;
+    Ok(Json(json!({ "project": project })).into_response())
 }
 
 async fn delete_project(
@@ -3847,6 +3859,90 @@ async fn validate_directory(
         .await
         .map_err(|e| api_err(&state, e))?;
     Ok(Json(response))
+}
+
+async fn browse_directory(
+    State(state): State<AppState>,
+    Json(req): Json<BrowseDirRequest>,
+) -> Result<Response, Response> {
+    let response = state
+        .engine
+        .browse_directory(req)
+        .await
+        .map_err(|err| fs_api_err(&state, err))?;
+    Ok(Json(response).into_response())
+}
+
+async fn discover_projects(
+    State(state): State<AppState>,
+    Json(_body): Json<Value>,
+) -> Result<Response, Response> {
+    let response = state
+        .engine
+        .discover_projects()
+        .await
+        .map_err(|err| fs_api_err(&state, err))?;
+    Ok(Json(response).into_response())
+}
+
+async fn make_directory(
+    State(state): State<AppState>,
+    Json(req): Json<MakeDirRequest>,
+) -> Result<Response, Response> {
+    let response = state
+        .engine
+        .make_directory(req)
+        .await
+        .map_err(|err| fs_api_err(&state, err))?;
+    Ok((StatusCode::CREATED, Json(response)).into_response())
+}
+
+fn coded_status(code: &str, folder_not_found_status: StatusCode) -> StatusCode {
+    match code {
+        "invalid_path" | "invalid_name" | "not_a_directory" | "protected_path" => {
+            StatusCode::BAD_REQUEST
+        }
+        "folder_not_found" => folder_not_found_status,
+        "permission_denied" => StatusCode::FORBIDDEN,
+        "timeout" => StatusCode::GATEWAY_TIMEOUT,
+        "already_exists" | "project_path_taken" => StatusCode::CONFLICT,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+fn typed_api_err(
+    state: &AppState,
+    err: EngineError,
+    folder_not_found_status: StatusCode,
+) -> Response {
+    let coded = match &err {
+        EngineError::Coded(coded) => coded,
+        _ => return api_err(state, err).into_response(),
+    };
+    let mut body = serde_json::Map::new();
+    body.insert("error".into(), json!(coded.code));
+    body.insert(
+        "message".into(),
+        json!(state.engine.redaction().redact_text(&coded.message)),
+    );
+    if let Some(project_id) = &coded.project_id {
+        body.insert("project_id".into(), json!(project_id));
+    }
+    let mut response = (
+        coded_status(coded.code, folder_not_found_status),
+        Json(Value::Object(body)),
+    )
+        .into_response();
+    response.extensions_mut().insert(ContractErrorResponse);
+    response
+}
+
+fn fs_api_err(state: &AppState, err: EngineError) -> Response {
+    typed_api_err(state, err, StatusCode::NOT_FOUND)
+}
+
+fn project_api_err(state: &AppState, err: EngineError) -> Response {
+    typed_api_err(state, err, StatusCode::BAD_REQUEST)
 }
 
 fn api_err(state: &AppState, err: impl std::fmt::Display) -> (StatusCode, String) {
