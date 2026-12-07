@@ -348,6 +348,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   // effect depends on it, forcing a fresh connection whose captured epoch matches the still-
   // current auth world instead of leaving the old socket permanently deaf.
   const [authSocketResetNonce, setAuthSocketResetNonce] = useState(0);
+  const authSocketResetSeenRef = useRef(authSocketResetNonce);
+  const socketMissedEventsRef = useRef(false);
   const stateRef = useRef(state);
   const mountedRef = useRef(true);
   const hydrateRunRef = useRef(0);
@@ -562,8 +564,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       attempts.clear();
       prGuideAcceptedRef.current.clear();
     }
+    const signInLinkRedeemed = result.mode === 'live' && takeSignInLinkRedeemed();
+    if (signInLinkRedeemed) setExplicitlyLocked(false);
     dispatch({ type: 'hydrate', result, resetGuides: result.mode !== before.connectionMode });
-    if (result.mode === 'live' && takeSignInLinkRedeemed()) notify("You're signed in.", 'success');
+    if (signInLinkRedeemed) notify("You're signed in.", 'success');
     const endedPairing = before.pairingEnd;
     if (result.mode === 'live' && endedPairing && endedPairing.reason !== 'paired') {
       void reconcilePairingOutcome(endedPairing.sessionId).catch(() => undefined);
@@ -622,7 +626,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     let closed = false;
     let retry: number | undefined;
     let attempt = 0;
-    let missedEvents = false;
+    // Reinstalling this effect for an auth reset itself creates a close/open gap, so the first
+    // replacement `open` owes the same catch-up hydration as a network reconnect. The duty is
+    // held in a ref because teardown would otherwise discard an already-pending reconnect duty.
+    if (authSocketResetSeenRef.current !== authSocketResetNonce) {
+      authSocketResetSeenRef.current = authSocketResetNonce;
+      socketMissedEventsRef.current = true;
+    }
     // Each connection is its own object: its generation, its own hello boot id, and its own
     // lifecycle never mix across sockets. `activeConn` is the single connecting-or-live
     // connection — connect() is single-flight, so there is never more than one.
@@ -646,7 +656,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         window.clearTimeout(retry);
         retry = undefined;
       }
-      missedEvents = true;
+      socketMissedEventsRef.current = true;
       if (reconnectImmediately && !closed) void connect();
     };
 
@@ -673,9 +683,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       socket.onopen = () => {
         attempt = 0;
         dispatch({ type: 'live-socket', status: 'open' });
-        if (missedEvents) {
+        if (socketMissedEventsRef.current) {
           // Anything broadcast while we were away is gone, so reload the durable state.
-          missedEvents = false;
+          socketMissedEventsRef.current = false;
           void hydrateWorkspace();
         }
       };
@@ -720,7 +730,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       socket.onclose = () => {
         if (closed || conn.deliberateClose || activeConn !== conn) return;
         activeConn = null;
-        missedEvents = true;
+        socketMissedEventsRef.current = true;
         attempt += 1;
         dispatch({ type: 'live-socket', status: 'reconnecting' });
         retry = window.setTimeout(() => {
@@ -952,6 +962,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const signOut = useCallback(async () => {
+    // The teardown generation advances synchronously with the user's choice, before this
+    // transition can queue behind an in-flight redemption. A retryable pre-sign-out redemption
+    // therefore cannot resurrect its one-time code after the logout request completes.
+    clearPendingSignInCode();
     // Whether the in-transition revocation completed before any boundary: a success revokes,
     // and a 401 means the server already considers the credential invalid — either way no retry
     // is owed in the next world.
@@ -966,7 +980,6 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         hydrateRunRef.current += 1;
         authEpochRef.current += 1;
         setExplicitlyLocked(true);
-        clearPendingSignInCode();
         try {
           await api.logoutAuthSession();
           firstRevocationConfirmed = true;
@@ -1081,6 +1094,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   }, [fail, notify, resyncLiveSocketAfterFailedTransition, serializeAuthTransition]);
 
   const signOutEverywhere = useCallback(async () => {
+    // Invalidate pre-revoke redemptions before the request enters the serialized auth queue.
+    clearPendingSignInCode();
     try {
       return await serializeAuthTransition(async (cancelled) => {
         const dead = () => cancelled.cancelled;
