@@ -585,9 +585,19 @@ async fn a_cookie_session_mint_revoked_while_waiting_gets_no_links() {
         .unwrap();
     drop(gate);
 
-    let (status, body, _) = mint.await.unwrap();
+    let (status, body, headers) = mint.await.unwrap();
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     assert!(!body.contains("#signin="), "{body}");
+    let error: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(error["error"], "unauthorized");
+    assert!(
+        error["message"].as_str().is_some_and(|m| !m.is_empty()),
+        "contract error bodies carry a message: {body}"
+    );
+    assert_eq!(
+        headers.get("cache-control").unwrap().to_str().unwrap(),
+        "no-store, private"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

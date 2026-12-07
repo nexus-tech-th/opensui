@@ -2754,9 +2754,11 @@ async fn mint_sign_in_links(
         .await
         .is_none()
     {
-        let mut response = json_error(StatusCode::UNAUTHORIZED, "unauthorized");
-        insert_auth_cache_headers(&mut response);
-        return Ok(response);
+        return Ok(auth_error_response(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "This browser was signed out before the sign-in link could be made. Sign in again.",
+        ));
     }
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
     let response = state.access.mint_sign_in_links_with_host(host);
