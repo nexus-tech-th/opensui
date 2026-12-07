@@ -583,12 +583,9 @@ pub fn find_tailscale_binary() -> Option<PathBuf> {
     if let Some(path) = binary_on_path("tailscale") {
         return Some(path);
     }
-    for candidate in platform_tailscale_fallbacks() {
-        if is_executable_file(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
+    platform_tailscale_fallbacks()
+        .into_iter()
+        .find(|candidate| is_executable_file(candidate))
 }
 
 fn binary_on_path(name: &str) -> Option<PathBuf> {
@@ -767,6 +764,8 @@ fn unused_type_markers(_: Ipv4Addr, _: Ipv6Addr) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn parse_one(input: &str) -> ParsedTailscaleStatus {
@@ -842,8 +841,7 @@ mod tests {
 
     #[test]
     fn env_tailscale_binary_is_used_first() {
-        static LOCK: Mutex<()> = Mutex::new(());
-        let _guard = LOCK.lock().unwrap();
+        let _guard = ENV_LOCK.blocking_lock();
         let dir = tempfile::tempdir().unwrap();
         let stub = dir.path().join("tailscale-stub");
         std::fs::write(
@@ -863,8 +861,7 @@ mod tests {
 
     #[tokio::test]
     async fn command_timeout_kills_a_sleeping_stub() {
-        static LOCK: Mutex<()> = Mutex::new(());
-        let _guard = LOCK.lock().unwrap();
+        let _guard = ENV_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let stub = dir.path().join("tailscale-sleep");
         std::fs::write(&stub, "#!/bin/sh\nsleep 10\n").unwrap();

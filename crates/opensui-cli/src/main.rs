@@ -1774,15 +1774,20 @@ async fn cmd_signout_all(client: &DaemonClient, all: bool) -> Result<()> {
 }
 
 async fn cmd_status(client: &DaemonClient) -> Result<()> {
-    let (health, agents, missions, attention, sandbox, quota, remote) = tokio::try_join!(
+    let (health, agents, missions, attention, sandbox, quota) = tokio::try_join!(
         client.get("/health"),
         client.get("/api/agents"),
         client.get("/api/missions"),
         client.get("/api/attention"),
         client.get("/api/sandbox/capabilities"),
         client.get("/api/quota/limits"),
-        client.get("/api/remote-access"),
     )?;
+    // Older daemons do not expose /api/remote-access. Status must remain useful
+    // against them; new daemons replace this fallback with the real state.
+    let remote = client
+        .get("/api/remote-access")
+        .await
+        .unwrap_or_else(|_| serde_json::json!({"tailscale":{"state":"unavailable","url":null}}));
 
     let agent_items = agents.as_array().cloned().unwrap_or_default();
     let active_agents = agent_items

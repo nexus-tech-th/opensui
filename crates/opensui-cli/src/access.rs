@@ -29,7 +29,7 @@ fn link_url<'a>(response: &'a Value, kind: &str) -> Option<&'a str> {
         .and_then(Value::as_str)
 }
 
-fn remote_tailscale<'a>(response: &'a Value) -> (&'a str, Option<&'a str>) {
+fn remote_tailscale(response: &Value) -> (&str, Option<&str>) {
     let tailscale = response
         .get("remote_access")
         .and_then(|remote| remote.get("tailscale"));

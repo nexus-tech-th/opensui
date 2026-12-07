@@ -260,11 +260,9 @@ async fn init_prints_detected_profile_web_ui_mode_and_headless_next_steps() {
         stdout.contains("opensui service install --start"),
         "{stdout}"
     );
-    assert!(
-        stdout.contains("ssh -N -L 4310:127.0.0.1:4310 <user>@<host>"),
-        "{stdout}"
-    );
-    assert!(stdout.contains("opensui pair start"), "{stdout}");
+    assert!(stdout.contains("opensui link"), "{stdout}");
+    assert!(!stdout.contains("ssh -N -L"), "{stdout}");
+    assert!(!stdout.contains("opensui pair start"), "{stdout}");
 }
 
 #[tokio::test]
@@ -274,7 +272,8 @@ async fn init_desktop_profile_prints_local_browser_next_steps() {
     let stdout = stdout_success(&output);
     assert!(stdout.contains("Environment profile:  Desktop"), "{stdout}");
     assert!(stdout.contains("opensui serve"), "{stdout}");
-    assert!(stdout.contains("http://127.0.0.1:4310/"), "{stdout}");
+    assert!(stdout.contains("opensui link"), "{stdout}");
+    assert!(!stdout.contains("ssh -N -L"), "{stdout}");
 }
 
 #[tokio::test]
