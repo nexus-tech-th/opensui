@@ -3,6 +3,7 @@ use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -304,6 +305,7 @@ pub struct TailscaleListenerManager {
     allowed_hosts: AllowedHosts,
     main_bind: SocketAddr,
     bound_ips: Mutex<HashMap<IpAddr, ()>>,
+    ipv6_wildcard_covers_v4: AtomicBool,
 }
 
 impl TailscaleListenerManager {
@@ -321,7 +323,16 @@ impl TailscaleListenerManager {
             allowed_hosts,
             main_bind,
             bound_ips: Mutex::new(HashMap::new()),
+            ipv6_wildcard_covers_v4: AtomicBool::new(ipv6_wildcard_is_dual_stack()),
         })
+    }
+
+    /// Override whether an `[::]` main listener also accepts IPv4, using the real
+    /// socket's `IPV6_V6ONLY` state. Compile-time platform defaults are only a
+    /// fallback; a host sysctl can make them wrong.
+    pub fn set_ipv6_wildcard_coverage(&self, covers_v4: bool) {
+        self.ipv6_wildcard_covers_v4
+            .store(covers_v4, AtomicOrdering::Relaxed);
     }
 
     pub async fn probe_once(self: &Arc<Self>) {
@@ -436,7 +447,8 @@ impl TailscaleListenerManager {
         match main {
             IpAddr::V4(v4) => v4.is_unspecified() && ip.is_ipv4(),
             IpAddr::V6(v6) => {
-                v6.is_unspecified() && (ip.is_ipv6() || ipv6_wildcard_is_dual_stack())
+                v6.is_unspecified()
+                    && (ip.is_ipv6() || self.ipv6_wildcard_covers_v4.load(AtomicOrdering::Relaxed))
             }
         }
     }
@@ -476,6 +488,31 @@ fn ipv6_wildcard_is_dual_stack() -> bool {
     // Rust/OS defaults leave IPV6_V6ONLY disabled for `[::]` listeners on Linux and
     // macOS, so those sockets accept IPv4-mapped IPv6 peers as well as IPv6 peers.
     cfg!(any(target_os = "linux", target_os = "macos"))
+}
+
+/// Read the real socket state: on Linux `net.ipv6.bindv6only` and on macOS the
+/// IPv6-only default can make a `[::]` listener IPv4-unreachable even though
+/// the platform usually dual-stacks. Ask the bound socket instead of guessing.
+#[cfg(unix)]
+pub fn ipv6_listener_is_v6only(listener: &tokio::net::TcpListener) -> Option<bool> {
+    use std::os::unix::io::AsRawFd;
+    let fd = listener.as_raw_fd();
+    let mut value: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_IPV6,
+            libc::IPV6_V6ONLY,
+            (&mut value as *mut libc::c_int).cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    if rc == 0 {
+        Some(value != 0)
+    } else {
+        None
+    }
 }
 
 fn empty_tailscale(state: TailscaleState, detail: Option<String>) -> TailscaleAccess {
@@ -1303,6 +1340,23 @@ mod tests {
             dns_name: Some("quasarws.tailc0687c.ts.net".to_string()),
             short_name: Some("quasarws".to_string()),
             ips,
+        }
+    }
+
+    #[tokio::test]
+    async fn ipv6_listener_v6only_is_read_from_the_real_socket() {
+        let listener = tokio::net::TcpListener::bind("[::]:0").await.unwrap();
+        let detected = ipv6_listener_is_v6only(&listener);
+        assert!(detected.is_some(), "getsockopt must succeed on unix");
+        if cfg!(target_os = "linux") {
+            if let Ok(sysctl) = std::fs::read_to_string("/proc/sys/net/ipv6/bindv6only") {
+                let system_v6only = sysctl.trim() == "1";
+                assert_eq!(
+                    detected,
+                    Some(system_v6only),
+                    "socket state must match the host default"
+                );
+            }
         }
     }
 

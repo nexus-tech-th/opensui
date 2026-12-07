@@ -607,6 +607,10 @@ where
             options.allowed_hosts,
             local_addr,
         );
+        #[cfg(unix)]
+        if let Some(v6only) = remote_access::ipv6_listener_is_v6only(&listener) {
+            manager.set_ipv6_wildcard_coverage(!v6only);
+        }
         // Even a completely stuck injected/CLI probe must never prevent the main
         // listener from serving. Two CLI attempts can legitimately cost about six
         // seconds, so use a slightly larger outer bound than one probe attempt.
