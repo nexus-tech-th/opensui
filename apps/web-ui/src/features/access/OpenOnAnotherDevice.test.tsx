@@ -275,6 +275,39 @@ describe('Open on another device', () => {
     expect(harness.value().state.connectionMode).toBe('locked');
   });
 
+  it('cannot sign back in with a retry-preserved code after another browser revokes all sessions', async () => {
+    let firstAttempt = true;
+    daemon.on('POST /api/auth/sign-in', (call) => {
+      if (firstAttempt) {
+        firstAttempt = false;
+        return json({ error: 'bad_gateway', message: 'temporary upstream failure' }, 502);
+      }
+      return daemon.builtIn(call);
+    });
+    const harness = renderWithWorkspace();
+    await harness.ready('live');
+
+    window.location.hash = `#signin=${FAKE_SIGN_IN_CODE}`;
+    captureSignInLink();
+    await act(async () => { await harness.value().refreshWorkspace().catch(() => undefined); });
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/auth/sign-in')).toHaveLength(1));
+    expect(hasPendingSignInCode()).toBe(true);
+
+    // Another browser (or `opensui signout --all`) revokes every session. This browser's local
+    // teardown generation never advances; the daemon must invalidate the unused link itself.
+    const revoke = await daemon.fetch('http://daemon.test/api/auth/sessions/revoke-all', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer daemon-test-token' },
+      body: '{}',
+    });
+    expect(revoke.status).toBe(200);
+
+    await act(async () => { await harness.value().refreshWorkspace().catch(() => undefined); });
+    await waitFor(() => expect(harness.value().state.connectionMode).toBe('locked'));
+    expect(daemon.callsTo('POST', '/api/auth/sign-in')).toHaveLength(2);
+    expect(hasPendingSignInCode()).toBe(false);
+  });
+
   it('clears a retry-preserved sign-in code when revoke-all succeeds', async () => {
     daemon.on('POST /api/auth/sign-in', () => json({ error: 'bad_gateway', message: 'temporary upstream failure' }, 502));
     const harness = renderWithWorkspace(<OpenOnAnotherDevicePanel />);
