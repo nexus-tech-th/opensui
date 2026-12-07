@@ -14,6 +14,7 @@ import { flushOfflineOutbox } from '../lib/offline-outbox';
 import { isTauriRuntime, TAURI_EVENT_AGENTS_PAUSED, TAURI_EVENT_OPEN_NEEDS_YOU, TAURI_EVENT_OPEN_ROUTE, useTauriEvent } from '../lib/tauri';
 import { isInternalHashRoute } from '../lib/router';
 import { shouldReplaceCachedGuide, verifiableHeadsMatch } from '../lib/pr-guide-head';
+import { takeSignInLinkRedeemed } from '../lib/sign-in-link';
 import {
   createDemoContextPack,
   createDemoForgePrGuide,
@@ -553,6 +554,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       prGuideAcceptedRef.current.clear();
     }
     dispatch({ type: 'hydrate', result, resetGuides: result.mode !== before.connectionMode });
+    if (result.mode === 'live' && takeSignInLinkRedeemed()) notify("You're signed in.", 'success');
     const endedPairing = before.pairingEnd;
     if (result.mode === 'live' && endedPairing && endedPairing.reason !== 'paired') {
       void reconcilePairingOutcome(endedPairing.sessionId).catch(() => undefined);
@@ -920,7 +922,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       authEpochRef.current += 1;
       dispatch({ type: 'hydrate', result });
       void flushOfflineOutbox().catch(() => undefined);
-      notify('Unlocked — this browser now uses a secure session cookie.', 'success');
+      notify('Signed in.', 'success');
       return true;
         });
       } catch (error) {

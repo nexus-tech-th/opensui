@@ -6,6 +6,7 @@ import { cx } from '../../lib/utils';
 import { isAbsoluteWorkspacePath } from '../../lib/wire';
 import { useWorkspace } from '../../state/workspace';
 import type { ContextPackCitationDto, ContextPackResultDto, KnowledgeScanResultDto } from '../../types/protocol';
+import { copyText } from '../../lib/clipboard';
 
 export function citationKey(citation: ContextPackCitationDto): string {
   return `${citation.path}#${citation.symbol ?? ''}`;
@@ -50,10 +51,9 @@ export function KnowledgeContextCard() {
       setHighlighted(citationKey(match));
       document.getElementById(`citation-${citationKey(match)}`)?.scrollIntoView?.({ block: 'nearest' });
     }
-    try {
-      await navigator.clipboard.writeText(reference);
+    if (await copyText(reference)) {
       notify(`Copied ${reference}`, 'success');
-    } catch {
+    } else {
       notify(`Could not copy. The file is ${reference}`, 'info');
     }
   };

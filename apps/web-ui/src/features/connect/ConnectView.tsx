@@ -20,6 +20,7 @@ import { useSelectedInView } from '../../hooks/useSelectedInView';
 import { handleHorizontalTabKeys } from '../../lib/tab-navigation';
 import { PanelError } from '../../components/ui/PanelError';
 import { Page, PageHeader, Stat } from '../../components/ui/primitives';
+import { copyText } from '../../lib/clipboard';
 import { cx, hexToRgba, timeAgo } from '../../lib/utils';
 import { isPairingApprovalItem } from '../../lib/pairing';
 import {
@@ -28,6 +29,7 @@ import {
   sandboxTierColor,
 } from '../../lib/wire';
 import { useWorkspace } from '../../state/workspace';
+import { OpenOnAnotherDevicePanel } from '../access/OpenOnAnotherDevice';
 import type { ConnectDeviceDto } from '../../types/protocol';
 import { NotificationWebhooksCard, PrivateIcsFeedsCard } from './NotificationsAndFeedsPanel';
 import { PairingApprovalDetails } from './PairingApprovalDetails';
@@ -99,30 +101,6 @@ function relayUrlError(rawValue: string): string | null {
   }
 }
 
-async function copyText(value: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(value);
-      return true;
-    }
-  } catch {
-    // Some desktop webviews only expose the older selection-based path.
-  }
-  try {
-    const scratch = document.createElement('textarea');
-    scratch.value = value;
-    scratch.style.position = 'fixed';
-    scratch.style.inset = '0 auto auto 0';
-    scratch.style.opacity = '0';
-    document.body.appendChild(scratch);
-    scratch.select();
-    const copied = document.execCommand('copy');
-    scratch.remove();
-    return copied;
-  } catch {
-    return false;
-  }
-}
 
 /**
  * The pairing URI carries the one-time pre-shared key. It is turned into QR modules and nothing
@@ -349,6 +327,8 @@ export function ConnectView() {
         subtitle="Pair a phone with a short-lived QR code. OpenSUI enrols it only after you approve the safety-code request."
         actions={<Stat value={state.panelErrors.devices ? '?' : activeDevices.length} label="paired devices" tone="good" />}
       />
+
+      <OpenOnAnotherDevicePanel />
 
       <div ref={tabListRef} className="tab-bar" role="tablist" aria-label="Connect sections" onKeyDown={onConnectTabListKeyDown}>
         {CONNECT_TABS.map((item, index) => {

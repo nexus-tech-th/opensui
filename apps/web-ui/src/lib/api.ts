@@ -17,6 +17,9 @@ import type {
   AuthLogoutDto,
   AuthSessionDto,
   AuthSessionStatusDto,
+  SignInLinksResponse,
+  RemoteAccessStatus,
+  RevokeAllSessionsResponse,
   ChannelSummaryDto,
   CleanupWorktreeRequest,
   ConnectDeviceDto,
@@ -147,6 +150,13 @@ import {
   currentSessionToken,
   type ApiRuntimeConfig,
 } from './runtime-config';
+import {
+  clearSignInLinkProblem,
+  markSignInLinkRedeemed,
+  recordSignInLinkProblem,
+  restorePendingSignInCode,
+  takePendingSignInCode,
+} from './sign-in-link';
 import { isTauriRuntime } from './tauri';
 import { configureOfflineExecutor, enqueueOfflineAction, type OfflineAction } from './offline-outbox';
 
@@ -887,6 +897,65 @@ function throwIfAuthWorldAbandoned(signal: AbortSignal): void {
   if (signal.aborted) throw new WorldMismatchError();
 }
 
+function expectedBootHeaders(): Record<string, string> {
+  return acceptedBootId ? { 'x-opensui-expected-boot-id': acceptedBootId } : {};
+}
+
+async function redeemSignInLinkCodeDirect(code: string, signal?: AbortSignal): Promise<AuthSessionDto> {
+  const reply = await request<AuthSessionDto>(
+    '/api/auth/sign-in',
+    {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+      headers: expectedBootHeaders(),
+    },
+    // The exact code is scrubbed if a broken daemon or proxy echoes it, while the structured
+    // sign_in_link_invalid code remains available so the lock screen can explain what happened.
+    { skipAuthorization: true, redactSecrets: [code], suppressAuthFailure: true, signal },
+  );
+  if (signal) throwIfAuthWorldAbandoned(signal);
+  applySessionDto(reply);
+  return reply;
+}
+
+export function signInWithLinkCode(code: string): Promise<AuthSessionDto> {
+  return enqueueAuthOperation((signal) => redeemSignInLinkCodeDirect(code, signal));
+}
+
+async function createSignInLinksDirect(signal?: AbortSignal): Promise<SignInLinksResponse> {
+  const reply = await request<SignInLinksResponse>(
+    '/api/auth/sign-in-links',
+    { method: 'POST', body: '{}', headers: expectedBootHeaders() },
+    { signal },
+  );
+  if (signal) throwIfAuthWorldAbandoned(signal);
+  return reply;
+}
+
+export function createSignInLinks(): Promise<SignInLinksResponse> {
+  return enqueueAuthOperation((signal) => createSignInLinksDirect(signal));
+}
+
+export function getRemoteAccess(): Promise<RemoteAccessStatus> {
+  return request<RemoteAccessStatus>('/api/remote-access');
+}
+
+export function revokeAllSessions(): Promise<RevokeAllSessionsResponse> {
+  return enqueueAuthOperation(async (signal) => {
+    const reply = await request<RevokeAllSessionsResponse>(
+      '/api/auth/sessions/revoke-all',
+      { method: 'POST', body: '{}', headers: expectedBootHeaders() },
+      { signal },
+    );
+    if (signal.aborted) throw new WorldMismatchError();
+    authMemory = null;
+    preferCookieSession = false;
+    authBootstrap = null;
+    setSessionToken(null);
+    return reply;
+  });
+}
+
 /**
  * Restore the cookie-backed session after reload. No bearer token is ever written to browser
  * storage; a host-provided Tauri bootstrap token remains memory-only and is exchanged here.
@@ -895,12 +964,33 @@ export async function bootstrapAuthSession(force = false): Promise<AuthSessionSt
   if (!force && authBootstrap) return authBootstrap;
   const bootstrap = enqueueAuthOperation(async (signal) => {
     scrubPersistedDaemonTokens();
+
+    // A fragment sign-in code is redeemed before the session probe, inside the serialized auth
+    // queue. Retryable transport/world failures put it back untouched; a definitive invalid
+    // answer becomes lock-screen copy only if no existing session is found below.
+    const pendingCode = takePendingSignInCode();
+    if (pendingCode) {
+      try {
+        await redeemSignInLinkCodeDirect(pendingCode, signal);
+        throwIfAuthWorldAbandoned(signal);
+        markSignInLinkRedeemed();
+      } catch (error) {
+        const retryable = error instanceof ApiError && (
+          error.status === 0 || (error.status === 409 && error.code === 'auth_world_mismatch')
+        );
+        if (retryable) restorePendingSignInCode(pendingCode);
+        else if (error instanceof ApiError && error.status === 401) recordSignInLinkProblem('link_expired');
+        if (error instanceof WorldMismatchError || signal.aborted) throw error;
+      }
+    }
+
     let status = await readAuthSession(signal);
     throwIfAuthWorldAbandoned(signal);
     if (status.authenticated) {
       applySessionDto(status);
       throwIfAuthWorldAbandoned(signal);
       preferCookieSession = true;
+      clearSignInLinkProblem();
       return status;
     }
     // A negative daemon probe is auth truth; stale CSRF material must never resurrect a session.
@@ -919,6 +1009,7 @@ export async function bootstrapAuthSession(force = false): Promise<AuthSessionSt
           csrf_token: exchangedMemory?.csrfToken ?? null,
           expires_at: exchangedMemory?.expiresAt ?? null,
         };
+        clearSignInLinkProblem();
       } catch (error) {
         if (!(error instanceof ApiError) || !error.unauthorized) throw error;
       }
@@ -1120,6 +1211,10 @@ export const api = {
   isBootWorldDegraded,
   subscribeBootWorldDegraded,
   createAuthSession,
+  signInWithLinkCode,
+  createSignInLinks,
+  getRemoteAccess,
+  revokeAllSessions,
   getAuthSession: () => bootstrapAuthSession(true),
   readAuthSession,
   logoutAuthSession,

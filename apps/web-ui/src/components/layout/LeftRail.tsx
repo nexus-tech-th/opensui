@@ -4,6 +4,7 @@ import { useDismissable } from '../../hooks/useDismissable';
 import { cx } from '../../lib/utils';
 import { useWorkspace, type BackdropKey, type ThemeKey, type ViewKey } from '../../state/workspace';
 import { OPEN_COMMAND_PALETTE_EVENT, openCommandPalette } from '../CommandPalette';
+import { openOnAnotherDevice } from '../../features/access/OpenOnAnotherDevice';
 import { useDropletOccluder } from '../sui-droplet-3d';
 import { BrandMark } from '../ui/primitives';
 import { ThemeToggle } from './ThemeToggle';
@@ -229,6 +230,15 @@ export function LeftRail() {
           >
             <Search className="size-[18px]" aria-hidden />
             <RailTooltip>Search or command <ShortcutKbd /></RailTooltip>
+          </button>
+          <button
+            type="button"
+            aria-label="Open on another device"
+            onClick={openOnAnotherDevice}
+            className="ghost-button group relative size-11 rounded-xl"
+          >
+            <Smartphone className="size-[18px]" aria-hidden />
+            <RailTooltip>Open on another device</RailTooltip>
           </button>
           <span className="group relative inline-flex">
             <ThemeToggle className="size-11 rounded-xl" />

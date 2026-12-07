@@ -22,6 +22,7 @@ import type {
   UpdateApplicationRequest,
 } from '../../types/protocol';
 import { applicationError } from './useApplicationsData';
+import { copyText } from '../../lib/clipboard';
 
 export type ApplicationEditorTarget =
   | { mode: 'install'; entry: ApplicationCatalogEntry }
@@ -333,10 +334,9 @@ export function ApplicationConfigModal({
   };
 
   const copyProvisioningCommand = async (command: string) => {
-    try {
-      await navigator.clipboard.writeText(command);
+    if (await copyText(command)) {
       notify('Provisioning command copied.', 'success');
-    } catch {
+    } else {
       notify('Copy failed — select the provisioning command manually.', 'error');
     }
   };

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { CheckCircle2, Clipboard, Copy, ExternalLink, KeyRound, Loader2, LogIn, ShieldCheck, X, XCircle } from 'lucide-react';
 import { useDialogFocus } from '../../hooks/useDialogFocus';
 import { api } from '../../lib/api';
+import { copyText } from '../../lib/clipboard';
 import { openExternalUrl } from '../../lib/tauri';
 import { cx } from '../../lib/utils';
 import { useWorkspace } from '../../state/workspace';
@@ -16,15 +17,6 @@ function errorMessage(error: unknown, fallback: string): string {
 
 function statusLabel(status: ProviderAuthSessionPublic['status']): string {
   return status.replaceAll('_', ' ');
-}
-
-async function copyText(value: string): Promise<boolean> {
-  try {
-    await navigator.clipboard.writeText(value);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 export interface ProviderLoginModalProps {

@@ -18,6 +18,7 @@ import type {
 } from '../../types/protocol';
 import { confirmationModeLabel, groupDeduplicatedMessageCount, joinListInput, lineSecretStored, parseListInput } from '../projects/project-line';
 import { useLineChannelsData } from './useLineChannelsData';
+import { copyText } from '../../lib/clipboard';
 
 const fieldClass = 'field min-h-11 md:min-h-9';
 const monoFieldClass = `${fieldClass} font-mono placeholder:font-sans`;
@@ -33,15 +34,6 @@ function routingModeLabel(mode: LineRoutingMode): string {
 function webhookUrl(channel: LineChannelRecord): string {
   const path = channel.webhook_url ?? channel.webhook_path ?? `/webhooks/line/${channel.id}`;
   return path.startsWith('/') || /^https?:\/\//i.test(path) ? path : `/${path}`;
-}
-
-async function copyText(value: string): Promise<boolean> {
-  try {
-    await navigator.clipboard.writeText(value);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 function VaultBadge({ stored, label }: { stored: boolean; label: 'Secret' | 'Token' }) {

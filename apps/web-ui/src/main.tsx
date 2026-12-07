@@ -8,6 +8,7 @@ import App from './App';
 import { installOfflineOutboxAutoFlush } from './lib/offline-outbox';
 import { readChoice } from './lib/prefs';
 import { scrubPersistedDaemonTokens } from './lib/runtime-config';
+import { captureSignInLink } from './lib/sign-in-link';
 import { isTauriRuntime } from './lib/tauri';
 import './lib/api';
 import { applyDocumentTheme } from './lib/theme';
@@ -23,6 +24,9 @@ function registerServiceWorker(): void {
     navigator.serviceWorker.register('/sw.js').catch(() => undefined);
   }, { once: true });
 }
+
+// First: a one-time sign-in code belongs neither to the hash router nor to browser history.
+captureSignInLink();
 
 // Before the first render, so a dark workspace never flashes light.
 applyDocumentTheme(readChoice(THEME_PREF_KEY, THEMES, 'day'));

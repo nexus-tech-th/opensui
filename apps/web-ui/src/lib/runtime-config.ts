@@ -115,16 +115,64 @@ export function isLoopbackHost(hostname: string): boolean {
   return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]' || hostname === '::1';
 }
 
-/** TLS or loopback only. Anything else would leak the bootstrap token on the wire. */
+function unbracketHostname(hostname: string): string {
+  return hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname;
+}
+
+function isTailscaleIpv4(hostname: string): boolean {
+  const parts = hostname.split('.');
+  if (parts.length !== 4) return false;
+  const octets = parts.map((part) => {
+    if (!/^\d{1,3}$/.test(part)) return -1;
+    const value = Number(part);
+    return value >= 0 && value <= 255 ? value : -1;
+  });
+  return octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127;
+}
+
+function parseIpv6Groups(hostname: string): number[] | null {
+  const value = unbracketHostname(hostname).toLowerCase();
+  if (!value.includes(':') || value.includes('%')) return null;
+  const doubleColon = value.split('::');
+  if (doubleColon.length > 2) return null;
+  const parseSide = (side: string): number[] | null => {
+    if (!side) return [];
+    const groups = side.split(':').map((part) => {
+      if (!/^[0-9a-f]{1,4}$/.test(part)) return -1;
+      return Number.parseInt(part, 16);
+    });
+    return groups.some((group) => group < 0) ? null : groups;
+  };
+  const left = parseSide(doubleColon[0] ?? '');
+  const right = doubleColon.length === 2 ? parseSide(doubleColon[1] ?? '') : [];
+  if (!left || !right) return null;
+  if (doubleColon.length === 1) return left.length === 8 ? left : null;
+  const missing = 8 - left.length - right.length;
+  if (missing < 1) return null;
+  return [...left, ...Array<number>(missing).fill(0), ...right];
+}
+
+function isTailscaleIpv6(hostname: string): boolean {
+  const groups = parseIpv6Groups(hostname);
+  return Boolean(groups && groups[0] === 0xfd7a && groups[1] === 0x115c && groups[2] === 0xa1e0);
+}
+
+/** Tailscale's CGNAT IPv4 range, its tailnet IPv6 prefix, or MagicDNS under `.ts.net`. */
+export function isTailscaleHost(hostname: string): boolean {
+  const normalized = hostname.toLowerCase().replace(/\.$/, '');
+  return isTailscaleIpv4(normalized) || isTailscaleIpv6(normalized) || normalized.endsWith('.ts.net');
+}
+
+/** TLS, loopback, or the WireGuard-encrypted tailnet. Anything else would leak the bootstrap token on the wire. */
 export function isTokenSafeTarget(target: string): boolean {
   if (target === '') {
     if (typeof window === 'undefined') return true;
-    return window.location.protocol === 'https:' || isLoopbackHost(window.location.hostname);
+    return window.location.protocol === 'https:' || isLoopbackHost(window.location.hostname) || isTailscaleHost(window.location.hostname);
   }
   try {
     const url = new URL(target);
     if (url.protocol === 'https:' || url.protocol === 'wss:') return true;
-    return isLoopbackHost(url.hostname);
+    return isLoopbackHost(url.hostname) || isTailscaleHost(url.hostname);
   } catch {
     return false;
   }

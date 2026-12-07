@@ -9,6 +9,7 @@ import { useReducedMotion } from '../hooks/useReducedMotion';
 import { CssDroplet } from './sui-droplet-3d/CssDroplet';
 import { useDropletOccluder } from './sui-droplet-3d';
 import { pushLayer } from '../hooks/layerStack';
+import { OpenOnAnotherDeviceModalHost, openOnAnotherDevice } from '../features/access/OpenOnAnotherDevice';
 
 type PaletteGroup = 'navigation' | 'actions' | 'agents' | 'threads' | 'missions';
 
@@ -305,6 +306,15 @@ export function CommandPalette() {
         },
       },
       {
+        id: 'action:open-another-device',
+        title: 'Open on another device',
+        subtitle: 'QR and one-time sign-in link for your Tailscale address',
+        keywords: 'open another device phone tablet qr tailscale sign in link remote access',
+        icon: Smartphone,
+        group: 'actions',
+        run: () => openOnAnotherDevice(),
+      },
+      {
         id: 'action:sign-out',
         title: 'Lock / sign out',
         subtitle: liveOnly ? 'Revoke the browser session cookie' : 'Needs a live daemon session',
@@ -521,14 +531,16 @@ export function CommandPalette() {
     if (element && typeof element.scrollIntoView === 'function') element.scrollIntoView({ block: 'nearest' });
   }, [flatItems, selected]);
 
-  if (!open) return null;
+  if (!open) return <OpenOnAnotherDeviceModalHost />;
 
   const searchingBackend = backendState === 'searching' && query.trim().length >= 2;
   const backendFailed = backendState === 'error' && query.trim().length >= 2;
   const activeDescendant = selected >= 0 && flatItems.length ? `palette-option-${selected}` : undefined;
 
   return (
-    <div className="fixed inset-0 z-[80] bg-slate-950/30 p-4 backdrop-blur-sm max-md:p-0" role="presentation" onPointerDown={(event) => event.target === event.currentTarget && closePalette()}>
+    <>
+      <OpenOnAnotherDeviceModalHost />
+      <div className="fixed inset-0 z-[80] bg-slate-950/30 p-4 backdrop-blur-sm max-md:p-0" role="presentation" onPointerDown={(event) => event.target === event.currentTarget && closePalette()}>
       <section
         ref={dialogRef}
         role="dialog"
@@ -629,6 +641,7 @@ export function CommandPalette() {
           <span className="ml-auto hidden md:inline">{COMMAND_SHORTCUT_HINT} toggles</span>
         </div>
       </section>
-    </div>
+      </div>
+    </>
   );
 }

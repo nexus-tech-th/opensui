@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import { MoreHorizontal, Search } from 'lucide-react';
+import { MoreHorizontal, Search, Smartphone } from 'lucide-react';
 import { useDismissable } from '../../hooks/useDismissable';
 import { cx } from '../../lib/utils';
 import { useWorkspace, type ViewKey } from '../../state/workspace';
 import { OPEN_COMMAND_PALETTE_EVENT, openCommandPalette } from '../CommandPalette';
+import { openOnAnotherDevice } from '../../features/access/OpenOnAnotherDevice';
 import { useDropletOccluder } from '../sui-droplet-3d';
 import { NAV_ITEMS, isNavActive, navBadgeLabel, type NavItem } from './LeftRail';
 
@@ -69,7 +70,7 @@ export function MobileNav() {
   return (
     <nav
       className={cx(
-        'relative grid shrink-0 grid-cols-5 border-t border-line bg-shell pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] md:hidden',
+        'relative grid shrink-0 grid-cols-6 border-t border-line bg-shell pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] md:hidden',
         moreOpen ? 'z-[70]' : 'z-30',
       )}
       aria-label="Mobile navigation"
@@ -99,6 +100,22 @@ export function MobileNav() {
           </button>
         );
       })}
+
+      <button
+        type="button"
+        aria-label="Open on another device"
+        onClick={() => {
+          setSidebarOpen(false);
+          setMoreOpen(false);
+          openOnAnotherDevice();
+        }}
+        className="flex h-14 min-w-11 flex-col items-center justify-center gap-1 text-ink-3"
+      >
+        <span className="grid h-6 w-12 place-items-center rounded-full transition-colors">
+          <Smartphone className="size-5" strokeWidth={1.8} aria-hidden />
+        </span>
+        <span className="text-[10.5px] leading-none font-medium whitespace-nowrap">Open</span>
+      </button>
 
       <button
         ref={moreTriggerRef}
@@ -155,6 +172,19 @@ export function MobileNav() {
                 </button>
               );
             })}
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setMoreOpen(false);
+                setSidebarOpen(false);
+                openOnAnotherDevice();
+              }}
+              className="ghost-button min-h-11 w-full justify-start gap-2.5 border-t border-line px-2.5 text-[13px] text-ink-2"
+            >
+              <Smartphone className="size-4 shrink-0" aria-hidden />
+              <span className="flex-1 text-left">Open on another device</span>
+            </button>
             <button
               type="button"
               role="menuitem"

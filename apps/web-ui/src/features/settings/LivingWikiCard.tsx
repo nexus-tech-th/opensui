@@ -9,6 +9,7 @@ import { isAbsoluteWorkspacePath } from '../../lib/wire';
 import { useWorkspace } from '../../state/workspace';
 import type { WikiPageDetailDto, WikiPageSourceDto, WikiPageSummaryDto } from '../../types/protocol';
 import { MermaidDiagram, splitMermaidBlocks } from './MermaidDiagram';
+import { copyText } from '../../lib/clipboard';
 
 const DEMO_WIKI_PAGES: WikiPageSummaryDto[] = [
   {
@@ -116,12 +117,11 @@ export function LivingWikiCard() {
   const canRead = live || demo;
 
   const copyReference = useCallback(async (reference: string) => {
-    try {
-      await navigator.clipboard.writeText(reference);
+    if (await copyText(reference)) {
       setCopiedReference(reference);
       window.setTimeout(() => setCopiedReference((current) => (current === reference ? null : current)), 1400);
       notify(`Copied ${reference}`, 'success');
-    } catch {
+    } else {
       notify(`Could not copy. The citation is ${reference}`, 'info');
     }
   }, [notify]);

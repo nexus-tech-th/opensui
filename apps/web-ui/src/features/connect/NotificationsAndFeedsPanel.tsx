@@ -6,6 +6,7 @@ import { currentRuntimeConfig } from '../../lib/runtime-config';
 import { cx, timeAgo } from '../../lib/utils';
 import { useWorkspace } from '../../state/workspace';
 import type { IcsFeedTokenDto, NotificationWebhookDto, NotificationWebhookKind } from '../../types/protocol';
+import { copyText } from '../../lib/clipboard';
 
 const WEBHOOK_KINDS: NotificationWebhookKind[] = ['telegram', 'discord', 'slack', 'generic'];
 
@@ -284,11 +285,10 @@ export function PrivateIcsFeedsCard() {
 
   const copyFeedUrl = async () => {
     if (!oneTime) return;
-    try {
-      await navigator.clipboard.writeText(oneTime.url);
+    if (await copyText(oneTime.url)) {
       setCopied(true);
       notify('Private calendar feed URL copied.', 'success');
-    } catch {
+    } else {
       notify('Could not copy the feed URL.', 'error');
     }
   };
