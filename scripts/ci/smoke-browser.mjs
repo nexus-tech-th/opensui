@@ -47,13 +47,20 @@ let browser;
 let page;
 let failure;
 
+// Count a 401 only for requests that STARTED after sign-in. A locked page legitimately gets 401s,
+// and one of those can still be in flight when the sign-in completes; classifying by response
+// arrival would blame the new session for it.
 function watch(target, label) {
   const state = { recording: false };
+  const startedAfterSignIn = new WeakSet();
+  target.on('request', (request) => {
+    if (state.recording) startedAfterSignIn.add(request);
+  });
   target.on('pageerror', (error) => {
     pageErrors.push(`${label}: ${error instanceof Error ? error.message : String(error)}`);
   });
   target.on('response', (response) => {
-    if (state.recording && response.status() === 401) {
+    if (response.status() === 401 && startedAfterSignIn.has(response.request())) {
       unauthorizedAfterSignIn.push(`${label}: ${response.request().method()} ${response.url()}`);
     }
   });

@@ -349,23 +349,23 @@ SIGNIN_URL_FILE="$RUN_SCRATCH/signin-url"
 LINKS_JSON="$RUN_SCRATCH/sign-in-links.json"
 PREVIOUS_UMASK=$(umask)
 umask 077
-if ! timeout --kill-after=10s 120 env -i \
+link_status=0
+timeout --kill-after=10s 120 env -i \
     PATH=/usr/local/bin:/usr/bin:/bin \
     HOME="$DAEMON_HOME" \
     LANG=C.UTF-8 \
     OPENSUI_DATA_DIR="$VERSION_DATA" \
     OPENSUI_DAEMON_URL="$DAEMON_URL" \
-    "$VERSION_PREFIX/opensui" link --json >"$LINKS_JSON" 2>"$RUN_SCRATCH/link.stderr"; then
+    "$VERSION_PREFIX/opensui" link --json >"$LINKS_JSON" 2>"$RUN_SCRATCH/link.stderr" || link_status=$?
+if [[ "$link_status" -ne 0 ]]; then
     umask "$PREVIOUS_UMASK"
-    # Raw stderr stays in the private run scratch. Only a copy with anything that could be a
-    # sign-in code or daemon token scrubbed is uploaded as an artifact.
-    # Any run of 32+ token characters is replaced whole, which covers both the 43-character
-    # sign-in codes and the 64-character daemon token without leaving a partial tail.
-    sed -E \
-        -e 's/signin=[A-Za-z0-9_-]+/signin=[redacted]/g' \
-        -e 's/[A-Za-z0-9_-]{32,}/[redacted]/g' \
-        "$RUN_SCRATCH/link.stderr" >"$ARTIFACTS_DIR/link.log" 2>/dev/null || :
-    fail 'opensui link --json failed or timed out; see the redacted link.log artifact'
+    # The raw stderr stays in the private run scratch: a broken daemon could echo sign-in
+    # credentials in a shape no scrubber reliably recognises. The uploaded artifact is a fixed
+    # note plus the exit status and any HTTP status code, nothing else.
+    http_status=$(grep -oE 'HTTP [0-9]{3}' "$RUN_SCRATCH/link.stderr" 2>/dev/null | head -n 1 || :)
+    printf 'opensui link --json failed (exit %s%s). Raw output is withheld because it may contain sign-in credentials.\n' \
+        "$link_status" "${http_status:+, $http_status}" >"$ARTIFACTS_DIR/link.log"
+    fail 'opensui link --json failed or timed out; see link.log artifact'
 fi
 rm -f "$RUN_SCRATCH/link.stderr"
 if ! python3 - "$LINKS_JSON" "$SIGNIN_URL_FILE" "$DAEMON_URL" <<'PY'
