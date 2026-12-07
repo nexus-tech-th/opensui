@@ -31,9 +31,12 @@ function qrImage(url: string): string {
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
 
-function truncateMiddle(value: string): string {
-  // Sign-in URLs are secrets at every length: even a short demo or loopback URL is elided.
-  return `${value.slice(0, 31)}…${value.slice(-8)}`;
+function displaySignInUrl(value: string): string {
+  const marker = '#signin=';
+  const index = value.indexOf(marker);
+  // Never render even a prefix or suffix of the one-time code. Copy and QR generation still
+  // use the original URL; this string is exclusively visual/accessibility text.
+  return index >= 0 ? `${value.slice(0, index)}${marker}•••` : value;
 }
 
 function linkFor(response: SignInLinksResponse, kind: SignInLink['kind']): SignInLink | null {
@@ -41,8 +44,16 @@ function linkFor(response: SignInLinksResponse, kind: SignInLink['kind']): SignI
 }
 
 function countdownText(ms: number): string {
-  const total = Math.max(0, Math.ceil(ms / 1000));
+  const total = Math.max(0, Math.floor(ms / 1000));
   return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
+}
+
+function expiryFromResponse(reply: SignInLinksResponse, receivedAtMs: number): number {
+  // Server wall-clock skew must not inflate the visible lifetime. Trust the round trip we just
+  // completed for ttl_seconds, while never promising later than the server's absolute expiry.
+  const ttlExpiry = receivedAtMs + reply.ttl_seconds * 1000;
+  const serverExpiry = Date.parse(reply.expires_at);
+  return Number.isFinite(serverExpiry) ? Math.min(ttlExpiry, serverExpiry) : ttlExpiry;
 }
 
 function tailscaleCopy(tailscale: TailscaleAccess): { title: string; body: ReactNode; tone: 'good' | 'warn' | 'bad' | 'neutral' } {
@@ -56,7 +67,7 @@ function tailscaleCopy(tailscale: TailscaleAccess): { title: string; body: React
 }
 
 export function OpenOnAnotherDevicePanel() {
-  const { state, signOut } = useWorkspace();
+  const { state, signOutEverywhere } = useWorkspace();
   const demo = state.connectionMode === 'demo';
   const [access, setAccess] = useState<RemoteAccessStatus | null>(null);
   const [loadState, setLoadState] = useState<'loading' | 'ready' | 'error' | 'unsupported'>(demo ? 'ready' : 'loading');
@@ -80,9 +91,11 @@ export function OpenOnAnotherDevicePanel() {
         ? DEMO_ACCESS
         : { ...DEMO_ACCESS, tailscale: { ...DEMO_ACCESS.tailscale, state: previewState, url: null, detail: previewState === 'error' ? 'Demo Tailscale error detail.' : null } };
       const demoUrl = 'http://100.80.42.103:4310/#signin=demo_sign_in_code_012345';
+      const demoNow = Date.now();
       setAccess(access);
       setLoadState('ready');
-      setMinted(previewState === 'ready' ? { url: demoUrl, qr: qrImage(demoUrl), expiresAt: Date.now() + 15 * 60_000 } : null);
+      setNow(demoNow);
+      setMinted(previewState === 'ready' ? { url: demoUrl, qr: qrImage(demoUrl), expiresAt: demoNow + 15 * 60_000 } : null);
       return;
     }
     setLoadState('loading');
@@ -125,10 +138,12 @@ export function OpenOnAnotherDevicePanel() {
     setNotice(null);
     void mintResponse()
       .then((reply) => {
+        const receivedAt = Date.now();
         const link = linkFor(reply, 'tailscale') ?? reply.links[0];
         if (!link) throw new Error('missing sign-in link');
         setAccess(reply.remote_access);
-        setMinted({ url: link.url, qr: qrImage(link.url), expiresAt: Date.parse(reply.expires_at) });
+        setNow(receivedAt);
+        setMinted({ url: link.url, qr: qrImage(link.url), expiresAt: expiryFromResponse(reply, receivedAt) });
       })
       .catch((error: unknown) => {
         setNotice(error instanceof ApiError && (error.status === 404 || error.status === 405)
@@ -164,10 +179,9 @@ export function OpenOnAnotherDevicePanel() {
     }
     setBusy('revoke');
     setNotice(null);
-    void api.revokeAllSessions()
-      .then(() => signOut())
+    void signOutEverywhere()
       .then((ok) => {
-        if (!ok) setNotice('Browsers were signed out, but this window could not finish locking. Try again.');
+        if (!ok) setNotice('Couldn’t sign out everywhere. Try again.');
       })
       .catch(() => setNotice('Couldn’t sign out everywhere. Try again.'))
       .finally(() => {
@@ -225,7 +239,7 @@ export function OpenOnAnotherDevicePanel() {
                     <img src={minted.qr} width="176" height="176" className="block size-44" alt="QR code for opening OpenSUI on another device" />
                   </div>
                   <div className="flex w-full min-w-0 items-center gap-2 rounded-xl border border-line bg-panel px-2.5 py-2">
-                    <code className="min-w-0 flex-1 font-mono text-xs break-all text-ink-2">{truncateMiddle(minted.url)}</code>
+                    <code className="min-w-0 flex-1 font-mono text-xs break-all text-ink-2">{displaySignInUrl(minted.url)}</code>
                     <button
                       type="button"
                       aria-label="Copy sign-in link"
@@ -278,6 +292,7 @@ export function OpenOnAnotherDevicePanel() {
 }
 
 export function OpenOnAnotherDeviceModalHost() {
+  const { state } = useWorkspace();
   const [open, setOpen] = useState(false);
   const dialogRef = useRef<HTMLDivElement>(null);
   const close = useCallback(() => setOpen(false), []);
@@ -288,6 +303,10 @@ export function OpenOnAnotherDeviceModalHost() {
     window.addEventListener(OPEN_EVENT, listener);
     return () => window.removeEventListener(OPEN_EVENT, listener);
   }, []);
+
+  useEffect(() => {
+    if (open && state.connectionMode !== 'live' && state.connectionMode !== 'demo') close();
+  }, [close, open, state.connectionMode]);
 
   if (!open) return null;
   return (

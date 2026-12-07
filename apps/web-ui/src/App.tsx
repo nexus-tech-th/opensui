@@ -8,6 +8,7 @@ import { Sidebar } from './components/layout/Sidebar';
 import { WaterBackdrop } from './components/layout/WaterBackdrop';
 import { DropletSuspendContext, SharedDropletCanvas } from './components/sui-droplet-3d';
 import { ToastStack } from './components/ui/ToastStack';
+import { OpenOnAnotherDeviceModalHost } from './features/access/OpenOnAnotherDevice';
 import { DeskPetView } from './features/desk-pet/DeskPetView';
 import { DropletStudio } from './features/droplet-studio/DropletStudio';
 import { AddProjectDialog } from './features/projects/AddProjectDialog';
@@ -179,6 +180,7 @@ function Shell() {
         <ErrorBoundary label="Add project" overlay><AddProjectDialog /></ErrorBoundary>
         <ToastStack />
         <CommandPalette />
+        <OpenOnAnotherDeviceModalHost />
         <SharedDropletCanvas eventSource={rootRef as unknown as RefObject<HTMLElement>} />
       </div>
     </DropletSuspendContext.Provider>

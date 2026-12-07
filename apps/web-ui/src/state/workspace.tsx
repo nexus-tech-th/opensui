@@ -86,6 +86,7 @@ import type {
   WsServerEvent,
 } from '../types/protocol';
 import {
+  createLockedHydrationResult,
   describeError,
   isDaemonHealthy,
   loadThreadData,
@@ -193,6 +194,8 @@ interface WorkspaceContextValue {
   removeProject: (projectId: string) => void;
   unlockDaemon: (token: string, remember: boolean) => Promise<boolean>;
   signOut: () => Promise<boolean>;
+  /** Revokes every browser session. A confirmed server revocation locks this browser unconditionally. */
+  signOutEverywhere: () => Promise<boolean>;
   probeQuotaNow: () => Promise<boolean>;
   syncAcpRegistry: () => Promise<boolean>;
   regenerateWiki: () => Promise<boolean>;
@@ -1064,6 +1067,47 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       return recoveryPromise;
     }
   }, [fail, notify, serializeAuthTransition]);
+
+  const signOutEverywhere = useCallback(async () => {
+    try {
+      return await serializeAuthTransition(async (cancelled) => {
+        const dead = () => cancelled.cancelled;
+        try {
+          await api.revokeAllSessions();
+        } catch (error) {
+          // Until revoke-all returns 200 the server operation is unconfirmed. Network failures,
+          // 5xx responses, and even unexpected 4xx responses leave this browser exactly as it was;
+          // the panel owns the visible retry error.
+          if (dead() || error instanceof WorldMismatchError) throw error;
+          return false;
+        }
+
+        // The server confirmed revocation of every browser session. There is no second logout
+        // dependency and no network probe in the teardown path: local auth truth, hydration
+        // epochs, and the live connection mode all end here, so the websocket effect closes the
+        // established socket instead of leaving it authenticated.
+        // Do not gate any part of local teardown on the transition still being current. Once
+        // the 200 arrived, revocation is a fact; even if a boot boundary abandoned this waiter
+        // while the response was in flight, leaving `live` behind would keep the websocket up.
+        setExplicitlyLocked(true);
+        setSessionToken(null);
+        api.clearAuthSession();
+        hydrateRunRef.current += 1;
+        authEpochRef.current += 1;
+        authEpochRef.current += 1;
+        dispatch({
+          type: 'hydrate',
+          result: createLockedHydrationResult('Signed out of all browsers'),
+          resetGuides: true,
+        });
+        if (!dead()) notify('Signed out of all browsers. This browser no longer has workspace access.', 'success');
+        return true;
+      });
+    } catch (error) {
+      if (!(error instanceof WorldMismatchError)) throw error;
+      return false;
+    }
+  }, [notify, serializeAuthTransition]);
 
   const probeQuotaNow = useCallback(async () => {
     if (!isLive()) return false;
@@ -2757,6 +2801,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       removeProject,
       unlockDaemon,
       signOut,
+      signOutEverywhere,
       probeQuotaNow,
       syncAcpRegistry,
       regenerateWiki,
@@ -2841,6 +2886,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       removeProject,
       unlockDaemon,
       signOut,
+      signOutEverywhere,
       probeQuotaNow,
       syncAcpRegistry,
       regenerateWiki,

@@ -301,6 +301,18 @@ export interface WorkspaceHydrationResult extends LiveSnapshotResult {
   note: string;
 }
 
+export function createLockedHydrationResult(note = 'This browser is signed out'): WorkspaceHydrationResult {
+  return {
+    mode: 'locked',
+    snapshot: createEmptySnapshot(),
+    panelErrors: {},
+    loadedThreadIds: [],
+    threadErrors: {},
+    mutationEpochs: {},
+    note,
+  };
+}
+
 export async function loadWorkspaceSnapshotWithFallback(
   client: WorkspaceApiClient = api,
   options: LoadOptions = {},
