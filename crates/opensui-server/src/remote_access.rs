@@ -130,6 +130,11 @@ impl AccessHandle {
         &self.sign_in_codes
     }
 
+    #[doc(hidden)]
+    pub fn expire_sign_in_codes_for_test(&self) {
+        self.sign_in_codes.expire_all_for_test();
+    }
+
     pub fn mint_sign_in_links(&self) -> SignInLinksResponse {
         self.mint_sign_in_links_with_host(None)
     }
@@ -496,7 +501,7 @@ pub async fn probe_tailscale_cli() -> TailscaleProbeResult {
             },
         },
         Ok(parsed) => TailscaleProbeResult::NotConnected {
-            detail: format!("BackendState is {}", parsed.backend_state),
+            detail: parsed.backend_state,
         },
         Err(err) => TailscaleProbeResult::NotConnected { detail: err },
     }
@@ -893,5 +898,139 @@ mod tests {
         assert!(peer.0.ip().is_loopback());
         connect.await.unwrap();
         assert_eq!(allowed.load(Ordering::SeqCst), 1);
+    }
+
+    fn injected_node(ip: IpAddr) -> TailscaleNode {
+        TailscaleNode {
+            ips: vec![ip],
+            ipv4: ip.is_ipv4().then_some(ip),
+            ipv6: ip.is_ipv6().then_some(ip),
+            dns_name: Some("quasarws.tailc0687c.ts.net".to_string()),
+            short_name: Some("quasarws".to_string()),
+        }
+    }
+
+    fn injected_probe(node: TailscaleNode) -> ProbeFn {
+        Arc::new(move || {
+            let node = node.clone();
+            Box::pin(async move { TailscaleProbeResult::Running(node) })
+        })
+    }
+
+    fn test_router() -> Router {
+        use axum::routing::get;
+        Router::new().route("/health", get(|| async { "ok" }))
+    }
+
+    #[tokio::test]
+    async fn allowlist_entries_are_refused_before_detection_and_accepted_after() {
+        let probe_ip: IpAddr = "127.0.0.2".parse().unwrap();
+        let main = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let main_addr = main.local_addr().unwrap();
+        drop(main);
+        let node = injected_node(probe_ip);
+        let access = AccessHandle::detached();
+        let hosts = crate::AllowedHosts::default();
+        let host_header = format!("{probe_ip}:{}", main_addr.port());
+        assert!(!crate::valid_host_header(Some(&host_header), &hosts));
+        let manager = TailscaleListenerManager::new(
+            TailscaleRuntimeConfig {
+                probe: injected_probe(node),
+                peer_predicate: Arc::new(|_| false),
+                reprobe_interval: Duration::from_secs(3600),
+            },
+            test_router(),
+            access,
+            hosts.clone(),
+            main_addr,
+        );
+        manager.probe_once().await;
+        assert!(crate::valid_host_header(Some(&host_header), &hosts));
+        assert!(crate::valid_host_header(
+            Some(&format!("quasarws.tailc0687c.ts.net:{}", main_addr.port())),
+            &hosts
+        ));
+        assert!(crate::valid_host_header(
+            Some(&format!("quasarws:{}", main_addr.port())),
+            &hosts
+        ));
+    }
+
+    #[tokio::test]
+    async fn main_bind_covering_an_ip_skips_a_second_listener_bind() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let main = TcpListener::bind(SocketAddr::new(ip, 0)).await.unwrap();
+        let main_addr = main.local_addr().unwrap();
+        let manager = TailscaleListenerManager::new(
+            TailscaleRuntimeConfig {
+                probe: injected_probe(injected_node(ip)),
+                peer_predicate: Arc::new(|_| true),
+                reprobe_interval: Duration::from_secs(3600),
+            },
+            test_router(),
+            AccessHandle::detached(),
+            crate::AllowedHosts::default(),
+            main_addr,
+        );
+        manager.probe_once().await;
+        assert!(manager
+            .bound_ips
+            .lock()
+            .expect("tailscale listener lock")
+            .is_empty());
+        assert_eq!(
+            manager.access.remote_access_status().tailscale.state,
+            TailscaleState::Ready
+        );
+        drop(main);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn injected_loopback_tailscale_listener_serves_router_and_drops_refused_peer() {
+        let probe_ip: IpAddr = "127.0.0.2".parse().unwrap();
+        let main = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => listener,
+            Err(_) => return,
+        };
+        let main_addr = main.local_addr().unwrap();
+        if TcpListener::bind(SocketAddr::new(probe_ip, 0))
+            .await
+            .is_err()
+        {
+            return; // some Linux environments only wire 127.0.0.1/32
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+        let predicate: PeerPredicate = Arc::new(move |_| {
+            // First accepted HTTP connection is dropped; later ones are served.
+            calls_clone.fetch_add(1, Ordering::SeqCst) > 0
+        });
+        let manager = TailscaleListenerManager::new(
+            TailscaleRuntimeConfig {
+                probe: injected_probe(injected_node(probe_ip)),
+                peer_predicate: predicate,
+                reprobe_interval: Duration::from_secs(3600),
+            },
+            test_router(),
+            AccessHandle::detached(),
+            crate::AllowedHosts::default(),
+            main_addr,
+        );
+        manager.probe_once().await;
+        assert_eq!(
+            manager.access.remote_access_status().tailscale.state,
+            TailscaleState::Ready
+        );
+        let url = format!("http://{}:{}/health", probe_ip, main_addr.port());
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        assert!(client.get(&url).send().await.is_err());
+        let response = client.get(&url).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(response.text().await.unwrap(), "ok");
+        drop(main);
     }
 }

@@ -46,6 +46,22 @@ For a Linux `--system` service, use:
 sudo opensui --data-dir /var/lib/opensui link
 ```
 
+On a desktop machine, `opensui open` mints the same links and also opens the local one in the default browser. Run `opensui signout --all` to revoke every browser session, including the current one. If sign-in-link generation is impossible, the owner-only daemon token remains a CLI/script credential and browser-sign-in fallback; read the exact path shown by `opensui doctor`, but never paste it into chats, issues, or logs.
+
+## Open OpenSUI from your other devices
+
+Automatic Tailscale access exposes only this machine's own Tailscale IPs. Those listeners accept TCP peers only from Tailscale address ranges, while OpenSUI's normal Host/Origin checks and browser credentials still apply. Tailscale membership is not authentication. Use `--tailscale off` or `OPENSUI_TAILSCALE=off` to disable the extra listeners.
+
+On macOS, allow inbound connections for `opensui` if the application firewall asks; this permission applies only to the automatically detected Tailscale addresses and the loopback listener, not to a public `0.0.0.0` bind.
+
+Without Tailscale, keep OpenSUI on loopback and use SSH forwarding:
+
+```bash
+ssh -N -L 4310:127.0.0.1:4310 <user>@<server>
+```
+
+Then open `http://127.0.0.1:4310/` after obtaining a link with `opensui link` on the server.
+
 ## Add your first project
 
 OpenSUI works in folders you already have. After you unlock, choose **Add existing project**. It is on the empty chat screen, in the sidebar, on the Projects page, and in the command palette.

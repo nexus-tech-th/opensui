@@ -108,6 +108,16 @@ impl SignInCodeStore {
         minted
     }
 
+    #[doc(hidden)]
+    pub fn expire_all_for_test(&self) {
+        self.inner
+            .lock()
+            .expect("sign-in code store lock")
+            .entries
+            .values_mut()
+            .for_each(|entry| entry.expires_at = chrono::DateTime::UNIX_EPOCH);
+    }
+
     /// Atomically consume a code. The raw code is never stored; malformed and unknown
     /// inputs deliberately share the same false result with expired and reused codes.
     pub fn redeem(&self, code: &str) -> bool {

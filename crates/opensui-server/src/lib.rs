@@ -646,7 +646,8 @@ pub fn build_router_with_web_dist_and_allowed_hosts(
     )
 }
 
-fn build_router_with_access(
+#[doc(hidden)]
+pub fn build_router_with_access(
     engine: Arc<OrchestratorEngine>,
     web_dist: Option<PathBuf>,
     allowed_hosts: AllowedHosts,
@@ -1012,6 +1013,22 @@ async fn boot_id_middleware(
 /// and bearer/cookie authentication makes the local control plane explicit rather than implicitly
 /// trusting any process or website that can reach loopback.
 async fn loopback_security_middleware(
+    State(state): State<AppState>,
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let auth_path = req.uri().path().starts_with("/api/auth/");
+    let mut response = loopback_security_middleware_inner(State(state), req, next).await;
+    if auth_path {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-store, private"),
+        );
+    }
+    response
+}
+
+async fn loopback_security_middleware_inner(
     State(state): State<AppState>,
     req: Request<axum::body::Body>,
     next: Next,
@@ -2698,6 +2715,10 @@ async fn redeem_sign_in(
     headers: HeaderMap,
     body: Result<Json<Value>, JsonRejection>,
 ) -> ApiResult<Response> {
+    // Boot mismatch is checked before parsing and before the single-use code is consumed.
+    if let Some(response) = boot_id_mismatch_response(&state, &headers) {
+        return Ok(response);
+    }
     let Ok(Json(body)) = body else {
         return Ok(auth_error_response(
             StatusCode::BAD_REQUEST,
@@ -2712,15 +2733,11 @@ async fn redeem_sign_in(
             "Request body must be a JSON object with a string code.",
         ));
     };
-    // Boot mismatch is checked before the single-use code is consumed.
-    if let Some(response) = boot_id_mismatch_response(&state, &headers) {
-        return Ok(response);
-    }
     if !state.access.sign_in_codes().redeem(code) {
         return Ok(auth_error_response(
             StatusCode::UNAUTHORIZED,
             "sign_in_link_invalid",
-            "That sign-in link is invalid, was already used, or expired.",
+            "This sign-in link has expired or was already used. Run `opensui link` on the computer running OpenSUI to get a new one.",
         ));
     }
     mint_browser_session_response(&state, &headers).await

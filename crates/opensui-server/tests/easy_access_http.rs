@@ -5,7 +5,7 @@ use axum::http::{Method, StatusCode};
 use opensui_acp::ProviderRegistry;
 use opensui_db::Database;
 use opensui_engine::OrchestratorEngine;
-use opensui_server::build_router_with_web_dist;
+use opensui_server::{build_router_with_access, remote_access::AccessHandle};
 use opensui_vault::RedactionRegistry;
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -15,6 +15,7 @@ const TOKEN: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234
 struct Fixture {
     engine: Arc<OrchestratorEngine>,
     router: axum::Router,
+    access: AccessHandle,
     _tmp: tempfile::TempDir,
 }
 
@@ -31,10 +32,17 @@ async fn fixture() -> Fixture {
         RedactionRegistry::new(),
         None,
     );
-    let router = build_router_with_web_dist(Arc::clone(&engine), None);
+    let access = AccessHandle::detached();
+    let router = build_router_with_access(
+        engine.clone(),
+        None,
+        opensui_server::AllowedHosts::default(),
+        access.clone(),
+    );
     Fixture {
         engine,
         router,
+        access,
         _tmp: tmp,
     }
 }
@@ -332,4 +340,96 @@ async fn remote_access_shape_is_present_in_legacy_router_without_tailscale_probe
     assert!(value["local_url"].is_string());
     assert_eq!(value["tailscale"]["state"], "off");
     assert!(value["tailscale"]["url"].is_null());
+}
+
+#[tokio::test]
+async fn adoption_proof_refuses_a_known_non_loopback_peer() {
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+
+    let fixture = fixture().await;
+    for (peer, expected) in [
+        (
+            "192.0.2.10:4444".parse::<SocketAddr>().unwrap(),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "127.0.0.1:4444".parse::<SocketAddr>().unwrap(),
+            StatusCode::OK,
+        ),
+    ] {
+        let mut request = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri("/api/auth/adoption-proof")
+            .header("host", "127.0.0.1:4310")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&json!({"nonce":"abcdefghijklmnop"})).unwrap(),
+            ))
+            .unwrap();
+        request.extensions_mut().insert(ConnectInfo(peer));
+        let response = fixture.router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), expected, "peer {peer}");
+    }
+}
+
+#[tokio::test]
+async fn expired_sign_in_code_gets_same_single_use_error() {
+    let fixture = fixture().await;
+    let (status, body, _) = request(
+        &fixture.router,
+        Method::POST,
+        "/api/auth/sign-in-links",
+        &bearer(),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let body: Value = serde_json::from_str(&body).unwrap();
+    let url = body["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|link| link["kind"] == "local")
+        .unwrap()["url"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let code = url.rsplit("#signin=").next().unwrap();
+    fixture.access.expire_sign_in_codes_for_test();
+    let (status, body, _) = request(
+        &fixture.router,
+        Method::POST,
+        "/api/auth/sign-in",
+        &[("host", "127.0.0.1:4310".into())],
+        Some(json!({"code": code})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["error"], "sign_in_link_invalid");
+    assert_eq!(
+        body["message"],
+        "This sign-in link has expired or was already used. Run `opensui link` on the computer running OpenSUI to get a new one."
+    );
+}
+
+#[tokio::test]
+async fn malformed_sign_in_bodies_get_invalid_request_json() {
+    let fixture = fixture().await;
+    for body in [json!(null), json!([]), json!({}), json!({"code": 42})] {
+        let (status, text, headers) = request(
+            &fixture.router,
+            Method::POST,
+            "/api/auth/sign-in",
+            &[("host", "127.0.0.1:4310".into())],
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(headers["cache-control"], "no-store, private");
+        let body: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(body["error"], "invalid_request");
+        assert!(body["message"].is_string());
+    }
 }

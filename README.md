@@ -54,7 +54,7 @@ Other channels:
 
 [packaging/homebrew/opensui.rb](packaging/homebrew/opensui.rb) is a maintainer formula template prepared for the future `nexus-tech-th/tap` publication. It is **not** a published Homebrew tap yet, so `brew install nexus-tech-th/tap/opensui` is not a current one-line install command. Once the tap is live, maintainers can publish the formula after replacing its zero-filled SHA-256 placeholders with the real release checksums.
 
-The installer detects headless servers, containers, WSL, SSH sessions, and GUI desktops; `--mode auto|server|desktop|cli` can override it. After installation use `opensui service status`, `opensui update`, and `opensui uninstall` for the service lifecycle. Read the full matrix, headless server playbook, Tailscale/Connect access patterns, security model, and fallback source build in [docs/INSTALL.md](docs/INSTALL.md).
+The installer detects headless servers, containers, WSL, SSH sessions, and GUI desktops; `--mode auto|server|desktop|cli` can override it. After installation use the printed one-click sign-in link, then manage the lifecycle with `opensui service status`, `opensui update`, and `opensui uninstall`. Read the full matrix, headless server playbook, Tailscale/Connect access patterns, security model, and fallback source build in [docs/INSTALL.md](docs/INSTALL.md).
 
 ## Prerequisites
 
@@ -163,7 +163,7 @@ The data directory is created with mode `0700`; the token and SQLite database ar
 export OPENSUI_DATA_DIR=/path/to/opensui-data
 ```
 
-The CLI reads `<data-dir>/daemon.token` automatically and uses it as a bearer token for daemon API requests, including minting browser sign-in links. It does not print the token. Do not commit, paste, or share this file; browser sign-in should use `opensui link` instead. For a daemon on another loopback-compatible endpoint, set:
+The daemon token is for the CLI and scripts. The CLI reads `<data-dir>/daemon.token` automatically and uses it as a bearer token for daemon API requests, including minting browser sign-in links. It does not print the token. Do not commit, paste, or share this file; browser sign-in should use `opensui link` instead. For a daemon on another loopback-compatible endpoint, set:
 
 ```bash
 export OPENSUI_DAEMON_URL=http://127.0.0.1:4310

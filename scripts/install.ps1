@@ -656,7 +656,7 @@ function Invoke-OpenSUIInstall {
     }
 
     Write-Host 'Initializing OpenSUI data directory...'
-    & $installBin init | Out-Host
+    & $installBin init --no-next-steps | Out-Host
     if ($LASTEXITCODE -ne 0) {
         throw "'$installBin init' failed with exit code $LASTEXITCODE"
     }
@@ -678,7 +678,6 @@ function Invoke-OpenSUIInstall {
     } else {
         Write-Host '  opensui serve'
         Write-Host '  # For Windows background execution, register opensui serve with Task Scheduler.'
-        Write-Host '  ssh -N -L 4310:127.0.0.1:4310 <user>@<host>'
         Write-Host '  opensui link'
     }
 }

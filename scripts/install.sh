@@ -941,7 +941,10 @@ INSTALL_SERVICE=false
 if [ "$SERVICE_REQUEST" = "yes" ]; then
     INSTALL_SERVICE=true
 elif [ "$SERVICE_REQUEST" = "auto" ]; then
-    if { [ "$PROFILE" = "headless-server" ] || [ "$PROFILE" = "desktop" ]; }         && [ "$SERVICE_MANAGER" != "none" ]         && [ "$IS_CI" != "true" ]         && [ "$IS_CONTAINER" != "true" ]; then
+    if { [ "$PROFILE" = "headless-server" ] || [ "$PROFILE" = "desktop" ]; } \
+        && [ "$SERVICE_MANAGER" != "none" ] \
+        && [ "$IS_CI" != "true" ] \
+        && [ "$IS_CONTAINER" != "true" ]; then
         INSTALL_SERVICE=true
     fi
 fi
