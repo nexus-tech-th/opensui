@@ -124,13 +124,13 @@ async fn sign_in_links_redeem_once_create_thirty_day_cookie_and_cannot_be_reused
     let links = mint_links(&fixture.router).await;
     assert_eq!(links["ttl_seconds"], 900);
     assert_eq!(links["remote_access"]["tailscale"]["state"], "off");
-    assert!(links["links"].as_array().unwrap().iter().all(|link| {
-        link["url"]
-            .as_str()
-            .unwrap()
-            .contains("://127.0.0.1:4310/#signin=")
-            || link["url"].as_str().unwrap().starts_with("http://")
-    }));
+    let produced = links["links"].as_array().unwrap();
+    assert_eq!(produced.len(), 1);
+    assert_eq!(produced[0]["kind"], "local");
+    assert!(produced[0]["url"]
+        .as_str()
+        .unwrap()
+        .starts_with("http://127.0.0.1:4310/#signin="));
     let code = sign_in_code(&links).to_string();
     assert_eq!(code.len(), 43);
 
@@ -354,7 +354,15 @@ async fn adoption_proof_refuses_a_known_non_loopback_peer() {
             StatusCode::FORBIDDEN,
         ),
         (
+            "[::ffff:192.0.2.10]:4444".parse::<SocketAddr>().unwrap(),
+            StatusCode::FORBIDDEN,
+        ),
+        (
             "127.0.0.1:4444".parse::<SocketAddr>().unwrap(),
+            StatusCode::OK,
+        ),
+        (
+            "[::ffff:127.0.0.1]:4444".parse::<SocketAddr>().unwrap(),
             StatusCode::OK,
         ),
     ] {
@@ -432,4 +440,111 @@ async fn malformed_sign_in_bodies_get_invalid_request_json() {
         assert_eq!(body["error"], "invalid_request");
         assert!(body["message"].is_string());
     }
+}
+
+#[tokio::test]
+async fn ready_links_are_tailscale_first_with_distinct_codes_and_exact_bases() {
+    let fixture = fixture().await;
+    fixture
+        .access
+        .set_tailscale(opensui_protocol::TailscaleAccess {
+            state: opensui_protocol::TailscaleState::Ready,
+            url: Some("http://100.80.42.103:4310".to_string()),
+            ipv4: Some("100.80.42.103".to_string()),
+            ipv6: None,
+            dns_name: Some("quasarws.tailc0687c.ts.net".to_string()),
+            detail: None,
+        });
+    let links = mint_links(&fixture.router).await;
+    let produced = links["links"].as_array().unwrap();
+    assert_eq!(produced.len(), 2);
+    assert_eq!(produced[0]["kind"], "tailscale");
+    assert_eq!(produced[1]["kind"], "local");
+    assert!(produced[0]["url"]
+        .as_str()
+        .unwrap()
+        .starts_with("http://100.80.42.103:4310/#signin="));
+    assert!(produced[1]["url"]
+        .as_str()
+        .unwrap()
+        .starts_with("http://127.0.0.1:4310/#signin="));
+    assert_ne!(produced[0]["url"], produced[1]["url"]);
+}
+
+#[tokio::test]
+async fn forbidden_host_or_origin_rejection_does_not_consume_a_sign_in_code() {
+    let fixture = fixture().await;
+    for forbidden in [
+        vec![("host", "evil.example:4310".to_string())],
+        vec![
+            ("host", "127.0.0.1:4310".to_string()),
+            ("origin", "http://evil.example:4310".to_string()),
+        ],
+    ] {
+        let links = mint_links(&fixture.router).await;
+        let code = sign_in_code(&links).to_string();
+        let (status, body, _) = request(
+            &fixture.router,
+            Method::POST,
+            "/api/auth/sign-in",
+            &forbidden,
+            Some(json!({"code": code})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let host = [("host", "127.0.0.1:4310".to_string())];
+        let (status, body, _) = request(
+            &fixture.router,
+            Method::POST,
+            "/api/auth/sign-in",
+            &host,
+            Some(json!({"code": code})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn options_serve_starts_even_when_the_injected_initial_probe_hangs() {
+    use opensui_server::remote_access::{TailscaleProbeResult, TailscaleRuntimeConfig};
+    use opensui_server::{serve_with_options_ready_callback, ServeOptions};
+    use tokio::sync::oneshot;
+
+    std::env::set_var("OPENSUI_DAEMON_TOKEN", TOKEN);
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::connect_in_memory().await.unwrap();
+    let providers = ProviderRegistry::new();
+    providers.register(Arc::new(opensui_acp::MockProviderAdapter::echo("mock")));
+    let engine = OrchestratorEngine::new(
+        db,
+        providers,
+        tmp.path().join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+    let mut options = ServeOptions::new("127.0.0.1:0".parse().unwrap(), engine);
+    options.tailscale_config = TailscaleRuntimeConfig {
+        probe: Arc::new(|| Box::pin(std::future::pending::<TailscaleProbeResult>())),
+        peer_predicate: Arc::new(|_| false),
+        reprobe_interval: std::time::Duration::from_secs(3600),
+    };
+    let (tx, rx) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let _ = serve_with_options_ready_callback(options, move |ready| {
+            let _ = tx.send(ready.local_addr);
+        })
+        .await;
+    });
+    let started = std::time::Instant::now();
+    let addr = tokio::time::timeout(std::time::Duration::from_secs(11), rx)
+        .await
+        .expect("serving never started")
+        .expect("ready channel dropped");
+    assert!(started.elapsed() >= std::time::Duration::from_secs(7));
+    let health = reqwest::get(format!("http://{addr}/health"))
+        .await
+        .expect("health request");
+    assert!(health.status().is_success());
+    server.abort();
 }

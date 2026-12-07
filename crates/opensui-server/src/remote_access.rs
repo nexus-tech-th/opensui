@@ -74,6 +74,7 @@ pub type PeerPredicate = Arc<dyn Fn(SocketAddr) -> bool + Send + Sync>;
 pub struct AccessHandle {
     sign_in_codes: SignInCodeStore,
     tailscale: Arc<RwLock<TailscaleAccess>>,
+    tailscale_probe_seen: Arc<Mutex<bool>>,
     local_url: Option<String>,
 }
 
@@ -86,6 +87,7 @@ impl AccessHandle {
         Self {
             sign_in_codes,
             tailscale: Arc::new(RwLock::new(tailscale)),
+            tailscale_probe_seen: Arc::new(Mutex::new(false)),
             local_url,
         }
     }
@@ -119,11 +121,30 @@ impl AccessHandle {
     }
 
     pub fn set_tailscale(&self, next: TailscaleAccess) {
+        let first_probe = {
+            let mut seen = self
+                .tailscale_probe_seen
+                .lock()
+                .expect("tailscale probe lock");
+            let first = !*seen;
+            *seen = true;
+            first
+        };
         let mut guard = self.tailscale.write().expect("remote access lock");
-        if *guard != next {
+        if first_probe {
+            match (&next.state, &next.url) {
+                (TailscaleState::Ready, Some(url)) => {
+                    tracing::info!("Tailscale access: ready ({url})")
+                }
+                (state, _) => tracing::info!(
+                    state = tailscale_state_label(*state),
+                    "Tailscale access initial probe result"
+                ),
+            }
+        } else if *guard != next {
             tracing::info!(old_state = ?guard.state, new_state = ?next.state, "Tailscale access state changed");
-            *guard = next;
         }
+        *guard = next;
     }
 
     pub fn sign_in_codes(&self) -> &SignInCodeStore {
@@ -412,10 +433,11 @@ impl TailscaleListenerManager {
         if main == ip {
             return true;
         }
-        match (main, ip) {
-            (IpAddr::V4(main), IpAddr::V4(_)) => main.is_unspecified(),
-            (IpAddr::V6(main), IpAddr::V6(_)) => main.is_unspecified(),
-            _ => false,
+        match main {
+            IpAddr::V4(v4) => v4.is_unspecified() && ip.is_ipv4(),
+            IpAddr::V6(v6) => {
+                v6.is_unspecified() && (ip.is_ipv6() || ipv6_wildcard_is_dual_stack())
+            }
         }
     }
 
@@ -438,6 +460,22 @@ impl TailscaleListenerManager {
             tracing::warn!(error = %err, "automatic Tailscale host allowlist entry was invalid");
         }
     }
+}
+
+fn tailscale_state_label(state: TailscaleState) -> &'static str {
+    match state {
+        TailscaleState::Ready => "ready",
+        TailscaleState::Off => "off",
+        TailscaleState::NotInstalled => "not_installed",
+        TailscaleState::NotConnected => "not_connected",
+        TailscaleState::Error => "error",
+    }
+}
+
+fn ipv6_wildcard_is_dual_stack() -> bool {
+    // Rust/OS defaults leave IPV6_V6ONLY disabled for `[::]` listeners on Linux and
+    // macOS, so those sockets accept IPv4-mapped IPv6 peers as well as IPv6 peers.
+    cfg!(any(target_os = "linux", target_os = "macos"))
 }
 
 fn empty_tailscale(state: TailscaleState, detail: Option<String>) -> TailscaleAccess {
@@ -575,10 +613,8 @@ pub fn parse_tailscale_status(bytes: &[u8]) -> Result<ParsedTailscaleStatus, Str
 }
 
 pub fn find_tailscale_binary() -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var("OPENSUI_TAILSCALE_BIN") {
-        if !explicit.trim().is_empty() {
-            return Some(PathBuf::from(explicit));
-        }
+    if let Some(path) = explicit_tailscale_binary() {
+        return Some(path);
     }
     if let Some(path) = binary_on_path("tailscale") {
         return Some(path);
@@ -588,17 +624,40 @@ pub fn find_tailscale_binary() -> Option<PathBuf> {
         .find(|candidate| is_executable_file(candidate))
 }
 
+fn explicit_tailscale_binary() -> Option<PathBuf> {
+    let explicit = std::env::var_os("OPENSUI_TAILSCALE_BIN")?;
+    if explicit.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(explicit);
+    if path.is_absolute() {
+        Some(path)
+    } else {
+        tracing::warn!(
+            value = %path.display(),
+            "ignoring relative OPENSUI_TAILSCALE_BIN; an absolute path is required"
+        );
+        None
+    }
+}
+
 fn binary_on_path(name: &str) -> Option<PathBuf> {
     let paths = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&paths) {
+        // Empty, `.`, and relative PATH entries are resolved against the process's
+        // current working directory by platform exec logic. Never execute through
+        // those entries: the probe must use a stable absolute executable path.
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            continue;
+        }
         let candidate = dir.join(name);
-        if is_executable_file(&candidate) {
+        if candidate.is_absolute() && is_executable_file(&candidate) {
             return Some(candidate);
         }
         #[cfg(windows)]
         {
             let exe = dir.join(format!("{name}.exe"));
-            if is_executable_file(&exe) {
+            if exe.is_absolute() && is_executable_file(&exe) {
                 return Some(exe);
             }
         }
@@ -700,6 +759,8 @@ async fn run_tailscale_command(
         .kill_on_drop(true)
         .env_clear()
         .env("LANG", "C");
+    #[cfg(unix)]
+    command.process_group(0);
     for key in ["PATH", "HOME"] {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);
@@ -720,31 +781,77 @@ async fn run_tailscale_command(
     let mut child = command
         .spawn()
         .map_err(|err| format!("could not run {}: {err}", binary.display()))?;
+    #[cfg(unix)]
+    let process_group = child.id().map(|pid| pid as i32);
     let stdout = child.stdout.take().expect("stdout pipe");
     let stderr = child.stderr.take().expect("stderr pipe");
-    let stdout_task = tokio::spawn(read_capped(stdout));
-    let stderr_task = tokio::spawn(read_capped(stderr));
-    let status = match tokio::time::timeout(TAILSCALE_COMMAND_TIMEOUT, child.wait()).await {
-        Ok(status) => status.map_err(|err| format!("could not wait for tailscale: {err}"))?,
-        Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            return Err("tailscale status timed out after 3 seconds".to_string());
-        }
+    let stdout_task = AbortOnDrop::new(tokio::spawn(read_capped(stdout)));
+    let stderr_task = AbortOnDrop::new(tokio::spawn(read_capped(stderr)));
+
+    // This timeout owns the entire asynchronous operation: process wait plus both
+    // pipe readers. Dropping it aborts the reader guards; the process-group kill
+    // additionally prevents grandchildren inherited through the pipes from keeping
+    // this attempt alive after the direct tailscale process exits.
+    let operation = async move {
+        let status = child
+            .wait()
+            .await
+            .map_err(|err| format!("could not wait for tailscale: {err}"))?;
+        let stdout = stdout_task
+            .await
+            .map_err(|_| "could not read tailscale stdout".to_string())?
+            .map_err(|err| format!("could not read tailscale stdout: {err}"))?;
+        let stderr = stderr_task
+            .await
+            .map_err(|_| "could not read tailscale stderr".to_string())?
+            .map_err(|err| format!("could not read tailscale stderr: {err}"))?;
+        Ok(TailscaleCommandOutput {
+            status,
+            stdout,
+            stderr,
+        })
     };
-    let stdout = stdout_task
-        .await
-        .map_err(|_| "could not read tailscale stdout".to_string())?
-        .map_err(|err| format!("could not read tailscale stdout: {err}"))?;
-    let stderr = stderr_task
-        .await
-        .map_err(|_| "could not read tailscale stderr".to_string())?
-        .map_err(|err| format!("could not read tailscale stderr: {err}"))?;
-    Ok(TailscaleCommandOutput {
-        status,
-        stdout,
-        stderr,
-    })
+    match tokio::time::timeout(TAILSCALE_COMMAND_TIMEOUT, operation).await {
+        Ok(result) => result,
+        Err(_) => {
+            #[cfg(unix)]
+            if let Some(pid) = process_group {
+                // SAFETY: the child was spawned in its own process group with
+                // process_group(0). If exec/setup failed before the group existed,
+                // kill simply returns an error which is deliberately ignored.
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+            }
+            Err("tailscale status timed out after 3 seconds".to_string())
+        }
+    }
+}
+
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> AbortOnDrop<T> {
+    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self(handle)
+    }
+}
+
+impl<T> Future for AbortOnDrop<T> {
+    type Output = Result<T, tokio::task::JoinError>;
+
+    fn poll(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        // SAFETY: the wrapper never moves the join handle after pinning.
+        unsafe { Pin::new_unchecked(&mut self.get_unchecked_mut().0) }.poll(cx)
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 async fn read_capped<R>(reader: R) -> std::io::Result<Vec<u8>>
@@ -1029,5 +1136,125 @@ mod tests {
         assert_eq!(response.status(), reqwest::StatusCode::OK);
         assert_eq!(response.text().await.unwrap(), "ok");
         drop(main);
+    }
+
+    fn write_executable(path: &Path, contents: &str) {
+        std::fs::write(path, contents).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn path_lookup_ignores_relative_empty_and_dot_entries() {
+        let _guard = ENV_LOCK.blocking_lock();
+        let original = std::env::var_os("PATH");
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("tailscale-test-binary");
+        write_executable(&executable, "#!/bin/sh\nexit 0\n");
+
+        std::env::set_var("PATH", dir.path());
+        assert_eq!(
+            binary_on_path("tailscale-test-binary"),
+            Some(executable.clone())
+        );
+        assert!(binary_on_path("tailscale-test-binary")
+            .unwrap()
+            .is_absolute());
+
+        for value in [".", ":/x", "relative/dir"] {
+            std::env::set_var("PATH", value);
+            assert_eq!(
+                binary_on_path("tailscale-test-binary"),
+                None,
+                "PATH={value}"
+            );
+        }
+
+        std::env::set_var("PATH", format!(":{}", dir.path().display()));
+        assert_eq!(binary_on_path("tailscale-test-binary"), Some(executable));
+        match original {
+            Some(value) => std::env::set_var("PATH", value),
+            None => std::env::remove_var("PATH"),
+        }
+    }
+
+    #[test]
+    fn explicit_tailscale_binary_requires_an_absolute_path() {
+        let _guard = ENV_LOCK.blocking_lock();
+        let original = std::env::var_os("OPENSUI_TAILSCALE_BIN");
+        std::env::set_var("OPENSUI_TAILSCALE_BIN", "relative/tailscale");
+        assert_eq!(explicit_tailscale_binary(), None);
+        match original {
+            Some(value) => std::env::set_var("OPENSUI_TAILSCALE_BIN", value),
+            None => std::env::remove_var("OPENSUI_TAILSCALE_BIN"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_bounds_pipe_readers_when_a_grandchild_holds_stdout_open() {
+        let _guard = ENV_LOCK.lock().await;
+        let original = std::env::var_os("OPENSUI_TAILSCALE_BIN");
+        let dir = tempfile::tempdir().unwrap();
+        let stub = dir.path().join("tailscale-grandchild");
+        write_executable(
+            &stub,
+            "#!/bin/sh\nprintf '%s\n' '{\"BackendState\":\"Running\",\"Self\":{\"TailscaleIPs\":[\"100.64.0.1\"]}}'\n(sleep 20) &\nexit 0\n",
+        );
+        std::env::set_var("OPENSUI_TAILSCALE_BIN", &stub);
+        let started = std::time::Instant::now();
+        let result = probe_tailscale_cli().await;
+        match original {
+            Some(value) => std::env::set_var("OPENSUI_TAILSCALE_BIN", value),
+            None => std::env::remove_var("OPENSUI_TAILSCALE_BIN"),
+        }
+        assert!(
+            matches!(result, TailscaleProbeResult::NotConnected { .. }),
+            "{result:?}"
+        );
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(2700), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(6), "{elapsed:?}");
+    }
+
+    fn coverage_manager(main_ip: IpAddr) -> Arc<TailscaleListenerManager> {
+        TailscaleListenerManager::new(
+            TailscaleRuntimeConfig {
+                probe: Arc::new(|| Box::pin(async { TailscaleProbeResult::NotInstalled })),
+                peer_predicate: Arc::new(|_| true),
+                reprobe_interval: Duration::from_secs(3600),
+            },
+            test_router(),
+            AccessHandle::detached(),
+            crate::AllowedHosts::default(),
+            SocketAddr::new(main_ip, 4399),
+        )
+    }
+
+    #[test]
+    fn wildcard_main_bind_coverage_matches_socket_family_behavior() {
+        let v4: IpAddr = "100.64.0.1".parse().unwrap();
+        let v6: IpAddr = "fd7a:115c:a1e0::1".parse().unwrap();
+        let v4_wildcard = coverage_manager("0.0.0.0".parse().unwrap());
+        assert!(v4_wildcard.main_covers(v4));
+        assert!(!v4_wildcard.main_covers(v6));
+
+        let v6_wildcard = coverage_manager("::".parse().unwrap());
+        assert!(v6_wildcard.main_covers(v6));
+        assert_eq!(
+            v6_wildcard.main_covers(v4),
+            cfg!(any(target_os = "linux", target_os = "macos")),
+            "dual-stack wildcard coverage"
+        );
+
+        let exact_v4 = coverage_manager(v4);
+        assert!(exact_v4.main_covers(v4));
+        assert!(!exact_v4.main_covers(v6));
+        let exact_v6 = coverage_manager(v6);
+        assert!(exact_v6.main_covers(v6));
+        assert!(!exact_v6.main_covers(v4));
     }
 }

@@ -1,6 +1,7 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
@@ -606,7 +607,23 @@ where
             options.allowed_hosts,
             local_addr,
         );
-        manager.probe_once().await;
+        // Even a completely stuck injected/CLI probe must never prevent the main
+        // listener from serving. Two CLI attempts can legitimately cost about six
+        // seconds, so use a slightly larger outer bound than one probe attempt.
+        if tokio::time::timeout(Duration::from_secs(8), manager.probe_once())
+            .await
+            .is_err()
+        {
+            tracing::warn!("initial Tailscale probe exceeded its outer bound");
+            access.set_tailscale(opensui_protocol::TailscaleAccess {
+                state: opensui_protocol::TailscaleState::NotConnected,
+                url: None,
+                ipv4: None,
+                ipv6: None,
+                dns_name: None,
+                detail: Some("initial Tailscale probe timed out".to_string()),
+            });
+        }
         tokio::spawn(manager.run());
     }
     tracing::info!("OpenSUI (水) daemon listening on http://{local_addr}");
@@ -2548,7 +2565,16 @@ async fn auth_adoption_proof(
                 .get::<ConnectInfo<remote_access::TailscalePeerAddr>>()
                 .map(|ConnectInfo(addr)| addr.0)
         });
-    if peer.is_some_and(|addr| !addr.ip().is_loopback()) {
+    if peer.is_some_and(|addr| {
+        let ip = match addr.ip() {
+            IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map(IpAddr::V4)
+                .unwrap_or(IpAddr::V6(v6)),
+            ip => ip,
+        };
+        !ip.is_loopback()
+    }) {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({

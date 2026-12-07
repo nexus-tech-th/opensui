@@ -13,11 +13,21 @@ pub const MAX_SIGN_IN_CODES: usize = 64;
 
 type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MintedSignInCode {
     pub code: String,
     pub expires_at: DateTime<Utc>,
     pub kind: SignInLinkKind,
+}
+
+impl std::fmt::Debug for MintedSignInCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MintedSignInCode")
+            .field("code", &"[redacted]")
+            .field("expires_at", &self.expires_at)
+            .field("kind", &self.kind)
+            .finish()
+    }
 }
 
 #[derive(Debug)]
@@ -229,5 +239,15 @@ mod tests {
             }
         }
         assert_eq!(winners, 1);
+    }
+
+    #[test]
+    fn minted_debug_redacts_the_live_code() {
+        let store = SignInCodeStore::new();
+        let minted = store.mint(SignInLinkKind::Local);
+        let debug = format!("{minted:?}");
+        assert!(debug.contains("[redacted]"));
+        assert!(!debug.contains(&minted.code));
+        assert!(debug.contains("expires_at"));
     }
 }
