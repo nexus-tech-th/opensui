@@ -20,6 +20,7 @@ pub struct ServiceInstallConfig {
     pub data_dir: PathBuf,
     pub bind: SocketAddr,
     pub allow_remote: bool,
+    pub tailscale_off: bool,
     pub relay_url: Option<String>,
     pub system: bool,
     pub allowed_hosts: Vec<String>,
@@ -34,6 +35,7 @@ pub struct ServiceInstallExtraOptions {
     pub service_user: Option<String>,
     pub service_group: Option<String>,
     pub use_system_data_dir_default: bool,
+    pub tailscale_off: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +100,7 @@ pub fn install_config_from_host_with_options(
         data_dir,
         bind,
         allow_remote,
+        tailscale_off: options.tailscale_off,
         relay_url,
         system,
         allowed_hosts,
@@ -267,6 +270,10 @@ fn service_command_args(config: &ServiceInstallConfig) -> Result<Vec<String>> {
     ];
     if config.allow_remote {
         args.push("--allow-remote".to_string());
+    }
+    if config.tailscale_off {
+        args.push("--tailscale".to_string());
+        args.push("off".to_string());
     }
     if let Some(relay_url) = &config.relay_url {
         args.push("--relay-url".to_string());
@@ -773,6 +780,7 @@ mod tests {
             data_dir: PathBuf::from("/home/alice/.opensui"),
             bind: "127.0.0.1:4310".parse().unwrap(),
             allow_remote: false,
+            tailscale_off: false,
             relay_url: Some("wss://relay.example.com/opensui".to_string()),
             system: false,
             allowed_hosts: vec![],
@@ -793,6 +801,9 @@ mod tests {
         assert!(unit.contains("NoNewPrivileges=yes"));
         assert!(unit.contains("PrivateTmp=yes"));
         assert!(unit.contains("UMask=0077"));
+        assert!(!unit.contains("--tailscale"));
+        cfg.tailscale_off = true;
+        assert!(render_systemd_unit(&cfg).unwrap().contains("--tailscale"));
         assert!(unit.contains("Restart=on-failure"));
         assert!(unit.contains("RestartSec=3"));
         assert!(unit.contains("WantedBy=default.target"));
