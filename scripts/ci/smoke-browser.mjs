@@ -93,8 +93,9 @@ function observed(promise) {
   return promise;
 }
 
-async function waitForSignedInWorkspace(target, watchState) {
-  const socketsBefore = watchState.liveSockets;
+// `socketsBefore` must be read BEFORE the action that signs in or reloads: a fast daemon can open
+// and greet the new socket before this function is even called.
+async function waitForSignedInWorkspace(target, watchState, socketsBefore) {
   await target.waitForSelector('textarea[aria-label="Message"]', { state: 'attached', timeout: 15_000 });
   await target.waitForFunction(() => document.querySelectorAll('canvas').length === 1, undefined, { timeout: 15_000 });
   const deadline = Date.now() + 15_000;
@@ -134,13 +135,14 @@ try {
     (response) => response.url().endsWith('/api/auth/sign-in') && response.request().method() === 'POST',
     { timeout: 15_000 },
   ));
+  const linkSocketsBefore = linkWatch.liveSockets;
   await linkPage.goto(signInUrl, { waitUntil: 'domcontentloaded' });
   const signInResponse = await signInResponsePromise;
   if (signInResponse.status() !== 200) {
     throw new Error(`sign-in link redemption returned HTTP ${signInResponse.status()}`);
   }
   linkWatch.recording = true;
-  await waitForSignedInWorkspace(linkPage, linkWatch);
+  await waitForSignedInWorkspace(linkPage, linkWatch, linkSocketsBefore);
   if ((await linkPage.evaluate(() => window.location.href)).includes('signin')) {
     throw new Error('the sign-in code was left in the address bar');
   }
@@ -166,6 +168,7 @@ try {
     (response) => response.url().includes('/api/auth/session') && response.request().method() === 'POST',
     { timeout: 15_000 },
   ));
+  const tokenSocketsBefore = tokenWatch.liveSockets;
   await input.press('Enter');
   const authResponse = await authResponsePromise;
   if (authResponse.status() !== 200) {
@@ -174,11 +177,12 @@ try {
   tokenWatch.recording = true;
 
   await page.waitForSelector('input[name="daemon-token"]', { state: 'detached', timeout: 15_000 });
-  await waitForSignedInWorkspace(page, tokenWatch);
+  await waitForSignedInWorkspace(page, tokenWatch, tokenSocketsBefore);
   await page.screenshot({ path: path.join(artifactsDir, '02-unlocked.png'), fullPage: true });
 
+  const reloadSocketsBefore = tokenWatch.liveSockets;
   await page.reload({ waitUntil: 'domcontentloaded' });
-  await waitForSignedInWorkspace(page, tokenWatch);
+  await waitForSignedInWorkspace(page, tokenWatch, reloadSocketsBefore);
   if (await page.locator('input[name="daemon-token"]').count()) {
     throw new Error('daemon unlock form returned after reload; the HttpOnly session did not persist');
   }
