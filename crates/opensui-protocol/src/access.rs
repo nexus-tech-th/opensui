@@ -21,7 +21,7 @@ pub struct SignInLink {
 #[ts(export)]
 pub struct SignInLinksResponse {
     pub expires_at: DateTime<Utc>,
-    pub ttl_seconds: u64,
+    pub ttl_seconds: u32,
     pub links: Vec<SignInLink>,
     pub remote_access: RemoteAccessStatus,
 }
@@ -64,5 +64,5 @@ pub struct RemoteAccessStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct RevokeAllSessionsResponse {
-    pub revoked: u64,
+    pub revoked: u32,
 }

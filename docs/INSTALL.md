@@ -30,28 +30,21 @@ When a source build has no embedded UI and no valid `OPENSUI_WEB_DIST` override,
 2. `<current executable directory>/../share/opensui/web-ui`
 3. `<OPENSUI_DATA_DIR>/web-ui`
 
-## First browser unlock
+## First browser sign-in
 
-Open `http://127.0.0.1:4310/` after starting the daemon. The first browser session is locked; the printed URL does not embed a sign-in token.
-
-In the same user environment as a foreground daemon or user service, run:
+Start OpenSUI, then run:
 
 ```bash
-opensui doctor
+opensui link
 ```
 
-`opensui doctor` prints the exact **Daemon token file** path without printing the token. Open that file and paste its contents into the unlock card. The token is exchanged once for an HttpOnly session cookie and is not saved in browser storage.
+Open the printed **On this computer** link on the daemon host, or the **From your other devices (Tailscale)** link from another tailnet device. Each link is single-use, expires after 15 minutes, and creates a 30-day sliding browser session. `opensui serve` prints the same block when it starts in a terminal. You do not need to paste the daemon token into the browser.
 
-Default token paths:
+For a Linux `--system` service, use:
 
-| Daemon mode | Token path |
-| --- | --- |
-| Linux or macOS foreground/user service | `$HOME/.opensui/daemon.token` |
-| Windows foreground | `%USERPROFILE%\.opensui\daemon.token` |
-| Linux `--system` service | `/var/lib/opensui/daemon.token` |
-| Custom `--data-dir` or `OPENSUI_DATA_DIR` | `<that directory>/daemon.token` |
-
-A Linux `--system` service token is owned by the unprivileged `opensui` service account; read it with suitable administrator privileges. Do not paste the token into chat, issues, logs, or any public place.
+```bash
+sudo opensui --data-dir /var/lib/opensui link
+```
 
 ## Add your first project
 
@@ -197,7 +190,7 @@ opensui service install --print-unit
 
 On macOS the same CLI manages a user LaunchAgent at `~/Library/LaunchAgents/dev.opensui.daemon.plist` and writes logs under `~/Library/Logs/opensui/`.
 
-### 3.4 Access through SSH port forwarding (recommended)
+### 3.4 SSH port forwarding fallback
 
 Keep OpenSUI on loopback and forward the port only inside your SSH session:
 
@@ -211,29 +204,11 @@ Then open:
 http://127.0.0.1:4310/
 ```
 
-### 3.5 Access through Tailscale Serve
+### 3.5 Automatic Tailscale access
 
-Tailscale Serve can terminate HTTPS and expose the loopback daemon only inside your tailnet. OpenSUI's DNS-rebinding protection accepts loopback `Host` headers by default, so allowlist the exact tailnet hostname (without a scheme or wildcard) before using the Tailscale URL:
+When the daemon machine is running Tailscale, `opensui serve` automatically probes the `tailscale` CLI, listens on this node's own Tailscale IPs, accepts TCP peers only from Tailscale ranges, and adds the node's exact Tailscale names and IPs to the Host/Origin allowlist. No Tailscale Serve proxy, SSH tunnel, or manual `--allowed-host` entry is needed. Use `opensui link` and open the printed Tailscale sign-in link from another tailnet device.
 
-```bash
-opensui service install --start --allowed-host <machine>.<tailnet>.ts.net
-# or, for a foreground daemon:
-opensui serve --bind 127.0.0.1:4310 --allowed-host <machine>.<tailnet>.ts.net
-```
-
-Use one `--allowed-host <hostname>` flag per exact hostname, or set `OPENSUI_ALLOWED_HOSTS` to a comma-separated exact-host list such as `<machine>.<tailnet>.ts.net`. Then start Tailscale Serve:
-
-```bash
-tailscale serve --bg http://127.0.0.1:4310
-```
-
-Open the `https://<machine>.<tailnet>.ts.net` URL printed by Tailscale. To remove the proxy later:
-
-```bash
-tailscale serve off
-```
-
-Keep tailnet ACLs restrictive. This still does not require changing OpenSUI's loopback bind.
+The automatic listener is on by default (`--tailscale auto` / `OPENSUI_TAILSCALE=auto`) and can be disabled with `--tailscale off` or `OPENSUI_TAILSCALE=off`. OpenSUI never starts, stops, or reconfigures Tailscale. Keep tailnet ACLs restrictive; Tailscale membership alone is not authentication, and the sign-in credential is still required.
 
 ### 3.6 OpenSUI Connect zero-port E2EE pairing
 

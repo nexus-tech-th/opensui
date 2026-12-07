@@ -171,7 +171,7 @@ impl AccessHandle {
             .collect();
         SignInLinksResponse {
             expires_at,
-            ttl_seconds: self.sign_in_codes.ttl().as_secs(),
+            ttl_seconds: self.sign_in_codes.ttl().as_secs() as u32,
             links,
             remote_access,
         }

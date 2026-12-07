@@ -2733,8 +2733,10 @@ async fn revoke_all_browser_sessions(State(state): State<AppState>) -> ApiResult
         .revoke_all_browser_sessions()
         .await
         .map_err(|e| api_err(&state, e))?;
-    let mut response =
-        Json(opensui_protocol::RevokeAllSessionsResponse { revoked }).into_response();
+    let mut response = Json(opensui_protocol::RevokeAllSessionsResponse {
+        revoked: revoked.min(u32::MAX as u64) as u32,
+    })
+    .into_response();
     if let Ok(value) =
         "opensui_browser_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0".parse()
     {
