@@ -127,7 +127,7 @@ function isTailscaleIpv4(hostname: string): boolean {
     const value = Number(part);
     return value >= 0 && value <= 255 ? value : -1;
   });
-  return octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127;
+  return octets.every((octet) => octet >= 0) && octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127;
 }
 
 function parseIpv6Groups(hostname: string): number[] | null {
