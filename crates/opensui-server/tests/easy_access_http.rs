@@ -460,15 +460,32 @@ async fn ready_links_are_tailscale_first_with_distinct_codes_and_exact_bases() {
     assert_eq!(produced.len(), 2);
     assert_eq!(produced[0]["kind"], "tailscale");
     assert_eq!(produced[1]["kind"], "local");
-    assert!(produced[0]["url"]
-        .as_str()
-        .unwrap()
-        .starts_with("http://100.80.42.103:4310/#signin="));
-    assert!(produced[1]["url"]
-        .as_str()
-        .unwrap()
-        .starts_with("http://127.0.0.1:4310/#signin="));
-    assert_ne!(produced[0]["url"], produced[1]["url"]);
+    let extract_code = |url: &str, base: &str| -> String {
+        let prefix = format!("{base}#signin=");
+        let code = url
+            .strip_prefix(&prefix)
+            .unwrap_or_else(|| panic!("url {url} must start exactly with {prefix}"))
+            .to_string();
+        assert_eq!(code.len(), 43, "code must be 43 base64url characters");
+        assert!(
+            code.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+            "code must be base64url without padding or trailing characters"
+        );
+        code
+    };
+    let tailscale_code = extract_code(
+        produced[0]["url"].as_str().unwrap(),
+        "http://100.80.42.103:4310/",
+    );
+    let local_code = extract_code(
+        produced[1]["url"].as_str().unwrap(),
+        "http://127.0.0.1:4310/",
+    );
+    assert_ne!(
+        tailscale_code, local_code,
+        "tailscale and local links must carry distinct single-use codes"
+    );
 }
 
 #[tokio::test]
