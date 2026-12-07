@@ -60,6 +60,14 @@ function watch(target, label) {
   return state;
 }
 
+// A response waiter is created before the action that triggers it. If that action fails first,
+// the waiter would later reject unobserved when the browser closes, crashing Node with an error
+// that bypasses the redaction below and hides the real cause. Keep every waiter observed.
+function observed(promise) {
+  promise.catch(() => undefined);
+  return promise;
+}
+
 async function waitForSignedInWorkspace(target) {
   await target.waitForSelector('textarea[aria-label="Message"]', { state: 'attached', timeout: 15_000 });
   await target.waitForFunction(() => document.querySelectorAll('canvas').length === 1, undefined, { timeout: 15_000 });
@@ -91,17 +99,17 @@ try {
   const linkPage = await linkContext.newPage();
   page = linkPage;
   const linkWatch = watch(linkPage, 'link');
-  const signInResponsePromise = linkPage.waitForResponse(
+  const signInResponsePromise = observed(linkPage.waitForResponse(
     (response) => response.url().endsWith('/api/auth/sign-in') && response.request().method() === 'POST',
     { timeout: 15_000 },
-  );
+  ));
   await linkPage.goto(signInUrl, { waitUntil: 'domcontentloaded' });
   const signInResponse = await signInResponsePromise;
   if (signInResponse.status() !== 200) {
     throw new Error(`sign-in link redemption returned HTTP ${signInResponse.status()}`);
   }
-  await waitForSignedInWorkspace(linkPage);
   linkWatch.recording = true;
+  await waitForSignedInWorkspace(linkPage);
   if ((await linkPage.evaluate(() => window.location.href)).includes('signin')) {
     throw new Error('the sign-in code was left in the address bar');
   }
@@ -123,10 +131,10 @@ try {
   await page.getByRole('button', { name: 'Use an access token instead' }).click();
   const input = page.locator('input[name="daemon-token"]');
   await input.fill(token);
-  const authResponsePromise = page.waitForResponse(
+  const authResponsePromise = observed(page.waitForResponse(
     (response) => response.url().includes('/api/auth/session') && response.request().method() === 'POST',
     { timeout: 15_000 },
-  );
+  ));
   await input.press('Enter');
   const authResponse = await authResponsePromise;
   if (authResponse.status() !== 200) {

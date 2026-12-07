@@ -145,7 +145,10 @@ rm -f \
     "$ARTIFACTS_DIR/01-locked.png" \
     "$ARTIFACTS_DIR/02-unlocked.png" \
     "$ARTIFACTS_DIR/03-reloaded.png" \
-    "$ARTIFACTS_DIR/99-failure.png"
+    "$ARTIFACTS_DIR/04-signed-in-by-link.png" \
+    "$ARTIFACTS_DIR/05-link-spent.png" \
+    "$ARTIFACTS_DIR/99-failure.png" \
+    "$ARTIFACTS_DIR/link.log"
 
 VERSION=$(awk '
     /^\[workspace\.package\]/ { in_package = 1; next }
@@ -352,10 +355,19 @@ if ! timeout --kill-after=10s 120 env -i \
     LANG=C.UTF-8 \
     OPENSUI_DATA_DIR="$VERSION_DATA" \
     OPENSUI_DAEMON_URL="$DAEMON_URL" \
-    "$VERSION_PREFIX/opensui" link --json >"$LINKS_JSON" 2>"$ARTIFACTS_DIR/link.log"; then
+    "$VERSION_PREFIX/opensui" link --json >"$LINKS_JSON" 2>"$RUN_SCRATCH/link.stderr"; then
     umask "$PREVIOUS_UMASK"
-    fail 'opensui link --json failed or timed out; see link.log artifact'
+    # Raw stderr stays in the private run scratch. Only a copy with anything that could be a
+    # sign-in code or daemon token scrubbed is uploaded as an artifact.
+    # Any run of 32+ token characters is replaced whole, which covers both the 43-character
+    # sign-in codes and the 64-character daemon token without leaving a partial tail.
+    sed -E \
+        -e 's/signin=[A-Za-z0-9_-]+/signin=[redacted]/g' \
+        -e 's/[A-Za-z0-9_-]{32,}/[redacted]/g' \
+        "$RUN_SCRATCH/link.stderr" >"$ARTIFACTS_DIR/link.log" 2>/dev/null || :
+    fail 'opensui link --json failed or timed out; see the redacted link.log artifact'
 fi
+rm -f "$RUN_SCRATCH/link.stderr"
 if ! python3 - "$LINKS_JSON" "$SIGNIN_URL_FILE" "$DAEMON_URL" <<'PY'
 import json
 import os
