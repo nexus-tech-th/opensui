@@ -787,6 +787,8 @@ async fn run_tailscale_command(
     let stderr = child.stderr.take().expect("stderr pipe");
     let stdout_task = AbortOnDrop::new(tokio::spawn(read_capped(stdout)));
     let stderr_task = AbortOnDrop::new(tokio::spawn(read_capped(stderr)));
+    #[cfg(unix)]
+    let mut process_group_guard = ProcessGroupKillOnDrop::new(process_group);
 
     // This timeout owns the entire asynchronous operation: process wait plus both
     // pipe readers. Dropping it aborts the reader guards; the process-group kill
@@ -805,6 +807,8 @@ async fn run_tailscale_command(
             .await
             .map_err(|_| "could not read tailscale stderr".to_string())?
             .map_err(|err| format!("could not read tailscale stderr: {err}"))?;
+        #[cfg(unix)]
+        process_group_guard.disarm();
         Ok(TailscaleCommandOutput {
             status,
             stdout,
@@ -824,6 +828,36 @@ async fn run_tailscale_command(
                 }
             }
             Err("tailscale status timed out after 3 seconds".to_string())
+        }
+    }
+}
+
+#[cfg(unix)]
+struct ProcessGroupKillOnDrop {
+    pid: Option<i32>,
+}
+
+#[cfg(unix)]
+impl ProcessGroupKillOnDrop {
+    fn new(pid: Option<i32>) -> Self {
+        Self { pid }
+    }
+
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroupKillOnDrop {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid {
+            // SAFETY: the child was spawned in its own process group. This guard is
+            // dropped either after a timeout/cancellation (when descendants must not
+            // survive) or not at all after disarmament on orderly output collection.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
         }
     }
 }
@@ -1256,5 +1290,66 @@ mod tests {
         let exact_v6 = coverage_manager(v6);
         assert!(exact_v6.main_covers(v6));
         assert!(!exact_v6.main_covers(v4));
+    }
+
+    fn node_with_ips(ips: &[&str]) -> TailscaleNode {
+        let ips = ips
+            .iter()
+            .map(|ip| ip.parse::<IpAddr>().unwrap())
+            .collect::<Vec<_>>();
+        TailscaleNode {
+            ipv4: ips.iter().copied().find(|ip| ip.is_ipv4()),
+            ipv6: ips.iter().copied().find(|ip| ip.is_ipv6()),
+            dns_name: Some("quasarws.tailc0687c.ts.net".to_string()),
+            short_name: Some("quasarws".to_string()),
+            ips,
+        }
+    }
+
+    #[tokio::test]
+    async fn wildcard_main_bind_coverage_handles_v4_v6_and_dual_tailnet_nodes() {
+        let v4 = "100.64.0.1";
+        let v6 = "fd7a:115c:a1e0::1";
+        for (main, v4_covered) in [
+            ("0.0.0.0", true),
+            ("::", cfg!(any(target_os = "linux", target_os = "macos"))),
+        ] {
+            for (ips, expect_ready) in [
+                (vec![v4], v4_covered),
+                (vec![v6], main == "::"),
+                (vec![v4, v6], v4_covered || main == "::"),
+            ] {
+                let node = node_with_ips(&ips);
+                let manager = TailscaleListenerManager::new(
+                    TailscaleRuntimeConfig {
+                        probe: injected_probe(node),
+                        peer_predicate: Arc::new(|_| true),
+                        reprobe_interval: Duration::from_secs(3600),
+                    },
+                    test_router(),
+                    AccessHandle::detached(),
+                    crate::AllowedHosts::default(),
+                    SocketAddr::new(main.parse().unwrap(), 4399),
+                );
+                manager.probe_once().await;
+                let state = manager.access.remote_access_status().tailscale;
+                assert_eq!(
+                    state.state,
+                    if expect_ready {
+                        TailscaleState::Ready
+                    } else {
+                        TailscaleState::Error
+                    },
+                    "main={main} ips={ips:?} state={state:?}"
+                );
+                if expect_ready {
+                    assert!(manager
+                        .bound_ips
+                        .lock()
+                        .expect("tailscale listener lock")
+                        .is_empty());
+                }
+            }
+        }
     }
 }
