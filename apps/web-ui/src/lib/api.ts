@@ -949,9 +949,10 @@ export function revokeAllSessions(): Promise<RevokeAllSessionsResponse> {
     const reply = await request<RevokeAllSessionsResponse>(
       '/api/auth/sessions/revoke-all',
       { method: 'POST', body: '{}', headers: expectedBootHeaders() },
-      { signal },
+      // A failed revoke-all must not tear down or indirectly rehydrate the current session.
+      // Once a 200 is known, local cleanup below is unconditional instead.
+      { signal, suppressAuthFailure: true, preserveAuthStateOnFailure: true },
     );
-    if (signal.aborted) throw new WorldMismatchError();
     authMemory = null;
     preferCookieSession = false;
     authBootstrap = null;
@@ -979,11 +980,15 @@ export async function bootstrapAuthSession(force = false): Promise<AuthSessionSt
         throwIfAuthWorldAbandoned(signal);
         markSignInLinkRedeemed();
       } catch (error) {
-        const retryable = error instanceof ApiError && (
-          error.status === 0 || (error.status === 409 && error.code === 'auth_world_mismatch')
-        );
-        if (retryable) restorePendingSignInCode(pendingCode);
-        else if (error instanceof ApiError && error.status === 401) recordSignInLinkProblem('link_expired');
+        // Retryability is deliberately exhaustive: transport failure, 5xx, malformed success
+        // bodies (surfaced as an ApiError with the successful HTTP status), and every 409 put
+        // the only in-memory copy back. Definitive 4xx answers become lock-screen copy. Unknown
+        // exceptions are conservative retries too — the code is never silently dropped.
+        if (error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 409) {
+          recordSignInLinkProblem('link_expired');
+        } else {
+          restorePendingSignInCode(pendingCode);
+        }
         if (error instanceof WorldMismatchError || signal.aborted) throw error;
       }
     }

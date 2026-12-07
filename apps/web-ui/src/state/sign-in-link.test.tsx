@@ -1,8 +1,10 @@
-import { act, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
+import { StrictMode } from 'react';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { ToastStack } from '../components/ui/ToastStack';
 import { UnlockCard } from '../features/auth/UnlockCard';
 import { api } from '../lib/api';
+import { WorkspaceProvider } from './workspace';
 import { captureSignInLink, getSignInLinkProblem, hasPendingSignInCode } from '../lib/sign-in-link';
 import { FAKE_SIGN_IN_CODE, installFakeDaemon, json, renderWithWorkspace, type FakeDaemon } from '../test/fake-daemon';
 
@@ -30,6 +32,20 @@ describe('sign-in link capture and redemption', () => {
     expect(daemon.callsTo('POST', '/api/auth/sign-in')[0].body).toEqual({ code: FAKE_SIGN_IN_CODE });
     await waitFor(() => expect(screen.getByText("You're signed in.")).toBeTruthy());
     expect(document.body.textContent ?? '').not.toContain(FAKE_SIGN_IN_CODE);
+  });
+
+
+  it('shows the sign-in success toast exactly once under React StrictMode', async () => {
+    capture(FAKE_SIGN_IN_CODE);
+    render(
+      <StrictMode>
+        <WorkspaceProvider>
+          <ToastStack />
+        </WorkspaceProvider>
+      </StrictMode>,
+    );
+    expect(await screen.findByText("You're signed in.")).toBeTruthy();
+    expect(screen.getAllByText("You're signed in.")).toHaveLength(1);
   });
 
   it('keeps a malformed fragment out of redemption and treats it as expired', () => {
@@ -90,6 +106,55 @@ describe('sign-in link capture and redemption', () => {
     expect(daemon.callsTo('POST', '/api/auth/sign-in')).toHaveLength(2);
   });
 
+
+
+  it.each([
+    ['502 Bad Gateway', 502],
+    ['an unparsable success body', 200],
+  ])('restores the untouched code after %s', async (_label, status) => {
+    daemon.on('POST /api/auth/sign-in', () => status === 200
+      ? new Response('this is not json', { status: 200, headers: { 'content-type': 'application/json' } })
+      : json({ error: 'bad_gateway', message: 'temporary upstream failure' }, status));
+    capture(FAKE_SIGN_IN_CODE);
+    renderWithWorkspace();
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/auth/sign-in')).toHaveLength(1));
+    expect(hasPendingSignInCode()).toBe(true);
+    expect(getSignInLinkProblem()).toBeNull();
+  });
+
+  it('records link_expired for a definitive forbidden redemption', async () => {
+    daemon.on('POST /api/auth/sign-in', () => json({ error: 'forbidden', message: 'forbidden by proxy policy' }, 403));
+    capture(FAKE_SIGN_IN_CODE);
+    renderWithWorkspace();
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/auth/sign-in')).toHaveLength(1));
+    expect(hasPendingSignInCode()).toBe(false);
+    expect(getSignInLinkProblem()).toBe('link_expired');
+  });
+
+  it('models malformed sign-in bodies and expected-boot 409s faithfully in the fake daemon', async () => {
+    const malformed = await daemon.fetch('http://daemon.test/api/auth/sign-in', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    });
+    expect(malformed.status).toBe(400);
+    expect(await malformed.json()).toMatchObject({ error: 'invalid_request' });
+
+    const wrongWorld = await daemon.fetch('http://daemon.test/api/auth/sign-in', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-opensui-expected-boot-id': 'not-the-current-boot' },
+      body: JSON.stringify({ code: FAKE_SIGN_IN_CODE }),
+    });
+    expect(wrongWorld.status).toBe(409);
+    expect(await wrongWorld.json()).toMatchObject({ error: 'auth_world_mismatch' });
+
+    const consumed = await daemon.fetch('http://daemon.test/api/auth/sign-in', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ code: FAKE_SIGN_IN_CODE }),
+    });
+    expect(consumed.status).toBe(200);
+  });
 
   it('does not clear an existing session when a public sign-in code is rejected', async () => {
     window.__OPENSUI_CONFIG__ = { apiBaseUrl: 'http://127.0.0.1:4310', token: 'daemon-token' };

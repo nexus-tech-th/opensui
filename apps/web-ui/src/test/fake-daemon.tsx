@@ -413,6 +413,7 @@ export function createFakeDaemon() {
   let stampResponseWorld = false;
   let offline = false;
   let sessionActive = false;
+  let olderDaemon = false;
   let mintCounter = 0;
   const activeSignInCodes = new Set<string>([FAKE_SIGN_IN_CODE]);
   const cancelledPairingSessions = new Set<string>();
@@ -1226,6 +1227,13 @@ export function createFakeDaemon() {
       });
     }
 
+    if (olderDaemon && [
+      'POST /api/auth/sign-in',
+      'POST /api/auth/sign-in-links',
+      'GET /api/remote-access',
+      'POST /api/auth/sessions/revoke-all',
+    ].includes(key)) return json({ error: 'not_found', message: 'This daemon does not implement easy access yet.' }, 404);
+
     switch (key) {
       case 'GET /health':
         return json({ status: 'ok', service: 'opensui-server', version: '0.1.0', auth_required: true });
@@ -1244,16 +1252,24 @@ export function createFakeDaemon() {
         sessionActive = false;
         return json({ logged_out: true });
       case 'POST /api/auth/sign-in': {
-        const code = typeof call.body === 'object' && call.body !== null ? String((call.body as { code?: unknown }).code ?? '') : '';
-        if (!activeSignInCodes.has(code)) return json({ error: 'sign_in_link_invalid', message: 'That sign-in link is invalid, expired, or already used.' }, 401);
+        const expectedBootId = call.headers['x-opensui-expected-boot-id'];
+        if (expectedBootId && expectedBootId !== bootId) {
+          return json({ error: 'auth_world_mismatch', message: 'The daemon restarted while the sign-in link was being used.' }, 409);
+        }
+        const body = typeof call.body === 'object' && call.body !== null && !Array.isArray(call.body) ? call.body as { code?: unknown } : null;
+        if (!body || typeof body.code !== 'string') {
+          return json({ error: 'invalid_request', message: 'Body must be a JSON object with a string code.' }, 400);
+        }
+        const code = body.code;
+        if (!activeSignInCodes.has(code)) return json({ error: 'sign_in_link_invalid', message: 'This sign-in link has expired or was already used. Run `opensui link` on the computer running OpenSUI to get a new one.' }, 401);
         activeSignInCodes.delete(code);
         sessionActive = true;
         return json({ session_id: 'fake_session', csrf_token: 'fake_csrf', expires_at: '2099-01-01T00:00:00.000Z' });
       }
       case 'POST /api/auth/sign-in-links': {
         mintCounter += 1;
-        const tailscaleCode = `minted_tailscale_code_${mintCounter}_0123456789`;
-        const localCode = `minted_local_code_${mintCounter}_0123456789`;
+        const tailscaleCode = `tq${mintCounter}Zx7Qv2Lp9Rw4Ty8Km6Bn3H`;
+        const localCode = `lq${mintCounter}Ue8Sa5Rc1Wb9Gd4Xh6Jk2`;
         activeSignInCodes.add(tailscaleCode);
         activeSignInCodes.add(localCode);
         const expiresAt = new Date(Date.now() + 900_000).toISOString();
@@ -1516,6 +1532,9 @@ export function createFakeDaemon() {
     },
     setOffline(value: boolean) {
       offline = value;
+    },
+    useOlderDaemon(value = true) {
+      olderDaemon = value;
     },
     callsTo(method: string, path: string) {
       return calls.filter((call) => call.method === method && call.path.split('?')[0] === path);
