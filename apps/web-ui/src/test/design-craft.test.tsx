@@ -14,7 +14,7 @@ import { NeedsYouInbox } from '../features/needs-you-inbox/NeedsYouInbox';
 import { createDemoForgePrGuide, createDemoWorkspace, defaultDroplet } from '../lib/demo-data';
 import { sortAttention } from '../lib/status';
 import { AGENT_STATUSES, DROPLET_SHAPES, RESTING_EXPRESSIONS, type AttentionItem } from '../types/protocol';
-import { agent, attention, installFakeDaemon, message, renderWithWorkspace, type FakeDaemon } from './fake-daemon';
+import { agent, attention, installFakeDaemon, json, message, renderWithWorkspace, type FakeDaemon } from './fake-daemon';
 
 vi.mock('@react-three/fiber', () => ({ useFrame: () => undefined, useThree: () => undefined, Canvas: () => null }));
 
@@ -124,8 +124,18 @@ describe('sidebar', () => {
   });
 });
 
+
+  it('says sign-in is needed when the workspace is locked', async () => {
+    daemon.on('GET /api/agents', () => json({ error: 'unauthorized' }, 401));
+    const harness = renderWithWorkspace(<Sidebar />);
+    await harness.ready('locked');
+    expect(screen.getByText('Locked')).toBeTruthy();
+    expect(screen.getByText('sign-in needed')).toBeTruthy();
+    expect(screen.queryByText('token needed')).toBeNull();
+  });
+
 describe('phone tab bar', () => {
-  it('offers six always-visible tabs, stages overflow in More, and opens Search & Commands', async () => {
+  it('offers five always-visible tabs, stages access and overflow in More, and opens Search & Commands', async () => {
     daemon.data.attention = [attention({ id: 'a' }), attention({ id: 'b' })];
     const harness = await renderLive(<><MobileNav /><CommandPalette /></>);
     const bar = screen.getByRole('navigation', { name: 'Mobile navigation' });
@@ -134,7 +144,6 @@ describe('phone tab bar', () => {
       'Needs You (2 waiting)',
       'Projects',
       'Missions',
-      'Open on another device',
       'More',
     ]);
 
