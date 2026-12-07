@@ -423,6 +423,52 @@ async fn expired_sign_in_code_gets_same_single_use_error() {
 }
 
 #[tokio::test]
+async fn revoke_all_also_invalidates_unused_sign_in_links() {
+    let fixture = fixture().await;
+    let before = mint_links(&fixture.router).await;
+    let unused = sign_in_code(&before).to_string();
+
+    let (status, body, _) = request(
+        &fixture.router,
+        Method::POST,
+        "/api/auth/sessions/revoke-all",
+        &bearer(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // A browser that still holds a link minted before "sign out of all browsers" must not be
+    // able to sign back in with it.
+    let (status, body, headers) = request(
+        &fixture.router,
+        Method::POST,
+        "/api/auth/sign-in",
+        &[("host", "127.0.0.1:4310".into())],
+        Some(json!({"code": unused})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["error"],
+        "sign_in_link_invalid"
+    );
+    assert!(headers.get("set-cookie").is_none());
+
+    // Links minted after the revocation work normally.
+    let after = mint_links(&fixture.router).await;
+    let (status, body, _) = request(
+        &fixture.router,
+        Method::POST,
+        "/api/auth/sign-in",
+        &[("host", "127.0.0.1:4310".into())],
+        Some(json!({"code": sign_in_code(&after)})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
 async fn malformed_sign_in_bodies_get_invalid_request_json() {
     let fixture = fixture().await;
     for body in [json!(null), json!([]), json!({}), json!({"code": 42})] {

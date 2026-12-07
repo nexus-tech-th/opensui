@@ -2787,12 +2787,17 @@ async fn redeem_sign_in(
 }
 
 async fn revoke_all_browser_sessions(State(state): State<AppState>) -> ApiResult<Response> {
+    // Unused sign-in links are credentials too: a browser holding one must not be able to sign
+    // back in after "sign out of all browsers". Clear them before revoking sessions and again
+    // after, so a link minted by a session that is being revoked cannot outlive it.
+    state.access.sign_in_codes().revoke_all();
     let revoked = state
         .engine
         .db()
         .revoke_all_browser_sessions()
         .await
         .map_err(|e| api_err(&state, e))?;
+    state.access.sign_in_codes().revoke_all();
     let mut response = Json(opensui_protocol::RevokeAllSessionsResponse {
         revoked: revoked.min(u32::MAX as u64) as u32,
     })

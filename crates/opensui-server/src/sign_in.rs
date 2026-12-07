@@ -141,6 +141,15 @@ impl SignInCodeStore {
         guard.entries.remove(&hash).is_some()
     }
 
+    /// Invalidate every outstanding code. "Sign out of all browsers" must also kill links
+    /// that were minted but not yet used, or a browser still holding one could sign back in.
+    pub fn revoke_all(&self) -> usize {
+        let mut guard = self.inner.lock().expect("sign-in code store lock");
+        let revoked = guard.entries.len();
+        guard.entries.clear();
+        revoked
+    }
+
     #[cfg(test)]
     fn outstanding_len(&self) -> usize {
         self.inner
@@ -184,6 +193,22 @@ mod tests {
         assert_eq!(minted.code.len(), 43);
         assert!(valid_code_shape(&minted.code));
         assert!(!minted.code.contains('='));
+    }
+
+    #[test]
+    fn revoke_all_invalidates_every_outstanding_code() {
+        let store = SignInCodeStore::new();
+        let first = store.mint(SignInLinkKind::Tailscale);
+        let second = store.mint(SignInLinkKind::Local);
+        assert_eq!(store.revoke_all(), 2);
+        assert_eq!(store.outstanding_len(), 0);
+        assert!(!store.redeem(&first.code));
+        assert!(!store.redeem(&second.code));
+        let fresh = store.mint(SignInLinkKind::Local);
+        assert!(
+            store.redeem(&fresh.code),
+            "codes minted after revoke-all still work"
+        );
     }
 
     #[test]

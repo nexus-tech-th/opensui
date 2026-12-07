@@ -46,7 +46,7 @@ For a Linux `--system` service, use:
 sudo opensui --data-dir /var/lib/opensui link
 ```
 
-On a desktop machine, `opensui open` mints the same links and also opens the local one in the default browser. Run `opensui signout --all` to revoke every browser session, including the current one. If sign-in-link generation is impossible, the owner-only daemon token remains a CLI/script credential and browser-sign-in fallback; read the exact path shown by `opensui doctor`, but never paste it into chats, issues, or logs.
+On a desktop machine, `opensui open` mints the same links and also opens the local one in the default browser. Run `opensui signout --all` (or **Sign out of all browsers** in the web UI) to revoke every browser session, including the current one, and every sign-in link that has not been used yet. If sign-in-link generation is impossible, the owner-only daemon token remains a CLI/script credential and browser-sign-in fallback; read the exact path shown by `opensui doctor`, but never paste it into chats, issues, or logs.
 
 ## Open OpenSUI from your other devices
 
