@@ -130,11 +130,20 @@ pub fn desktop_browser_session() -> bool {
     std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
 }
 
-pub fn render_qr_half_blocks(data: &str) -> Result<String, qrcode::types::QrError> {
+/// Black-on-white for every QR line, whatever the terminal's own colours are. Without it a
+/// dark terminal shows the code inverted with no light quiet zone, which many phone cameras
+/// cannot read (the same reason `qrencode -t ansiutf8` paints its own background).
+const QR_ANSI_LINE_START: &str = "\x1b[30;107m";
+const QR_ANSI_LINE_END: &str = "\x1b[0m";
+
+/// Render `data` as a QR code with Unicode half blocks: `█▀▄` are dark modules, spaces light.
+/// With `ansi`, each line forces black modules on a white background and the quiet zone is
+/// the full four modules the QR spec asks for; use it when writing to a terminal.
+pub fn render_qr_half_blocks(data: &str, ansi: bool) -> Result<String, qrcode::types::QrError> {
     let code = qrcode::QrCode::new(data.as_bytes())?;
     let width = code.width();
     let colors = code.to_colors();
-    let quiet = 2;
+    let quiet = if ansi { 4 } else { 2 };
     let total = width + quiet * 2;
     let mut out = String::new();
     let dark = |x: usize, y: usize| -> bool {
@@ -145,6 +154,9 @@ pub fn render_qr_half_blocks(data: &str) -> Result<String, qrcode::types::QrErro
         }
     };
     for y in (0..total).step_by(2) {
+        if ansi {
+            out.push_str(QR_ANSI_LINE_START);
+        }
         for x in 0..total {
             let upper = dark(x, y);
             let lower = y + 1 < total && dark(x, y + 1);
@@ -154,6 +166,9 @@ pub fn render_qr_half_blocks(data: &str) -> Result<String, qrcode::types::QrErro
                 (false, true) => '▄',
                 (false, false) => ' ',
             });
+        }
+        if ansi {
+            out.push_str(QR_ANSI_LINE_END);
         }
         out.push('\n');
     }
@@ -338,8 +353,39 @@ mod tests {
 
     #[test]
     fn qr_renderer_uses_half_block_characters() {
-        let qr = render_qr_half_blocks("http://127.0.0.1:4310/#signin=test").unwrap();
+        let qr = render_qr_half_blocks("http://127.0.0.1:4310/#signin=test", false).unwrap();
         assert!(qr.contains('█') || qr.contains('▀') || qr.contains('▄'));
+        assert!(!qr.contains('\x1b'), "plain output carries no escape codes");
+    }
+
+    #[test]
+    fn terminal_qr_forces_black_on_white_with_a_full_quiet_zone() {
+        let plain = render_qr_half_blocks("http://127.0.0.1:4310/#signin=test", false).unwrap();
+        let ansi = render_qr_half_blocks("http://127.0.0.1:4310/#signin=test", true).unwrap();
+        for line in ansi.lines() {
+            assert!(line.starts_with(QR_ANSI_LINE_START), "{line:?}");
+            assert!(line.ends_with(QR_ANSI_LINE_END), "{line:?}");
+        }
+        let body = |line: &str| {
+            line.trim_start_matches(QR_ANSI_LINE_START)
+                .trim_end_matches(QR_ANSI_LINE_END)
+                .chars()
+                .count()
+        };
+        let ansi_width = body(ansi.lines().next().unwrap());
+        let plain_width = plain.lines().next().unwrap().chars().count();
+        assert_eq!(
+            ansi_width,
+            plain_width + 4,
+            "two extra quiet modules per side"
+        );
+        // The top quiet zone is two half-block rows of pure light modules.
+        let first = ansi.lines().next().unwrap();
+        assert!(first
+            .trim_start_matches(QR_ANSI_LINE_START)
+            .trim_end_matches(QR_ANSI_LINE_END)
+            .chars()
+            .all(|c| c == ' '));
     }
 
     #[test]

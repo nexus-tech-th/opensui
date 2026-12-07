@@ -1730,7 +1730,11 @@ async fn cmd_link(
     if qr {
         if let Some(url) = &preferred {
             println!();
-            print!("{}", render_qr_half_blocks(url)?);
+            use std::io::IsTerminal;
+            print!(
+                "{}",
+                render_qr_half_blocks(url, std::io::stdout().is_terminal())?
+            );
         }
     }
     if open_browser && desktop_browser_session() {
