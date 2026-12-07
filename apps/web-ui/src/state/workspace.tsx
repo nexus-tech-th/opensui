@@ -6,10 +6,12 @@ import {
   useMemo,
   useReducer,
   useRef,
+  useState,
   type ReactNode,
 } from 'react';
 import { api, ApiError, isOfflineQueueReceipt, isUnauthorizedError, websocketUrl, WorldMismatchError } from '../lib/api';
 import { ensureRuntimeConfig, setExplicitlyLocked, setSessionToken } from '../lib/runtime-config';
+import { clearPendingSignInCode } from '../lib/sign-in-link';
 import { flushOfflineOutbox } from '../lib/offline-outbox';
 import { isTauriRuntime, TAURI_EVENT_AGENTS_PAUSED, TAURI_EVENT_OPEN_NEEDS_YOU, TAURI_EVENT_OPEN_ROUTE, useTauriEvent } from '../lib/tauri';
 import { isInternalHashRoute } from '../lib/router';
@@ -342,6 +344,10 @@ function isTerminalPairingOutcome(outcome: { status: string; resolved_at?: strin
 
 export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [state, dispatch] = useReducer(workspaceReducer, undefined, createInitialWorkspaceState);
+  // Incremented when an auth transition fails but the workspace remains live. The websocket
+  // effect depends on it, forcing a fresh connection whose captured epoch matches the still-
+  // current auth world instead of leaving the old socket permanently deaf.
+  const [authSocketResetNonce, setAuthSocketResetNonce] = useState(0);
   const stateRef = useRef(state);
   const mountedRef = useRef(true);
   const hydrateRunRef = useRef(0);
@@ -748,7 +754,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         activeConn = null;
       }
     };
-  }, [state.connectionMode, hydrateWorkspace]);
+  }, [state.connectionMode, hydrateWorkspace, authSocketResetNonce]);
 
   // The desktop app may still be starting its daemon, so keep looking for it from demo mode.
   useEffect(() => {
@@ -941,6 +947,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     [notify, serializeAuthTransition],
   );
 
+  const resyncLiveSocketAfterFailedTransition = useCallback(() => {
+    if (stateRef.current.connectionMode === 'live') setAuthSocketResetNonce((value) => value + 1);
+  }, []);
+
   const signOut = useCallback(async () => {
     // Whether the in-transition revocation completed before any boundary: a success revokes,
     // and a 401 means the server already considers the credential invalid — either way no retry
@@ -956,6 +966,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         hydrateRunRef.current += 1;
         authEpochRef.current += 1;
         setExplicitlyLocked(true);
+        clearPendingSignInCode();
         try {
           await api.logoutAuthSession();
           firstRevocationConfirmed = true;
@@ -967,6 +978,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           if (dead() || error instanceof WorldMismatchError) throw error;
           if (!(error instanceof ApiError) || error.status !== 401) {
             fail('Server-side sign-out could not be confirmed. This browser may still have workspace access', error);
+            resyncLiveSocketAfterFailedTransition();
             return false;
           }
           firstRevocationConfirmed = true;
@@ -1066,7 +1078,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       void recoveryPromise.then(clearRecovery, clearRecovery);
       return recoveryPromise;
     }
-  }, [fail, notify, serializeAuthTransition]);
+  }, [fail, notify, resyncLiveSocketAfterFailedTransition, serializeAuthTransition]);
 
   const signOutEverywhere = useCallback(async () => {
     try {
@@ -1079,6 +1091,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           // 5xx responses, and even unexpected 4xx responses leave this browser exactly as it was;
           // the panel owns the visible retry error.
           if (dead() || error instanceof WorldMismatchError) throw error;
+          resyncLiveSocketAfterFailedTransition();
           return false;
         }
 
@@ -1092,6 +1105,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         setExplicitlyLocked(true);
         setSessionToken(null);
         api.clearAuthSession();
+        clearPendingSignInCode();
         hydrateRunRef.current += 1;
         authEpochRef.current += 1;
         authEpochRef.current += 1;
@@ -1107,7 +1121,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       if (!(error instanceof WorldMismatchError)) throw error;
       return false;
     }
-  }, [notify, serializeAuthTransition]);
+  }, [notify, resyncLiveSocketAfterFailedTransition, serializeAuthTransition]);
 
   const probeQuotaNow = useCallback(async () => {
     if (!isLive()) return false;

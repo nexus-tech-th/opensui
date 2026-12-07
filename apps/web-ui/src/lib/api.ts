@@ -153,6 +153,7 @@ import {
 import {
   clearSignInLinkProblem,
   markSignInLinkRedeemed,
+  pendingSignInCodeMayAutoRedeem,
   recordSignInLinkProblem,
   restorePendingSignInCode,
   takePendingSignInCode,
@@ -916,6 +917,15 @@ async function redeemSignInLinkCodeDirect(code: string, signal?: AbortSignal): P
     { skipAuthorization: true, redactSecrets: [code], suppressAuthFailure: true, preserveAuthStateOnFailure: true, signal },
   );
   if (signal) throwIfAuthWorldAbandoned(signal);
+  if (
+    typeof reply.session_id !== 'string'
+    || typeof reply.csrf_token !== 'string'
+    || typeof reply.expires_at !== 'string'
+  ) {
+    // A reverse proxy can return syntactically valid JSON in the wrong shape. That is exactly
+    // as indeterminate as unparsable JSON: the one-time code must survive for a later retry.
+    throw new ApiError('The daemon replied with something that is not JSON. Is it up to date?', 200);
+  }
   applySessionDto(reply);
   return reply;
 }
@@ -973,7 +983,7 @@ export async function bootstrapAuthSession(force = false): Promise<AuthSessionSt
     // A fragment sign-in code is redeemed before the session probe, inside the serialized auth
     // queue. Retryable transport/world failures put it back untouched; a definitive invalid
     // answer becomes lock-screen copy only if no existing session is found below.
-    const pendingCode = takePendingSignInCode();
+    const pendingCode = pendingSignInCodeMayAutoRedeem() ? takePendingSignInCode() : null;
     if (pendingCode) {
       try {
         await redeemSignInLinkCodeDirect(pendingCode, signal);

@@ -55,10 +55,11 @@ describe('sign-in link capture and redemption', () => {
     expect(window.location.href).not.toContain('not%20valid');
   });
 
-  it('shows the expired-link alert on the lock screen after a definitive invalid redemption', async () => {
+  it('locks the integrated workspace and shows the expired-link alert after a definitive invalid redemption', async () => {
     capture(INVALID_CODE);
-    renderWithWorkspace(<UnlockCard />);
+    const harness = renderWithWorkspace(<UnlockCard />);
     await waitFor(() => expect(daemon.callsTo('POST', '/api/auth/sign-in')).toHaveLength(1));
+    await harness.ready('locked');
     expect((await screen.findByRole('alert')).textContent).toContain('That sign-in link has expired or was already used.');
     expect(screen.getAllByText('opensui link').length).toBeGreaterThan(0);
     expect(document.body.textContent ?? '').not.toContain(INVALID_CODE);
@@ -115,6 +116,19 @@ describe('sign-in link capture and redemption', () => {
     daemon.on('POST /api/auth/sign-in', () => status === 200
       ? new Response('this is not json', { status: 200, headers: { 'content-type': 'application/json' } })
       : json({ error: 'bad_gateway', message: 'temporary upstream failure' }, status));
+    capture(FAKE_SIGN_IN_CODE);
+    renderWithWorkspace();
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/auth/sign-in')).toHaveLength(1));
+    expect(hasPendingSignInCode()).toBe(true);
+    expect(getSignInLinkProblem()).toBeNull();
+  });
+
+
+  it.each([
+    ['an empty object', {}],
+    ['a body missing csrf_token', { session_id: 'fake_session', expires_at: '2099-01-01T00:00:00.000Z' }],
+  ])('restores the code when a 200 body is valid JSON with %s', async (_label, body) => {
+    daemon.on('POST /api/auth/sign-in', () => json(body, 200));
     capture(FAKE_SIGN_IN_CODE);
     renderWithWorkspace();
     await waitFor(() => expect(daemon.callsTo('POST', '/api/auth/sign-in')).toHaveLength(1));

@@ -65,7 +65,7 @@ function installAuthControls() {
     return json({ session_id: 'fake_session', csrf_token: 'fake_csrf', expires_at: '2099-01-01T00:00:00.000Z' });
   });
   return {
-    setRevoked(value: boolean) { revoked = value; },
+    setRevoked(value: boolean) { revoked = value; if (value) daemon.endSession(); },
     revoked() { return revoked; },
   };
 }
@@ -114,6 +114,7 @@ describe('review-d17 extended world-boundary probes', () => {
     daemon.data.forgePrs = [pullRequest({ head_sha: 'head-shared', latest_guide_seq: 2 })];
     daemon.on(`GET ${GUIDE_PATH}`, () => json(guideAtHead('head-shared', 'world B generation two evidence', 2)));
     revoked = true;
+    daemon.endSession();
     blockAgents = true;
     // The replacement daemon answering behind the same endpoint is a different process world:
     // its very first response (including the session exchange itself) carries a new boot id.

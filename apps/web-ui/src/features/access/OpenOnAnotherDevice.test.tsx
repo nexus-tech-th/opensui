@@ -3,7 +3,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CommandPalette } from '../../components/CommandPalette';
 import { LeftRail } from '../../components/layout/LeftRail';
 import { MobileNav } from '../../components/layout/MobileNav';
-import { FakeSocket, installFakeDaemon, json, renderWithWorkspace, type FakeDaemon } from '../../test/fake-daemon';
+import { FAKE_SIGN_IN_CODE, FakeSocket, installFakeDaemon, json, renderWithWorkspace, type FakeDaemon } from '../../test/fake-daemon';
+import { captureSignInLink, hasPendingSignInCode } from '../../lib/sign-in-link';
 import { openOnAnotherDevice, OpenOnAnotherDeviceModalHost, OpenOnAnotherDevicePanel } from './OpenOnAnotherDevice';
 
 let daemon: FakeDaemon;
@@ -171,7 +172,7 @@ describe('Open on another device', () => {
     ] as const) {
       const response = await daemon.fetch(`http://daemon.test${path}`, {
         method,
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', authorization: 'Bearer daemon-test-token' },
         body: method === 'POST' ? '{}' : undefined,
       });
       expect(response.status, `${method} ${path}`).toBe(404);
@@ -193,6 +194,49 @@ describe('Open on another device', () => {
     expect(daemon.callsTo('POST', '/api/auth/logout')).toHaveLength(0);
     expect(FakeSocket.latest().closed).toBe(true);
     expect(harness.value().state.notices.some((notice) => notice.message.includes('Server-side sign-out could not be confirmed'))).toBe(false);
+  });
+
+
+
+  it('keeps websocket events flowing when revoke-all fails while the workspace stays live', async () => {
+    daemon.on('POST /api/auth/sessions/revoke-all', () => json({ error: 'temporary', message: 'temporary failure' }, 500));
+    const harness = renderWithWorkspace(<OpenOnAnotherDevicePanel />);
+    await harness.ready('live');
+    await waitFor(() => expect(FakeSocket.instances.length).toBeGreaterThan(0));
+    act(() => FakeSocket.latest().open());
+    act(() => FakeSocket.latest().emit({ type: 'agent_status_changed', agent_id: 'live_agent', status: 'CODING', active_children: 0 }));
+    expect(harness.value().state.agents.find((agent) => agent.id === 'live_agent')?.status).toBe('CODING');
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Sign out of all browsers' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Yes, sign out everywhere' }));
+    expect(await screen.findByText('Couldn’t sign out everywhere. Try again.')).toBeTruthy();
+    expect(harness.value().state.connectionMode).toBe('live');
+
+    const socketAfterFailure = FakeSocket.latest();
+    expect(socketAfterFailure.closed).toBe(false);
+    act(() => socketAfterFailure.emit({ type: 'agent_status_changed', agent_id: 'live_agent', status: 'PAUSED', active_children: 0 }));
+    expect(harness.value().state.agents.find((agent) => agent.id === 'live_agent')?.status).toBe('PAUSED');
+  });
+
+  it('clears a retry-preserved sign-in code when revoke-all succeeds', async () => {
+    daemon.on('POST /api/auth/sign-in', () => json({ error: 'bad_gateway', message: 'temporary upstream failure' }, 502));
+    const harness = renderWithWorkspace(<OpenOnAnotherDevicePanel />);
+    await harness.ready('live');
+
+    window.location.hash = `#signin=${FAKE_SIGN_IN_CODE}`;
+    captureSignInLink();
+    await act(async () => { await harness.value().refreshWorkspace(); });
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/auth/sign-in')).toHaveLength(1));
+    expect(hasPendingSignInCode()).toBe(true);
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Sign out of all browsers' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Yes, sign out everywhere' }));
+    await waitFor(() => expect(harness.value().state.connectionMode).toBe('locked'));
+    expect(hasPendingSignInCode()).toBe(false);
+
+    await act(async () => { await harness.value().refreshWorkspace(); });
+    expect(daemon.callsTo('POST', '/api/auth/sign-in')).toHaveLength(1);
+    expect(harness.value().state.connectionMode).toBe('locked');
   });
 
   it('leaves the live session untouched when revoke-all itself fails', async () => {

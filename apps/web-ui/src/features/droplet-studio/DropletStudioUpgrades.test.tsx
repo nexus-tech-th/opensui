@@ -8,6 +8,7 @@ let daemon: FakeDaemon;
 
 beforeEach(() => {
   daemon = installFakeDaemon();
+  daemon.establishSession();
 });
 
 async function openStudio(subject: string | null = 'live_agent') {
