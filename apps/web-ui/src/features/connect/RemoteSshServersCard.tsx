@@ -32,6 +32,7 @@ import {
   type SshTunnelInfo,
 } from '../../lib/tauri';
 import { cx } from '../../lib/utils';
+import { copyText } from '../../lib/clipboard';
 
 export const SSH_SERVER_INSTALL_COMMAND = 'curl -fsSL https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.sh | sh -s -- --mode server --service';
 
@@ -111,30 +112,6 @@ function errorMessage(error: unknown, fallback: string): string {
   return fallback;
 }
 
-async function copyText(value: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(value);
-      return true;
-    }
-  } catch {
-    // Some desktop webviews only expose the older selection-based path.
-  }
-  try {
-    const scratch = document.createElement('textarea');
-    scratch.value = value;
-    scratch.style.position = 'fixed';
-    scratch.style.inset = '0 auto auto 0';
-    scratch.style.opacity = '0';
-    document.body.appendChild(scratch);
-    scratch.select();
-    const copied = document.execCommand('copy');
-    scratch.remove();
-    return copied;
-  } catch {
-    return false;
-  }
-}
 
 function isSshInstallLogEvent(payload: unknown): payload is SshInstallLogEvent {
   if (!payload || typeof payload !== 'object') return false;

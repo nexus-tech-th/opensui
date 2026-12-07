@@ -14,6 +14,7 @@ import type { ApplicationCatalogEntry, ApplicationStatus, InstalledApplication }
 import { ApplicationConfigModal, type ApplicationEditorTarget } from './ApplicationConfigModal';
 import { ApplicationToolPermissions } from './ApplicationToolPermissions';
 import { applicationError, useApplicationsData, type ApplicationsData } from './useApplicationsData';
+import { copyText } from '../../lib/clipboard';
 
 const CATEGORY_FILTERS = [
   { value: 'all', label: 'All' },
@@ -403,10 +404,9 @@ function ApplicationsPanel() {
   const toggleEnabled = (application: InstalledApplication) => run(`toggle:${application.id}`, `${application.name} ${application.enabled ? 'disabled' : 'enabled'}.`, () => applicationsData.updateApplication(application.id, { base_revision: application.updated_at, enabled: !application.enabled }));
   const remove = (application: InstalledApplication) => run(`remove:${application.id}`, `${application.name} removed.`, () => applicationsData.deleteApplication(application.id));
   const copyPrompt = async (prompt: string) => {
-    try {
-      await navigator.clipboard.writeText(prompt);
+    if (await copyText(prompt)) {
       notify('Starter prompt copied.', 'success');
-    } catch {
+    } else {
       notify('Copy failed — select the prompt text manually.', 'error');
     }
   };

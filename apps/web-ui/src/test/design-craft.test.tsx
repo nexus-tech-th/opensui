@@ -14,7 +14,7 @@ import { NeedsYouInbox } from '../features/needs-you-inbox/NeedsYouInbox';
 import { createDemoForgePrGuide, createDemoWorkspace, defaultDroplet } from '../lib/demo-data';
 import { sortAttention } from '../lib/status';
 import { AGENT_STATUSES, DROPLET_SHAPES, RESTING_EXPRESSIONS, type AttentionItem } from '../types/protocol';
-import { agent, attention, installFakeDaemon, message, renderWithWorkspace, type FakeDaemon } from './fake-daemon';
+import { agent, attention, installFakeDaemon, json, message, renderWithWorkspace, type FakeDaemon } from './fake-daemon';
 
 vi.mock('@react-three/fiber', () => ({ useFrame: () => undefined, useThree: () => undefined, Canvas: () => null }));
 
@@ -124,8 +124,18 @@ describe('sidebar', () => {
   });
 });
 
+
+  it('says sign-in is needed when the workspace is locked', async () => {
+    daemon.on('GET /api/agents', () => json({ error: 'unauthorized' }, 401));
+    const harness = renderWithWorkspace(<Sidebar />);
+    await harness.ready('locked');
+    expect(screen.getByText('Locked')).toBeTruthy();
+    expect(screen.getByText('sign-in needed')).toBeTruthy();
+    expect(screen.queryByText('token needed')).toBeNull();
+  });
+
 describe('phone tab bar', () => {
-  it('offers five primary tabs, stages overflow in More, and opens Search & Commands', async () => {
+  it('offers five always-visible tabs, stages access and overflow in More, and opens Search & Commands', async () => {
     daemon.data.attention = [attention({ id: 'a' }), attention({ id: 'b' })];
     const harness = await renderLive(<><MobileNav /><CommandPalette /></>);
     const bar = screen.getByRole('navigation', { name: 'Mobile navigation' });
@@ -139,7 +149,7 @@ describe('phone tab bar', () => {
 
     fireEvent.click(within(bar).getByRole('button', { name: 'More' }));
     const menu = screen.getByRole('menu', { name: 'More navigation' });
-    expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual(['Apps', 'Quota', 'Connect', 'Settings', 'Search or command⌘/Ctrl+K']);
+    expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual(['Apps', 'Quota', 'Connect', 'Settings', 'Open on another device', 'Search or command⌘/Ctrl+K']);
     fireEvent.click(within(menu).getByRole('menuitem', { name: 'Apps' }));
     expect(harness.value().state.activeView).toBe('apps');
     expect(within(bar).getByRole('button', { name: 'More' }).getAttribute('aria-current')).toBe('page');

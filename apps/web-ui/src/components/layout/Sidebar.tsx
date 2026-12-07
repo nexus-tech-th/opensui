@@ -177,7 +177,7 @@ function connectionChip(state: WorkspaceState): { label: string; detail: string;
     return { label: 'Live', detail: 'daemon', tone: 'good' };
   }
   if (state.connectionMode === 'demo') return { label: 'Demo', detail: 'offline sample', tone: 'warn' };
-  if (state.connectionMode === 'locked') return { label: 'Locked', detail: 'token needed', tone: 'bad' };
+  if (state.connectionMode === 'locked') return { label: 'Locked', detail: 'sign-in needed', tone: 'bad' };
   return { label: 'Linking', detail: 'connecting…', tone: 'accent' };
 }
 

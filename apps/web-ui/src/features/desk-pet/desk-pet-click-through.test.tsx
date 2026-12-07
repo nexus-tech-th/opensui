@@ -16,6 +16,7 @@ let daemon: FakeDaemon;
 
 beforeEach(() => {
   daemon = installFakeDaemon();
+  daemon.establishSession();
   vi.mocked(isTauriRuntime).mockReturnValue(false);
   vi.mocked(invokeTauri).mockReset();
   vi.mocked(invokeTauri).mockResolvedValue(undefined);

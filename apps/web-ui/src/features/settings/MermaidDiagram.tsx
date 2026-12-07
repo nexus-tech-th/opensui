@@ -1,6 +1,7 @@
 import { useId, useMemo, useState } from 'react';
 import { Check, Code2, Copy, Workflow } from 'lucide-react';
 import { cx } from '../../lib/utils';
+import { copyText } from '../../lib/clipboard';
 
 type Direction = 'TB' | 'BT' | 'LR' | 'RL';
 type NodeShape = 'rect' | 'round' | 'circle' | 'diamond';
@@ -705,11 +706,10 @@ export function MermaidDiagram({ source, className }: { source: string; classNam
   const [copied, setCopied] = useState(false);
 
   const copySource = async () => {
-    try {
-      await navigator.clipboard.writeText(source);
+    if (await copyText(source)) {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1200);
-    } catch {
+    } else {
       setCopied(false);
     }
   };

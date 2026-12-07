@@ -1,3 +1,4 @@
+import './lib/capture-sign-in-link-early';
 // Bundled Google Fonts (OFL). Served from our own origin: no CDN request, and the desktop CSP allows it.
 import '@fontsource-variable/plus-jakarta-sans';
 import '@fontsource-variable/noto-sans-thai';

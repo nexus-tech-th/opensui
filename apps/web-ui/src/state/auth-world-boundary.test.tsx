@@ -310,6 +310,7 @@ describe('sign-out across a boundary', () => {
 
 describe('ApiError.code ownership', () => {
   it('does not leak a prior error code into a suppressed-error-body failure', async () => {
+    daemon.establishSession();
     daemon.on('POST /api/forge/prs/pr_live_7/review', () => json({
       error: 'forge_pr_review_evidence_conflict', message: 'evidence conflict',
     }, 409));
@@ -363,7 +364,7 @@ describe('cooperative cancellation of workspace transitions', () => {
     await flush(30);
 
     const messages = harness.value().state.notices.map((notice) => notice.message).join('\n');
-    expect(messages).not.toContain('Unlocked —');
+    expect(messages).not.toContain('Signed in.');
     expect(JSON.stringify(harness.value().state.agents ?? [])).not.toContain('canary-never-dispatched');
     expect(isExplicitlyLocked()).toBe(false);
     harness.view.unmount();
@@ -486,7 +487,7 @@ describe('cooperative cancellation of workspace transitions', () => {
     await flush(30);
     expect(JSON.stringify(harness.value().state.agents ?? [])).not.toContain('stale-world-agent');
     const messages = harness.value().state.notices.map((notice) => notice.message).join('\n');
-    expect(messages.split('Unlocked —').length - 1).toBe(1);
+    expect(messages.split('Signed in.').length - 1).toBe(1);
     harness.view.unmount();
   }, 15000);
 
@@ -536,10 +537,10 @@ describe('serialized sign-out recovery', () => {
       return logoutCalls === 1 ? new Promise<Response>(() => {}) : json({ logged_out: true });
     });
     let hangAgents = false;
-    let releaseAgents: () => void = () => undefined;
+    const releaseAgents: Array<() => void> = [];
     const freshAgent = agent({ id: 'unlock-world-agent', name: 'unlock-world-agent' });
     daemon.on('GET /api/agents', () => hangAgents
-      ? new Promise<Response>((resolve) => { releaseAgents = () => resolve(json([])); })
+      ? new Promise<Response>((resolve) => { releaseAgents.push(() => resolve(json([]))); })
       : json([freshAgent]));
 
     const signOut = harness.value().signOut();
@@ -564,7 +565,7 @@ describe('serialized sign-out recovery', () => {
     // while the recovery snapshot is stalled.
     expect(daemon.callsTo('POST', '/api/auth/session')).toHaveLength(unlockMintBaseline);
     expect(daemon.callsTo('GET', '/api/agents')).toHaveLength(unlockSnapshotBaseline);
-    releaseAgents();
+    for (const release of releaseAgents) release();
     hangAgents = false;
     await act(async () => { await unlock; });
     await flush(30);
@@ -573,7 +574,7 @@ describe('serialized sign-out recovery', () => {
     expect(unlockResult).not.toBe(false);
     expect(JSON.stringify(harness.value().state.agents ?? [])).toContain('unlock-world-agent');
     const notices = harness.value().state.notices.map((notice) => notice.message);
-    expect(notices[notices.length - 1]).toContain('Unlocked —');
+    expect(notices[notices.length - 1]).toContain('Signed in.');
     expect(harness.value().state.connectionMode).toBe('live');
     harness.view.unmount();
   }, 15000);

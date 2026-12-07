@@ -1,7 +1,8 @@
 import { act, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { api } from '../lib/api';
-import { installFakeDaemon, json, pullRequest, renderWithWorkspace, type FakeDaemon } from '../test/fake-daemon';
+import { captureSignInLink, hasPendingSignInCode } from '../lib/sign-in-link';
+import { FAKE_SIGN_IN_CODE, installFakeDaemon, json, pullRequest, renderWithWorkspace, type FakeDaemon } from '../test/fake-daemon';
 
 let daemon: FakeDaemon;
 
@@ -34,6 +35,26 @@ describe('explicit lock / sign out', () => {
     expect(daemon.calls[logoutIndex].headers['x-opensui-csrf']).toBeTruthy();
     const laterAuthed = daemon.calls.slice(logoutIndex + 1).filter((call) => call.headers.authorization === 'Bearer daemon-token');
     expect(laterAuthed).toEqual([]);
+  });
+
+
+  it('clears a pending sign-in link on explicit sign-out but allows a fresh post-lock link', async () => {
+    const harness = renderWithWorkspace();
+    await harness.ready('live');
+    window.location.hash = `#signin=${FAKE_SIGN_IN_CODE}`;
+    captureSignInLink();
+    expect(hasPendingSignInCode()).toBe(true);
+
+    await act(async () => { expect(await harness.value().signOut()).toBe(true); });
+    await waitFor(() => expect(harness.value().state.connectionMode).toBe('locked'));
+    expect(hasPendingSignInCode()).toBe(false);
+    expect(daemon.callsTo('POST', '/api/auth/sign-in')).toHaveLength(0);
+
+    window.location.hash = `#signin=${FAKE_SIGN_IN_CODE}`;
+    captureSignInLink();
+    await act(async () => { await harness.value().refreshWorkspace(); });
+    await waitFor(() => expect(harness.value().state.connectionMode).toBe('live'));
+    expect(daemon.callsTo('POST', '/api/auth/sign-in')).toHaveLength(1);
   });
 
   it('keeps ambient bootstrap suppressed when an explicit unlock attempt fails', async () => {

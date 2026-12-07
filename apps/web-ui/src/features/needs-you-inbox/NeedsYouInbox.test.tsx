@@ -37,6 +37,7 @@ async function renderInbox() {
 
 beforeEach(() => {
   daemon = installFakeDaemon();
+  daemon.establishSession();
 });
 
 describe('interactive private secret request cards', () => {

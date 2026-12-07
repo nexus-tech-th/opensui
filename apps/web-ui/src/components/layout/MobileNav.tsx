@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import { MoreHorizontal, Search } from 'lucide-react';
+import { MoreHorizontal, Search, Smartphone } from 'lucide-react';
 import { useDismissable } from '../../hooks/useDismissable';
 import { cx } from '../../lib/utils';
 import { useWorkspace, type ViewKey } from '../../state/workspace';
 import { OPEN_COMMAND_PALETTE_EVENT, openCommandPalette } from '../CommandPalette';
+import { openOnAnotherDevice } from '../../features/access/OpenOnAnotherDevice';
 import { useDropletOccluder } from '../sui-droplet-3d';
 import { NAV_ITEMS, isNavActive, navBadgeLabel, type NavItem } from './LeftRail';
 
@@ -155,6 +156,19 @@ export function MobileNav() {
                 </button>
               );
             })}
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setMoreOpen(false);
+                setSidebarOpen(false);
+                openOnAnotherDevice();
+              }}
+              className="ghost-button min-h-11 w-full justify-start gap-2.5 border-t border-line px-2.5 text-[13px] text-ink-2"
+            >
+              <Smartphone className="size-4 shrink-0" aria-hidden />
+              <span className="flex-1 text-left">Open on another device</span>
+            </button>
             <button
               type="button"
               role="menuitem"

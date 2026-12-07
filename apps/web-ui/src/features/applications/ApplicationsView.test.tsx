@@ -7,6 +7,7 @@ let daemon: FakeDaemon;
 
 beforeEach(() => {
   daemon = installFakeDaemon();
+  daemon.establishSession();
 });
 
 async function renderApplications() {
