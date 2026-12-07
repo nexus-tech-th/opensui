@@ -198,6 +198,28 @@ describe('Open on another device', () => {
 
 
 
+
+  it('preserves reconnect catch-up hydration when revoke-all fails during websocket backoff', async () => {
+    daemon.on('POST /api/auth/sessions/revoke-all', () => json({ error: 'temporary', message: 'temporary failure' }, 500));
+    const harness = renderWithWorkspace(<OpenOnAnotherDevicePanel />);
+    await harness.ready('live');
+    await waitFor(() => expect(FakeSocket.instances.length).toBe(1));
+
+    const first = FakeSocket.latest();
+    act(() => first.open());
+    act(() => first.drop());
+    expect(FakeSocket.instances.length).toBe(1);
+
+    let revoked: boolean | undefined;
+    await act(async () => { revoked = await harness.value().signOutEverywhere(); });
+    expect(revoked).toBe(false);
+    await waitFor(() => expect(FakeSocket.instances.length).toBe(2));
+
+    const agentsBefore = daemon.callsTo('GET', '/api/agents').length;
+    act(() => FakeSocket.latest().open());
+    await waitFor(() => expect(daemon.callsTo('GET', '/api/agents').length).toBeGreaterThan(agentsBefore));
+  });
+
   it('keeps websocket events flowing when revoke-all fails while the workspace stays live', async () => {
     daemon.on('POST /api/auth/sessions/revoke-all', () => json({ error: 'temporary', message: 'temporary failure' }, 500));
     const harness = renderWithWorkspace(<OpenOnAnotherDevicePanel />);
@@ -216,6 +238,41 @@ describe('Open on another device', () => {
     expect(socketAfterFailure.closed).toBe(false);
     act(() => socketAfterFailure.emit({ type: 'agent_status_changed', agent_id: 'live_agent', status: 'PAUSED', active_children: 0 }));
     expect(harness.value().state.agents.find((agent) => agent.id === 'live_agent')?.status).toBe('PAUSED');
+  });
+
+
+  it('never restores a deferred retryable redemption that raced revoke-all', async () => {
+    let resolveFirstRedemption!: (response: Response) => void;
+    const firstRedemption = new Promise<Response>((resolve) => { resolveFirstRedemption = resolve; });
+    let signInAttempts = 0;
+    daemon.on('POST /api/auth/sign-in', (call) => {
+      signInAttempts += 1;
+      return signInAttempts === 1 ? firstRedemption : daemon.builtIn(call);
+    });
+    const harness = renderWithWorkspace(<OpenOnAnotherDevicePanel />);
+    await harness.ready('live');
+
+    window.location.hash = `#signin=${FAKE_SIGN_IN_CODE}`;
+    captureSignInLink();
+    const refresh = harness.value().refreshWorkspace();
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/auth/sign-in')).toHaveLength(1));
+
+    const revoke = harness.value().signOutEverywhere();
+    await act(async () => { await Promise.resolve(); });
+    expect(daemon.callsTo('POST', '/api/auth/sessions/revoke-all')).toHaveLength(0);
+
+    resolveFirstRedemption(json({ error: 'bad_gateway', message: 'temporary upstream failure' }, 502));
+    await act(async () => {
+      await refresh.catch(() => undefined);
+      expect(await revoke).toBe(true);
+    });
+    await waitFor(() => expect(harness.value().state.connectionMode).toBe('locked'));
+    expect(hasPendingSignInCode()).toBe(false);
+
+    daemon.restore('POST /api/auth/sign-in');
+    await act(async () => { await harness.value().refreshWorkspace().catch(() => undefined); });
+    expect(daemon.callsTo('POST', '/api/auth/sign-in')).toHaveLength(1);
+    expect(harness.value().state.connectionMode).toBe('locked');
   });
 
   it('clears a retry-preserved sign-in code when revoke-all succeeds', async () => {

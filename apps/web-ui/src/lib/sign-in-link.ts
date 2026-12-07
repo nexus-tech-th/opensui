@@ -1,11 +1,13 @@
 import { useSyncExternalStore } from 'react';
-import { isExplicitlyLocked } from './runtime-config';
 
 export type SignInLinkProblem = 'link_expired';
 
 const CODE_PATTERN = /^[A-Za-z0-9_-]{16,256}$/;
 let pendingCode: string | null = null;
-let pendingCapturedWhileExplicitlyLocked = false;
+// Incremented for every explicit sign-in-code teardown. A redemption carries the generation
+// it started in, so a retryable failure can restore its code only if no sign-out/revoke-all
+// teardown has happened since the only copy was taken.
+let signInTeardownGeneration = 0;
 let problem: SignInLinkProblem | null = null;
 let redeemedSinceLink = false;
 const listeners = new Set<() => void>();
@@ -29,42 +31,41 @@ export function captureSignInLink(hash: string = window.location.hash): void {
   window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
   if (CODE_PATTERN.test(value)) {
     pendingCode = value;
-    pendingCapturedWhileExplicitlyLocked = isExplicitlyLocked();
     problem = null;
   } else {
     pendingCode = null;
-    pendingCapturedWhileExplicitlyLocked = false;
     problem = 'link_expired';
   }
   redeemedSinceLink = false;
   emit();
 }
 
-export function takePendingSignInCode(): string | null {
-  const code = pendingCode;
-  pendingCode = null;
-  return code;
+export interface PendingSignInCodeHandle {
+  code: string;
+  generation: number;
 }
 
-export function restorePendingSignInCode(code: string): void {
-  if (!pendingCode && CODE_PATTERN.test(code)) pendingCode = code;
+export function takePendingSignInCode(): PendingSignInCodeHandle | null {
+  const code = pendingCode;
+  if (code === null) return null;
+  pendingCode = null;
+  return { code, generation: signInTeardownGeneration };
+}
+
+export function restorePendingSignInCode(handle: PendingSignInCodeHandle): void {
+  if (handle.generation !== signInTeardownGeneration) return;
+  if (!pendingCode && CODE_PATTERN.test(handle.code)) pendingCode = handle.code;
 }
 
 export function clearPendingSignInCode(): void {
+  signInTeardownGeneration += 1;
   if (pendingCode === null) return;
   pendingCode = null;
-  pendingCapturedWhileExplicitlyLocked = false;
   emit();
 }
 
 export function hasPendingSignInCode(): boolean {
   return pendingCode !== null;
-}
-
-/** A code captured before an explicit local sign-out must not redeem itself while that lock is
- * still in force. A code captured after the lock is a fresh user click and remains redeemable. */
-export function pendingSignInCodeMayAutoRedeem(): boolean {
-  return pendingCode !== null && (!isExplicitlyLocked() || pendingCapturedWhileExplicitlyLocked);
 }
 
 export function recordSignInLinkProblem(next: SignInLinkProblem): void {
@@ -101,7 +102,7 @@ export function useSignInLinkProblem(): SignInLinkProblem | null {
 
 export function resetSignInLinkForTests(): void {
   pendingCode = null;
-  pendingCapturedWhileExplicitlyLocked = false;
+  signInTeardownGeneration = 0;
   problem = null;
   redeemedSinceLink = false;
   emit();

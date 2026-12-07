@@ -153,7 +153,6 @@ import {
 import {
   clearSignInLinkProblem,
   markSignInLinkRedeemed,
-  pendingSignInCodeMayAutoRedeem,
   recordSignInLinkProblem,
   restorePendingSignInCode,
   takePendingSignInCode,
@@ -983,10 +982,10 @@ export async function bootstrapAuthSession(force = false): Promise<AuthSessionSt
     // A fragment sign-in code is redeemed before the session probe, inside the serialized auth
     // queue. Retryable transport/world failures put it back untouched; a definitive invalid
     // answer becomes lock-screen copy only if no existing session is found below.
-    const pendingCode = pendingSignInCodeMayAutoRedeem() ? takePendingSignInCode() : null;
+    const pendingCode = takePendingSignInCode();
     if (pendingCode) {
       try {
-        await redeemSignInLinkCodeDirect(pendingCode, signal);
+        await redeemSignInLinkCodeDirect(pendingCode.code, signal);
         throwIfAuthWorldAbandoned(signal);
         markSignInLinkRedeemed();
       } catch (error) {

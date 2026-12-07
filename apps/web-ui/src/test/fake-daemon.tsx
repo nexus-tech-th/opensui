@@ -1504,22 +1504,28 @@ export function createFakeDaemon() {
     // remain valid on their own, as they are in the real daemon.
     const routeIsPublic = publicRoute(call.method, parsed.pathname);
     const unauthenticated = !override && !routeIsPublic && !authenticated(call);
-    // Model the real server's CSRF rule for the default cookie-authenticated logout handler.
-    // Tests that override logout still own the response shape, but central authentication and
-    // the successful-revocation flip below cannot be bypassed accidentally.
-    const modelingApplies = isLogout && !override;
-    const logoutCsrfDenied = modelingApplies
-      && sessionActive && !call.headers.authorization
+    // Model the real server's CSRF rule for every built-in mutating route authenticated by
+    // the browser's cookie session: when no bearer credential is presented, the mutation needs
+    // the matching session CSRF token. Public bootstrap routes are exempt; bearer-only calls are
+    // unchanged. Explicit overrides are test-controlled endpoint models, but successful session
+    // revocation below is still enforced at dispatch level.
+    const mutating = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(call.method);
+    const cookieCsrfDenied = !override
+      && !routeIsPublic
+      && mutating
+      && sessionActive
+      && !call.headers.authorization
       && call.headers['x-opensui-csrf'] !== 'fake_csrf';
-    // A logout that completes successfully revokes at dispatch level — overrides included — so
-    // a test's custom handler cannot accidentally model revocation not happening; a hung or
-    // rejected logout revokes nothing, exactly like the real server.
+    // A logout or revoke-all that completes successfully revokes at dispatch level — overrides
+    // included — so a custom handler cannot accidentally model revocation not happening; a hung
+    // or rejected revocation revokes nothing, exactly like the real server.
     const work = unauthenticated
       ? Promise.resolve(json({ error: 'unauthorized', message: 'Sign in required.' }, 401))
-      : logoutCsrfDenied
+      : cookieCsrfDenied
       ? Promise.resolve(json({ error: 'csrf_required' }, 403))
       : Promise.resolve(override ? override(call) : builtIn(call)).then((response) => {
           if (isLogout && response.status < 300) sessionActive = false;
+          if (call.method === 'POST' && parsed.pathname === '/api/auth/sessions/revoke-all' && response.status < 300) sessionActive = false;
           if (call.method === 'POST' && parsed.pathname === '/api/auth/session' && response.status < 300) sessionActive = true;
           return response;
         });
