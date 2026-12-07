@@ -1,6 +1,10 @@
 #!/usr/bin/env node
-// Headless browser proof for the installed OpenSUI control plane. The daemon token is read
-// from the file named by OPENSUI_TOKEN_FILE and is never written to stdout, stderr, or disk.
+// Headless browser proof for the installed OpenSUI control plane:
+//   1. a first run is locked and the lock screen explains the one-step sign-in;
+//   2. a one-click sign-in link minted by `opensui link` signs a fresh browser in and is spent;
+//   3. the access-token fallback still unlocks, and the HttpOnly session survives a reload.
+// The daemon token (OPENSUI_TOKEN_FILE) and the sign-in link (OPENSUI_SIGNIN_URL_FILE) are
+// secrets: they are never written to stdout, stderr, or disk.
 import { createRequire } from 'node:module';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -11,8 +15,8 @@ function requiredEnv(name) {
   return value;
 }
 
-function redactSecret(text, secret) {
-  return secret ? text.split(secret).join('[redacted]') : text;
+function redactSecrets(text, secrets) {
+  return secrets.filter(Boolean).reduce((out, secret) => out.split(secret).join('[redacted]'), text);
 }
 
 // Resolve the pinned devDependency through the Web UI package: this repository intentionally
@@ -22,20 +26,44 @@ const { chromium } = requireWebUi('playwright-core');
 
 const baseUrl = requiredEnv('OPENSUI_SMOKE_URL').replace(/\/+$/, '');
 const tokenFile = requiredEnv('OPENSUI_TOKEN_FILE');
+const signInUrlFile = requiredEnv('OPENSUI_SIGNIN_URL_FILE');
 const artifactsDir = process.env.OPENSUI_SMOKE_ARTIFACTS_DIR || 'smoke-artifacts';
 const token = (await fs.readFile(tokenFile, 'utf8')).trim();
 if (!/^[0-9a-f]{64}$/.test(token)) {
   throw new Error('daemon token file does not contain the expected 64-character lowercase hex token');
 }
+const signInUrl = (await fs.readFile(signInUrlFile, 'utf8')).trim();
+const signInCode = signInUrl.split('#signin=')[1] ?? '';
+if (!signInUrl.startsWith(`${baseUrl}/#signin=`) || !/^[A-Za-z0-9_-]{43}$/.test(signInCode)) {
+  throw new Error('sign-in link file does not hold a one-click link for this daemon');
+}
+const secrets = [token, signInCode];
 
 await fs.mkdir(artifactsDir, { recursive: true });
 
 const pageErrors = [];
-const unauthorizedAfterUnlock = [];
-let recordingUnauthorized = false;
+const unauthorizedAfterSignIn = [];
 let browser;
 let page;
 let failure;
+
+function watch(target, label) {
+  const state = { recording: false };
+  target.on('pageerror', (error) => {
+    pageErrors.push(`${label}: ${error instanceof Error ? error.message : String(error)}`);
+  });
+  target.on('response', (response) => {
+    if (state.recording && response.status() === 401) {
+      unauthorizedAfterSignIn.push(`${label}: ${response.request().method()} ${response.url()}`);
+    }
+  });
+  return state;
+}
+
+async function waitForSignedInWorkspace(target) {
+  await target.waitForSelector('textarea[aria-label="Message"]', { state: 'attached', timeout: 15_000 });
+  await target.waitForFunction(() => document.querySelectorAll('canvas').length === 1, undefined, { timeout: 15_000 });
+}
 
 try {
   const launchOptions = { headless: true };
@@ -43,28 +71,56 @@ try {
     launchOptions.executablePath = process.env.CHROMIUM_PATH.trim();
   }
   browser = await chromium.launch(launchOptions);
-  const context = await browser.newContext({
-    viewport: { width: 1440, height: 960 },
-    deviceScaleFactor: 1,
-  });
-  page = await context.newPage();
+  const newContext = () => browser.newContext({ viewport: { width: 1440, height: 960 }, deviceScaleFactor: 1 });
 
-  page.on('pageerror', (error) => {
-    pageErrors.push(error instanceof Error ? error.message : String(error));
-  });
-  page.on('response', (response) => {
-    if (recordingUnauthorized && response.status() === 401) {
-      unauthorizedAfterUnlock.push(`${response.request().method()} ${response.url()}`);
-    }
-  });
-
+  // 1. First run: locked, with the one-step sign-in instruction.
+  const tokenContext = await newContext();
+  const tokenPage = await tokenContext.newPage();
+  page = tokenPage;
+  const tokenWatch = watch(tokenPage, 'token');
   await page.goto(`${baseUrl}/`, { waitUntil: 'domcontentloaded' });
-  await page.getByText('Your daemon is locked', { exact: true }).waitFor({ timeout: 15_000 });
+  await page.getByRole('heading', { name: 'Sign in to OpenSUI' }).waitFor({ timeout: 15_000 });
+  await page.getByText('opensui link', { exact: true }).first().waitFor({ timeout: 5_000 });
   // Let the locked hydration settle so a request started before sign-in cannot race into the
   // post-unlock window and look like an authenticated-session authorization failure.
   await page.waitForLoadState('networkidle', { timeout: 8_000 }).catch(() => undefined);
   await page.screenshot({ path: path.join(artifactsDir, '01-locked.png'), fullPage: true });
 
+  // 2. One-click sign-in link in a fresh browser.
+  const linkContext = await newContext();
+  const linkPage = await linkContext.newPage();
+  page = linkPage;
+  const linkWatch = watch(linkPage, 'link');
+  const signInResponsePromise = linkPage.waitForResponse(
+    (response) => response.url().endsWith('/api/auth/sign-in') && response.request().method() === 'POST',
+    { timeout: 15_000 },
+  );
+  await linkPage.goto(signInUrl, { waitUntil: 'domcontentloaded' });
+  const signInResponse = await signInResponsePromise;
+  if (signInResponse.status() !== 200) {
+    throw new Error(`sign-in link redemption returned HTTP ${signInResponse.status()}`);
+  }
+  await waitForSignedInWorkspace(linkPage);
+  linkWatch.recording = true;
+  if ((await linkPage.evaluate(() => window.location.href)).includes('signin')) {
+    throw new Error('the sign-in code was left in the address bar');
+  }
+  await linkPage.screenshot({ path: path.join(artifactsDir, '04-signed-in-by-link.png'), fullPage: true });
+
+  // The same link is spent: another fresh browser gets the friendly lock screen.
+  const spentContext = await newContext();
+  const spentPage = await spentContext.newPage();
+  page = spentPage;
+  watch(spentPage, 'spent');
+  await spentPage.goto(signInUrl, { waitUntil: 'domcontentloaded' });
+  await spentPage.getByRole('heading', { name: 'Sign in to OpenSUI' }).waitFor({ timeout: 15_000 });
+  await spentPage.getByText(/expired or was already used/).first().waitFor({ timeout: 10_000 });
+  await spentPage.screenshot({ path: path.join(artifactsDir, '05-link-spent.png'), fullPage: true });
+  await spentContext.close();
+
+  // 3. The access-token fallback still unlocks, and the session persists across a reload.
+  page = tokenPage;
+  await page.getByRole('button', { name: 'Use an access token instead' }).click();
   const input = page.locator('input[name="daemon-token"]');
   await input.fill(token);
   const authResponsePromise = page.waitForResponse(
@@ -76,16 +132,14 @@ try {
   if (authResponse.status() !== 200) {
     throw new Error(`unlock session mint returned HTTP ${authResponse.status()}`);
   }
-  recordingUnauthorized = true;
+  tokenWatch.recording = true;
 
   await page.waitForSelector('input[name="daemon-token"]', { state: 'detached', timeout: 15_000 });
-  await page.waitForSelector('textarea[aria-label="Message"]', { state: 'attached', timeout: 15_000 });
-  await page.waitForFunction(() => document.querySelectorAll('canvas').length === 1, undefined, { timeout: 15_000 });
+  await waitForSignedInWorkspace(page);
   await page.screenshot({ path: path.join(artifactsDir, '02-unlocked.png'), fullPage: true });
 
   await page.reload({ waitUntil: 'domcontentloaded' });
-  await page.waitForSelector('textarea[aria-label="Message"]', { state: 'attached', timeout: 15_000 });
-  await page.waitForFunction(() => document.querySelectorAll('canvas').length === 1, undefined, { timeout: 15_000 });
+  await waitForSignedInWorkspace(page);
   if (await page.locator('input[name="daemon-token"]').count()) {
     throw new Error('daemon unlock form returned after reload; the HttpOnly session did not persist');
   }
@@ -103,15 +157,14 @@ try {
 }
 
 if (pageErrors.length > 0) {
-  const detail = redactSecret(pageErrors.join('\n'), token);
-  throw new Error(`uncaught browser page errors:\n${detail}`);
+  throw new Error(`uncaught browser page errors:\n${redactSecrets(pageErrors.join('\n'), secrets)}`);
 }
-if (unauthorizedAfterUnlock.length > 0) {
-  throw new Error(`observed ${unauthorizedAfterUnlock.length} HTTP 401 response(s) after unlocking`);
+if (unauthorizedAfterSignIn.length > 0) {
+  throw new Error(`observed ${unauthorizedAfterSignIn.length} HTTP 401 response(s) after signing in`);
 }
 if (failure) {
   const message = failure instanceof Error ? failure.message : String(failure);
-  throw new Error(redactSecret(message, token));
+  throw new Error(redactSecrets(message, secrets));
 }
 
-console.log('browser smoke passed: locked first run, token unlock, persistent session, one canvas, no page errors');
+console.log('browser smoke passed: locked first run, one-click sign-in link (then spent), token fallback, persistent session, one canvas, no page errors');
