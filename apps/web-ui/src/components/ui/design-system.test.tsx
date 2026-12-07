@@ -223,13 +223,36 @@ describe('ToastStack', () => {
 });
 
 describe('UnlockCard', () => {
+  it('copies the opensui link command through the non-secure-context clipboard fallback', async () => {
+    workspace.current = { state: { refreshing: false }, unlockDaemon: vi.fn(), refreshWorkspace: vi.fn() };
+    let copied = '';
+    const original = Object.getOwnPropertyDescriptor(document, 'execCommand');
+    Object.defineProperty(document, 'execCommand', {
+      configurable: true,
+      value: vi.fn(() => {
+        copied = document.activeElement instanceof HTMLTextAreaElement ? document.activeElement.value : '';
+        return true;
+      }),
+    });
+    try {
+      render(<UnlockCard />);
+      fireEvent.click(screen.getByRole('button', { name: 'Copy opensui link command' }));
+      expect(await screen.findByText('Copied')).toBeTruthy();
+      expect(copied).toBe('opensui link');
+    } finally {
+      if (original) Object.defineProperty(document, 'execCommand', original);
+      else delete (document as unknown as { execCommand?: unknown }).execCommand;
+    }
+  });
+
   it('explains an empty submit and a rejected token next to the field, and never keeps the token', async () => {
     const unlockDaemon = vi.fn().mockResolvedValue(false);
     workspace.current = { state: { refreshing: false }, unlockDaemon, refreshWorkspace: vi.fn() };
     render(<UnlockCard />);
+    expect(screen.getByText('opensui link')).toBeTruthy();
+    expect(screen.queryByLabelText('Daemon access token')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Use an access token instead' }));
     const field = screen.getByLabelText('Daemon access token') as HTMLInputElement;
-    expect(screen.getByText('opensui doctor')).toBeTruthy();
-    expect(screen.getByText('Daemon token file')).toBeTruthy();
     expect(screen.getByText('/var/lib/opensui/daemon.token')).toBeTruthy();
     expect(screen.queryByText(/sign in automatically/)).toBeNull();
 

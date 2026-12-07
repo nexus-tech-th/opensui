@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import QRCode from 'qrcode';
 import { Check, Copy, ExternalLink, LogOut, QrCode, RefreshCw, Smartphone, X } from 'lucide-react';
 import { useDialogFocus } from '../../hooks/useDialogFocus';
@@ -32,8 +32,8 @@ function qrImage(url: string): string {
 }
 
 function truncateMiddle(value: string): string {
-  if (value.length <= 58) return value;
-  return `${value.slice(0, 31)}…${value.slice(-22)}`;
+  // Sign-in URLs are secrets at every length: even a short demo or loopback URL is elided.
+  return `${value.slice(0, 31)}…${value.slice(-8)}`;
 }
 
 function linkFor(response: SignInLinksResponse, kind: SignInLink['kind']): SignInLink | null {
@@ -45,13 +45,13 @@ function countdownText(ms: number): string {
   return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
 }
 
-function tailscaleCopy(tailscale: TailscaleAccess): { title: string; body: string; tone: 'good' | 'warn' | 'bad' | 'neutral' } {
+function tailscaleCopy(tailscale: TailscaleAccess): { title: string; body: ReactNode; tone: 'good' | 'warn' | 'bad' | 'neutral' } {
   switch (tailscale.state) {
-    case 'ready': return { title: 'Tailscale is ready', body: 'Make a one-time sign-in link, then scan the QR code with your other device.', tone: 'good' };
-    case 'off': return { title: 'Tailscale is off', body: tailscale.detail ?? 'Turn Tailscale on, then refresh this panel.', tone: 'warn' };
-    case 'not_installed': return { title: 'Tailscale isn’t installed on this computer', body: 'Install Tailscale on this computer and sign in, then refresh this panel.', tone: 'warn' };
-    case 'not_connected': return { title: 'Tailscale isn’t connected', body: tailscale.detail ?? 'Sign this computer into Tailscale, then refresh this panel.', tone: 'warn' };
-    case 'error': return { title: 'Tailscale status couldn’t be checked', body: tailscale.detail ?? 'Try refreshing this panel.', tone: 'bad' };
+    case 'ready': return { title: 'Tailscale is ready', body: 'Open OpenSUI on your phone or another computer on your Tailscale network.', tone: 'good' };
+    case 'off': return { title: 'Tailscale is off', body: <>Access over Tailscale is turned off for this OpenSUI (<code className="md-inline-code">--tailscale off</code>).</>, tone: 'warn' };
+    case 'not_installed': return { title: 'Tailscale isn’t installed on this computer', body: "Install Tailscale on this computer and on your other device (it's free). OpenSUI finds it on its own, with nothing to set up.", tone: 'warn' };
+    case 'not_connected': return { title: 'Tailscale isn’t connected', body: <>Tailscale is installed but not connected. On the computer running OpenSUI, run <code className="md-inline-code">sudo tailscale up</code>.{tailscale.detail ? ` ${tailscale.detail}` : ''}</>, tone: 'warn' };
+    case 'error': return { title: 'Tailscale status couldn’t be checked', body: tailscale.detail ?? 'Tailscale status could not be checked.', tone: 'bad' };
   }
 }
 
@@ -67,9 +67,22 @@ export function OpenOnAnotherDevicePanel() {
   const [now, setNow] = useState(() => Date.now());
 
   const load = useCallback(() => {
+    if (state.connectionMode === 'connecting') {
+      setLoadState('loading');
+      return;
+    }
     if (demo) {
-      setAccess(DEMO_ACCESS);
+      // Offline exploration can preview every state with ?demo-tailscale=not_installed (and friends);
+      // the default remains the canned ready state required for a daemonless demo.
+      const requested = new URLSearchParams(window.location.search).get('demo-tailscale');
+      const previewState = ['ready', 'off', 'not_installed', 'not_connected', 'error'].includes(requested ?? '') ? requested as TailscaleAccess['state'] : 'ready';
+      const access = previewState === 'ready'
+        ? DEMO_ACCESS
+        : { ...DEMO_ACCESS, tailscale: { ...DEMO_ACCESS.tailscale, state: previewState, url: null, detail: previewState === 'error' ? 'Demo Tailscale error detail.' : null } };
+      const demoUrl = 'http://100.80.42.103:4310/#signin=demo_sign_in_code_012345';
+      setAccess(access);
       setLoadState('ready');
+      setMinted(previewState === 'ready' ? { url: demoUrl, qr: qrImage(demoUrl), expiresAt: Date.now() + 15 * 60_000 } : null);
       return;
     }
     setLoadState('loading');
@@ -82,7 +95,7 @@ export function OpenOnAnotherDevicePanel() {
         setAccess(null);
         setLoadState(error instanceof ApiError && (error.status === 404 || error.status === 405) ? 'unsupported' : 'error');
       });
-  }, [demo]);
+  }, [demo, state.connectionMode]);
 
   useEffect(load, [load]);
   useEffect(() => {
@@ -119,7 +132,7 @@ export function OpenOnAnotherDevicePanel() {
       })
       .catch((error: unknown) => {
         setNotice(error instanceof ApiError && (error.status === 404 || error.status === 405)
-          ? 'This daemon is older and doesn’t know sign-in links yet. Update OpenSUI on this computer.'
+          ? 'Opening on other devices needs a newer OpenSUI. Run opensui update on the computer running it.'
           : 'Couldn’t create a sign-in code. Try again.');
       })
       .finally(() => setBusy(null));
@@ -138,7 +151,7 @@ export function OpenOnAnotherDevicePanel() {
       })
       .catch((error: unknown) => {
         setNotice(error instanceof ApiError && (error.status === 404 || error.status === 405)
-          ? 'This daemon is older and doesn’t know sign-in links yet. Update OpenSUI on this computer.'
+          ? 'Opening on other devices needs a newer OpenSUI. Run opensui update on the computer running it.'
           : 'Couldn’t copy a sign-in link. Try again.');
       })
       .finally(() => setBusy(null));
@@ -178,14 +191,14 @@ export function OpenOnAnotherDevicePanel() {
             {demo && <span className="chip" data-tone="neutral">Demo preview</span>}
             {copy && <span className="chip" data-tone={copy.tone === 'neutral' ? undefined : copy.tone}>{tailscale?.state === 'ready' ? 'Ready' : 'Needs setup'}</span>}
           </div>
-          <p className="mt-1 text-sm text-ink-2">Use your tailnet address to open this same OpenSUI on a phone, tablet, or another computer.</p>
+          <p className="mt-1 text-sm text-ink-2">QR codes and one-time links for another browser or device.</p>
         </div>
       </div>
 
       {loadState === 'loading' && <div className="grid gap-2" aria-label="Loading remote access"><div className="h-4 animate-pulse rounded bg-sunken" /><div className="h-24 animate-pulse rounded-xl bg-sunken" /></div>}
       {loadState === 'unsupported' && (
         <p role="status" className="rounded-xl border border-line bg-sunken px-3 py-2.5 text-sm text-ink-2">
-          This daemon is older and doesn’t know sign-in links yet. Update OpenSUI on this computer, then try again.
+          Opening on other devices needs a newer OpenSUI. Run opensui update on the computer running it.
         </p>
       )}
       {loadState === 'error' && (
@@ -209,7 +222,7 @@ export function OpenOnAnotherDevicePanel() {
               {minted && !expired && (
                 <div className="grid justify-items-center gap-3">
                   <div className="rounded-2xl bg-white p-2 shadow-sm ring-1 ring-black/10">
-                    <img src={minted.qr} width="192" height="192" className="block size-48" alt="QR code for opening OpenSUI on another device" />
+                    <img src={minted.qr} width="176" height="176" className="block size-44" alt="QR code for opening OpenSUI on another device" />
                   </div>
                   <div className="flex w-full min-w-0 items-center gap-2 rounded-xl border border-line bg-panel px-2.5 py-2">
                     <code className="min-w-0 flex-1 font-mono text-xs break-all text-ink-2">{truncateMiddle(minted.url)}</code>
@@ -221,11 +234,12 @@ export function OpenOnAnotherDevicePanel() {
                     ><Copy className="size-4" aria-hidden /></button>
                   </div>
                   <p className="text-xs text-ink-3">Works once · expires in <span aria-hidden="true">{countdownText(minted.expiresAt - now)}</span></p>
+                  <p className="text-xs text-ink-3">The other device needs Tailscale signed in to the same network.</p>
                 </div>
               )}
               {minted && expired && (
                 <div className="grid justify-items-center gap-2 py-2 text-center">
-                  <p role="status" className="text-sm font-medium text-ink">This sign-in code expired.</p>
+                  <p role="status" className="text-sm font-medium text-ink">This code expired</p>
                   <button type="button" onClick={showSignInCode} disabled={busy !== null} className="cute-button h-10 px-4"><RefreshCw className="size-4" aria-hidden />New code</button>
                 </div>
               )}

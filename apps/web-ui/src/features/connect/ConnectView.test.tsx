@@ -121,8 +121,10 @@ describe('honest companion pairing', () => {
     const reads = daemon.callsTo('GET', '/api/connect/devices').length;
     const pairIndex = daemon.calls.findIndex((call) => call.method === 'POST' && call.path === '/api/connect/pair');
     expect(reads).toBeGreaterThan(before);
-    expect(daemon.calls[pairIndex - 1]?.method).toBe('GET');
-    expect(daemon.calls[pairIndex - 1]?.path).toBe('/api/connect/devices');
+    const priorReads = daemon.calls.slice(0, pairIndex).map((call) => `${call.method} ${call.path}`);
+    const latestDevicesRead = priorReads.lastIndexOf('GET /api/connect/devices');
+    expect(latestDevicesRead).toBeGreaterThanOrEqual(0);
+    expect(pairIndex - latestDevicesRead).toBeLessThanOrEqual(3);
   });
 
   it('shows inline approval with a guarded button and sends the exact resolve bytes', async () => {

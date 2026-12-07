@@ -363,7 +363,7 @@ describe('cooperative cancellation of workspace transitions', () => {
     await flush(30);
 
     const messages = harness.value().state.notices.map((notice) => notice.message).join('\n');
-    expect(messages).not.toContain('Unlocked —');
+    expect(messages).not.toContain('Signed in.');
     expect(JSON.stringify(harness.value().state.agents ?? [])).not.toContain('canary-never-dispatched');
     expect(isExplicitlyLocked()).toBe(false);
     harness.view.unmount();
@@ -486,7 +486,7 @@ describe('cooperative cancellation of workspace transitions', () => {
     await flush(30);
     expect(JSON.stringify(harness.value().state.agents ?? [])).not.toContain('stale-world-agent');
     const messages = harness.value().state.notices.map((notice) => notice.message).join('\n');
-    expect(messages.split('Unlocked —').length - 1).toBe(1);
+    expect(messages.split('Signed in.').length - 1).toBe(1);
     harness.view.unmount();
   }, 15000);
 
@@ -573,7 +573,7 @@ describe('serialized sign-out recovery', () => {
     expect(unlockResult).not.toBe(false);
     expect(JSON.stringify(harness.value().state.agents ?? [])).toContain('unlock-world-agent');
     const notices = harness.value().state.notices.map((notice) => notice.message);
-    expect(notices[notices.length - 1]).toContain('Unlocked —');
+    expect(notices[notices.length - 1]).toContain('Signed in.');
     expect(harness.value().state.connectionMode).toBe('live');
     harness.view.unmount();
   }, 15000);

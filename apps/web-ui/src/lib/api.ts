@@ -525,6 +525,8 @@ interface SendOptions {
   redactSecrets?: string[];
   /** Background pollers can observe auth failure without triggering a workspace-wide hydration. */
   suppressAuthFailure?: boolean;
+  /** Set when a 401 belongs to a public credential attempt and is not evidence about the current session. */
+  preserveAuthStateOnFailure?: boolean;
   /** World-scoped cancellation: auth operations carry their generation's abort signal. */
   signal?: AbortSignal;
 }
@@ -611,7 +613,7 @@ async function request<T>(path: string, init?: RequestInit, options: SendOptions
     error.code = details.code;
     error.projectId = details.projectId;
     error.slug = details.slug;
-    if (error.status === 401 || csrfRejected) {
+    if ((error.status === 401 || csrfRejected) && !options.preserveAuthStateOnFailure) {
       // A later central rehydrate must probe the daemon again rather than reusing stale auth memory
       // or a rejected memory-only bearer token. Ordinary permission/scope 403s are operation
       // failures, not evidence that the session died.
@@ -911,7 +913,7 @@ async function redeemSignInLinkCodeDirect(code: string, signal?: AbortSignal): P
     },
     // The exact code is scrubbed if a broken daemon or proxy echoes it, while the structured
     // sign_in_link_invalid code remains available so the lock screen can explain what happened.
-    { skipAuthorization: true, redactSecrets: [code], suppressAuthFailure: true, signal },
+    { skipAuthorization: true, redactSecrets: [code], suppressAuthFailure: true, preserveAuthStateOnFailure: true, signal },
   );
   if (signal) throwIfAuthWorldAbandoned(signal);
   applySessionDto(reply);
@@ -926,7 +928,9 @@ async function createSignInLinksDirect(signal?: AbortSignal): Promise<SignInLink
   const reply = await request<SignInLinksResponse>(
     '/api/auth/sign-in-links',
     { method: 'POST', body: '{}', headers: expectedBootHeaders() },
-    { signal },
+    // A failed mint must never surface server text: it could accidentally carry freshly generated
+    // one-time URLs. The status is enough for the panel's older-daemon and retry copy.
+    { signal, suppressErrorBody: true },
   );
   if (signal) throwIfAuthWorldAbandoned(signal);
   return reply;

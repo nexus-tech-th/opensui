@@ -307,7 +307,7 @@ export function CommandPalette() {
       },
       {
         id: 'action:open-another-device',
-        title: 'Open on another device',
+        title: 'Open on another device…',
         subtitle: 'QR and one-time sign-in link for your Tailscale address',
         keywords: 'open another device phone tablet qr tailscale sign in link remote access',
         icon: Smartphone,

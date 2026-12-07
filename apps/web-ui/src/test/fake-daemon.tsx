@@ -35,12 +35,14 @@ import type {
   ProviderCapability,
   ProviderCatalogEntry,
   ProviderInstance,
+  RemoteAccessStatus,
   Thread,
   ThreadMessage,
   TurnCheckpoint,
 } from '../types/protocol';
 
 const NOW = '2026-11-28T10:00:00.000Z';
+export const FAKE_SIGN_IN_CODE = 'fake_signin_code_0123456789';
 
 export function agent(overrides: Partial<Agent> = {}): Agent {
   return {
@@ -400,6 +402,10 @@ export function createFakeDaemon() {
     externalGroups: [] as ExternalChatGroupRecord[],
     externalMessages: {} as Record<string, ExternalChatMessageRecord[]>,
     pendingChannelActions: [] as PendingChannelActionRecord[],
+    remoteAccess: {
+      local_url: 'http://127.0.0.1:4310',
+      tailscale: { state: 'ready', url: 'http://100.80.42.103:4310', ipv4: '100.80.42.103', ipv6: null, dns_name: 'workstation.tailf7d9a2.ts.net', detail: null },
+    } as RemoteAccessStatus,
   };
   const calls: RecordedCall[] = [];
   let nextApplicationId = data.applications.length + 1;
@@ -407,6 +413,8 @@ export function createFakeDaemon() {
   let stampResponseWorld = false;
   let offline = false;
   let sessionActive = false;
+  let mintCounter = 0;
+  const activeSignInCodes = new Set<string>([FAKE_SIGN_IN_CODE]);
   const cancelledPairingSessions = new Set<string>();
   // The fake daemon is one process world per installation. Tests that model a restart,
   // restore, or replacement rotate the id explicitly; everything the daemon answers —
@@ -1235,6 +1243,38 @@ export function createFakeDaemon() {
       case 'POST /api/auth/logout':
         sessionActive = false;
         return json({ logged_out: true });
+      case 'POST /api/auth/sign-in': {
+        const code = typeof call.body === 'object' && call.body !== null ? String((call.body as { code?: unknown }).code ?? '') : '';
+        if (!activeSignInCodes.has(code)) return json({ error: 'sign_in_link_invalid', message: 'That sign-in link is invalid, expired, or already used.' }, 401);
+        activeSignInCodes.delete(code);
+        sessionActive = true;
+        return json({ session_id: 'fake_session', csrf_token: 'fake_csrf', expires_at: '2099-01-01T00:00:00.000Z' });
+      }
+      case 'POST /api/auth/sign-in-links': {
+        mintCounter += 1;
+        const tailscaleCode = `minted_tailscale_code_${mintCounter}_0123456789`;
+        const localCode = `minted_local_code_${mintCounter}_0123456789`;
+        activeSignInCodes.add(tailscaleCode);
+        activeSignInCodes.add(localCode);
+        const expiresAt = new Date(Date.now() + 900_000).toISOString();
+        const tailscaleUrl = data.remoteAccess.tailscale.state === 'ready' ? data.remoteAccess.tailscale.url : null;
+        return json({
+          expires_at: expiresAt,
+          ttl_seconds: 900,
+          links: [
+            ...(tailscaleUrl ? [{ kind: 'tailscale', url: `${tailscaleUrl}/#signin=${tailscaleCode}` }] : []),
+            { kind: 'local', url: `${data.remoteAccess.local_url}/#signin=${localCode}` },
+          ],
+          remote_access: data.remoteAccess,
+        });
+      }
+      case 'GET /api/remote-access':
+        return json(data.remoteAccess);
+      case 'POST /api/auth/sessions/revoke-all': {
+        const revoked = sessionActive ? 1 : 0;
+        sessionActive = false;
+        return json({ revoked });
+      }
       case 'GET /api/providers':
         return json(data.providers);
       case 'GET /api/agents':

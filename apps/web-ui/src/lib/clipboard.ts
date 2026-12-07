@@ -1,6 +1,7 @@
 /** Clipboard copy that also works on Tailscale HTTP origins, which are not secure contexts. */
 export async function copyText(text: string): Promise<boolean> {
-  if (typeof window !== 'undefined' && navigator.clipboard?.writeText) {
+  const secureEnough = typeof window !== 'undefined' && window.isSecureContext !== false;
+  if (secureEnough && navigator.clipboard?.writeText) {
     try {
       await navigator.clipboard.writeText(text);
       return true;
@@ -10,6 +11,9 @@ export async function copyText(text: string): Promise<boolean> {
   }
   if (typeof document === 'undefined') return false;
   const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const textSelection = active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement
+    ? { start: active.selectionStart, end: active.selectionEnd, direction: active.selectionDirection }
+    : null;
   const selection = window.getSelection()?.rangeCount ? window.getSelection()?.getRangeAt(0).cloneRange() : null;
   const scratch = document.createElement('textarea');
   scratch.value = text;
@@ -36,6 +40,9 @@ export async function copyText(text: string): Promise<boolean> {
   } finally {
     scratch.remove();
     if (active?.isConnected) active.focus({ preventScroll: true });
+    if (textSelection && (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement)) {
+      active.setSelectionRange(textSelection.start, textSelection.end, textSelection.direction ?? undefined);
+    }
     if (selection) {
       const current = window.getSelection();
       current?.removeAllRanges();
