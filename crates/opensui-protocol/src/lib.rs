@@ -1,3 +1,4 @@
+pub mod access;
 pub mod agent;
 pub mod applications;
 pub mod collaboration;
@@ -13,6 +14,7 @@ pub mod security;
 pub mod thread;
 pub mod ws;
 
+pub use access::*;
 pub use agent::*;
 pub use applications::*;
 pub use collaboration::*;

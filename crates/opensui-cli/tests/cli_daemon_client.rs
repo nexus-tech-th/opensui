@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::body::{to_bytes, Body};
@@ -28,6 +29,7 @@ struct RecordedRequest {
 struct MockState {
     token: &'static str,
     requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    sign_in_status: Arc<AtomicU16>,
 }
 
 struct MockDaemon {
@@ -38,17 +40,25 @@ struct MockDaemon {
 
 impl MockDaemon {
     async fn spawn() -> Self {
+        let listener = std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .expect("reserve mock daemon port");
+        let addr = listener.local_addr().expect("mock daemon addr");
+        drop(listener);
+        Self::spawn_at(addr).await
+    }
+
+    async fn spawn_at(addr: SocketAddr) -> Self {
         let state = MockState {
             token: TOKEN,
             requests: Arc::new(Mutex::new(Vec::new())),
+            sign_in_status: Arc::new(AtomicU16::new(StatusCode::OK.as_u16())),
         };
         let app = Router::new()
             .fallback(any(mock_handler))
             .with_state(state.clone());
-        let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        let listener = tokio::net::TcpListener::bind(addr)
             .await
             .expect("bind mock daemon");
-        let addr = listener.local_addr().expect("mock daemon addr");
         let join = tokio::spawn(async move {
             axum::serve(listener, app).await.expect("serve mock daemon");
         });
@@ -158,6 +168,19 @@ async fn mock_handler(State(state): State<MockState>, req: Request<Body>) -> Res
             StatusCode::OK,
             json!({"outcomes":[{"account":{"id":"acct-1","provider":"claude-code"},"error":null}]}),
         ),
+        ("POST", "/api/auth/sign-in-links") => {
+            let status = StatusCode::from_u16(state.sign_in_status.load(Ordering::SeqCst))
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            json_response(
+                status,
+                json!({
+                    "expires_at":"2026-12-07T10:15:00Z",
+                    "ttl_seconds":900,
+                    "links":[{"kind":"local","url":"http://127.0.0.1:4310/#signin=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}],
+                    "remote_access":{"local_url":"http://127.0.0.1:4310","tailscale":{"state":"off","url":null,"ipv4":null,"ipv6":null,"dns_name":null,"detail":null}}
+                }),
+            )
+        }
         ("POST", "/api/connect/pair") => json_response(
             StatusCode::CREATED,
             json!({
@@ -510,5 +533,84 @@ async fn init_creates_owner_only_data_dir_database_and_token_with_migrations() {
             .mode()
             & 0o777,
         0o600
+    );
+}
+
+fn write_test_token(data_dir: &Path) {
+    write_daemon_token(data_dir);
+}
+
+#[tokio::test]
+async fn link_wait_retries_connection_failures_at_about_half_second_cadence() {
+    let reserved = std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let addr = reserved.local_addr().unwrap();
+    drop(reserved);
+    let temp = tempfile::tempdir().unwrap();
+    write_test_token(temp.path());
+    let url = format!("http://{addr}");
+    let started = std::time::Instant::now();
+    let child = Command::new(env!("CARGO_BIN_EXE_opensui"))
+        .env("OPENSUI_DATA_DIR", temp.path())
+        .env("OPENSUI_DAEMON_URL", &url)
+        .args(["link", "--wait", "3", "--json"])
+        .output();
+    let delayed_server = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+        MockDaemon::spawn_at(addr).await
+    });
+    let (output, server) = tokio::join!(child, delayed_server);
+    let output = output.expect("run opensui link");
+    let server = server.expect("join delayed server");
+    assert_success(&output);
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(900),
+        "success before the next roughly-500ms retry cadence: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(server.requests().len(), 1);
+    assert_eq!(server.requests()[0].path, "/api/auth/sign-in-links");
+}
+
+#[tokio::test]
+async fn link_wait_does_not_retry_http_failures() {
+    let server = MockDaemon::spawn().await;
+    server
+        .state
+        .sign_in_status
+        .store(StatusCode::INTERNAL_SERVER_ERROR.as_u16(), Ordering::SeqCst);
+    let temp = tempfile::tempdir().unwrap();
+    write_test_token(temp.path());
+    let output = run_cli(temp.path(), &server.url, &["link", "--wait", "3", "--json"]).await;
+    assert!(!output.status.success());
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn link_wait_gives_up_at_the_deadline_with_operator_message() {
+    let reserved = std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let addr = reserved.local_addr().unwrap();
+    drop(reserved);
+    let temp = tempfile::tempdir().unwrap();
+    write_test_token(temp.path());
+    let started = std::time::Instant::now();
+    let output = run_cli(
+        temp.path(),
+        &format!("http://{addr}"),
+        &["link", "--wait", "1", "--json"],
+    )
+    .await;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("OpenSUI isn't running here"), "{stderr}");
+    assert!(stderr.contains("opensui service start"), "{stderr}");
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(950),
+        "deadline was not honored: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "wait did not give up promptly: {:?}",
+        started.elapsed()
     );
 }

@@ -54,7 +54,7 @@ Other channels:
 
 [packaging/homebrew/opensui.rb](packaging/homebrew/opensui.rb) is a maintainer formula template prepared for the future `nexus-tech-th/tap` publication. It is **not** a published Homebrew tap yet, so `brew install nexus-tech-th/tap/opensui` is not a current one-line install command. Once the tap is live, maintainers can publish the formula after replacing its zero-filled SHA-256 placeholders with the real release checksums.
 
-The installer detects headless servers, containers, WSL, SSH sessions, and GUI desktops; `--mode auto|server|desktop|cli` can override it. After installation use `opensui service status`, `opensui update`, and `opensui uninstall` for the service lifecycle. Read the full matrix, headless server playbook, Tailscale/Connect access patterns, security model, and fallback source build in [docs/INSTALL.md](docs/INSTALL.md).
+The installer detects headless servers, containers, WSL, SSH sessions, and GUI desktops; `--mode auto|server|desktop|cli` can override it. After installation use the printed one-click sign-in link, then manage the lifecycle with `opensui service status`, `opensui update`, and `opensui uninstall`. Read the full matrix, headless server playbook, Tailscale/Connect access patterns, security model, and fallback source build in [docs/INSTALL.md](docs/INSTALL.md).
 
 ## Prerequisites
 
@@ -89,13 +89,13 @@ cargo run -p opensui-cli -- init --build-ui
 cargo run -p opensui-cli -- serve --bind 127.0.0.1:4310
 ```
 
-Then open:
+`opensui serve` prints one-click sign-in links when attached to a terminal. Open the **On this computer** link; it works once, expires after 15 minutes, and creates a 30-day sliding browser session. If the machine is connected to Tailscale, the link for your other devices is printed too. To mint a fresh link later, run:
 
-```text
-http://127.0.0.1:4310/
+```bash
+cargo run -p opensui-cli -- link
 ```
 
-The loopback web app is served by the daemon. The first browser session is locked; the printed URL does not embed a sign-in token. In a second terminal, run `cargo run -p opensui-cli -- doctor`, open the **Daemon token file** path it prints (by default `~/.opensui/daemon.token`), and paste that token into the unlock card. The token is exchanged once for a same-site HttpOnly session cookie; API/WS access remains authenticated.
+You never need to paste the daemon token into the browser. API/WS access remains authenticated.
 
 Next, choose **Add existing project** and pick a folder you already work in. OpenSUI lists the git repositories it finds on the daemon host, or you can browse to any folder. Then choose **Summon a droplet here**. See [Add your first project](docs/INSTALL.md#add-your-first-project).
 
@@ -163,7 +163,7 @@ The data directory is created with mode `0700`; the token and SQLite database ar
 export OPENSUI_DATA_DIR=/path/to/opensui-data
 ```
 
-The CLI reads `<data-dir>/daemon.token` automatically and sends it as a bearer token to daemon API requests. It does not print the token. Do not commit, paste, or share this file. For a daemon on another loopback-compatible endpoint, set:
+The daemon token is for the CLI and scripts. The CLI reads `<data-dir>/daemon.token` automatically and uses it as a bearer token for daemon API requests, including minting browser sign-in links. It does not print the token. Do not commit, paste, or share this file; browser sign-in should use `opensui link` instead. For a daemon on another loopback-compatible endpoint, set:
 
 ```bash
 export OPENSUI_DAEMON_URL=http://127.0.0.1:4310

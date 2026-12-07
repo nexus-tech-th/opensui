@@ -51,6 +51,7 @@ hmac = "0.12"
 jsonschema = { version = "0.28", default-features = false }
 libc = "0.2"
 rand = "0.8"
+qrcode = { version = "0.14.1", default-features = false }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rustix = { version = "1", features = ["fs"] }

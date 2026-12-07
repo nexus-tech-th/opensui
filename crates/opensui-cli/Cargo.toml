@@ -27,6 +27,7 @@ opensui-relay.workspace = true
 opensui-sandbox.workspace = true
 opensui-server.workspace = true
 opensui-vault.workspace = true
+qrcode.workspace = true
 rand.workspace = true
 regex.workspace = true
 reqwest.workspace = true

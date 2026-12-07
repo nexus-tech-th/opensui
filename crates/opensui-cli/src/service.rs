@@ -20,6 +20,7 @@ pub struct ServiceInstallConfig {
     pub data_dir: PathBuf,
     pub bind: SocketAddr,
     pub allow_remote: bool,
+    pub tailscale_off: bool,
     pub relay_url: Option<String>,
     pub system: bool,
     pub allowed_hosts: Vec<String>,
@@ -34,6 +35,7 @@ pub struct ServiceInstallExtraOptions {
     pub service_user: Option<String>,
     pub service_group: Option<String>,
     pub use_system_data_dir_default: bool,
+    pub tailscale_off: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +100,7 @@ pub fn install_config_from_host_with_options(
         data_dir,
         bind,
         allow_remote,
+        tailscale_off: options.tailscale_off,
         relay_url,
         system,
         allowed_hosts,
@@ -268,6 +271,10 @@ fn service_command_args(config: &ServiceInstallConfig) -> Result<Vec<String>> {
     if config.allow_remote {
         args.push("--allow-remote".to_string());
     }
+    if config.tailscale_off {
+        args.push("--tailscale".to_string());
+        args.push("off".to_string());
+    }
     if let Some(relay_url) = &config.relay_url {
         args.push("--relay-url".to_string());
         args.push(relay_url.clone());
@@ -309,6 +316,44 @@ fn xml_escape(value: &str) -> String {
         }
     }
     escaped
+}
+
+pub fn user_service_installed() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        return launchd_plist_path(false)
+            .map(|path| path.exists())
+            .unwrap_or(false);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        systemd_unit_path(false)
+            .map(|path| path.is_file())
+            .unwrap_or(false)
+    }
+}
+
+pub fn nonlinux_user_service_active() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let uid = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .ok()
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        return !uid.is_empty()
+            && std::process::Command::new("launchctl")
+                .args(["print", &format!("gui/{uid}/dev.opensui.daemon")])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false);
+    }
+    #[allow(unreachable_code)]
+    false
 }
 
 pub async fn install_service(
@@ -773,6 +818,7 @@ mod tests {
             data_dir: PathBuf::from("/home/alice/.opensui"),
             bind: "127.0.0.1:4310".parse().unwrap(),
             allow_remote: false,
+            tailscale_off: false,
             relay_url: Some("wss://relay.example.com/opensui".to_string()),
             system: false,
             allowed_hosts: vec![],
@@ -793,6 +839,10 @@ mod tests {
         assert!(unit.contains("NoNewPrivileges=yes"));
         assert!(unit.contains("PrivateTmp=yes"));
         assert!(unit.contains("UMask=0077"));
+        assert!(!unit.contains("--tailscale"));
+        cfg.tailscale_off = true;
+        let off_unit = render_systemd_unit(&cfg).unwrap();
+        assert!(off_unit.contains("\"--tailscale\" \"off\""), "{off_unit}");
         assert!(unit.contains("Restart=on-failure"));
         assert!(unit.contains("RestartSec=3"));
         assert!(unit.contains("WantedBy=default.target"));
@@ -810,6 +860,18 @@ mod tests {
             plist.contains("<string>/Users/alice/Library/Logs/opensui/opensui.stdout.log</string>")
         );
         assert!(plist.contains("<string>wss://relay.example.com/opensui</string>"));
+        assert!(!plist.contains("<string>--tailscale</string>"));
+        let mut off_cfg = config();
+        off_cfg.tailscale_off = true;
+        let off_plist =
+            render_launchd_plist(&off_cfg, Path::new("/Users/alice/Library/Logs/opensui")).unwrap();
+        assert!(
+            off_plist.contains(
+                "<string>--tailscale</string>
+        <string>off</string>"
+            ),
+            "{off_plist}"
+        );
     }
 
     #[test]

@@ -6,12 +6,17 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use opensui_acp::{AcpRegistryManager, ProviderRegistry};
+use opensui_cli::access::{
+    desktop_browser_session, render_qr_half_blocks, render_sign_in_block, update_restart_decision,
+    SignInEnvironment, UpdateRestartDecision,
+};
 use opensui_cli::bootstrap::{
     ai_cli_probes, git_available, initialize_data_dir, inspect_migration_count,
     load_or_create_daemon_token, resolve_data_dir,
 };
 use opensui_cli::client::{
-    encode_uri_component, probe_health, redact_secret_text, DaemonClient, DEFAULT_DAEMON_URL,
+    encode_uri_component, probe_health, redact_secret_text, DaemonClient, DaemonErrorKind,
+    DEFAULT_DAEMON_URL,
 };
 use opensui_cli::env_detect::{
     detect_environment, detect_environment_from, EnvironmentProbe, EnvironmentProfile,
@@ -63,6 +68,9 @@ enum Commands {
         /// Override installation guidance for this host profile
         #[arg(long, value_enum, default_value_t = InstallProfile::Auto)]
         profile: InstallProfile,
+        /// Suppress the copy-and-paste next-steps block (used by installers)
+        #[arg(long, default_value_t = false)]
+        no_next_steps: bool,
     },
     /// Start the headless OpenSUI Rust daemon (HTTP + WebSocket + Control-Plane MCP)
     Serve {
@@ -81,6 +89,9 @@ enum Commands {
             value_delimiter = ','
         )]
         allowed_hosts: Vec<String>,
+        /// Automatic Tailscale listener access (auto discovers tailscale when running)
+        #[arg(long, value_enum, env = "OPENSUI_TAILSCALE", default_value_t = TailscaleCliMode::Auto)]
+        tailscale: TailscaleCliMode,
     },
     /// Install, start, inspect, and remove the OpenSUI background service
     Service {
@@ -99,6 +110,9 @@ enum Commands {
         /// GitHub release repository in owner/name form
         #[arg(long, default_value = DEFAULT_RELEASE_REPOSITORY)]
         repo: String,
+        /// Do not restart an active user service after replacing the binary
+        #[arg(long, default_value_t = false)]
+        no_restart: bool,
     },
     /// Safely remove the service and current binary while preserving user data by default
     Uninstall {
@@ -130,6 +144,30 @@ enum Commands {
     Doctor,
     /// Print a concise live daemon control-plane dashboard
     Status,
+    /// Print one-click browser sign-in links for this daemon
+    Link {
+        /// Print the raw sign-in-links JSON response
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        /// Also render the preferred sign-in link as a terminal QR code
+        #[arg(long, default_value_t = false)]
+        qr: bool,
+        /// Retry while the daemon starts, up to this many seconds
+        #[arg(long, default_value_t = 0)]
+        wait: u64,
+    },
+    /// Print one-click sign-in links and open the local link on desktop sessions
+    Open {
+        /// Retry while the daemon starts, up to this many seconds
+        #[arg(long, default_value_t = 0)]
+        wait: u64,
+    },
+    /// Sign out browser sessions on this daemon
+    Signout {
+        /// Revoke every browser session, including the caller
+        #[arg(long, required = true, default_value_t = false)]
+        all: bool,
+    },
     /// Manage provider instances, credentials, and interactive provider login
     Provider {
         #[command(subcommand)]
@@ -219,6 +257,21 @@ enum Commands {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum TailscaleCliMode {
+    Auto,
+    Off,
+}
+
+impl TailscaleCliMode {
+    fn server_mode(self) -> opensui_server::remote_access::TailscaleMode {
+        match self {
+            Self::Auto => opensui_server::remote_access::TailscaleMode::Auto,
+            Self::Off => opensui_server::remote_access::TailscaleMode::Off,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum InstallProfile {
     Auto,
     Server,
@@ -269,6 +322,9 @@ enum ServiceAction {
         /// Print the generated unit/plist without installing it
         #[arg(long, default_value_t = false)]
         print_unit: bool,
+        /// Automatic Tailscale listener access written into the service invocation
+        #[arg(long, value_enum, env = "OPENSUI_TAILSCALE", default_value_t = TailscaleCliMode::Auto)]
+        tailscale: TailscaleCliMode,
     },
     Start {
         #[arg(long, default_value_t = false)]
@@ -674,7 +730,11 @@ async fn main() -> Result<()> {
     let db_path = data_dir.join("state.sqlite");
 
     match cli.command {
-        Commands::Init { build_ui, profile } => cmd_init(&data_dir, build_ui, profile).await?,
+        Commands::Init {
+            build_ui,
+            profile,
+            no_next_steps,
+        } => cmd_init(&data_dir, build_ui, profile, no_next_steps).await?,
         Commands::Acp { action } => cmd_acp(&data_dir, action).await?,
         Commands::Apps { action } => applications::run(&daemon_client(&data_dir)?, action).await?,
         Commands::Doctor => cmd_doctor(&data_dir).await?,
@@ -683,13 +743,25 @@ async fn main() -> Result<()> {
             allow_remote,
             relay_url,
             allowed_hosts,
-        } => cmd_serve(&data_dir, bind, allow_remote, relay_url, allowed_hosts).await?,
+            tailscale,
+        } => {
+            cmd_serve(
+                &data_dir,
+                bind,
+                allow_remote,
+                relay_url,
+                allowed_hosts,
+                tailscale,
+            )
+            .await?
+        }
         Commands::Service { action } => cmd_service(&data_dir, data_dir_explicit, action).await?,
         Commands::Update {
             check,
             version,
             repo,
-        } => cmd_update(check, version, repo).await?,
+            no_restart,
+        } => cmd_update(&data_dir, check, version, repo, no_restart).await?,
         Commands::Uninstall {
             yes,
             purge_data,
@@ -697,6 +769,9 @@ async fn main() -> Result<()> {
             force,
         } => cmd_uninstall(&data_dir, yes, purge_data, system, force).await?,
         Commands::Status => cmd_status(&daemon_client(&data_dir)?).await?,
+        Commands::Link { json, qr, wait } => cmd_link(&data_dir, wait, json, qr, false).await?,
+        Commands::Open { wait } => cmd_link(&data_dir, wait, false, false, true).await?,
+        Commands::Signout { all } => cmd_signout_all(&daemon_client(&data_dir)?, all).await?,
         Commands::Provider { action } => cmd_provider(&data_dir, action).await?,
         Commands::Agent { action } => match action {
             AgentAction::List {
@@ -952,16 +1027,18 @@ fn print_profile_next_steps(report: &EnvironmentReport) {
     println!("Next steps — copy and paste:");
     if report.profile == EnvironmentProfile::Desktop {
         println!("  opensui serve");
-        println!("  open http://127.0.0.1:4310/");
-        println!("  opensui pair start");
     } else {
         println!("  opensui service install --start");
-        println!("  ssh -N -L 4310:127.0.0.1:4310 <user>@<host>");
-        println!("  opensui pair start");
     }
+    println!("  opensui link");
 }
 
-async fn cmd_init(data_dir: &Path, build_ui: bool, profile: InstallProfile) -> Result<()> {
+async fn cmd_init(
+    data_dir: &Path,
+    build_ui: bool,
+    profile: InstallProfile,
+    no_next_steps: bool,
+) -> Result<()> {
     if build_ui {
         println!("Building OpenSUI web UI with pnpm...");
     }
@@ -996,8 +1073,10 @@ async fn cmd_init(data_dir: &Path, build_ui: bool, profile: InstallProfile) -> R
         );
     }
     print_environment_readiness().await;
-    println!();
-    print_profile_next_steps(&environment);
+    if !no_next_steps {
+        println!();
+        print_profile_next_steps(&environment);
+    }
     Ok(())
 }
 
@@ -1168,12 +1247,14 @@ async fn cmd_service(
             system,
             start,
             print_unit,
+            tailscale,
         } => {
             let options = service::ServiceInstallExtraOptions {
                 allowed_hosts,
                 service_user,
                 service_group,
                 use_system_data_dir_default: system && !data_dir_explicit,
+                tailscale_off: tailscale == TailscaleCliMode::Off,
             };
             let config = service::install_config_from_host_with_options(
                 data_dir,
@@ -1205,7 +1286,13 @@ async fn cmd_service(
     Ok(())
 }
 
-async fn cmd_update(check: bool, version: Option<String>, repo: String) -> Result<()> {
+async fn cmd_update(
+    data_dir: &Path,
+    check: bool,
+    version: Option<String>,
+    repo: String,
+    no_restart: bool,
+) -> Result<()> {
     let options = SelfUpdateOptions::for_current_executable(version, repo, check)?;
     let outcome = perform_self_update(&options).await?;
     let latest = &outcome.check.target_version;
@@ -1222,19 +1309,98 @@ async fn cmd_update(check: bool, version: Option<String>, repo: String) -> Resul
                 outcome.check.current_version
             );
         }
-    } else if outcome.updated {
+        return Ok(());
+    }
+    if outcome.updated {
         println!(
             "OpenSUI updated: {} → {} ({} verified bytes)",
             outcome.check.current_version, latest, outcome.installed_bytes
         );
-        println!("Restart any running OpenSUI service to use the new binary.");
     } else {
         println!(
             "OpenSUI {} is already at {}; no replacement was needed.",
             outcome.check.current_version, latest
         );
     }
+
+    let user_installed = service::user_service_installed();
+    let user_active = user_installed && systemd_service_active(false).await;
+    let system_active = systemd_service_active(true).await;
+    match update_restart_decision(
+        outcome.updated,
+        no_restart,
+        user_installed,
+        user_active,
+        system_active,
+    ) {
+        UpdateRestartDecision::RestartUserService => {
+            print_service_lines(service::restart_service(false).await?);
+            if wait_for_daemon_health(30).await && stdout_is_terminal() {
+                if let Ok(links) = fetch_sign_in_links(data_dir, 0).await {
+                    print!(
+                        "{}",
+                        render_sign_in_block(&links, &SignInEnvironment::from_env())
+                    );
+                }
+            }
+        }
+        UpdateRestartDecision::PrintSystemRestartHint => {
+            println!("Run: sudo opensui service restart --system");
+        }
+        UpdateRestartDecision::KeepGenericRestartHint => {
+            println!("Restart any running OpenSUI service to use the new binary.");
+        }
+    }
     Ok(())
+}
+
+async fn systemd_service_active(system: bool) -> bool {
+    if !cfg!(target_os = "linux") {
+        return !system && service::nonlinux_user_service_active();
+    }
+    let mut command = tokio::process::Command::new("systemctl");
+    if !system {
+        command.arg("--user");
+    }
+    command
+        .args(["is-active", "--quiet", service::SYSTEMD_UNIT_FILE])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    command
+        .status()
+        .await
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+fn daemon_url_from_env() -> String {
+    std::env::var("OPENSUI_DAEMON_URL")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_DAEMON_URL.to_string())
+}
+
+async fn wait_for_daemon_health(seconds: u64) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+    loop {
+        if probe_health(&daemon_url_from_env())
+            .await
+            .map(|health| str_field(&health, "status", "") == "ok")
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
+fn stdout_is_terminal() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdout().is_terminal()
 }
 
 async fn cmd_uninstall(
@@ -1381,6 +1547,22 @@ async fn cmd_doctor(data_dir: &Path) -> Result<()> {
     );
 
     print_environment_readiness().await;
+    match opensui_server::remote_access::probe_tailscale_cli().await {
+        opensui_server::remote_access::TailscaleProbeResult::Running(node) => println!(
+            "  Tailscale:            [READY] {}",
+            node.ipv4
+                .or(node.ipv6)
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| "connected".to_string())
+        ),
+        opensui_server::remote_access::TailscaleProbeResult::NotInstalled => {
+            println!("  Tailscale:            [NOT INSTALLED]")
+        }
+        opensui_server::remote_access::TailscaleProbeResult::NotConnected { detail } => println!(
+            "  Tailscale:            [NOT CONNECTED] {}",
+            inline_text(&detail, 100)
+        ),
+    }
     let web_ui = detect_web_ui_mode(data_dir);
     println!(
         "  Web UI PWA:          [{}] {}",
@@ -1401,6 +1583,7 @@ async fn cmd_serve(
     allow_remote: bool,
     relay_url: Option<String>,
     allowed_hosts: Vec<String>,
+    tailscale: TailscaleCliMode,
 ) -> Result<()> {
     if !bind.ip().is_loopback() && !allow_remote {
         anyhow::bail!(
@@ -1451,8 +1634,147 @@ async fn cmd_serve(
         "Daemon authentication enabled; token file: {}",
         data_dir.join("daemon.token").display()
     );
-    opensui_server::serve_with_web_dist_and_allowed_hosts(bind, engine, web_dist, allowed_hosts)
-        .await?;
+    let mut options = opensui_server::ServeOptions::new(bind, engine);
+    options.web_dist = web_dist;
+    options.allowed_hosts = allowed_hosts;
+    options.tailscale_mode = tailscale.server_mode();
+    opensui_server::serve_with_options_ready_callback(options, |ready| {
+        if stdout_is_terminal() {
+            let links = serde_json::to_value(ready.mint_sign_in_links()).unwrap_or(Value::Null);
+            print!(
+                "{}",
+                render_sign_in_block(&links, &SignInEnvironment::from_env())
+            );
+        } else {
+            println!("Sign in: run `opensui link`");
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+fn access_daemon_client(data_dir: &Path) -> Result<DaemonClient> {
+    match DaemonClient::from_env(data_dir) {
+        Ok(client) => Ok(client),
+        Err(err) => {
+            let mut message = err.to_string();
+            if err.kind() == DaemonErrorKind::MissingToken
+                && Path::new("/var/lib/opensui/daemon.token").exists()
+            {
+                message.push_str(
+                    "
+Hint: sudo opensui --data-dir /var/lib/opensui link",
+                );
+            }
+            Err(anyhow::anyhow!(message))
+        }
+    }
+}
+
+async fn fetch_sign_in_links(data_dir: &Path, wait_seconds: u64) -> Result<Value> {
+    let client = access_daemon_client(data_dir)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_seconds);
+    loop {
+        match client.post_empty("/api/auth/sign-in-links").await {
+            Ok(value) => return Ok(value),
+            Err(err) => {
+                let retry = err.kind() == DaemonErrorKind::Unreachable
+                    && std::time::Instant::now() < deadline;
+                if retry {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    continue;
+                }
+                if err.kind() == DaemonErrorKind::Unreachable {
+                    anyhow::bail!(
+                        "OpenSUI isn't running here. Start it with `opensui service start` (or `opensui serve`), then run `opensui link` again."
+                    );
+                }
+                return Err(err.into());
+            }
+        }
+    }
+}
+
+async fn cmd_link(
+    data_dir: &Path,
+    wait_seconds: u64,
+    json_output: bool,
+    qr: bool,
+    open_browser: bool,
+) -> Result<()> {
+    let response = fetch_sign_in_links(data_dir, wait_seconds).await?;
+    if json_output {
+        println!("{}", serde_json::to_string(&response)?);
+        return Ok(());
+    }
+    print!(
+        "{}",
+        render_sign_in_block(&response, &SignInEnvironment::from_env())
+    );
+    let preferred = response
+        .get("links")
+        .and_then(Value::as_array)
+        .and_then(|links| {
+            links
+                .iter()
+                .find(|link| str_field(link, "kind", "") == "tailscale")
+                .or_else(|| {
+                    links
+                        .iter()
+                        .find(|link| str_field(link, "kind", "") == "local")
+                })
+        })
+        .and_then(|link| link.get("url"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if qr {
+        if let Some(url) = &preferred {
+            println!();
+            print!("{}", render_qr_half_blocks(url)?);
+        }
+    }
+    if open_browser && desktop_browser_session() {
+        if let Some(local) = response
+            .get("links")
+            .and_then(Value::as_array)
+            .and_then(|links| {
+                links
+                    .iter()
+                    .find(|link| str_field(link, "kind", "") == "local")
+            })
+            .and_then(|link| link.get("url"))
+            .and_then(Value::as_str)
+        {
+            open_in_browser(local);
+        }
+    }
+    Ok(())
+}
+
+fn open_in_browser(url: &str) {
+    let result = if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg(url).spawn()
+    } else if cfg!(windows) {
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn()
+    } else {
+        std::process::Command::new("xdg-open").arg(url).spawn()
+    };
+    if let Err(err) = result {
+        eprintln!("Could not open the browser automatically: {err}");
+    }
+}
+
+async fn cmd_signout_all(client: &DaemonClient, all: bool) -> Result<()> {
+    if !all {
+        anyhow::bail!("pass --all to revoke every browser session");
+    }
+    let response = client.post_empty("/api/auth/sessions/revoke-all").await?;
+    println!(
+        "Signed out {} browser session(s).",
+        response.get("revoked").and_then(Value::as_u64).unwrap_or(0)
+    );
     Ok(())
 }
 
@@ -1465,6 +1787,12 @@ async fn cmd_status(client: &DaemonClient) -> Result<()> {
         client.get("/api/sandbox/capabilities"),
         client.get("/api/quota/limits"),
     )?;
+    // Older daemons do not expose /api/remote-access. Status must remain useful
+    // against them; new daemons replace this fallback with the real state.
+    let remote = client
+        .get("/api/remote-access")
+        .await
+        .unwrap_or_else(|_| serde_json::json!({"tailscale":{"state":"unavailable","url":null}}));
 
     let agent_items = agents.as_array().cloned().unwrap_or_default();
     let active_agents = agent_items
@@ -1490,6 +1818,16 @@ async fn cmd_status(client: &DaemonClient) -> Result<()> {
         str_field(&health, "version", "unknown"),
         client.base_url()
     );
+    let tailscale = remote.get("tailscale").cloned().unwrap_or(Value::Null);
+    let remote_text = match str_field(&tailscale, "state", "unknown") {
+        "ready" => format!("Tailscale {}", str_field(&tailscale, "url", "ready")),
+        "not_installed" => "Tailscale not installed".to_string(),
+        "not_connected" => "Tailscale not connected".to_string(),
+        "off" => "Tailscale off".to_string(),
+        "error" => "Tailscale error".to_string(),
+        other => format!("Tailscale {other}"),
+    };
+    println!("  Remote      {remote_text}");
     println!(
         "  Agents      {} total · {} active",
         agent_items.len(),

@@ -180,13 +180,16 @@ mkdir -p "$RELEASE_DIR" "$STAGING_DIR"
 
 cat >"$STAGING_DIR/opensui" <<'FAKEBIN'
 #!/bin/sh
+if [ -n "${OPENSUI_FAKE_ARGV_LOG:-}" ]; then
+    printf '%s\n' "$*" >>"$OPENSUI_FAKE_ARGV_LOG"
+fi
 if [ "${1:-}" = "init" ]; then
     if [ -n "${OPENSUI_FAKE_INIT_LOG:-}" ]; then
         printf 'fake init executed\n' >>"$OPENSUI_FAKE_INIT_LOG"
     fi
     exit 0
 fi
-if [ "${1:-}" = "service" ]; then
+if [ "${1:-}" = "service" ] || [ "${1:-}" = "link" ] || [ "${1:-}" = "open" ]; then
     exit 0
 fi
 printf 'fake opensui executable\n'
@@ -244,7 +247,7 @@ INIT_LOG="$TMPROOT/fake-init.log"
 if ! env -i PATH="$TEST_PATH" HOME="$TEST_HOME" \
     OPENSUI_TEST_CONTAINER=0 OPENSUI_TEST_WSL=0 SSH_CONNECTION= DISPLAY= WAYLAND_DISPLAY= \
     OPENSUI_INSTALL_BASE_URL="$BASE_URL" OPENSUI_FAKE_INIT_LOG="$INIT_LOG" \
-    sh "$INSTALLER" --prefix "$GOOD_PREFIX" --no-modify-path --mode server --version "$VERSION" \
+    sh "$INSTALLER" --prefix "$GOOD_PREFIX" --no-modify-path --mode server --version "$VERSION" --no-service \
     >"$GOOD_OUT" 2>"$GOOD_ERR"; then
     cat "$GOOD_OUT" >&2 || true
     cat "$GOOD_ERR" >&2 || true
@@ -267,7 +270,7 @@ WEIRD_ERR="$TMPROOT/weird-install.err"
 if ! env -i PATH="$TEST_PATH" HOME="$TEST_HOME" \
     OPENSUI_TEST_CONTAINER=0 OPENSUI_TEST_WSL=0 SSH_CONNECTION= DISPLAY= WAYLAND_DISPLAY= \
     OPENSUI_INSTALL_BASE_URL="$BASE_URL" \
-    sh "$INSTALLER" --prefix "$WEIRD_PREFIX" --mode server --version "$VERSION" \
+    sh "$INSTALLER" --prefix "$WEIRD_PREFIX" --mode server --version "$VERSION" --no-service \
     >"$WEIRD_OUT" 2>"$WEIRD_ERR"; then
     cat "$WEIRD_OUT" >&2 || true
     cat "$WEIRD_ERR" >&2 || true
@@ -311,7 +314,7 @@ BAD_ERR="$TMPROOT/bad-install.err"
 if env -i PATH="$TEST_PATH" HOME="$TEST_HOME" \
     OPENSUI_TEST_CONTAINER=0 OPENSUI_TEST_WSL=0 SSH_CONNECTION= DISPLAY= WAYLAND_DISPLAY= \
     OPENSUI_INSTALL_BASE_URL="$BASE_URL" \
-    sh "$INSTALLER" --prefix "$BAD_PREFIX" --no-modify-path --mode server --version "$VERSION" \
+    sh "$INSTALLER" --prefix "$BAD_PREFIX" --no-modify-path --mode server --version "$VERSION" --no-service \
     >"$BAD_OUT" 2>"$BAD_ERR"; then
     cat "$BAD_OUT" >&2 || true
     fail 'tampered archive unexpectedly installed successfully'
@@ -342,7 +345,7 @@ LINK_ERR="$TMPROOT/link-install.err"
 if env -i PATH="$TEST_PATH" HOME="$TEST_HOME" \
     OPENSUI_TEST_CONTAINER=0 OPENSUI_TEST_WSL=0 SSH_CONNECTION= DISPLAY= WAYLAND_DISPLAY= \
     OPENSUI_INSTALL_BASE_URL="$BASE_URL" \
-    sh "$INSTALLER" --prefix "$LINK_PREFIX" --no-modify-path --mode server --version "$VERSION" \
+    sh "$INSTALLER" --prefix "$LINK_PREFIX" --no-service --no-modify-path --mode server --version "$VERSION" \
     >"$LINK_OUT" 2>"$LINK_ERR"; then
     cat "$LINK_OUT" >&2 || true
     fail 'symlink archive unexpectedly installed successfully'
@@ -378,7 +381,7 @@ COUNT_ERR="$TMPROOT/count-install.err"
 if env -i PATH="$TEST_PATH" HOME="$TEST_HOME" \
     OPENSUI_TEST_CONTAINER=0 OPENSUI_TEST_WSL=0 SSH_CONNECTION= DISPLAY= WAYLAND_DISPLAY= \
     OPENSUI_INSTALL_BASE_URL="$BASE_URL" \
-    sh "$INSTALLER" --prefix "$COUNT_PREFIX" --no-modify-path --mode server --version "$VERSION" \
+    sh "$INSTALLER" --prefix "$COUNT_PREFIX" --no-modify-path --mode server --version "$VERSION" --no-service \
     >"$COUNT_OUT" 2>"$COUNT_ERR"; then
     cat "$COUNT_OUT" >&2 || true
     fail 'overpopulated archive unexpectedly installed successfully'
@@ -386,5 +389,38 @@ fi
 assert_grep 'exceeding the 16-entry safety cap' "$COUNT_ERR"
 [[ ! -e "$COUNT_PREFIX/opensui" ]] || fail 'overpopulated archive member was installed'
 pass 'checksum-valid overpopulated archive fails closed before extraction'
+
+# Restore the checksum-valid fake release after the archive hardening cases.
+rm -f "$STAGING_DIR/opensui"
+cp "$GOOD_PREFIX/opensui" "$STAGING_DIR/opensui"
+chmod 0755 "$STAGING_DIR/opensui"
+rm -f "$RELEASE_DIR/$ARCHIVE_NAME"
+tar -czf "$RELEASE_DIR/$ARCHIVE_NAME" -C "$STAGING_DIR" opensui
+printf '%s  %s
+' "$(sha256sum "$RELEASE_DIR/$ARCHIVE_NAME" | awk '{print $1}')" "$ARCHIVE_NAME" >"$RELEASE_DIR/SHA256SUMS.txt"
+
+# The automatic service path uses only the fake binary and records exact argv order.
+SERVICE_PREFIX="$TMPROOT/service-bin"
+SERVICE_OUT="$TMPROOT/service-install.out"
+SERVICE_ERR="$TMPROOT/service-install.err"
+ARGV_LOG="$TMPROOT/service-argv.log"
+if ! env -i PATH="$TEST_PATH" HOME="$TEST_HOME"     OPENSUI_TEST_CONTAINER=0 OPENSUI_TEST_WSL=0 SSH_CONNECTION= DISPLAY= WAYLAND_DISPLAY=     OPENSUI_INSTALL_BASE_URL="$BASE_URL" OPENSUI_FAKE_ARGV_LOG="$ARGV_LOG"     sh "$INSTALLER" --prefix "$SERVICE_PREFIX" --no-modify-path --mode server --version "$VERSION"     >"$SERVICE_OUT" 2>"$SERVICE_ERR"; then
+    cat "$SERVICE_OUT" >&2 || true
+    cat "$SERVICE_ERR" >&2 || true
+    fail 'automatic service-path installation exited non-zero'
+fi
+python3 - "$ARGV_LOG" <<'PYCHECK'
+import pathlib
+import sys
+lines = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+expected = ["init --no-next-steps", "service install --start", "link --wait 30"]
+if lines[:3] != expected:
+    print(f"unexpected fake argv order: {lines!r}", file=sys.stderr)
+    sys.exit(1)
+PYCHECK
+if grep -q 'ssh -N -L\|pair start' "$SERVICE_OUT"; then
+    fail 'installer next steps still contain ssh tunnel or pair start'
+fi
+pass 'automatic service path invokes init, service install, and link through the fake binary'
 
 printf '\nAll %d installer end-to-end tests passed.\n' "$TESTS_PASSED"
