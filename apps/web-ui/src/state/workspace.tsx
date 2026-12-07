@@ -6,14 +6,17 @@ import {
   useMemo,
   useReducer,
   useRef,
+  useState,
   type ReactNode,
 } from 'react';
 import { api, ApiError, isOfflineQueueReceipt, isUnauthorizedError, websocketUrl, WorldMismatchError } from '../lib/api';
 import { ensureRuntimeConfig, setExplicitlyLocked, setSessionToken } from '../lib/runtime-config';
+import { clearPendingSignInCode } from '../lib/sign-in-link';
 import { flushOfflineOutbox } from '../lib/offline-outbox';
 import { isTauriRuntime, TAURI_EVENT_AGENTS_PAUSED, TAURI_EVENT_OPEN_NEEDS_YOU, TAURI_EVENT_OPEN_ROUTE, useTauriEvent } from '../lib/tauri';
 import { isInternalHashRoute } from '../lib/router';
 import { shouldReplaceCachedGuide, verifiableHeadsMatch } from '../lib/pr-guide-head';
+import { takeSignInLinkRedeemed } from '../lib/sign-in-link';
 import {
   createDemoContextPack,
   createDemoForgePrGuide,
@@ -85,6 +88,7 @@ import type {
   WsServerEvent,
 } from '../types/protocol';
 import {
+  createLockedHydrationResult,
   describeError,
   isDaemonHealthy,
   loadThreadData,
@@ -192,6 +196,8 @@ interface WorkspaceContextValue {
   removeProject: (projectId: string) => void;
   unlockDaemon: (token: string, remember: boolean) => Promise<boolean>;
   signOut: () => Promise<boolean>;
+  /** Revokes every browser session. A confirmed server revocation locks this browser unconditionally. */
+  signOutEverywhere: () => Promise<boolean>;
   probeQuotaNow: () => Promise<boolean>;
   syncAcpRegistry: () => Promise<boolean>;
   regenerateWiki: () => Promise<boolean>;
@@ -338,6 +344,12 @@ function isTerminalPairingOutcome(outcome: { status: string; resolved_at?: strin
 
 export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [state, dispatch] = useReducer(workspaceReducer, undefined, createInitialWorkspaceState);
+  // Incremented when an auth transition fails but the workspace remains live. The websocket
+  // effect depends on it, forcing a fresh connection whose captured epoch matches the still-
+  // current auth world instead of leaving the old socket permanently deaf.
+  const [authSocketResetNonce, setAuthSocketResetNonce] = useState(0);
+  const authSocketResetSeenRef = useRef(authSocketResetNonce);
+  const socketMissedEventsRef = useRef(false);
   const stateRef = useRef(state);
   const mountedRef = useRef(true);
   const hydrateRunRef = useRef(0);
@@ -552,7 +564,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       attempts.clear();
       prGuideAcceptedRef.current.clear();
     }
+    const signInLinkRedeemed = result.mode === 'live' && takeSignInLinkRedeemed();
+    if (signInLinkRedeemed) setExplicitlyLocked(false);
     dispatch({ type: 'hydrate', result, resetGuides: result.mode !== before.connectionMode });
+    if (signInLinkRedeemed) notify("You're signed in.", 'success');
     const endedPairing = before.pairingEnd;
     if (result.mode === 'live' && endedPairing && endedPairing.reason !== 'paired') {
       void reconcilePairingOutcome(endedPairing.sessionId).catch(() => undefined);
@@ -611,7 +626,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     let closed = false;
     let retry: number | undefined;
     let attempt = 0;
-    let missedEvents = false;
+    // Reinstalling this effect for an auth reset itself creates a close/open gap, so the first
+    // replacement `open` owes the same catch-up hydration as a network reconnect. The duty is
+    // held in a ref because teardown would otherwise discard an already-pending reconnect duty.
+    if (authSocketResetSeenRef.current !== authSocketResetNonce) {
+      authSocketResetSeenRef.current = authSocketResetNonce;
+      socketMissedEventsRef.current = true;
+    }
     // Each connection is its own object: its generation, its own hello boot id, and its own
     // lifecycle never mix across sockets. `activeConn` is the single connecting-or-live
     // connection — connect() is single-flight, so there is never more than one.
@@ -635,7 +656,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         window.clearTimeout(retry);
         retry = undefined;
       }
-      missedEvents = true;
+      socketMissedEventsRef.current = true;
       if (reconnectImmediately && !closed) void connect();
     };
 
@@ -662,9 +683,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       socket.onopen = () => {
         attempt = 0;
         dispatch({ type: 'live-socket', status: 'open' });
-        if (missedEvents) {
+        if (socketMissedEventsRef.current) {
           // Anything broadcast while we were away is gone, so reload the durable state.
-          missedEvents = false;
+          socketMissedEventsRef.current = false;
           void hydrateWorkspace();
         }
       };
@@ -709,7 +730,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       socket.onclose = () => {
         if (closed || conn.deliberateClose || activeConn !== conn) return;
         activeConn = null;
-        missedEvents = true;
+        socketMissedEventsRef.current = true;
         attempt += 1;
         dispatch({ type: 'live-socket', status: 'reconnecting' });
         retry = window.setTimeout(() => {
@@ -743,7 +764,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         activeConn = null;
       }
     };
-  }, [state.connectionMode, hydrateWorkspace]);
+  }, [state.connectionMode, hydrateWorkspace, authSocketResetNonce]);
 
   // The desktop app may still be starting its daemon, so keep looking for it from demo mode.
   useEffect(() => {
@@ -920,7 +941,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       authEpochRef.current += 1;
       dispatch({ type: 'hydrate', result });
       void flushOfflineOutbox().catch(() => undefined);
-      notify('Unlocked — this browser now uses a secure session cookie.', 'success');
+      notify('Signed in.', 'success');
       return true;
         });
       } catch (error) {
@@ -936,7 +957,15 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     [notify, serializeAuthTransition],
   );
 
+  const resyncLiveSocketAfterFailedTransition = useCallback(() => {
+    if (stateRef.current.connectionMode === 'live') setAuthSocketResetNonce((value) => value + 1);
+  }, []);
+
   const signOut = useCallback(async () => {
+    // The teardown generation advances synchronously with the user's choice, before this
+    // transition can queue behind an in-flight redemption. A retryable pre-sign-out redemption
+    // therefore cannot resurrect its one-time code after the logout request completes.
+    clearPendingSignInCode();
     // Whether the in-transition revocation completed before any boundary: a success revokes,
     // and a 401 means the server already considers the credential invalid — either way no retry
     // is owed in the next world.
@@ -962,6 +991,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           if (dead() || error instanceof WorldMismatchError) throw error;
           if (!(error instanceof ApiError) || error.status !== 401) {
             fail('Server-side sign-out could not be confirmed. This browser may still have workspace access', error);
+            resyncLiveSocketAfterFailedTransition();
             return false;
           }
           firstRevocationConfirmed = true;
@@ -1061,7 +1091,52 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       void recoveryPromise.then(clearRecovery, clearRecovery);
       return recoveryPromise;
     }
-  }, [fail, notify, serializeAuthTransition]);
+  }, [fail, notify, resyncLiveSocketAfterFailedTransition, serializeAuthTransition]);
+
+  const signOutEverywhere = useCallback(async () => {
+    // Invalidate pre-revoke redemptions before the request enters the serialized auth queue.
+    clearPendingSignInCode();
+    try {
+      return await serializeAuthTransition(async (cancelled) => {
+        const dead = () => cancelled.cancelled;
+        try {
+          await api.revokeAllSessions();
+        } catch (error) {
+          // Until revoke-all returns 200 the server operation is unconfirmed. Network failures,
+          // 5xx responses, and even unexpected 4xx responses leave this browser exactly as it was;
+          // the panel owns the visible retry error.
+          if (dead() || error instanceof WorldMismatchError) throw error;
+          resyncLiveSocketAfterFailedTransition();
+          return false;
+        }
+
+        // The server confirmed revocation of every browser session. There is no second logout
+        // dependency and no network probe in the teardown path: local auth truth, hydration
+        // epochs, and the live connection mode all end here, so the websocket effect closes the
+        // established socket instead of leaving it authenticated.
+        // Do not gate any part of local teardown on the transition still being current. Once
+        // the 200 arrived, revocation is a fact; even if a boot boundary abandoned this waiter
+        // while the response was in flight, leaving `live` behind would keep the websocket up.
+        setExplicitlyLocked(true);
+        setSessionToken(null);
+        api.clearAuthSession();
+        clearPendingSignInCode();
+        hydrateRunRef.current += 1;
+        authEpochRef.current += 1;
+        authEpochRef.current += 1;
+        dispatch({
+          type: 'hydrate',
+          result: createLockedHydrationResult('Signed out of all browsers'),
+          resetGuides: true,
+        });
+        if (!dead()) notify('Signed out of all browsers. This browser no longer has workspace access.', 'success');
+        return true;
+      });
+    } catch (error) {
+      if (!(error instanceof WorldMismatchError)) throw error;
+      return false;
+    }
+  }, [notify, resyncLiveSocketAfterFailedTransition, serializeAuthTransition]);
 
   const probeQuotaNow = useCallback(async () => {
     if (!isLive()) return false;
@@ -2755,6 +2830,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       removeProject,
       unlockDaemon,
       signOut,
+      signOutEverywhere,
       probeQuotaNow,
       syncAcpRegistry,
       regenerateWiki,
@@ -2839,6 +2915,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       removeProject,
       unlockDaemon,
       signOut,
+      signOutEverywhere,
       probeQuotaNow,
       syncAcpRegistry,
       regenerateWiki,

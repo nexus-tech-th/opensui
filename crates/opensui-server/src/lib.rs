@@ -1,10 +1,12 @@
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{header, HeaderMap, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -32,6 +34,8 @@ use tower_http::trace::TraceLayer;
 
 mod applications;
 pub mod embedded_ui;
+pub mod remote_access;
+pub mod sign_in;
 
 #[derive(Clone)]
 struct CachedIdempotentResponse {
@@ -198,10 +202,21 @@ impl IdempotencyStore {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct AllowedHosts {
     entries: Vec<AllowedHost>,
+    dynamic_entries: Arc<RwLock<Vec<AllowedHost>>>,
 }
+
+impl PartialEq for AllowedHosts {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+            && *self.dynamic_entries.read().expect("allowed hosts lock")
+                == *other.dynamic_entries.read().expect("allowed hosts lock")
+    }
+}
+
+impl Eq for AllowedHosts {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct AllowedHost {
@@ -231,7 +246,10 @@ impl AllowedHosts {
                 entries.push(entry);
             }
         }
-        Ok(Self { entries })
+        Ok(Self {
+            entries,
+            dynamic_entries: Arc::new(RwLock::new(Vec::new())),
+        })
     }
 
     pub fn from_env() -> Result<Self, String> {
@@ -247,10 +265,24 @@ impl AllowedHosts {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+            && self
+                .dynamic_entries
+                .read()
+                .expect("allowed hosts lock")
+                .is_empty()
     }
 
     pub fn canonical_entries(&self) -> Vec<String> {
-        self.entries.iter().map(AllowedHost::canonical).collect()
+        self.entries
+            .iter()
+            .chain(
+                self.dynamic_entries
+                    .read()
+                    .expect("allowed hosts lock")
+                    .iter(),
+            )
+            .map(AllowedHost::canonical)
+            .collect()
     }
 
     fn allows_host_header(&self, value: &str) -> bool {
@@ -277,7 +309,28 @@ impl AllowedHosts {
     fn allows_exact(&self, host: &str, port: Option<u16>) -> bool {
         self.entries
             .iter()
+            .chain(
+                self.dynamic_entries
+                    .read()
+                    .expect("allowed hosts lock")
+                    .iter(),
+            )
             .any(|entry| entry.host == host && entry.port == port)
+    }
+
+    pub(crate) fn insert_entries<I, S>(&self, values: I) -> Result<(), String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut dynamic = self.dynamic_entries.write().expect("allowed hosts lock");
+        for value in values {
+            let entry = parse_allowed_host_entry(value.as_ref())?;
+            if !self.entries.contains(&entry) && !dynamic.contains(&entry) {
+                dynamic.push(entry);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -431,6 +484,7 @@ pub struct AppState {
     pub mcp: McpServer,
     idempotency: IdempotencyStore,
     allowed_hosts: AllowedHosts,
+    access: remote_access::AccessHandle,
     /// Random UUID minted once when this router is built — in practice once per daemon
     /// process. Returned on every HTTP response as `x-opensui-boot-id` and in the first
     /// websocket event, so clients can provably detect a restart/restore/replacement world.
@@ -473,7 +527,116 @@ pub async fn serve_with_web_dist_and_allowed_hosts(
     let router = build_router_with_web_dist_and_allowed_hosts(engine, web_dist, allowed_hosts);
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!("OpenSUI (水) daemon listening on http://{bind}");
-    axum::serve(listener, router).await
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+}
+
+/// Options-only serving entry point used by the CLI. The legacy serve/build_router
+/// functions above deliberately never probe Tailscale or open secondary listeners.
+pub struct ServeOptions {
+    pub bind: SocketAddr,
+    pub engine: Arc<OrchestratorEngine>,
+    pub web_dist: Option<PathBuf>,
+    pub allowed_hosts: AllowedHosts,
+    pub tailscale_mode: remote_access::TailscaleMode,
+    pub tailscale_config: remote_access::TailscaleRuntimeConfig,
+}
+
+impl ServeOptions {
+    pub fn new(bind: SocketAddr, engine: Arc<OrchestratorEngine>) -> Self {
+        Self {
+            bind,
+            engine,
+            web_dist: embedded_ui::resolve_web_dist_dir(None),
+            allowed_hosts: AllowedHosts::from_env().unwrap_or_default(),
+            tailscale_mode: remote_access::TailscaleMode::Auto,
+            tailscale_config: remote_access::TailscaleRuntimeConfig::default(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ServeReady {
+    pub local_addr: SocketAddr,
+    pub access: remote_access::AccessHandle,
+}
+
+impl ServeReady {
+    pub fn mint_sign_in_links(&self) -> opensui_protocol::SignInLinksResponse {
+        self.access.mint_sign_in_links()
+    }
+
+    pub fn remote_access_status(&self) -> opensui_protocol::RemoteAccessStatus {
+        self.access.remote_access_status()
+    }
+}
+
+pub async fn serve_with_options(options: ServeOptions) -> Result<(), std::io::Error> {
+    serve_with_options_ready_callback(options, |_| {}).await
+}
+
+pub async fn serve_with_options_ready_callback<F>(
+    options: ServeOptions,
+    on_ready: F,
+) -> Result<(), std::io::Error>
+where
+    F: FnOnce(ServeReady) + Send + 'static,
+{
+    let listener = tokio::net::TcpListener::bind(options.bind).await?;
+    let local_addr = listener.local_addr()?;
+    let local_url = remote_access::local_url_for_addr(local_addr);
+    let access = remote_access::AccessHandle::new(
+        sign_in::SignInCodeStore::new(),
+        Some(local_url),
+        remote_access::initial_tailscale_access(options.tailscale_mode),
+    );
+    let router = build_router_with_access(
+        options.engine,
+        options.web_dist,
+        options.allowed_hosts.clone(),
+        access.clone(),
+    );
+    if options.tailscale_mode == remote_access::TailscaleMode::Auto {
+        let manager = remote_access::TailscaleListenerManager::new(
+            options.tailscale_config,
+            router.clone(),
+            access.clone(),
+            options.allowed_hosts,
+            local_addr,
+        );
+        #[cfg(unix)]
+        if let Some(v6only) = remote_access::ipv6_listener_is_v6only(&listener) {
+            manager.set_ipv6_wildcard_coverage(!v6only);
+        }
+        // Even a completely stuck injected/CLI probe must never prevent the main
+        // listener from serving. Two CLI attempts can legitimately cost about six
+        // seconds, so use a slightly larger outer bound than one probe attempt.
+        if tokio::time::timeout(Duration::from_secs(8), manager.probe_once())
+            .await
+            .is_err()
+        {
+            tracing::warn!("initial Tailscale probe exceeded its outer bound");
+            access.set_tailscale(opensui_protocol::TailscaleAccess {
+                state: opensui_protocol::TailscaleState::NotConnected,
+                url: None,
+                ipv4: None,
+                ipv6: None,
+                dns_name: None,
+                detail: Some("initial Tailscale probe timed out".to_string()),
+            });
+        }
+        tokio::spawn(manager.run());
+    }
+    tracing::info!("OpenSUI (水) daemon listening on http://{local_addr}");
+    on_ready(ServeReady { local_addr, access });
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
 }
 
 pub fn build_router(engine: Arc<OrchestratorEngine>) -> Router {
@@ -496,6 +659,21 @@ pub fn build_router_with_web_dist_and_allowed_hosts(
     web_dist: Option<PathBuf>,
     allowed_hosts: AllowedHosts,
 ) -> Router {
+    build_router_with_access(
+        engine,
+        web_dist,
+        allowed_hosts,
+        remote_access::AccessHandle::detached(),
+    )
+}
+
+#[doc(hidden)]
+pub fn build_router_with_access(
+    engine: Arc<OrchestratorEngine>,
+    web_dist: Option<PathBuf>,
+    allowed_hosts: AllowedHosts,
+    access: remote_access::AccessHandle,
+) -> Router {
     let mcp = McpServer::new(
         engine.mcp_sessions().clone(),
         Arc::new(EngineMcpBackend(Arc::clone(&engine))),
@@ -505,6 +683,7 @@ pub fn build_router_with_web_dist_and_allowed_hosts(
         mcp,
         idempotency: IdempotencyStore::default(),
         allowed_hosts,
+        access,
         boot_id: new_boot_id(),
     };
 
@@ -512,12 +691,19 @@ pub fn build_router_with_web_dist_and_allowed_hosts(
         .merge(applications::routes())
         .route("/health", get(health))
         .route("/api/auth/adoption-proof", post(auth_adoption_proof))
+        .route("/api/auth/sign-in", post(redeem_sign_in))
+        .route("/api/auth/sign-in-links", post(mint_sign_in_links))
         .route(
             "/api/auth/session",
             post(create_auth_session).get(get_auth_session),
         )
+        .route(
+            "/api/auth/sessions/revoke-all",
+            post(revoke_all_browser_sessions),
+        )
         .route("/api/auth/logout", post(auth_logout))
         .route("/api/auth/status", get(auth_status))
+        .route("/api/remote-access", get(get_remote_access))
         .route("/api/providers", get(list_providers))
         .route(
             "/api/provider-instances",
@@ -852,6 +1038,22 @@ async fn loopback_security_middleware(
     req: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
+    let auth_path = req.uri().path().starts_with("/api/auth/");
+    let mut response = loopback_security_middleware_inner(State(state), req, next).await;
+    if auth_path {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-store, private"),
+        );
+    }
+    response
+}
+
+async fn loopback_security_middleware_inner(
+    State(state): State<AppState>,
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
     let path = req.uri().path().to_string();
     let method = req.method().clone();
     let query = req.uri().query().unwrap_or("").to_string();
@@ -901,7 +1103,9 @@ async fn loopback_security_middleware(
     }
 
     let auth = authenticate_request(&state, &headers, &query, &path).await;
-    let status_or_logout_public = path == "/api/auth/status" || path == "/api/auth/adoption-proof";
+    let status_or_logout_public = path == "/api/auth/status"
+        || path == "/api/auth/adoption-proof"
+        || path == "/api/auth/sign-in";
     let ics_public_feed = method == Method::GET && path.starts_with("/routines/");
     let forge_hmac_webhook = method == Method::POST && path.starts_with("/api/forge/webhooks/");
     let auth_required = (path.starts_with("/api/") || path == "/ws")
@@ -1160,14 +1364,38 @@ async fn authenticate_request(
         return Some(AuthMode::Bearer);
     }
     let session_id = cookie_value(headers, "opensui_browser_session")?;
-    state
+    let mut session = state
         .engine
         .db()
         .validate_browser_session(&session_id)
         .await
         .ok()
-        .flatten()
-        .map(AuthMode::Session)
+        .flatten()?;
+    // 30-day sliding browser sessions: active sessions with less than 29 days left
+    // are renewed to now+30d. Because a fresh renewal has more than 29 days left for
+    // the following day, ordinary use writes at most once per session per day.
+    let now = chrono::Utc::now();
+    if session.expires_at - now < chrono::Duration::days(29) {
+        if let Ok(Some(extended)) = state
+            .engine
+            .db()
+            .extend_browser_session(&session.session_id, now + chrono::Duration::days(30))
+            .await
+        {
+            session = extended;
+        }
+    }
+    Some(AuthMode::Session(session))
+}
+
+pub(crate) fn browser_session_cookie(session_id: &str, secure: bool) -> String {
+    let mut cookie = format!(
+        "opensui_browser_session={session_id}; HttpOnly; SameSite=Strict; Path=/; Max-Age=34560000"
+    );
+    if secure {
+        cookie.push_str("; Secure");
+    }
+    cookie
 }
 
 /// Detect HTTPS requests either directly (forwarded-proto) or through a non-loopback
@@ -2329,11 +2557,44 @@ fn private_json_error(err: JsonRejection) -> (StatusCode, String) {
 /// nonce. Exempt from bearer/session auth but still inside the loopback Host/Origin boundary.
 async fn auth_adoption_proof(
     State(state): State<AppState>,
-    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+    request: Request<axum::body::Body>,
 ) -> Response {
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| *addr)
+        .or_else(|| {
+            request
+                .extensions()
+                .get::<ConnectInfo<remote_access::TailscalePeerAddr>>()
+                .map(|ConnectInfo(addr)| addr.0)
+        });
+    if peer.is_some_and(|addr| {
+        let ip = match addr.ip() {
+            IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map(IpAddr::V4)
+                .unwrap_or(IpAddr::V6(v6)),
+            ip => ip,
+        };
+        !ip.is_loopback()
+    }) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "forbidden",
+                "message": "The adoption proof is only available to loopback peers.",
+            })),
+        )
+            .into_response();
+    }
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
-    let Ok(Json(body)) = body else {
+    let body = match axum::body::to_bytes(request.into_body(), 1024 * 1024).await {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).ok(),
+        Err(_) => None,
+    };
+    let Some(body) = body else {
         return json_error(StatusCode::BAD_REQUEST, "invalid_nonce");
     };
     let nonce = body.get("nonce").and_then(Value::as_str).unwrap_or("");
@@ -2390,32 +2651,46 @@ async fn create_auth_session(
             "browser sessions can only be minted with the direct daemon bearer token".into(),
         ));
     }
+    if let Some(response) = boot_id_mismatch_response(&state, &headers) {
+        return Ok(response);
+    }
+    mint_browser_session_response(&state, &headers).await
+}
+
+fn boot_id_mismatch_response(state: &AppState, headers: &HeaderMap) -> Option<Response> {
     // Server-enforced world binding: a client that already accepted a boot id names it, and the
     // comparison happens BEFORE anything is created. The browser processes Set-Cookie before
     // JavaScript can ever read a response header, so client-side world checks can never cover
     // the case where this mint response is itself the first evidence of the replacement. With
     // no header — first load, nothing accepted yet — behaviour is unchanged.
-    if let Some(expected) = headers
+    let expected = headers
         .get("x-opensui-expected-boot-id")
-        .and_then(|v| v.to_str().ok())
-    {
-        if expected != state.boot_id {
-            return Ok((
-                StatusCode::CONFLICT,
-                Json(json!({
-                    "error": "auth_world_mismatch",
-                    "message": "The daemon was replaced before this sign-in completed. No session was created; try again against the current daemon.",
-                })),
-            )
-                .into_response());
-        }
+        .and_then(|v| v.to_str().ok())?;
+    if expected == state.boot_id {
+        return None;
     }
+    let mut response = (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "error": "auth_world_mismatch",
+            "message": "The daemon was replaced before this sign-in completed. No session was created; try again against the current daemon.",
+        })),
+    )
+        .into_response();
+    insert_auth_cache_headers(&mut response);
+    Some(response)
+}
+
+async fn mint_browser_session_response(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> ApiResult<Response> {
     let session = state
         .engine
         .db()
-        .create_browser_session(chrono::Utc::now() + chrono::Duration::hours(12))
+        .create_browser_session(chrono::Utc::now() + chrono::Duration::days(30))
         .await
-        .map_err(|e| api_err(&state, e))?;
+        .map_err(|e| api_err(state, e))?;
     let mut response = Json(json!({
         "session_id": session.session_id,
         "csrf_token": session.csrf_token,
@@ -2426,23 +2701,138 @@ async fn create_auth_session(
     // or via a trusted proxy header / non-loopback https origin). Plain loopback
     // http://127.0.0.1 development keeps working because browsers reject Secure
     // cookies over insecure http.
-    let secure_attr = if request_is_https(&headers) {
-        "; Secure"
-    } else {
-        ""
-    };
-    let cookie = format!(
-        "opensui_browser_session={}; HttpOnly; SameSite=Strict; Path=/{secure_attr}",
-        session.session_id
-    );
+    let cookie = browser_session_cookie(&session.session_id, request_is_https(headers));
     if let Ok(value) = cookie.parse() {
         response.headers_mut().insert(header::SET_COOKIE, value);
     }
+    insert_auth_cache_headers(&mut response);
+    Ok(response)
+}
+
+fn insert_auth_cache_headers(response: &mut Response) {
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store, private"),
     );
+}
+
+fn auth_error_response(status: StatusCode, error: &str, message: &str) -> Response {
+    let mut response = (
+        status,
+        Json(json!({
+            "error": error,
+            "message": message,
+        })),
+    )
+        .into_response();
+    insert_auth_cache_headers(&mut response);
+    response
+}
+
+async fn mint_sign_in_links(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<impl IntoResponse> {
+    if !body.iter().all(|byte| byte.is_ascii_whitespace()) {
+        let valid = serde_json::from_slice::<Value>(&body)
+            .map(|value| value.is_object())
+            .unwrap_or(false);
+        if !valid {
+            return Ok(auth_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Request body must be a JSON object.",
+            ));
+        }
+    }
+    // Re-check the caller's credential inside the credential gate: a cookie session that the
+    // middleware accepted a moment ago may have been revoked by a concurrent "sign out of all
+    // browsers", and its links must not outlive it.
+    let _gate = state.access.credential_gate().read().await;
+    if authenticate_request(&state, &headers, "", "/api/auth/sign-in-links")
+        .await
+        .is_none()
+    {
+        return Ok(auth_error_response(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "This browser was signed out before the sign-in link could be made. Sign in again.",
+        ));
+    }
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    let response = state.access.mint_sign_in_links_with_host(host);
+    let mut http_response = Json(response).into_response();
+    insert_auth_cache_headers(&mut http_response);
+    Ok(http_response)
+}
+
+async fn redeem_sign_in(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Json<Value>, JsonRejection>,
+) -> ApiResult<Response> {
+    // Boot mismatch is checked before parsing and before the single-use code is consumed.
+    if let Some(response) = boot_id_mismatch_response(&state, &headers) {
+        return Ok(response);
+    }
+    let Ok(Json(body)) = body else {
+        return Ok(auth_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Request body must be a JSON object with a string code.",
+        ));
+    };
+    let Some(code) = body.get("code").and_then(Value::as_str) else {
+        return Ok(auth_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Request body must be a JSON object with a string code.",
+        ));
+    };
+    // Held from consuming the code through the session INSERT, so a concurrent revoke-all
+    // either sees this session row or runs before the code was consumed (and removes it).
+    let _gate = state.access.credential_gate().read().await;
+    if !state.access.sign_in_codes().redeem(code) {
+        return Ok(auth_error_response(
+            StatusCode::UNAUTHORIZED,
+            "sign_in_link_invalid",
+            "This sign-in link has expired or was already used. Run `opensui link` on the computer running OpenSUI to get a new one.",
+        ));
+    }
+    mint_browser_session_response(&state, &headers).await
+}
+
+async fn revoke_all_browser_sessions(State(state): State<AppState>) -> ApiResult<Response> {
+    // Exclusive against every in-flight sign-in redemption and cookie-session mint (see
+    // `AccessHandle::credential_gate`), so nothing issued concurrently survives the revocation.
+    let _gate = state.access.credential_gate().write().await;
+    // Unused sign-in links are credentials too: a browser holding one must not be able to sign
+    // back in after "sign out of all browsers". Clear them before revoking sessions and again
+    // after, so a link minted by a session that is being revoked cannot outlive it.
+    state.access.sign_in_codes().revoke_all();
+    let revoked = state
+        .engine
+        .db()
+        .revoke_all_browser_sessions()
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    state.access.sign_in_codes().revoke_all();
+    let mut response = Json(opensui_protocol::RevokeAllSessionsResponse {
+        revoked: revoked.min(u32::MAX as u64) as u32,
+    })
+    .into_response();
+    if let Ok(value) =
+        "opensui_browser_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0".parse()
+    {
+        response.headers_mut().insert(header::SET_COOKIE, value);
+    }
+    insert_auth_cache_headers(&mut response);
     Ok(response)
+}
+
+async fn get_remote_access(State(state): State<AppState>) -> ApiResult<impl IntoResponse> {
+    Ok(Json(state.access.remote_access_status()))
 }
 
 async fn auth_logout(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
@@ -2477,7 +2867,9 @@ async fn auth_status(
         Some(AuthMode::Session(_)) => "session",
         None => "none",
     };
-    Ok(Json(json!({"authenticated": mode != "none", "mode": mode})))
+    let mut response = Json(json!({"authenticated": mode != "none", "mode": mode})).into_response();
+    insert_auth_cache_headers(&mut response);
+    Ok(response)
 }
 
 async fn get_mission_dag(
@@ -4480,6 +4872,7 @@ mod idempotency_tests {
             mcp,
             idempotency: IdempotencyStore::default(),
             allowed_hosts: AllowedHosts::default(),
+            access: remote_access::AccessHandle::detached(),
 
             boot_id: new_boot_id(),
         };
@@ -4693,6 +5086,7 @@ mod pairing_attention_tests {
             mcp,
             idempotency: IdempotencyStore::default(),
             allowed_hosts: AllowedHosts::default(),
+            access: remote_access::AccessHandle::detached(),
 
             boot_id: new_boot_id(),
         };
@@ -4763,6 +5157,7 @@ mod pairing_attention_tests {
             mcp,
             idempotency: IdempotencyStore::default(),
             allowed_hosts: AllowedHosts::default(),
+            access: remote_access::AccessHandle::detached(),
 
             boot_id: new_boot_id(),
         };
@@ -4881,6 +5276,7 @@ mod pairing_attention_tests {
             mcp,
             idempotency: IdempotencyStore::default(),
             allowed_hosts: AllowedHosts::default(),
+            access: remote_access::AccessHandle::detached(),
 
             boot_id: new_boot_id(),
         };

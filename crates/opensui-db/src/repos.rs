@@ -3237,6 +3237,44 @@ impl Database {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Slide one active browser session forward. The WHERE clause is part of the security
+    /// invariant: revoked and expired sessions can never be made valid again by renewal.
+    pub async fn extend_browser_session(
+        &self,
+        session_id: &str,
+        expires_at: DateTime<Utc>,
+    ) -> DbResult<Option<BrowserSession>> {
+        let now = Utc::now();
+        if expires_at <= now {
+            return Err(DbError::InvalidInput(
+                "browser session renewal expiry must be in the future".to_string(),
+            ));
+        }
+        let result = sqlx::query(
+            "UPDATE browser_sessions SET expires_at = ? WHERE session_id = ? AND revoked_at IS NULL AND expires_at > ?",
+        )
+        .bind(expires_at.to_rfc3339())
+        .bind(session_id)
+        .bind(now.to_rfc3339())
+        .execute(self.pool())
+        .await?;
+        if result.rows_affected() == 0 {
+            return Ok(None);
+        }
+        self.find_browser_session(session_id).await
+    }
+
+    /// Revoke every browser session row that is not already revoked. Expired rows are
+    /// transition-counted too: this is an operator-visible global sign-out, not a purge.
+    pub async fn revoke_all_browser_sessions(&self) -> DbResult<u64> {
+        let result =
+            sqlx::query("UPDATE browser_sessions SET revoked_at = ? WHERE revoked_at IS NULL")
+                .bind(Utc::now().to_rfc3339())
+                .execute(self.pool())
+                .await?;
+        Ok(result.rows_affected())
+    }
+
     pub async fn purge_expired_browser_sessions(&self) -> DbResult<u64> {
         let result = sqlx::query("DELETE FROM browser_sessions WHERE expires_at <= ?")
             .bind(Utc::now().to_rfc3339())
@@ -5382,6 +5420,62 @@ mod tests {
         assert_eq!(db.purge_expired_browser_sessions().await.unwrap(), 1);
         assert!(db
             .validate_browser_session("bss-expired-test")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn browser_session_extension_is_active_only_and_revoke_all_counts_rows() {
+        let db = Database::connect_in_memory().await.unwrap();
+        let active = db
+            .create_browser_session(Utc::now() + chrono::Duration::hours(2))
+            .await
+            .unwrap();
+        let new_expiry = Utc::now() + chrono::Duration::days(30);
+        let extended = db
+            .extend_browser_session(&active.session_id, new_expiry)
+            .await
+            .unwrap()
+            .expect("active session extends");
+        assert!(extended.expires_at > active.expires_at);
+
+        let revoked = db
+            .create_browser_session(Utc::now() + chrono::Duration::hours(2))
+            .await
+            .unwrap();
+        assert!(db
+            .revoke_browser_session(&revoked.session_id)
+            .await
+            .unwrap());
+        assert!(db
+            .extend_browser_session(&revoked.session_id, Utc::now() + chrono::Duration::days(30))
+            .await
+            .unwrap()
+            .is_none());
+
+        let expired_id = "bss-expired-extension-test";
+        let expired_at = (Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
+        sqlx::query(
+            "INSERT INTO browser_sessions (session_id, csrf_token, created_at, expires_at) VALUES (?, 'csrf-expired-extension', ?, ?)",
+        )
+        .bind(expired_id)
+        .bind(&expired_at)
+        .bind(&expired_at)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        assert!(db
+            .extend_browser_session(expired_id, Utc::now() + chrono::Duration::days(30))
+            .await
+            .unwrap()
+            .is_none());
+
+        // active + the expired unrevoked row transition; the already-revoked row does not.
+        assert_eq!(db.revoke_all_browser_sessions().await.unwrap(), 2);
+        assert_eq!(db.revoke_all_browser_sessions().await.unwrap(), 0);
+        assert!(db
+            .validate_browser_session(&active.session_id)
             .await
             .unwrap()
             .is_none());

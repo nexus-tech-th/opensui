@@ -145,7 +145,10 @@ rm -f \
     "$ARTIFACTS_DIR/01-locked.png" \
     "$ARTIFACTS_DIR/02-unlocked.png" \
     "$ARTIFACTS_DIR/03-reloaded.png" \
-    "$ARTIFACTS_DIR/99-failure.png"
+    "$ARTIFACTS_DIR/04-signed-in-by-link.png" \
+    "$ARTIFACTS_DIR/05-link-spent.png" \
+    "$ARTIFACTS_DIR/99-failure.png" \
+    "$ARTIFACTS_DIR/link.log"
 
 VERSION=$(awk '
     /^\[workspace\.package\]/ { in_package = 1; next }
@@ -339,6 +342,61 @@ if ! timeout --kill-after=10s 120 env -i \
 fi
 printf 'smoke: opensui status and doctor passed\n'
 
+# One-click sign-in: mint links with the installed CLI (it reads the daemon token from the data
+# dir) and hand only the local link to the browser through an owner-only file. The single-use
+# code never reaches the logs or the uploaded artifacts.
+SIGNIN_URL_FILE="$RUN_SCRATCH/signin-url"
+LINKS_JSON="$RUN_SCRATCH/sign-in-links.json"
+PREVIOUS_UMASK=$(umask)
+umask 077
+link_status=0
+timeout --kill-after=10s 120 env -i \
+    PATH=/usr/local/bin:/usr/bin:/bin \
+    HOME="$DAEMON_HOME" \
+    LANG=C.UTF-8 \
+    OPENSUI_DATA_DIR="$VERSION_DATA" \
+    OPENSUI_DAEMON_URL="$DAEMON_URL" \
+    "$VERSION_PREFIX/opensui" link --json >"$LINKS_JSON" 2>"$RUN_SCRATCH/link.stderr" || link_status=$?
+if [[ "$link_status" -ne 0 ]]; then
+    umask "$PREVIOUS_UMASK"
+    # The raw stderr stays in the private run scratch: a broken daemon could echo sign-in
+    # credentials in a shape no scrubber reliably recognises. The uploaded artifact is a fixed
+    # note plus the exit status and any HTTP status code, nothing else.
+    http_status=$(grep -oE 'HTTP [0-9]{3}' "$RUN_SCRATCH/link.stderr" 2>/dev/null | head -n 1 || :)
+    printf 'opensui link --json failed (exit %s%s). Raw output is withheld because it may contain sign-in credentials.\n' \
+        "$link_status" "${http_status:+, $http_status}" >"$ARTIFACTS_DIR/link.log"
+    fail 'opensui link --json failed or timed out; see link.log artifact'
+fi
+rm -f "$RUN_SCRATCH/link.stderr"
+if ! python3 - "$LINKS_JSON" "$SIGNIN_URL_FILE" "$DAEMON_URL" <<'PY'
+import json
+import os
+import sys
+
+links_path, out_path, base = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(links_path, encoding="utf-8") as handle:
+    data = json.load(handle)
+local = [link["url"] for link in data.get("links", []) if link.get("kind") == "local"]
+if len(local) != 1 or not local[0].startswith(base + "/#signin="):
+    sys.exit("opensui link did not return exactly one local sign-in link for this daemon")
+if data.get("ttl_seconds") != 900:
+    sys.exit("sign-in links must expire after 15 minutes")
+state = data.get("remote_access", {}).get("tailscale", {}).get("state")
+if state not in {"ready", "off", "not_installed", "not_connected", "error"}:
+    sys.exit("remote_access.tailscale.state is missing or unknown")
+fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as handle:
+    handle.write(local[0])
+PY
+then
+    umask "$PREVIOUS_UMASK"
+    fail 'opensui link --json returned an unexpected shape'
+fi
+rm -f "$LINKS_JSON"
+umask "$PREVIOUS_UMASK"
+[[ $(stat -c '%a' "$SIGNIN_URL_FILE") == 600 ]] || fail 'sign-in link file is not mode 0600'
+printf 'smoke: opensui link minted a one-click sign-in link\n'
+
 BROWSER_HOME="$RUN_SCRATCH/browser-home"
 BROWSER_TMP="$RUN_SCRATCH/browser-tmp"
 BROWSER_CACHE="$RUN_SCRATCH/browser-cache"
@@ -352,6 +410,7 @@ browser_env=(
     "XDG_CACHE_HOME=$BROWSER_CACHE"
     "OPENSUI_SMOKE_URL=$DAEMON_URL"
     "OPENSUI_TOKEN_FILE=$VERSION_DATA/daemon.token"
+    "OPENSUI_SIGNIN_URL_FILE=$SIGNIN_URL_FILE"
     "OPENSUI_SMOKE_ARTIFACTS_DIR=$ARTIFACTS_DIR"
 )
 if [[ -n "${CHROMIUM_PATH:-}" ]]; then
@@ -367,8 +426,9 @@ fi
 if ! timeout --kill-after=15s 300 "${browser_env[@]}" "$NODE_BIN" scripts/ci/smoke-browser.mjs >"$ARTIFACTS_DIR/browser.log" 2>&1; then
     fail 'headless browser smoke failed or timed out; see browser.log and screenshot artifacts'
 fi
-for screenshot in 01-locked.png 02-unlocked.png 03-reloaded.png; do
+for screenshot in 01-locked.png 02-unlocked.png 03-reloaded.png 04-signed-in-by-link.png 05-link-spent.png; do
     [[ -s "$ARTIFACTS_DIR/$screenshot" ]] || fail "browser smoke did not save $screenshot"
 done
-printf 'smoke: headless browser unlock check passed\n'
+rm -f "$SIGNIN_URL_FILE"
+printf 'smoke: headless browser sign-in link and token unlock checks passed\n'
 printf 'smoke: all checks passed; artifacts are in %s\n' "$ARTIFACTS_DIR"

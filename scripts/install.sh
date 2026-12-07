@@ -471,10 +471,18 @@ print_dry_run_plan() {
     printf 'ARCHIVE_URL=%s\n' "$PLAN_ARCHIVE_URL"
     printf 'MODIFY_PATH=%s\n' "$MODIFY_PATH"
     printf 'SERVICE_REQUEST=%s\n' "$SERVICE_REQUEST"
+    printf 'ASSUME_YES=%s\n' "$ASSUME_YES"
     printf 'SERVICE_MANAGER=%s\n' "$SERVICE_MANAGER"
     printf 'SYSTEM_INSTALL=%s\n' "$SYSTEM_INSTALL"
     if [ "$SYSTEM_INSTALL" = "true" ]; then
         printf 'SYSTEM_SERVICE_USER=opensui\n'
+    fi
+    if [ "$SYSTEM_INSTALL" = "true" ]; then
+        printf 'SIGNIN_COMMAND=%s --data-dir /var/lib/opensui link --wait 30\n' "$INSTALL_BIN"
+    elif [ "$PROFILE" = "desktop" ]; then
+        printf 'SIGNIN_COMMAND=%s open --wait 30\n' "$INSTALL_BIN"
+    else
+        printf 'SIGNIN_COMMAND=%s link --wait 30\n' "$INSTALL_BIN"
     fi
     printf 'DESKTOP_ASSET=%s\n' "$(desktop_asset_name_or_none)"
     printf '\nOpenSUI installation plan (no files will be downloaded or changed):\n'
@@ -770,6 +778,7 @@ while [ "$#" -gt 0 ]; do
         --no-service) SERVICE_REQUEST=no; shift ;;
         --from-source) FROM_SOURCE=true; shift ;;
         --no-modify-path) MODIFY_PATH=false; shift ;;
+        # --yes is retained for installer compatibility; service installation is now non-interactive.
         --yes|-y) ASSUME_YES=true; shift ;;
         --dry-run) DRY_RUN=true; shift ;;
         --detect-only) DETECT_ONLY=true; shift ;;
@@ -924,7 +933,7 @@ if [ "$MODIFY_PATH" = "true" ] && [ "$PATH_ALREADY" = "false" ]; then
 fi
 
 printf 'Initializing OpenSUI data directory...\n'
-if ! "$INSTALL_BIN" init; then
+if ! "$INSTALL_BIN" init --no-next-steps; then
     die "'$INSTALL_BIN init' failed"
 fi
 
@@ -932,16 +941,11 @@ INSTALL_SERVICE=false
 if [ "$SERVICE_REQUEST" = "yes" ]; then
     INSTALL_SERVICE=true
 elif [ "$SERVICE_REQUEST" = "auto" ]; then
-    if [ "$PROFILE" = "headless-server" ] && [ "$SERVICE_MANAGER" != "none" ]; then
-        if [ "$ASSUME_YES" = "true" ]; then
-            INSTALL_SERVICE=true
-        elif interactive_tty; then
-            printf 'Install and start OpenSUI as a %s service now? [y/N] ' "$SERVICE_MANAGER"
-            IFS= read -r SERVICE_ANSWER || SERVICE_ANSWER=''
-            case $SERVICE_ANSWER in
-                y|Y|yes|YES|Yes) INSTALL_SERVICE=true ;;
-            esac
-        fi
+    if { [ "$PROFILE" = "headless-server" ] || [ "$PROFILE" = "desktop" ]; } \
+        && [ "$SERVICE_MANAGER" != "none" ] \
+        && [ "$IS_CI" != "true" ] \
+        && [ "$IS_CONTAINER" != "true" ]; then
+        INSTALL_SERVICE=true
     fi
 fi
 
@@ -956,6 +960,19 @@ if [ "$INSTALL_SERVICE" = "true" ]; then
     elif ! "$INSTALL_BIN" service install --start; then
         die "'$INSTALL_BIN service install --start' failed"
     fi
+    if [ "$SYSTEM_INSTALL" = "true" ]; then
+        if ! "$INSTALL_BIN" --data-dir /var/lib/opensui link --wait 30; then
+            printf "OpenSUI is starting. Run \`opensui link\` in a moment to get your sign-in link.\n"
+        fi
+    elif [ "$PROFILE" = "desktop" ]; then
+        if ! "$INSTALL_BIN" open --wait 30; then
+            printf "OpenSUI is starting. Run \`opensui link\` in a moment to get your sign-in link.\n"
+        fi
+    else
+        if ! "$INSTALL_BIN" link --wait 30; then
+            printf "OpenSUI is starting. Run \`opensui link\` in a moment to get your sign-in link.\n"
+        fi
+    fi
 fi
 
 printf '\nOpenSUI installation complete.\n'
@@ -967,11 +984,9 @@ elif [ "$PATH_ALREADY" = "false" ]; then
 fi
 
 printf '\nNext steps:\n'
-if [ "$PROFILE" = "headless-server" ] || [ "$PROFILE" = "container" ]; then
-    printf '  opensui service install --start\n'
-    printf '  ssh -N -L 4310:127.0.0.1:4310 <user>@<host>\n'
-    printf '  opensui pair start\n'
+if [ "$INSTALL_SERVICE" = "true" ]; then
+    printf '  opensui link   (print a fresh one-click sign-in link)\n'
 else
-    printf '  opensui serve\n'
-    printf '  open http://127.0.0.1:4310/\n'
+    printf '  Start OpenSUI: opensui serve   (it prints a link that signs you in)\n'
+    printf '  Then run: opensui link\n'
 fi

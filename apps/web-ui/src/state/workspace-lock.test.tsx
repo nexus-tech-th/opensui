@@ -1,13 +1,30 @@
 import { act, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { api } from '../lib/api';
-import { installFakeDaemon, json, pullRequest, renderWithWorkspace, type FakeDaemon } from '../test/fake-daemon';
+import { isExplicitlyLocked } from '../lib/runtime-config';
+import { captureSignInLink, hasPendingSignInCode } from '../lib/sign-in-link';
+import { FAKE_SIGN_IN_CODE, installFakeDaemon, json, pullRequest, renderWithWorkspace, type FakeDaemon } from '../test/fake-daemon';
 
 let daemon: FakeDaemon;
 
 beforeEach(() => {
   daemon = installFakeDaemon();
 });
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => { resolve = res; });
+  return { promise, resolve };
+}
+
+async function flushMicrotasks(count = 10): Promise<void> {
+  for (let index = 0; index < count; index += 1) await act(async () => { await Promise.resolve(); });
+}
+
+function capture(code: string): void {
+  window.location.hash = `#signin=${code}`;
+  captureSignInLink();
+}
 
 describe('explicit lock / sign out', () => {
   it('suppresses ambient host bootstrap token reuse after sign out', async () => {
@@ -34,6 +51,103 @@ describe('explicit lock / sign out', () => {
     expect(daemon.calls[logoutIndex].headers['x-opensui-csrf']).toBeTruthy();
     const laterAuthed = daemon.calls.slice(logoutIndex + 1).filter((call) => call.headers.authorization === 'Bearer daemon-token');
     expect(laterAuthed).toEqual([]);
+  });
+
+
+  it('clears a pending sign-in link on explicit sign-out but allows a fresh post-lock link', async () => {
+    const harness = renderWithWorkspace();
+    await harness.ready('live');
+    capture(FAKE_SIGN_IN_CODE);
+    expect(hasPendingSignInCode()).toBe(true);
+
+    await act(async () => { expect(await harness.value().signOut()).toBe(true); });
+    await waitFor(() => expect(harness.value().state.connectionMode).toBe('locked'));
+    expect(hasPendingSignInCode()).toBe(false);
+    expect(daemon.callsTo('POST', '/api/auth/sign-in')).toHaveLength(0);
+
+    expect(isExplicitlyLocked()).toBe(true);
+    capture(FAKE_SIGN_IN_CODE);
+    await act(async () => { await harness.value().refreshWorkspace(); });
+    await waitFor(() => expect(harness.value().state.connectionMode).toBe('live'));
+    expect(daemon.callsTo('POST', '/api/auth/sign-in')).toHaveLength(1);
+    expect(isExplicitlyLocked()).toBe(false);
+  });
+
+
+  it('never restores a deferred retryable redemption that raced explicit sign-out', async () => {
+    const firstRedemption = deferred<Response>();
+    let signInAttempts = 0;
+    daemon.on('POST /api/auth/sign-in', (call) => {
+      signInAttempts += 1;
+      return signInAttempts === 1 ? firstRedemption.promise : daemon.builtIn(call);
+    });
+    const harness = renderWithWorkspace();
+    await harness.ready('live');
+
+    capture(FAKE_SIGN_IN_CODE);
+    const refresh = harness.value().refreshWorkspace();
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/auth/sign-in')).toHaveLength(1));
+
+    const signOut = harness.value().signOut();
+    await flushMicrotasks(8);
+    expect(daemon.callsTo('POST', '/api/auth/logout')).toHaveLength(0);
+
+    firstRedemption.resolve(json({ error: 'bad_gateway', message: 'temporary upstream failure' }, 502));
+    await act(async () => {
+      await refresh.catch(() => undefined);
+      expect(await signOut).toBe(true);
+    });
+    await waitFor(() => expect(harness.value().state.connectionMode).toBe('locked'));
+    expect(hasPendingSignInCode()).toBe(false);
+
+    await act(async () => { expect(await harness.value().unlockDaemon('daemon-token', false)).toBe(true); });
+    await act(async () => { await harness.value().refreshWorkspace().catch(() => undefined); });
+    await flushMicrotasks(20);
+    expect(daemon.callsTo('POST', '/api/auth/sign-in')).toHaveLength(1);
+  });
+
+  it('keeps a second sign-out teardown authoritative through the post-lock link lifecycle', async () => {
+    const harness = renderWithWorkspace();
+    await harness.ready('live');
+
+    await act(async () => { expect(await harness.value().signOut()).toBe(true); });
+    await waitFor(() => expect(harness.value().state.connectionMode).toBe('locked'));
+    capture(FAKE_SIGN_IN_CODE);
+    await act(async () => { await harness.value().refreshWorkspace().catch(() => undefined); });
+    await waitFor(() => expect(harness.value().state.connectionMode).toBe('live'));
+    expect(daemon.callsTo('POST', '/api/auth/sign-in')).toHaveLength(1);
+    expect(isExplicitlyLocked()).toBe(false);
+
+    const mintedLinks = await api.createSignInLinks();
+    const secondCode = (mintedLinks.links.find((link) => link.kind === 'local')?.url ?? '').split('#signin=')[1] ?? '';
+    expect(secondCode.length).toBeGreaterThan(0);
+
+    const slowFailure = deferred<Response>();
+    let secondAttempts = 0;
+    daemon.on('POST /api/auth/sign-in', (call) => {
+      secondAttempts += 1;
+      return secondAttempts === 1 ? slowFailure.promise : daemon.builtIn(call);
+    });
+    capture(secondCode);
+    const refresh = harness.value().refreshWorkspace();
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/auth/sign-in')).toHaveLength(2));
+
+    const logoutBaseline = daemon.callsTo('POST', '/api/auth/logout').length;
+    const signOut = harness.value().signOut();
+    await flushMicrotasks(8);
+    expect(daemon.callsTo('POST', '/api/auth/logout')).toHaveLength(logoutBaseline);
+    slowFailure.resolve(json({ error: 'bad_gateway', message: 'temporary upstream failure' }, 502));
+    await act(async () => {
+      await refresh.catch(() => undefined);
+      expect(await signOut).toBe(true);
+    });
+    await waitFor(() => expect(harness.value().state.connectionMode).toBe('locked'));
+
+    daemon.restore('POST /api/auth/sign-in');
+    await act(async () => { await harness.value().refreshWorkspace().catch(() => undefined); });
+    await flushMicrotasks(30);
+    expect(daemon.callsTo('POST', '/api/auth/sign-in')).toHaveLength(2);
+    expect(harness.value().state.connectionMode).toBe('locked');
   });
 
   it('keeps ambient bootstrap suppressed when an explicit unlock attempt fails', async () => {

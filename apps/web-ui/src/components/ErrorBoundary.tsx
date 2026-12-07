@@ -3,6 +3,7 @@ import { Copy, RefreshCw, X } from 'lucide-react';
 import { defaultDroplet } from '../lib/demo-data';
 import { useDialogFocus } from '../hooks/useDialogFocus';
 import { CssDroplet } from './sui-droplet-3d/CssDroplet';
+import { copyText } from '../lib/clipboard';
 
 interface Props {
   children: ReactNode;
@@ -74,13 +75,8 @@ export class ErrorBoundary extends Component<Props, State> {
     const error = this.state.error;
     if (!error) return;
     const summary = sanitize(`OpenSUI ${this.props.label ?? 'panel'} error\n${error.name}: ${error.message}\n${error.stack ?? ''}`);
-    if (!navigator.clipboard) {
-      this.setState({ copied: 'failed' });
-      return;
-    }
-    void navigator.clipboard
-      .writeText(summary)
-      .then(() => this.setState({ copied: 'copied' }))
+    void copyText(summary)
+      .then((copiedText) => this.setState({ copied: copiedText ? 'copied' : 'failed' }))
       .catch(() => this.setState({ copied: 'failed' }));
   };
 

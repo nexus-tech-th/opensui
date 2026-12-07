@@ -1,5 +1,10 @@
 # Security Policy
 
+
+## Browser sign-in links and Tailscale access
+
+OpenSUI browser sign-in links carry a random 256-bit single-use code in the URL fragment. The daemon stores only a BLAKE3 hash of each code in memory, expires outstanding codes after 15 minutes, and never writes codes to logs. Redeeming a code creates a 30-day sliding browser session in an HttpOnly SameSite=Strict cookie. Tailscale membership alone is never authentication: automatic Tailscale listeners only control network reachability and accept TCP peers from Tailscale address ranges; every browser still needs a valid sign-in link or existing session.
+
 ## Reporting a Vulnerability
 
 Please report OpenSUI security vulnerabilities privately through GitHub's private vulnerability reporting:

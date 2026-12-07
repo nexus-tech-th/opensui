@@ -656,7 +656,7 @@ function Invoke-OpenSUIInstall {
     }
 
     Write-Host 'Initializing OpenSUI data directory...'
-    & $installBin init | Out-Host
+    & $installBin init --no-next-steps | Out-Host
     if ($LASTEXITCODE -ne 0) {
         throw "'$installBin init' failed with exit code $LASTEXITCODE"
     }
@@ -673,13 +673,12 @@ function Invoke-OpenSUIInstall {
     Write-Host 'Next steps:'
     if ($detection.MODE -eq 'desktop') {
         Write-Host '  opensui serve'
-        Write-Host '  open http://127.0.0.1:4310/'
+        Write-Host '  opensui link'
         Write-Host 'The Windows desktop shell is not yet a separate release artifact; the Web UI PWA is built in.'
     } else {
         Write-Host '  opensui serve'
         Write-Host '  # For Windows background execution, register opensui serve with Task Scheduler.'
-        Write-Host '  ssh -N -L 4310:127.0.0.1:4310 <user>@<host>'
-        Write-Host '  opensui pair start'
+        Write-Host '  opensui link'
     }
 }
 

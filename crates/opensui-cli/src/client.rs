@@ -459,8 +459,8 @@ pub async fn probe_health(base_url: impl AsRef<str>) -> Result<Value, DaemonErro
     })
 }
 
-/// Redact known sensitive values plus common `psk=`, `token=`, JSON secret, and
-/// Bearer shapes from diagnostics. This function is intentionally conservative:
+/// Redact known sensitive values plus common `psk=`, `token=`, `#signin=` (one-click
+/// sign-in link), JSON secret, and Bearer shapes from diagnostics. This function is intentionally conservative:
 /// it is better to hide too much of an error string than to echo a credential.
 pub fn redact_secret_text(input: &str, exact_secrets: &[&str]) -> String {
     let mut out = input.to_string();
@@ -474,7 +474,7 @@ pub fn redact_secret_text(input: &str, exact_secrets: &[&str]) -> String {
     static JSON_SECRET_RE: OnceLock<Regex> = OnceLock::new();
     static BEARER_RE: OnceLock<Regex> = OnceLock::new();
     let query_re = QUERY_SECRET_RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b(psk|token|secret|api[_-]?key|password|code)=([^\s&'"}\)]+)"#)
+        Regex::new(r#"(?i)\b(psk|token|secret|api[_-]?key|password|code|signin)=([^\s&'"}\)]+)"#)
             .expect("query secret regex")
     });
     let json_re = JSON_SECRET_RE.get_or_init(|| {
@@ -527,6 +527,16 @@ mod tests {
         assert!(!redacted.contains("ABC123"));
         assert!(!redacted.contains("abcdef"));
         assert!(redacted.contains("[redacted]"));
+    }
+
+    #[test]
+    fn redacts_one_click_sign_in_link_codes() {
+        let code = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde";
+        let input =
+            format!("daemon said: http://127.0.0.1:4310/#signin={code} could not be minted");
+        let redacted = redact_secret_text(&input, &[]);
+        assert!(!redacted.contains(code), "{redacted}");
+        assert!(redacted.contains("#signin=[redacted]"), "{redacted}");
     }
 
     #[test]

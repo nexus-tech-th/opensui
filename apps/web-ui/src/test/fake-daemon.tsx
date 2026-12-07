@@ -4,6 +4,7 @@
  */
 import { applicationNetworkAfterPatch, applicationWiringChanged, nextDemoApplicationRevision } from '../lib/wire';
 import { resetBootIdTracking } from '../lib/api';
+import { hasPendingSignInCode } from '../lib/sign-in-link';
 import { render, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { expect, vi } from 'vitest';
@@ -35,12 +36,14 @@ import type {
   ProviderCapability,
   ProviderCatalogEntry,
   ProviderInstance,
+  RemoteAccessStatus,
   Thread,
   ThreadMessage,
   TurnCheckpoint,
 } from '../types/protocol';
 
 const NOW = '2026-11-28T10:00:00.000Z';
+export const FAKE_SIGN_IN_CODE = 'fake_signin_code_0123456789';
 
 export function agent(overrides: Partial<Agent> = {}): Agent {
   return {
@@ -255,6 +258,7 @@ export interface RecordedCall {
   url: string;
   body: unknown;
   rawBody: string;
+  bodyParseError: boolean;
   headers: Record<string, string>;
 }
 
@@ -400,6 +404,10 @@ export function createFakeDaemon() {
     externalGroups: [] as ExternalChatGroupRecord[],
     externalMessages: {} as Record<string, ExternalChatMessageRecord[]>,
     pendingChannelActions: [] as PendingChannelActionRecord[],
+    remoteAccess: {
+      local_url: 'http://127.0.0.1:4310',
+      tailscale: { state: 'ready', url: 'http://100.80.42.103:4310', ipv4: '100.80.42.103', ipv6: null, dns_name: 'workstation.tailf7d9a2.ts.net', detail: null },
+    } as RemoteAccessStatus,
   };
   const calls: RecordedCall[] = [];
   let nextApplicationId = data.applications.length + 1;
@@ -407,11 +415,30 @@ export function createFakeDaemon() {
   let stampResponseWorld = false;
   let offline = false;
   let sessionActive = false;
+  let olderDaemon = false;
+  let mintCounter = 0;
+  const activeSignInCodes = new Set<string>([FAKE_SIGN_IN_CODE]);
   const cancelledPairingSessions = new Set<string>();
   // The fake daemon is one process world per installation. Tests that model a restart,
   // restore, or replacement rotate the id explicitly; everything the daemon answers —
   // HTTP responses and websocket hellos — is stamped with the current one.
   let bootId = 'boot-test-default';
+
+  const credentialIn = (call: RecordedCall): boolean => Boolean(
+    call.headers.authorization?.replace(/^Bearer\s+/i, '').trim()
+    || call.headers['x-opensui-token'],
+  );
+  const authenticated = (call: RecordedCall): boolean => sessionActive || credentialIn(call);
+  const publicRoute = (method: string, path: string): boolean => (
+    (method === 'GET' && (path === '/health' || path === '/api/auth/status'))
+    || (method === 'POST' && (path === '/api/auth/sign-in' || path === '/api/auth/adoption-proof'))
+  );
+  const easyAccessBootMismatch = (call: RecordedCall): Response | null => {
+    const expectedBootId = call.headers['x-opensui-expected-boot-id'];
+    return expectedBootId && expectedBootId !== bootId
+      ? json({ error: 'auth_world_mismatch', message: 'The daemon restarted while the sign-in link was being used.' }, 409)
+      : null;
+  };
 
   const fsHome = '/home/demo';
   const fsDisplayPath = (path: string) => path === fsHome ? '~' : path.startsWith(`${fsHome}/`) ? `~/${path.slice(fsHome.length + 1)}` : path;
@@ -1218,6 +1245,18 @@ export function createFakeDaemon() {
       });
     }
 
+    if (olderDaemon && [
+      'POST /api/auth/sign-in',
+      'POST /api/auth/sign-in-links',
+      'GET /api/remote-access',
+      'POST /api/auth/sessions/revoke-all',
+    ].includes(key)) return json({ error: 'not_found', message: 'This daemon does not implement easy access yet.' }, 404);
+
+    if (['POST /api/auth/sign-in', 'POST /api/auth/sign-in-links', 'GET /api/remote-access', 'POST /api/auth/sessions/revoke-all'].includes(key)) {
+      const mismatch = easyAccessBootMismatch(call);
+      if (mismatch) return mismatch;
+    }
+
     switch (key) {
       case 'GET /health':
         return json({ status: 'ok', service: 'opensui-server', version: '0.1.0', auth_required: true });
@@ -1228,6 +1267,8 @@ export function createFakeDaemon() {
         return json({ session_id: 'fake_session', csrf_token: 'fake_csrf', expires_at: '2099-01-01T00:00:00.000Z' });
       }
       case 'GET /api/auth/session':
+        if (!sessionActive) return json({ error: 'unauthorized', message: 'Sign in required.' }, 401);
+        return json({ authenticated: true, mode: 'session', session_id: 'fake_session', csrf_token: 'fake_csrf', expires_at: '2099-01-01T00:00:00.000Z' });
       case 'GET /api/auth/status':
         return json(sessionActive
           ? { authenticated: true, mode: 'session', session_id: 'fake_session', csrf_token: 'fake_csrf', expires_at: '2099-01-01T00:00:00.000Z' }
@@ -1235,6 +1276,42 @@ export function createFakeDaemon() {
       case 'POST /api/auth/logout':
         sessionActive = false;
         return json({ logged_out: true });
+      case 'POST /api/auth/sign-in': {
+        const body = typeof call.body === 'object' && call.body !== null && !Array.isArray(call.body) ? call.body as { code?: unknown } : null;
+        if (call.bodyParseError || !body || typeof body.code !== 'string') {
+          return json({ error: 'invalid_request', message: 'Body must be a JSON object with a string code.' }, 400);
+        }
+        const code = body.code;
+        if (!activeSignInCodes.has(code)) return json({ error: 'sign_in_link_invalid', message: 'This sign-in link has expired or was already used. Run `opensui link` on the computer running OpenSUI to get a new one.' }, 401);
+        activeSignInCodes.delete(code);
+        sessionActive = true;
+        return json({ session_id: 'fake_session', csrf_token: 'fake_csrf', expires_at: '2099-01-01T00:00:00.000Z' });
+      }
+      case 'POST /api/auth/sign-in-links': {
+        mintCounter += 1;
+        const tailscaleCode = `tq${mintCounter}Zx7Qv2Lp9Rw4Ty8Km6Bn3H`;
+        const localCode = `lq${mintCounter}Ue8Sa5Rc1Wb9Gd4Xh6Jk2`;
+        activeSignInCodes.add(tailscaleCode);
+        activeSignInCodes.add(localCode);
+        const expiresAt = new Date(Date.now() + 900_000).toISOString();
+        const tailscaleUrl = data.remoteAccess.tailscale.state === 'ready' ? data.remoteAccess.tailscale.url : null;
+        return json({
+          expires_at: expiresAt,
+          ttl_seconds: 900,
+          links: [
+            ...(tailscaleUrl ? [{ kind: 'tailscale', url: `${tailscaleUrl}/#signin=${tailscaleCode}` }] : []),
+            { kind: 'local', url: `${data.remoteAccess.local_url}/#signin=${localCode}` },
+          ],
+          remote_access: data.remoteAccess,
+        });
+      }
+      case 'GET /api/remote-access':
+        return json(data.remoteAccess);
+      case 'POST /api/auth/sessions/revoke-all': {
+        const revoked = sessionActive ? 1 : 0;
+        sessionActive = false;
+        return json({ revoked });
+      }
       case 'GET /api/providers':
         return json(data.providers);
       case 'GET /api/agents':
@@ -1385,12 +1462,22 @@ export function createFakeDaemon() {
     const url = String(input);
     const parsed = new URL(url, 'http://daemon.test');
     const rawBody = typeof init.body === 'string' ? init.body : '';
+    let parsedBody: unknown;
+    let bodyParseError = false;
+    if (rawBody) {
+      try {
+        parsedBody = JSON.parse(rawBody);
+      } catch {
+        bodyParseError = true;
+      }
+    }
     const call: RecordedCall = {
       method: init.method ?? 'GET',
       path: `${parsed.pathname}${parsed.search}`,
       url,
-      body: rawBody ? JSON.parse(rawBody) : undefined,
+      body: parsedBody,
       rawBody,
+      bodyParseError,
       headers: (init.headers ?? {}) as Record<string, string>,
     };
     // Honour AbortSignal exactly like a real fetch: an already-aborted request is never even
@@ -1408,25 +1495,47 @@ export function createFakeDaemon() {
     // header — without the matching CSRF token is rejected before any handler runs, so no
     // override can accidentally model a bare revocation succeeding.
     const isLogout = call.method === 'POST' && parsed.pathname === '/api/auth/logout';
-    // Model the real server's authentication for the default handler: logout requires a valid
-    // cookie session or a bearer — a bare request is 401, exactly like lib.rs's auth-mode
-    // resolution — and a cookie-authenticated mutation needs matching CSRF. Tests that override
-    // the route own their modeling; the revocation flip below still applies to any successful
-    // response so no override can accidentally model revocation not happening.
-    const modelingApplies = isLogout && !override;
-    const logoutUnauthenticated = modelingApplies && !sessionActive && !call.headers.authorization;
-    const logoutCsrfDenied = modelingApplies
-      && sessionActive && !call.headers.authorization
+    // Real routing resolves authentication before the built-in protected handler, while the
+    // small public surface remains reachable for health and credential bootstrapping. Explicit
+    // route overrides are test-controlled models of nonstandard daemon behavior (including
+    // hanging or partially broken old daemons) and therefore own their own auth semantics; the
+    // default implementation can never accidentally serve protected data unauthenticated.
+    // A browser cookie is represented by the daemon-wide sessionActive flag; bearer credentials
+    // remain valid on their own, as they are in the real daemon.
+    const routeIsPublic = publicRoute(call.method, parsed.pathname);
+    const unauthenticated = !override && !routeIsPublic && !authenticated(call);
+    // Model the real server's CSRF rule for every built-in mutating route authenticated by the
+    // browser's cookie session: when no bearer credential (`authorization` or `x-opensui-token`,
+    // the same test as `credentialIn`) is presented, the mutation needs the matching session
+    // CSRF token. Public bootstrap routes are exempt; bearer calls are unchanged. Explicit
+    // overrides stay test-controlled endpoint models (several component tests render without a
+    // bootstrapped session), but successful session revocation below is still enforced.
+    const mutating = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(call.method);
+    const cookieCsrfDenied = !override
+      && !routeIsPublic
+      && mutating
+      && sessionActive
+      && !credentialIn(call)
       && call.headers['x-opensui-csrf'] !== 'fake_csrf';
-    // A logout that completes successfully revokes at dispatch level — overrides included — so
-    // a test's custom handler cannot accidentally model revocation not happening; a hung or
-    // rejected logout revokes nothing, exactly like the real server.
-    const work = logoutUnauthenticated
-      ? Promise.resolve(json({ error: 'unauthorized' }, 401))
-      : logoutCsrfDenied
+    // A logout or revoke-all that completes successfully revokes at dispatch level — overrides
+    // included — so a custom handler cannot accidentally model revocation not happening; a hung
+    // or rejected revocation revokes nothing, exactly like the real server.
+    const isRevokeAll = call.method === 'POST' && parsed.pathname === '/api/auth/sessions/revoke-all';
+    // The real daemon clears unused sign-in codes before its database UPDATE, so any revoke-all
+    // the middleware accepts has killed them, even when the revocation itself then fails.
+    if (isRevokeAll && !olderDaemon && !unauthenticated && !cookieCsrfDenied) activeSignInCodes.clear();
+    const work = unauthenticated
+      ? Promise.resolve(json({ error: 'unauthorized', message: 'Sign in required.' }, 401))
+      : cookieCsrfDenied
       ? Promise.resolve(json({ error: 'csrf_required' }, 403))
       : Promise.resolve(override ? override(call) : builtIn(call)).then((response) => {
           if (isLogout && response.status < 300) sessionActive = false;
+          if (isRevokeAll && response.status < 300) {
+            // Like the real daemon, revoke-all also invalidates every unused sign-in link.
+            sessionActive = false;
+            activeSignInCodes.clear();
+          }
+          if (call.method === 'POST' && parsed.pathname === '/api/auth/session' && response.status < 300) sessionActive = true;
           return response;
         });
     const response = await new Promise<Response>((resolve, reject) => {
@@ -1476,6 +1585,15 @@ export function createFakeDaemon() {
     },
     setOffline(value: boolean) {
       offline = value;
+    },
+    useOlderDaemon(value = true) {
+      olderDaemon = value;
+    },
+    establishSession() {
+      sessionActive = true;
+    },
+    endSession() {
+      sessionActive = false;
     },
     callsTo(method: string, path: string) {
       return calls.filter((call) => call.method === method && call.path.split('?')[0] === path);
@@ -1528,9 +1646,12 @@ export class FakeSocket {
   }
 }
 
+let installedFakeDaemon: FakeDaemon | null = null;
+
 export function installFakeDaemon(): FakeDaemon {
   FakeSocket.instances = [];
   const daemon = createFakeDaemon();
+  installedFakeDaemon = daemon;
   FakeSocket.bootIdForHello = () => daemon.bootId;
   resetBootIdTracking();
   vi.stubGlobal('fetch', daemon.fetch);
@@ -1541,6 +1662,11 @@ export function installFakeDaemon(): FakeDaemon {
 export type WorkspaceValue = ReturnType<typeof useWorkspace>;
 
 export function renderWithWorkspace(ui?: ReactNode) {
+  // Most workspace tests model a browser that already has the daemon-owned cookie. Establish
+  // that session state directly — without an ambient bootstrap token, whose presence would
+  // incorrectly exercise silent re-authentication — unless the test supplied its own host
+  // config or deliberately captured a public sign-in link first.
+  if (!window.__OPENSUI_CONFIG__ && !hasPendingSignInCode()) installedFakeDaemon?.establishSession();
   let current: WorkspaceValue | null = null;
   function Probe() {
     current = useWorkspace();

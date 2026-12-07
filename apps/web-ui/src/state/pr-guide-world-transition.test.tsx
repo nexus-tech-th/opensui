@@ -65,7 +65,7 @@ function installAuthControls() {
     return json({ session_id: 'fake_session', csrf_token: 'fake_csrf', expires_at: '2099-01-01T00:00:00.000Z' });
   });
   return {
-    setRevoked(value: boolean) { revoked = value; },
+    setRevoked(value: boolean) { revoked = value; if (value) daemon.endSession(); },
     revoked() { return revoked; },
   };
 }

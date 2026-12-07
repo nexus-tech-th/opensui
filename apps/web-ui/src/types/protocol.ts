@@ -1086,6 +1086,27 @@ export interface AuthLogoutDto {
   logged_out: boolean;
 }
 
+export type SignInLinkKind = 'tailscale' | 'local';
+export interface SignInLink { kind: SignInLinkKind; url: string }
+export interface SignInLinksResponse {
+  expires_at: string;
+  ttl_seconds: number;
+  links: SignInLink[];
+  remote_access: RemoteAccessStatus;
+}
+export interface SignInRequest { code: string }
+export type TailscaleState = 'ready' | 'off' | 'not_installed' | 'not_connected' | 'error';
+export interface TailscaleAccess {
+  state: TailscaleState;
+  url: string | null;
+  ipv4: string | null;
+  ipv6: string | null;
+  dns_name: string | null;
+  detail: string | null;
+}
+export interface RemoteAccessStatus { local_url: string; tailscale: TailscaleAccess }
+export interface RevokeAllSessionsResponse { revoked: number }
+
 /** Full mission projection inside `GET /api/missions/{id}/dag` and `mission_updated`. */
 export interface MissionRecordDto {
   id: string;
