@@ -1520,13 +1520,17 @@ export function createFakeDaemon() {
     // A logout or revoke-all that completes successfully revokes at dispatch level — overrides
     // included — so a custom handler cannot accidentally model revocation not happening; a hung
     // or rejected revocation revokes nothing, exactly like the real server.
+    const isRevokeAll = call.method === 'POST' && parsed.pathname === '/api/auth/sessions/revoke-all';
+    // The real daemon clears unused sign-in codes before its database UPDATE, so any revoke-all
+    // the middleware accepts has killed them, even when the revocation itself then fails.
+    if (isRevokeAll && !olderDaemon && !unauthenticated && !cookieCsrfDenied) activeSignInCodes.clear();
     const work = unauthenticated
       ? Promise.resolve(json({ error: 'unauthorized', message: 'Sign in required.' }, 401))
       : cookieCsrfDenied
       ? Promise.resolve(json({ error: 'csrf_required' }, 403))
       : Promise.resolve(override ? override(call) : builtIn(call)).then((response) => {
           if (isLogout && response.status < 300) sessionActive = false;
-          if (call.method === 'POST' && parsed.pathname === '/api/auth/sessions/revoke-all' && response.status < 300) {
+          if (isRevokeAll && response.status < 300) {
             // Like the real daemon, revoke-all also invalidates every unused sign-in link.
             sessionActive = false;
             activeSignInCodes.clear();
