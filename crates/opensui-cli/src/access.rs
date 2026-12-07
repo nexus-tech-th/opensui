@@ -258,6 +258,60 @@ mod tests {
     }
 
     #[test]
+    fn every_not_ready_state_puts_local_link_then_state_then_ssh_hint_for_both_families() {
+        let states = [
+            (
+                "not_installed",
+                None,
+                "  To open OpenSUI from your other devices, install Tailscale on this computer and on them (https://tailscale.com/download). OpenSUI finds it on its own; then run `opensui link` again.\n",
+            ),
+            (
+                "not_connected",
+                Some("NeedsLogin"),
+                "  Tailscale is installed but not connected (NeedsLogin). Run `sudo tailscale up`, then `opensui link` again.\n",
+            ),
+            (
+                "off",
+                None,
+                "  Tailscale access is turned off (--tailscale off).\n",
+            ),
+            (
+                "error",
+                Some("address in use"),
+                "  Tailscale is connected, but OpenSUI could not listen on it: address in use\n",
+            ),
+        ];
+        let families = [
+            ("10.0.0.5 51222 192.168.0.133 22", "quasar@192.168.0.133"),
+            ("fd00::5 51222 fd00::8 22", "quasar@[fd00::8]"),
+        ];
+        for (state, detail, sentence) in states {
+            for (ssh, target) in families {
+                let env = SignInEnvironment {
+                    ssh_connection: Some(ssh.into()),
+                    user: "quasar".into(),
+                };
+                let rendered = render_sign_in_block(&response(state, detail), &env);
+                let expected = format!(
+                    "Sign-in links: each one opens OpenSUI already signed in. It works once and expires in 15 minutes.\n\n  On this computer:\n    http://127.0.0.1:4310/#signin=local\n\n{sentence}  From another computer, forward the port over SSH, then open the link above there:\n    ssh -N -L 4310:127.0.0.1:4310 {target}\n"
+                );
+                assert_eq!(rendered, expected, "state {state}, ssh {ssh}");
+            }
+        }
+    }
+
+    #[test]
+    fn ready_state_never_prints_the_ssh_tunnel_hint() {
+        let env = SignInEnvironment {
+            ssh_connection: Some("10.0.0.5 51222 192.168.0.133 22".into()),
+            user: "quasar".into(),
+        };
+        let rendered = render_sign_in_block(&response("ready", None), &env);
+        assert!(!rendered.contains("ssh -N -L"), "{rendered}");
+        assert!(rendered.contains("http://100.80.42.103:4310/#signin=tail"));
+    }
+
+    #[test]
     fn not_ready_without_ssh_omits_forwarding_hint() {
         let env = SignInEnvironment {
             ssh_connection: None,
