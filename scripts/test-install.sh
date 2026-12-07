@@ -345,7 +345,7 @@ LINK_ERR="$TMPROOT/link-install.err"
 if env -i PATH="$TEST_PATH" HOME="$TEST_HOME" \
     OPENSUI_TEST_CONTAINER=0 OPENSUI_TEST_WSL=0 SSH_CONNECTION= DISPLAY= WAYLAND_DISPLAY= \
     OPENSUI_INSTALL_BASE_URL="$BASE_URL" \
-    sh "$INSTALLER" --prefix "$LINK_PREFIX" --no-modify-path --mode server --version "$VERSION" \
+    sh "$INSTALLER" --prefix "$LINK_PREFIX" --no-service --no-modify-path --mode server --version "$VERSION" \
     >"$LINK_OUT" 2>"$LINK_ERR"; then
     cat "$LINK_OUT" >&2 || true
     fail 'symlink archive unexpectedly installed successfully'

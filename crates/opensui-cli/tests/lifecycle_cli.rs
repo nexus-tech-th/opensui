@@ -2,13 +2,40 @@ use std::path::Path;
 
 use tokio::process::Command;
 
+fn hermetic_tailscale_bin(data_dir: &Path) -> std::path::PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let bin_dir = data_dir.join(".test-tailscale-bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let stub = bin_dir.join("tailscale-stub");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\nprintf '%s\n' '{\"BackendState\":\"NeedsLogin\"}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(stub.is_absolute());
+        stub
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = data_dir;
+        let current = std::path::PathBuf::from(env!("CARGO_BIN_EXE_opensui"));
+        assert!(current.is_absolute());
+        current
+    }
+}
+
+fn add_hermetic_tailscale(command: &mut Command, data_dir: &Path) {
+    command.env("OPENSUI_TAILSCALE_BIN", hermetic_tailscale_bin(data_dir));
+}
+
 async fn run_cli(data_dir: &Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_opensui"))
-        .env("OPENSUI_DATA_DIR", data_dir)
-        .args(args)
-        .output()
-        .await
-        .expect("run opensui cli")
+    let mut command = Command::new(env!("CARGO_BIN_EXE_opensui"));
+    command.env("OPENSUI_DATA_DIR", data_dir).args(args);
+    add_hermetic_tailscale(&mut command, data_dir);
+    command.output().await.expect("run opensui cli")
 }
 
 fn stdout_success(output: &std::process::Output) -> String {
@@ -48,6 +75,7 @@ async fn two_daemons_on_different_ports_cannot_write_the_same_vault() {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .kill_on_drop(true);
+        add_hermetic_tailscale(&mut command, &data);
         command
     };
     let mut first = daemon(&address.to_string())
@@ -286,4 +314,8 @@ async fn doctor_prints_version_binary_environment_web_ui_and_service_status() {
     assert!(stdout.contains("Environment profile:  "), "{stdout}");
     assert!(stdout.contains("Background service:   "), "{stdout}");
     assert!(stdout.contains("Web UI PWA:          ["), "{stdout}");
+    assert!(
+        stdout.contains("Tailscale:            [NOT CONNECTED] NeedsLogin"),
+        "doctor must use the injected hermetic Tailscale stub: {stdout}"
+    );
 }

@@ -841,7 +841,8 @@ mod tests {
         assert!(unit.contains("UMask=0077"));
         assert!(!unit.contains("--tailscale"));
         cfg.tailscale_off = true;
-        assert!(render_systemd_unit(&cfg).unwrap().contains("--tailscale"));
+        let off_unit = render_systemd_unit(&cfg).unwrap();
+        assert!(off_unit.contains("\"--tailscale\" \"off\""), "{off_unit}");
         assert!(unit.contains("Restart=on-failure"));
         assert!(unit.contains("RestartSec=3"));
         assert!(unit.contains("WantedBy=default.target"));
@@ -859,6 +860,18 @@ mod tests {
             plist.contains("<string>/Users/alice/Library/Logs/opensui/opensui.stdout.log</string>")
         );
         assert!(plist.contains("<string>wss://relay.example.com/opensui</string>"));
+        assert!(!plist.contains("<string>--tailscale</string>"));
+        let mut off_cfg = config();
+        off_cfg.tailscale_off = true;
+        let off_plist =
+            render_launchd_plist(&off_cfg, Path::new("/Users/alice/Library/Logs/opensui")).unwrap();
+        assert!(
+            off_plist.contains(
+                "<string>--tailscale</string>
+        <string>off</string>"
+            ),
+            "{off_plist}"
+        );
     }
 
     #[test]

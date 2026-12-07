@@ -79,37 +79,43 @@ pub fn render_sign_in_block(response: &Value, environment: &SignInEnvironment) -
             out.push_str(url);
             out.push_str("\n\n");
         }
-    } else {
-        match state {
-            "not_installed" => out.push_str("To open OpenSUI from your other devices, install Tailscale on this computer and on them (https://tailscale.com/download). OpenSUI finds it on its own; then run `opensui link` again.\n"),
-            "off" => out.push_str("Tailscale access is turned off (--tailscale off).\n"),
-            "error" => out.push_str(&format!(
-                "Tailscale is connected, but OpenSUI could not listen on it: {}\n",
-                detail.unwrap_or("unknown error")
-            )),
-            _ => out.push_str(&format!(
-                "Tailscale is installed but not connected ({}). Run `sudo tailscale up`, then `opensui link` again.\n",
-                detail.unwrap_or("not connected")
-            )),
+        if let Some(local) = link_url(response, "local") {
+            out.push_str("  On this computer:\n    ");
+            out.push_str(local);
+            out.push('\n');
         }
-        if let (Some(ssh), Some(local)) = (&environment.ssh_connection, link_url(response, "local"))
-        {
-            if let (Some(server), Some(port)) = (
-                server_ip_from_ssh_connection(ssh),
-                port_from_local_url(local),
-            ) {
-                out.push_str(&format!(
-                    "Or, from the computer you are connecting from: ssh -N -L {port}:127.0.0.1:{port} {}@{server}\n",
-                    environment.user
-                ));
-            }
-        }
-        out.push('\n');
+        return out;
     }
+
     if let Some(local) = link_url(response, "local") {
         out.push_str("  On this computer:\n    ");
         out.push_str(local);
-        out.push('\n');
+        out.push_str("\n\n");
+    }
+    out.push_str("  ");
+    match state {
+        "not_installed" => out.push_str("To open OpenSUI from your other devices, install Tailscale on this computer and on them (https://tailscale.com/download). OpenSUI finds it on its own; then run `opensui link` again.\n"),
+        "off" => out.push_str("Tailscale access is turned off (--tailscale off).\n"),
+        "error" => out.push_str(&format!(
+            "Tailscale is connected, but OpenSUI could not listen on it: {}\n",
+            detail.unwrap_or("unknown error")
+        )),
+        _ => out.push_str(&format!(
+            "Tailscale is installed but not connected ({}). Run `sudo tailscale up`, then `opensui link` again.\n",
+            detail.unwrap_or("not connected")
+        )),
+    }
+    if let (Some(ssh), Some(local)) = (&environment.ssh_connection, link_url(response, "local")) {
+        if let (Some(server), Some(port)) = (
+            server_ip_from_ssh_connection(ssh),
+            port_from_local_url(local),
+        ) {
+            out.push_str("  From another computer, forward the port over SSH, then open the link above there:\n");
+            out.push_str(&format!(
+                "    ssh -N -L {port}:127.0.0.1:{port} {}@{server}\n",
+                environment.user
+            ));
+        }
     }
     out
 }
@@ -238,6 +244,42 @@ mod tests {
             assert!(rendered.contains("ssh -N -L 4310:127.0.0.1:4310"));
             assert!(rendered.contains(expected), "{rendered}");
         }
+    }
+
+    #[test]
+    fn not_ready_layout_places_local_link_before_state_and_ssh_hint() {
+        let env = SignInEnvironment {
+            ssh_connection: Some("10.0.0.5 51222 192.168.0.133 22".into()),
+            user: "quasar".into(),
+        };
+        let rendered = render_sign_in_block(&response("off", None), &env);
+        let expected = "Sign-in links: each one opens OpenSUI already signed in. It works once and expires in 15 minutes.\n\n  On this computer:\n    http://127.0.0.1:4310/#signin=local\n\n  Tailscale access is turned off (--tailscale off).\n  From another computer, forward the port over SSH, then open the link above there:\n    ssh -N -L 4310:127.0.0.1:4310 quasar@192.168.0.133\n";
+        assert_eq!(rendered, expected);
+    }
+
+    #[test]
+    fn not_ready_without_ssh_omits_forwarding_hint() {
+        let env = SignInEnvironment {
+            ssh_connection: None,
+            user: "quasar".into(),
+        };
+        let rendered = render_sign_in_block(&response("off", None), &env);
+        assert!(!rendered.contains("ssh -N -L"));
+        assert!(rendered.contains("\n\n  Tailscale access is turned off"));
+    }
+
+    #[test]
+    fn ready_layout_keeps_tailscale_before_local_with_blank_lines() {
+        let env = SignInEnvironment {
+            ssh_connection: None,
+            user: "quasar".into(),
+        };
+        let rendered = render_sign_in_block(&response("ready", None), &env);
+        assert!(rendered.starts_with("Sign-in links: each one opens OpenSUI already signed in. It works once and expires in 15 minutes.\n\n  From your other devices"));
+        let tailscale = rendered.find("From your other devices").unwrap();
+        let local = rendered.find("On this computer").unwrap();
+        assert!(tailscale < local);
+        assert!(rendered.contains("#signin=tail\n\n  On this computer"));
     }
 
     #[test]
