@@ -43,6 +43,7 @@ await fs.mkdir(artifactsDir, { recursive: true });
 
 const pageErrors = [];
 const unauthorizedAfterSignIn = [];
+const socketFailuresAfterSignIn = [];
 let browser;
 let page;
 let failure;
@@ -50,11 +51,28 @@ let failure;
 // Count a 401 only for requests that STARTED after sign-in. A locked page legitimately gets 401s,
 // and one of those can still be in flight when the sign-in completes; classifying by response
 // arrival would blame the new session for it.
+//
+// A rejected websocket upgrade (for example a 401 on /ws) produces no request/response events at
+// all, so the live socket is checked separately: after sign-in the workspace must open a socket
+// that the daemon accepts and greets (its first frame is the server hello), and any socket error
+// after sign-in fails the run. Socket URLs are never logged: some runtimes put a token in them.
 function watch(target, label) {
-  const state = { recording: false };
+  const state = { recording: false, liveSockets: 0 };
   const startedAfterSignIn = new WeakSet();
   target.on('request', (request) => {
     if (state.recording) startedAfterSignIn.add(request);
+  });
+  target.on('websocket', (socket) => {
+    if (!state.recording) return;
+    let greeted = false;
+    socket.on('framereceived', () => {
+      if (greeted) return;
+      greeted = true;
+      state.liveSockets += 1;
+    });
+    socket.on('socketerror', () => {
+      socketFailuresAfterSignIn.push(`${label}: a websocket opened after sign-in failed`);
+    });
   });
   target.on('pageerror', (error) => {
     pageErrors.push(`${label}: ${error instanceof Error ? error.message : String(error)}`);
@@ -75,9 +93,15 @@ function observed(promise) {
   return promise;
 }
 
-async function waitForSignedInWorkspace(target) {
+async function waitForSignedInWorkspace(target, watchState) {
+  const socketsBefore = watchState.liveSockets;
   await target.waitForSelector('textarea[aria-label="Message"]', { state: 'attached', timeout: 15_000 });
   await target.waitForFunction(() => document.querySelectorAll('canvas').length === 1, undefined, { timeout: 15_000 });
+  const deadline = Date.now() + 15_000;
+  while (watchState.liveSockets <= socketsBefore) {
+    if (Date.now() > deadline) throw new Error('the signed-in workspace never got a live websocket from the daemon');
+    await target.waitForTimeout(100);
+  }
 }
 
 try {
@@ -116,7 +140,7 @@ try {
     throw new Error(`sign-in link redemption returned HTTP ${signInResponse.status()}`);
   }
   linkWatch.recording = true;
-  await waitForSignedInWorkspace(linkPage);
+  await waitForSignedInWorkspace(linkPage, linkWatch);
   if ((await linkPage.evaluate(() => window.location.href)).includes('signin')) {
     throw new Error('the sign-in code was left in the address bar');
   }
@@ -150,11 +174,11 @@ try {
   tokenWatch.recording = true;
 
   await page.waitForSelector('input[name="daemon-token"]', { state: 'detached', timeout: 15_000 });
-  await waitForSignedInWorkspace(page);
+  await waitForSignedInWorkspace(page, tokenWatch);
   await page.screenshot({ path: path.join(artifactsDir, '02-unlocked.png'), fullPage: true });
 
   await page.reload({ waitUntil: 'domcontentloaded' });
-  await waitForSignedInWorkspace(page);
+  await waitForSignedInWorkspace(page, tokenWatch);
   if (await page.locator('input[name="daemon-token"]').count()) {
     throw new Error('daemon unlock form returned after reload; the HttpOnly session did not persist');
   }
@@ -177,9 +201,12 @@ if (pageErrors.length > 0) {
 if (unauthorizedAfterSignIn.length > 0) {
   throw new Error(`observed ${unauthorizedAfterSignIn.length} HTTP 401 response(s) after signing in`);
 }
+if (socketFailuresAfterSignIn.length > 0) {
+  throw new Error(`websocket failures after signing in:\n${socketFailuresAfterSignIn.join('\n')}`);
+}
 if (failure) {
   const message = failure instanceof Error ? failure.message : String(failure);
   throw new Error(redactSecrets(message, secrets));
 }
 
-console.log('browser smoke passed: locked first run, one-click sign-in link (then spent), token fallback, persistent session, one canvas, no page errors');
+console.log('browser smoke passed: locked first run, one-click sign-in link (then spent), token fallback, persistent session, live websocket, one canvas, no page errors');
