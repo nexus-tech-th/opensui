@@ -318,6 +318,44 @@ fn xml_escape(value: &str) -> String {
     escaped
 }
 
+pub fn user_service_installed() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        return launchd_plist_path(false)
+            .map(|path| path.exists())
+            .unwrap_or(false);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        systemd_unit_path(false)
+            .map(|path| path.is_file())
+            .unwrap_or(false)
+    }
+}
+
+pub fn nonlinux_user_service_active() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let uid = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .ok()
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        return !uid.is_empty()
+            && std::process::Command::new("launchctl")
+                .args(["print", &format!("gui/{uid}/dev.opensui.daemon")])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false);
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
 pub async fn install_service(
     config: &ServiceInstallConfig,
     start: bool,

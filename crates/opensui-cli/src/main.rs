@@ -1323,9 +1323,7 @@ async fn cmd_update(
         );
     }
 
-    let user_installed = service::systemd_unit_path(false)
-        .map(|path| path.is_file())
-        .unwrap_or(false);
+    let user_installed = service::user_service_installed();
     let user_active = user_installed && systemd_service_active(false).await;
     let system_active = systemd_service_active(true).await;
     match update_restart_decision(
@@ -1358,7 +1356,7 @@ async fn cmd_update(
 
 async fn systemd_service_active(system: bool) -> bool {
     if !cfg!(target_os = "linux") {
-        return false;
+        return !system && service::nonlinux_user_service_active();
     }
     let mut command = tokio::process::Command::new("systemctl");
     if !system {
@@ -1376,10 +1374,17 @@ async fn systemd_service_active(system: bool) -> bool {
         .unwrap_or(false)
 }
 
+fn daemon_url_from_env() -> String {
+    std::env::var("OPENSUI_DAEMON_URL")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_DAEMON_URL.to_string())
+}
+
 async fn wait_for_daemon_health(seconds: u64) -> bool {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
     loop {
-        if probe_health(DEFAULT_DAEMON_URL)
+        if probe_health(&daemon_url_from_env())
             .await
             .map(|health| str_field(&health, "status", "") == "ok")
             .unwrap_or(false)

@@ -2702,7 +2702,20 @@ fn auth_error_response(status: StatusCode, error: &str, message: &str) -> Respon
 async fn mint_sign_in_links(
     State(state): State<AppState>,
     headers: HeaderMap,
+    body: Bytes,
 ) -> ApiResult<impl IntoResponse> {
+    if !body.iter().all(|byte| byte.is_ascii_whitespace()) {
+        let valid = serde_json::from_slice::<Value>(&body)
+            .map(|value| value.is_object())
+            .unwrap_or(false);
+        if !valid {
+            return Ok(auth_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Request body must be a JSON object.",
+            ));
+        }
+    }
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
     let response = state.access.mint_sign_in_links_with_host(host);
     let mut http_response = Json(response).into_response();
