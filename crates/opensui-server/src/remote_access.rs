@@ -74,6 +74,13 @@ pub type PeerPredicate = Arc<dyn Fn(SocketAddr) -> bool + Send + Sync>;
 #[derive(Clone)]
 pub struct AccessHandle {
     sign_in_codes: SignInCodeStore,
+    /// Orders credential issuance against "sign out of all browsers". Redeeming a sign-in code
+    /// (through to its session INSERT) and minting codes for a cookie session hold the read
+    /// side; revoke-all holds the write side across its code clear and session UPDATE. A
+    /// sign-in therefore either finishes before the revocation (and is revoked by it) or
+    /// starts after it (and finds its code gone). Tokio's RwLock is fair, so a waiting
+    /// revoke-all is not starved by a stream of new sign-ins.
+    credential_gate: Arc<tokio::sync::RwLock<()>>,
     tailscale: Arc<RwLock<TailscaleAccess>>,
     tailscale_probe_seen: Arc<Mutex<bool>>,
     local_url: Option<String>,
@@ -87,6 +94,7 @@ impl AccessHandle {
     ) -> Self {
         Self {
             sign_in_codes,
+            credential_gate: Arc::new(tokio::sync::RwLock::new(())),
             tailscale: Arc::new(RwLock::new(tailscale)),
             tailscale_probe_seen: Arc::new(Mutex::new(false)),
             local_url,
@@ -150,6 +158,11 @@ impl AccessHandle {
 
     pub fn sign_in_codes(&self) -> &SignInCodeStore {
         &self.sign_in_codes
+    }
+
+    /// See the `credential_gate` field: read side for issuing, write side for revoke-all.
+    pub fn credential_gate(&self) -> &tokio::sync::RwLock<()> {
+        &self.credential_gate
     }
 
     #[doc(hidden)]

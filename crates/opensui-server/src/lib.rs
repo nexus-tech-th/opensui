@@ -2746,6 +2746,18 @@ async fn mint_sign_in_links(
             ));
         }
     }
+    // Re-check the caller's credential inside the credential gate: a cookie session that the
+    // middleware accepted a moment ago may have been revoked by a concurrent "sign out of all
+    // browsers", and its links must not outlive it.
+    let _gate = state.access.credential_gate().read().await;
+    if authenticate_request(&state, &headers, "", "/api/auth/sign-in-links")
+        .await
+        .is_none()
+    {
+        let mut response = json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+        insert_auth_cache_headers(&mut response);
+        return Ok(response);
+    }
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
     let response = state.access.mint_sign_in_links_with_host(host);
     let mut http_response = Json(response).into_response();
@@ -2776,6 +2788,9 @@ async fn redeem_sign_in(
             "Request body must be a JSON object with a string code.",
         ));
     };
+    // Held from consuming the code through the session INSERT, so a concurrent revoke-all
+    // either sees this session row or runs before the code was consumed (and removes it).
+    let _gate = state.access.credential_gate().read().await;
     if !state.access.sign_in_codes().redeem(code) {
         return Ok(auth_error_response(
             StatusCode::UNAUTHORIZED,
@@ -2787,6 +2802,9 @@ async fn redeem_sign_in(
 }
 
 async fn revoke_all_browser_sessions(State(state): State<AppState>) -> ApiResult<Response> {
+    // Exclusive against every in-flight sign-in redemption and cookie-session mint (see
+    // `AccessHandle::credential_gate`), so nothing issued concurrently survives the revocation.
+    let _gate = state.access.credential_gate().write().await;
     // Unused sign-in links are credentials too: a browser holding one must not be able to sign
     // back in after "sign out of all browsers". Clear them before revoking sessions and again
     // after, so a link minted by a session that is being revoked cannot outlive it.

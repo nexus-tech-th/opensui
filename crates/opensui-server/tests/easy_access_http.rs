@@ -469,6 +469,189 @@ async fn revoke_all_also_invalidates_unused_sign_in_links() {
 }
 
 #[tokio::test]
+async fn a_redemption_waits_for_an_in_progress_revoke_all_and_then_fails() {
+    let fixture = fixture().await;
+    let links = mint_links(&fixture.router).await;
+    let code = sign_in_code(&links).to_string();
+
+    // Model revoke-all being in progress: it owns the write side of the credential gate.
+    let gate = fixture.access.credential_gate().write().await;
+    let router = fixture.router.clone();
+    let redemption = tokio::spawn(async move {
+        request(
+            &router,
+            Method::POST,
+            "/api/auth/sign-in",
+            &[("host", "127.0.0.1:4310".into())],
+            Some(json!({"code": code})),
+        )
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert!(
+        !redemption.is_finished(),
+        "redemption must wait for the revocation"
+    );
+    fixture.access.sign_in_codes().revoke_all();
+    drop(gate);
+
+    let (status, body, headers) = redemption.await.unwrap();
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert!(headers.get("set-cookie").is_none());
+}
+
+#[tokio::test]
+async fn revoke_all_waits_for_an_in_flight_redemption_and_revokes_its_session() {
+    let fixture = fixture().await;
+    // Model a redemption that has consumed its code but not yet inserted its session row.
+    let in_flight = fixture.access.credential_gate().read().await;
+    let router = fixture.router.clone();
+    let revoke = tokio::spawn(async move {
+        request(
+            &router,
+            Method::POST,
+            "/api/auth/sessions/revoke-all",
+            &bearer(),
+            None,
+        )
+        .await
+        .0
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert!(
+        !revoke.is_finished(),
+        "revoke-all must wait for the in-flight redemption"
+    );
+    let late = fixture
+        .engine
+        .db()
+        .create_browser_session(chrono::Utc::now() + chrono::Duration::days(30))
+        .await
+        .unwrap();
+    drop(in_flight);
+
+    assert_eq!(revoke.await.unwrap(), StatusCode::OK);
+    assert!(
+        fixture
+            .engine
+            .db()
+            .validate_browser_session(&late.session_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "the session the in-flight redemption created must be revoked too"
+    );
+}
+
+#[tokio::test]
+async fn a_cookie_session_mint_revoked_while_waiting_gets_no_links() {
+    let fixture = fixture().await;
+    let session = fixture
+        .engine
+        .db()
+        .create_browser_session(chrono::Utc::now() + chrono::Duration::days(30))
+        .await
+        .unwrap();
+    let headers = vec![
+        ("host", "127.0.0.1:4310".to_string()),
+        (
+            "cookie",
+            format!("opensui_browser_session={}", session.session_id),
+        ),
+        ("x-opensui-csrf", session.csrf_token.clone()),
+    ];
+
+    // The middleware accepts the live session, then the mint waits behind a revoke-all that
+    // revokes that session before releasing the gate.
+    let gate = fixture.access.credential_gate().write().await;
+    let router = fixture.router.clone();
+    let mint = tokio::spawn(async move {
+        request(
+            &router,
+            Method::POST,
+            "/api/auth/sign-in-links",
+            &headers,
+            None,
+        )
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert!(!mint.is_finished(), "mint must wait for the revocation");
+    fixture
+        .engine
+        .db()
+        .revoke_all_browser_sessions()
+        .await
+        .unwrap();
+    drop(gate);
+
+    let (status, body, _) = mint.await.unwrap();
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert!(!body.contains("#signin="), "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_concurrent_redemption_survives_revoke_all() {
+    // Regression for a race found in review: a redemption that consumed its code before
+    // revoke-all cleared the store could INSERT its session after the revocation UPDATE.
+    for round in 0..12 {
+        let fixture = fixture().await;
+        let mut codes = Vec::new();
+        for _ in 0..32 {
+            codes.push(sign_in_code(&mint_links(&fixture.router).await).to_string());
+        }
+        let barrier = Arc::new(tokio::sync::Barrier::new(codes.len() + 1));
+        let mut redemptions = Vec::new();
+        for code in codes {
+            let router = fixture.router.clone();
+            let barrier = barrier.clone();
+            redemptions.push(tokio::spawn(async move {
+                barrier.wait().await;
+                request(
+                    &router,
+                    Method::POST,
+                    "/api/auth/sign-in",
+                    &[("host", "127.0.0.1:4310".into())],
+                    Some(json!({"code": code})),
+                )
+                .await
+                .0
+            }));
+        }
+        let router = fixture.router.clone();
+        let revoke = tokio::spawn(async move {
+            barrier.wait().await;
+            request(
+                &router,
+                Method::POST,
+                "/api/auth/sessions/revoke-all",
+                &bearer(),
+                None,
+            )
+            .await
+            .0
+        });
+        for redemption in redemptions {
+            let status = redemption.await.unwrap();
+            assert!(
+                status == StatusCode::OK || status == StatusCode::UNAUTHORIZED,
+                "round {round}: unexpected status {status}"
+            );
+        }
+        assert_eq!(revoke.await.unwrap(), StatusCode::OK);
+        let survivors: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM browser_sessions WHERE revoked_at IS NULL")
+                .fetch_one(fixture.engine.db().pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            survivors, 0,
+            "round {round}: a session issued during revoke-all survived it"
+        );
+    }
+}
+
+#[tokio::test]
 async fn malformed_sign_in_bodies_get_invalid_request_json() {
     let fixture = fixture().await;
     for body in [json!(null), json!([]), json!({}), json!({"code": 42})] {
