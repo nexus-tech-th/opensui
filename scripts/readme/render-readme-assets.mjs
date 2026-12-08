@@ -93,17 +93,21 @@ Options:
   --only NAME          Render one logical asset (for example hero, button-install,
                        heading-rules, showcase-needs-you, use-cases); mode suffixes
                        are accepted too
+  --render             Force rendering assets even when combined with --validate or
+                       --preview-readme
   --preview-readme     Render GitHub-style light/dark README previews to /tmp
   --validate           Validate README asset references, local links, and HTML tags
+                       without mutating committed assets unless --render/--only is set
   --list               List logical renderer targets
   --help               Show this help
 `);
 }
 
 function parseArgs(argv) {
-  const options = { only: null, previewReadme: false, validate: false, list: false, help: false };
+  const options = { only: null, render: false, previewReadme: false, validate: false, list: false, help: false };
   for (const arg of argv) {
-    if (arg === '--preview-readme') options.previewReadme = true;
+    if (arg === '--render') options.render = true;
+    else if (arg === '--preview-readme') options.previewReadme = true;
     else if (arg === '--validate') options.validate = true;
     else if (arg === '--list') options.list = true;
     else if (arg === '--help' || arg === '-h') options.help = true;
@@ -564,7 +568,7 @@ function appRow(kind, name, chip, tone) {
 function appsShowcase(iconSource, fonts, backdropData) {
   const html = `<article class="ui-card apps-card">
     <div class="apps-head"><div><strong>Applications &amp; Providers</strong><span>per-droplet tools, brokered secrets, sandboxed execution</span></div><em>Control plane</em></div>
-    <div class="provider-strip"><span>Claude</span><span>Codex</span><span>Devin</span><span>Gemini</span><span>Ollama</span><strong>+41 ACP</strong></div>
+    <div class="provider-strip"><span>Claude</span><span>Codex</span><span>Devin</span><span>Gemini</span><span>Ollama</span><strong>+ ACP Registry</strong></div>
     <div class="apps-list">
       ${appRow('github', 'GitHub', 'Vault key · 3 tools allowed', 'ink')}
       ${appRow('linear', 'Linear', 'Vault key · scoped tools', 'violet')}
@@ -595,7 +599,7 @@ function appsShowcase(iconSource, fonts, backdropData) {
     key: 'apps-providers', variant: 'linen', iconSource, fonts,
     stageInner: { html, backdropData },
     captionTitle: 'Every model & tool, isolated',
-    captionSubtitle: '46 ACP agents, 25 curated MCP apps, and per-droplet permissions',
+    captionSubtitle: 'official ACP agent registry, 25 curated MCP apps, and per-droplet permissions',
   });
   result.css += extra;
   return result;
@@ -609,7 +613,7 @@ const USE_CASES = [
   },
   {
     key: 'providers', category: 'MULTI-PROVIDER', title: 'Mix Claude, Codex & Ollama',
-    copy: 'Switch provider, model, and effort per thread across 46 official ACP agents',
+    copy: 'Switch provider, model, and effort per thread across the official ACP registry',
     texture: 'ruled', rotate: '.28deg', align: 'top',
   },
   {
@@ -629,7 +633,7 @@ const USE_CASES = [
   },
   {
     key: 'anywhere', category: 'ANYWHERE', title: 'Your phone is the cockpit',
-    copy: 'One-click Tailscale links, zero-knowledge pairing, and 20% quota reserve',
+    copy: 'One-click Tailscale links, zero-knowledge pairing, and quota reserve guards',
     texture: 'lavender', rotate: '.3deg', align: 'bottom',
   },
 ];
@@ -1088,28 +1092,31 @@ async function main() {
     return;
   }
 
-  await fsp.mkdir(OUT_DIR, { recursive: true });
-  const chromiumPath = await discoverChromium();
-  const browser = await chromium.launch({
-    executablePath: chromiumPath,
-    headless: true,
-    args: ['--disable-dev-shm-usage', '--font-render-hinting=none'],
-  });
+  const shouldRenderAssets = options.render || Boolean(options.only) || (!options.validate && !options.previewReadme);
   const results = [];
-  const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'opensui-readme-render-'));
-  try {
-    let selected = assets;
-    if (options.only) {
-      selected = assets.filter((asset) => asset.key === options.only || asset.logical === options.only || asset.file === options.only);
-      if (!selected.length) throw new Error(`unknown renderer target '${options.only}'; use --list`);
+  if (shouldRenderAssets || options.previewReadme) {
+    if (shouldRenderAssets) await fsp.mkdir(OUT_DIR, { recursive: true });
+    const chromiumPath = await discoverChromium();
+    const browser = await chromium.launch({
+      executablePath: chromiumPath,
+      headless: true,
+      args: ['--disable-dev-shm-usage', '--font-render-hinting=none'],
+    });
+    const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'opensui-readme-render-'));
+    try {
+      let selected = assets;
+      if (options.only) {
+        selected = assets.filter((asset) => asset.key === options.only || asset.logical === options.only || asset.file === options.only);
+        if (!selected.length) throw new Error(`unknown renderer target '${options.only}'; use --list`);
+      }
+      if (shouldRenderAssets) {
+        for (const asset of selected) results.push(await renderAsset(browser, asset, tempRoot));
+      }
+      if (options.previewReadme) await renderReadmePreviews(browser, contextData.fonts);
+    } finally {
+      await browser.close();
+      await fsp.rm(tempRoot, { recursive: true, force: true });
     }
-    if (!options.previewReadme || options.only || options.validate) {
-      for (const asset of selected) results.push(await renderAsset(browser, asset, tempRoot));
-    }
-    if (options.previewReadme) await renderReadmePreviews(browser, contextData.fonts);
-  } finally {
-    await browser.close();
-    await fsp.rm(tempRoot, { recursive: true, force: true });
   }
 
   if (options.validate) {

@@ -1,6 +1,11 @@
 <p align="center">
-  <a href="https://github.com/nexus-tech-th/opensui#gh-dark-mode-only"><img src="docs/assets/readme/hero-dark.webp" alt="Meet OpenSUI — open-source Rust control plane for persistent AI coding teammates" width="100%" /></a>
-  <a href="https://github.com/nexus-tech-th/opensui#gh-light-mode-only"><img src="docs/assets/readme/hero.webp" alt="Meet OpenSUI — open-source Rust control plane for persistent AI coding teammates" width="100%" /></a>
+  <a href="https://github.com/nexus-tech-th/opensui">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/hero-dark.webp" />
+      <source media="(prefers-color-scheme: light)" srcset="docs/assets/readme/hero.webp" />
+      <img src="docs/assets/readme/hero.webp" alt="Meet OpenSUI — open-source Rust control plane for persistent AI coding teammates" width="100%" />
+    </picture>
+  </a>
 </p>
 
 <p align="center">
@@ -40,7 +45,7 @@
   <a href="https://github.com/nexus-tech-th/opensui/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/nexus-tech-th/opensui?style=flat-square&labelColor=0f172a&color=0ea5e9&label=release" /></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-0ea5e9?style=flat-square&labelColor=0f172a" /></a>
   <a href="rust-toolchain.toml"><img alt="Rust 1.97" src="https://img.shields.io/badge/rust-1.97+-0ea5e9?style=flat-square&labelColor=0f172a&logo=rust&logoColor=white" /></a>
-  <img alt="46 official ACP agents" src="https://img.shields.io/badge/ACP_agents-46-0ea5e9?style=flat-square&labelColor=0f172a" />
+  <img alt="Official ACP agent registry" src="https://img.shields.io/badge/ACP_registry-live-0ea5e9?style=flat-square&labelColor=0f172a" />
   <img alt="25 curated MCP applications" src="https://img.shields.io/badge/MCP_apps-25-0ea5e9?style=flat-square&labelColor=0f172a" />
 </p>
 
@@ -105,7 +110,7 @@ The current daily-driver slice already includes:
 - **Bring the projects you already have:** **Add project** scans the daemon user's home folder up to four levels deep for existing Git repositories, or lets you browse to any directory on the host. It registers the project in place, and you can then summon a droplet to work in it.
 - **Chat with Queue / Steer / Restart:** queue follow-ups first-in-first-out, steer the active turn, or restart with fresh provider context while keeping durable thread history.
 - **Provider Accounts Hub:** Settings → Providers & Accounts supports in-app browser OAuth, device-code sign-in, and vault-backed API keys rather than hand-editing daemon environment files.
-- **46-Agent ACP Registry:** sync, inspect, install, and auto-update the official cross-provider ACP agent catalog.
+- **Official ACP Registry:** sync, inspect, install, and auto-update the live official cross-provider ACP agent catalog.
 - **Applications** connect Droplets to MCP tools over HTTP or a local stdio process. Open **Apps → App Directory** to choose from 25 integrations or add a custom server. On a phone, open **More → Applications**.
 - **Per-Thread Model / Effort Switching:** choose the provider, model, and reasoning effort for each thread without rewriting the agent.
 - **Projects + LINE OA Multi-Agent:** group repositories into projects, assign agent rosters, and route LINE OA group or channel work to the right teammates.
@@ -162,7 +167,7 @@ The current daily-driver slice already includes:
     <td width="50%"><strong>Queue, Steer &amp; Restart</strong><br />Queue follow-ups, redirect an active turn, or restart provider context without losing the thread.</td>
   </tr>
   <tr>
-    <td><strong>Quota Guard</strong><br />Provider and account telemetry protects a 20% interactive human reserve instead of exhausting automation first.</td>
+    <td><strong>Quota Guard</strong><br />Provider and account telemetry protects a configurable interactive human reserve (20% by default) instead of exhausting automation first.</td>
     <td><strong>Zero-knowledge Connect &amp; SSH deploy</strong><br />Pair devices without exposing pairing secrets, and use the desktop shell for guided headless server access.</td>
   </tr>
 </table>
@@ -211,7 +216,7 @@ The current daily-driver slice already includes:
 <table align="center">
   <tr>
     <td align="center" valign="top" width="25%"><h1>21</h1><strong>Rust workspace crates</strong><br /><sub>layered, acyclic control plane</sub></td>
-    <td align="center" valign="top" width="25%"><h1>46</h1><strong>Official ACP registry agents</strong><br /><sub>cross-provider catalog</sub></td>
+    <td align="center" valign="top" width="25%"><h1>ACP</h1><strong>Official agent registry</strong><br /><sub>live cross-provider catalog</sub></td>
     <td align="center" valign="top" width="25%"><h1>25</h1><strong>Curated MCP applications</strong><br /><sub>HTTP and sandboxed stdio</sub></td>
     <td align="center" valign="top" width="25%"><h1>100% MIT</h1><strong>Open core</strong><br /><sub>zero artificial limits</sub></td>
   </tr>
