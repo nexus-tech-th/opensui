@@ -1,0 +1,1003 @@
+#!/usr/bin/env node
+import { execFile } from 'node:child_process';
+import fsp from 'node:fs/promises';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createRequire } from 'node:module';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(SCRIPT_DIR, '..', '..');
+const OUT_DIR = path.join(ROOT, 'docs', 'assets', 'readme');
+const PREVIEW_BASE_HREF = pathToFileURL(`${ROOT}${path.sep}`).href;
+const BACKDROP_PATH = path.join(SCRIPT_DIR, 'assets', 'backdrop-mist-collage.webp');
+const WEB_UI_PACKAGE = path.join(ROOT, 'apps', 'web-ui', 'package.json');
+const requireFromWebUi = createRequire(WEB_UI_PACKAGE);
+const { chromium } = requireFromWebUi('playwright-core');
+
+const FONT_FILES = {
+  plus: path.join(ROOT, 'apps', 'web-ui', 'node_modules', '@fontsource-variable', 'plus-jakarta-sans', 'files', 'plus-jakarta-sans-latin-wght-normal.woff2'),
+  mono: path.join(ROOT, 'apps', 'web-ui', 'node_modules', '@fontsource-variable', 'jetbrains-mono', 'files', 'jetbrains-mono-latin-wght-normal.woff2'),
+};
+
+const MODES = {
+  light: {
+    ink: '#0f172a',
+    body: '#475569',
+    muted: '#64748b',
+    dot: '#cbd5e1',
+    accent: '#0ea5e9',
+    headingAccent: '#0284c7',
+    eyebrow: '#64748b',
+    pill: '#ffffff',
+    pillInk: '#0f172a',
+    pillBorder: 'rgba(15,23,42,0.13)',
+  },
+  dark: {
+    ink: '#f8fafc',
+    body: '#94a3b8',
+    muted: '#a8b6c8',
+    dot: '#253349',
+    accent: '#38bdf8',
+    headingAccent: '#38bdf8',
+    eyebrow: '#8fa2b8',
+    pill: '#161b22',
+    pillInk: '#e6edf3',
+    pillBorder: 'rgba(230,237,243,0.16)',
+  },
+};
+
+const HEADINGS = [
+  ['workspace', 'On your machine, ', 'under your control'],
+  ['capabilities', 'Hand it ', 'the hard engineering'],
+  ['access', 'Open from Mac or phone ', 'in one tap'],
+  ['apps', 'Connected to your stack, ', 'vault-isolated'],
+  ['rules', 'Your machine. Your models. ', 'Your rules.'],
+  ['verified', 'Engineered & verified, ', 'not promised'],
+  ['hood', 'Under ', 'the hood'],
+  ['next', 'On ', 'the roadmap'],
+  ['answers', 'Straight ', 'answers'],
+  ['get', 'Get ', 'OpenSUI'],
+  ['build', 'Build ', 'with us'],
+];
+
+const BUTTONS = [
+  ['install', 'One-Line Install', 'terminal', 252],
+  ['quickstart', 'Quick Start', 'droplet', 222],
+  ['docs', 'Read the Docs', 'book', 230],
+];
+
+function escapeHtml(value) {
+  return String(value)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+}
+
+function usage() {
+  console.log(`Usage: node scripts/readme/render-readme-assets.mjs [options]
+
+Render OpenSUI's editorial README assets with Playwright Chromium and ffmpeg.
+
+Options:
+  --only NAME          Render one logical asset (for example hero, button-install,
+                       heading-rules, showcase-needs-you, use-cases); mode suffixes
+                       are accepted too
+  --preview-readme     Render GitHub-style light/dark README previews to /tmp
+  --validate           Validate README asset references, local links, and HTML tags
+  --list               List logical renderer targets
+  --help               Show this help
+`);
+}
+
+function parseArgs(argv) {
+  const options = { only: null, previewReadme: false, validate: false, list: false, help: false };
+  for (const arg of argv) {
+    if (arg === '--preview-readme') options.previewReadme = true;
+    else if (arg === '--validate') options.validate = true;
+    else if (arg === '--list') options.list = true;
+    else if (arg === '--help' || arg === '-h') options.help = true;
+    else if (arg.startsWith('--only=')) options.only = arg.slice('--only='.length);
+    else if (arg === '--only') throw new Error('--only requires --only=NAME');
+    else throw new Error(`unknown argument: ${arg}`);
+  }
+  return options;
+}
+
+async function pathExists(filePath) {
+  try {
+    await fsp.access(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function discoverChromium() {
+  if (process.env.PLAYWRIGHT_CHROMIUM_PATH && await pathExists(process.env.PLAYWRIGHT_CHROMIUM_PATH)) {
+    return process.env.PLAYWRIGHT_CHROMIUM_PATH;
+  }
+  const base = path.join(os.homedir(), '.cache', 'ms-playwright');
+  const preferred = path.join(base, 'chromium-1248', 'chrome-linux64', 'chrome');
+  if (await pathExists(preferred)) return preferred;
+  let entries = [];
+  try {
+    entries = await fsp.readdir(base, { withFileTypes: true });
+  } catch {
+    throw new Error(`Chromium not found under ${base}; install Playwright Chromium or set PLAYWRIGHT_CHROMIUM_PATH`);
+  }
+  const candidates = entries
+    .filter((entry) => entry.isDirectory() && /^chromium-\d+/.test(entry.name))
+    .map((entry) => entry.name)
+    .sort()
+    .reverse();
+  for (const name of candidates) {
+    for (const suffix of ['chrome-linux64/chrome', 'chrome-linux/chrome']) {
+      const candidate = path.join(base, name, suffix);
+      if (await pathExists(candidate)) return candidate;
+    }
+  }
+  throw new Error(`Chromium not found under ${base}; install Playwright Chromium or set PLAYWRIGHT_CHROMIUM_PATH`);
+}
+
+async function binaryPath(envName, preferred, fallback) {
+  if (process.env[envName] && await pathExists(process.env[envName])) return process.env[envName];
+  if (await pathExists(preferred)) return preferred;
+  return fallback;
+}
+
+async function readBase64(filePath) {
+  return (await fsp.readFile(filePath)).toString('base64');
+}
+
+function stripIconBackground(svg) {
+  return svg.replace(/\s*<rect width="128" height="128" rx="30" fill="#f7f8fa"\/>/, '');
+}
+
+function dropletSvg(iconSource, uid, className = '') {
+  return iconSource
+    .replace('<svg ', `<svg class="${className}" aria-hidden="true" `)
+    .replaceAll('id="body"', `id="body-${uid}"`)
+    .replaceAll('id="pool"', `id="pool-${uid}"`)
+    .replaceAll('url(#body)', `url(#body-${uid})`)
+    .replaceAll('url(#pool)', `url(#pool-${uid})`);
+}
+
+function dotMatrixSvg({ id, width, height, color, spacing = 18, radius = 1.35, top = 0 }) {
+  return `<svg class="dot-matrix" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" aria-hidden="true">
+    <defs>
+      <pattern id="dots-${id}" width="${spacing}" height="${spacing}" patternUnits="userSpaceOnUse">
+        <circle cx="2" cy="2" r="${radius}" fill="${color}" />
+      </pattern>
+      <radialGradient id="fade-${id}" cx="50%" cy="48%" r="72%">
+        <stop offset="0%" stop-color="white" stop-opacity="0.035" />
+        <stop offset="34%" stop-color="white" stop-opacity="0.14" />
+        <stop offset="57%" stop-color="white" stop-opacity="0.66" />
+        <stop offset="80%" stop-color="white" stop-opacity="0.94" />
+        <stop offset="100%" stop-color="white" stop-opacity="0" />
+      </radialGradient>
+      <mask id="mask-${id}">
+        <rect width="${width}" height="${height}" fill="url(#fade-${id})" />
+      </mask>
+    </defs>
+    <rect x="0" y="${top}" width="${width}" height="${height - top}" fill="url(#dots-${id})" mask="url(#mask-${id})" />
+  </svg>`;
+}
+
+function iconGlyph(kind, color = 'currentColor') {
+  if (kind === 'terminal') {
+    return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="2.5" y="4" width="19" height="16" rx="4" stroke="${color}" stroke-width="1.9"/><path d="m6.8 9.2 3 2.8-3 2.8" stroke="${color}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><path d="M11.7 15h5" stroke="${color}" stroke-width="1.9" stroke-linecap="round"/></svg>`;
+  }
+  if (kind === 'droplet') {
+    return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3.2c-.8 0-1.5 1.1-2.5 2.8-2 3.4-4 5.9-4 9 0 3.4 2.8 5 6.5 5s6.5-1.6 6.5-5c0-3.1-2-5.6-4-9-1-1.7-1.7-2.8-2.5-2.8Z" fill="${color}" opacity=".92"/><path d="M8.6 13.1c.5 2 1.7 3 3.4 3" stroke="white" stroke-width="1.7" stroke-linecap="round" opacity=".72"/></svg>`;
+  }
+  return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5.2 4.8c0-.9.7-1.6 1.6-1.6H19v15.4H7a2 2 0 0 0-1.8 1.1V4.8Z" stroke="${color}" stroke-width="1.8" stroke-linejoin="round"/><path d="M5.2 19.7c0-1 .8-1.8 1.8-1.8h12" stroke="${color}" stroke-width="1.8" stroke-linecap="round"/><path d="M9 7.3h6" stroke="${color}" stroke-width="1.8" stroke-linecap="round"/></svg>`;
+}
+
+function fontCss(fonts) {
+  return `@font-face {
+    font-family: 'Plus Jakarta Sans';
+    font-style: normal;
+    font-weight: 200 800;
+    font-display: block;
+    src: url(data:font/woff2;base64,${fonts.plus}) format('woff2-variations');
+  }
+  @font-face {
+    font-family: 'JetBrains Mono';
+    font-style: normal;
+    font-weight: 100 800;
+    font-display: block;
+    src: url(data:font/woff2;base64,${fonts.mono}) format('woff2-variations');
+  }`;
+}
+
+function baseCss(fonts) {
+  return `${fontCss(fonts)}
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; }
+  body {
+    font-family: 'Plus Jakarta Sans', 'IPAPGothic', 'WenQuanYi Zen Hei', sans-serif;
+    font-synthesis: none;
+    text-rendering: geometricPrecision;
+    -webkit-font-smoothing: antialiased;
+    background: transparent;
+  }
+  .mono { font-family: 'JetBrains Mono', monospace; }
+  .dot-matrix { position: absolute; pointer-events: none; }
+  svg { display: block; }
+  `;
+}
+
+function documentHtml({ width, height, css, body }) {
+  return `<!doctype html><html><head><meta charset="utf-8" /><style>${css}</style></head><body style="width:${width}px;height:${height}px">${body}</body></html>`;
+}
+
+function heroTemplate(mode, iconSource, fonts) {
+  const c = MODES[mode];
+  const width = 1600;
+  const height = 580;
+  const grid = dotMatrixSvg({ id: `hero-${mode}`, width: 1480, height: 400, color: c.dot, spacing: 17, radius: 1.35 });
+  const icon = dropletSvg(iconSource, `hero-${mode}`, 'hero-droplet');
+  const body = `<main class="hero ${mode}">
+    <div class="hero-grid">${grid}</div>
+    <section class="hero-content">
+      <div class="lockup">
+        ${icon}
+        <span class="wordmark">OpenSUI</span>
+        <span class="water-mark">水</span>
+      </div>
+      <div class="eyebrow mono"><span class="dot"></span><span>PERSISTENT AUTONOMOUS SOFTWARE TEAMS</span><span class="dot"></span></div>
+      <h1>Meet OpenSU<span class="accent-i">I<i></i></span></h1>
+      <p>Open-source Rust control plane for persistent<br />AI coding teammates</p>
+    </section>
+  </main>`;
+  const css = `${baseCss(fonts)}
+    .hero { position: relative; width: ${width}px; height: ${height}px; overflow: hidden; color: ${c.ink}; }
+    .hero-grid { position: absolute; left: 60px; right: 60px; top: 158px; bottom: 12px; }
+    .hero-content { position: relative; z-index: 2; height: 100%; display: flex; flex-direction: column; align-items: center; }
+    .lockup { margin-top: 22px; height: 62px; display: flex; align-items: center; justify-content: center; gap: 15px; }
+    .hero-droplet { width: 54px; height: 54px; filter: drop-shadow(0 8px 13px rgba(14,116,180,.22)); }
+    .wordmark { font-size: 39px; line-height: 1; font-weight: 800; letter-spacing: -0.041em; color: ${c.ink}; }
+    .water-mark { width: 42px; height: 42px; border-radius: 15px; display: grid; place-items: center; font-family: 'IPAPGothic', 'WenQuanYi Zen Hei', sans-serif; font-size: 27px; font-weight: 700; line-height: 1; color: white; background: linear-gradient(145deg, ${c.accent}, #0369a1); box-shadow: inset 0 1px 0 rgba(255,255,255,.36), 0 10px 24px rgba(14,165,233,.24); }
+    .eyebrow { margin-top: 31px; display: flex; align-items: center; gap: 18px; color: ${c.eyebrow}; font-size: 15px; line-height: 1; font-weight: 700; letter-spacing: .18em; }
+    .eyebrow .dot { width: 9px; height: 9px; border-radius: 999px; background: ${c.accent}; box-shadow: 0 0 0 5px color-mix(in srgb, ${c.accent} 12%, transparent); }
+    h1 { position: relative; margin: 54px 0 0; font-size: 96px; line-height: .98; font-weight: 800; letter-spacing: -0.035em; color: ${c.ink}; }
+    .accent-i { position: relative; display: inline-block; }
+    .accent-i i { position: absolute; width: 17px; height: 17px; border-radius: 999px; background: linear-gradient(145deg, #67e8f9, ${c.accent}); left: 50%; top: -2px; transform: translateX(-50%); box-shadow: inset 0 2px 3px rgba(255,255,255,.45), 0 5px 12px rgba(14,165,233,.28); }
+    .hero p { margin: 30px 0 0; font-size: 30px; line-height: 1.3; font-weight: 500; letter-spacing: -0.018em; text-align: center; color: ${c.body}; }
+  `;
+  return { width, height, css, body, outWidth: 1600, outHeight: 580, transparent: true, quality: 88 };
+}
+
+function buttonTemplate(mode, key, label, iconKind, width, fonts) {
+  const c = MODES[mode];
+  const height = 48;
+  const primary = key === 'install';
+  const bg = primary
+    ? (mode === 'light' ? '#0f172a' : '#38bdf8')
+    : (mode === 'light' ? 'rgba(255,255,255,.9)' : '#161b22');
+  const ink = primary
+    ? (mode === 'light' ? '#f8fafc' : '#082f49')
+    : c.pillInk;
+  const border = primary
+    ? (mode === 'light' ? 'rgba(255,255,255,.18)' : 'rgba(8,47,73,.16)')
+    : c.pillBorder;
+  const shadow = mode === 'light'
+    ? '0 11px 24px rgba(15,23,42,.12), inset 0 1px 0 rgba(255,255,255,.32)'
+    : (primary ? '0 11px 25px rgba(56,189,248,.19), inset 0 1px 0 rgba(255,255,255,.22)' : '0 11px 24px rgba(0,0,0,.27), inset 0 1px 0 rgba(255,255,255,.06)');
+  const body = `<div class="button-wrap"><div class="pill">${iconGlyph(iconKind)}<span>${escapeHtml(label)}</span></div></div>`;
+  const css = `${baseCss(fonts)}
+    .button-wrap { width: ${width}px; height: ${height}px; display: grid; place-items: center; }
+    .pill { width: ${width - 8}px; height: 48px; border-radius: 999px; display: flex; align-items: center; justify-content: center; gap: 10px; color: ${ink}; background: ${bg}; border: 1px solid ${border}; box-shadow: ${shadow}; font-size: 18px; font-weight: 760; letter-spacing: -0.012em; }
+    .pill svg { width: 20px; height: 20px; flex: 0 0 auto; }
+  `;
+  return { width, height, css, body, outWidth: width * 2, outHeight: height * 2, transparent: true, quality: 92 };
+}
+
+function headingTemplate(mode, key, before, accent, fonts) {
+  const c = MODES[mode];
+  const width = 1200;
+  const height = 136;
+  const grid = dotMatrixSvg({ id: `heading-${key}-${mode}`, width: 1110, height: 104, color: c.dot, spacing: 15, radius: 1.15 });
+  const body = `<section class="heading-scene">
+    <div class="heading-grid">${grid}</div>
+    <h2>${escapeHtml(before)}<span>${escapeHtml(accent)}</span></h2>
+  </section>`;
+  const css = `${baseCss(fonts)}
+    .heading-scene { position: relative; width: ${width}px; height: ${height}px; overflow: hidden; display: grid; place-items: center; }
+    .heading-grid { position: absolute; left: 45px; right: 45px; top: 16px; height: 104px; }
+    h2 { position: relative; z-index: 2; margin: 0; padding: 0 30px; font-size: 44px; line-height: 1.1; font-weight: 800; letter-spacing: -0.025em; color: ${c.ink}; white-space: nowrap; }
+    h2 span { color: ${c.headingAccent}; }
+  `;
+  return { width, height, css, body, outWidth: 2400, outHeight: 272, transparent: true, quality: 92 };
+}
+
+function paperShapes(variant) {
+  return `<div class="paper-shape paper-a ${variant}"></div>
+    <div class="paper-shape paper-b ${variant}"></div>
+    <div class="glass glass-a"></div><div class="glass glass-b"></div><div class="glass glass-c"></div>`;
+}
+
+function captionHtml(iconSource, uid, title, subtitle) {
+  return `<footer class="caption-strip">
+    <div class="caption-emblem">${dropletSvg(iconSource, uid, 'caption-droplet')}</div>
+    <div class="caption-copy"><strong>${escapeHtml(title)}</strong><span>${escapeHtml(subtitle)}</span></div>
+  </footer>`;
+}
+
+function showcaseScaffold({ key, variant, iconSource, fonts, stageInner, captionTitle, captionSubtitle }) {
+  const width = 1600;
+  const height = 980;
+  const backdropData = stageInner.backdropData;
+  const body = `<main class="showcase-frame">
+    <section class="stage ${variant}">
+      <img class="backdrop-photo" src="data:image/webp;base64,${backdropData}" alt="" />
+      <div class="tone"></div>
+      ${paperShapes(variant)}
+      ${stageInner.html}
+    </section>
+    ${captionHtml(iconSource, `caption-${key}`, captionTitle, captionSubtitle)}
+  </main>`;
+  const css = `${baseCss(fonts)}
+    .showcase-frame { width: ${width}px; height: ${height}px; padding: 26px 26px 0; overflow: hidden; background: #f1f4f8; border: 1px solid rgba(15,23,42,.08); border-radius: 28px; color: #0f172a; }
+    .stage { position: relative; height: 704px; overflow: hidden; border-radius: 22px; background: #e8f1f5; isolation: isolate; }
+    .backdrop-photo { position: absolute; inset: -4%; width: 108%; height: 108%; object-fit: cover; filter: saturate(.95) brightness(1.02); transform-origin: center; }
+    .stage.mint .backdrop-photo { transform: scaleX(-1) scale(1.12) translate(2.5%, -1.5%); }
+    .stage.periwinkle .backdrop-photo { transform: rotate(2deg) scale(1.2) translate(-3%, 1%); filter: saturate(.9) brightness(1.025); }
+    .stage.linen .backdrop-photo { transform: scale(1.28) translate(5%, -4%); filter: saturate(.88) brightness(1.035); }
+    .tone { position: absolute; inset: 0; z-index: 1; pointer-events: none; }
+    .stage.glacier .tone { background: linear-gradient(115deg, rgba(224,242,254,.36), rgba(14,165,233,.07) 48%, rgba(255,255,255,.12)); }
+    .stage.mint .tone { background: linear-gradient(115deg, rgba(220,252,231,.38), rgba(45,212,191,.08) 52%, rgba(255,255,255,.1)); }
+    .stage.periwinkle .tone { background: linear-gradient(115deg, rgba(224,231,255,.42), rgba(129,140,248,.09) 52%, rgba(255,255,255,.13)); }
+    .stage.linen .tone { background: linear-gradient(115deg, rgba(254,249,195,.22), rgba(14,165,233,.08) 48%, rgba(255,255,255,.16)); }
+    .paper-shape { position: absolute; z-index: 2; opacity: .86; box-shadow: 0 14px 30px rgba(78,98,118,.12); clip-path: polygon(1% 4%, 8% 1%, 18% 3%, 30% .5%, 44% 2%, 59% 1%, 73% 3%, 88% 1%, 99% 4%, 98% 96%, 90% 99%, 77% 97%, 63% 100%, 48% 98%, 32% 100%, 17% 97%, 5% 99%, 0 95%); }
+    .paper-a { width: 360px; height: 480px; left: 100px; top: 82px; transform: rotate(-4deg); background: rgba(255,255,252,.58); }
+    .paper-b { width: 390px; height: 500px; right: 95px; top: 66px; transform: rotate(3deg); background: rgba(224,242,254,.48); }
+    .stage.glacier .paper-a { left: 72px; top: 88px; transform: rotate(-6deg); }
+    .stage.glacier .paper-b { right: 70px; top: 92px; transform: rotate(4deg); }
+    .stage.mint .paper-a { width: 410px; left: 36px; top: 142px; transform: rotate(5deg); background: rgba(248,255,252,.56); }
+    .stage.mint .paper-b { width: 430px; right: 136px; top: 24px; transform: rotate(-5deg); background: rgba(220,252,231,.48); }
+    .stage.periwinkle .paper-a { width: 330px; height: 510px; left: 158px; top: 32px; transform: rotate(7deg); background: rgba(255,255,252,.5); }
+    .stage.periwinkle .paper-b { width: 420px; right: 38px; top: 142px; transform: rotate(-4deg); background: rgba(224,231,255,.52); }
+    .stage.linen .paper-a { width: 430px; height: 460px; left: 44px; top: 126px; transform: rotate(-2deg); background: rgba(255,252,241,.58); }
+    .stage.linen .paper-b { width: 370px; height: 530px; right: 126px; top: 38px; transform: rotate(6deg); background: rgba(254,249,195,.36); }
+    .glass { position: absolute; z-index: 3; border-radius: 999px; background: radial-gradient(circle at 34% 27%, rgba(255,255,255,.82), rgba(125,211,252,.32) 34%, rgba(14,116,144,.18)); border: 1px solid rgba(255,255,255,.54); box-shadow: inset 0 2px 5px rgba(255,255,255,.5), 0 11px 22px rgba(14,116,144,.12); opacity: .78; }
+    .glass-a { width: 72px; height: 72px; left: 182px; bottom: 105px; }
+    .glass-b { width: 44px; height: 44px; right: 238px; top: 106px; }
+    .glass-c { width: 30px; height: 30px; left: 345px; top: 142px; opacity: .64; }
+    .ui-card { position: absolute; z-index: 5; left: 50%; top: 51%; transform: translate(-50%, -50%); width: 1148px; border-radius: 20px; border: 1px solid rgba(15,23,42,.09); background: rgba(255,255,255,.965); box-shadow: 0 28px 65px rgba(15,23,42,.14), 0 4px 14px rgba(15,23,42,.07), inset 0 1px 0 rgba(255,255,255,.85); }
+    .caption-strip { height: 224px; display: flex; align-items: center; padding: 0 84px 26px; gap: 28px; }
+    .caption-emblem { width: 60px; height: 60px; flex: 0 0 60px; display: grid; place-items: center; border-radius: 20px; background: rgba(255,255,255,.66); border: 1px solid rgba(15,23,42,.06); box-shadow: 0 8px 18px rgba(15,23,42,.07); }
+    .caption-droplet { width: 47px; height: 47px; }
+    .caption-copy { display: flex; flex-direction: column; justify-content: center; }
+    .caption-copy strong { font-size: 37px; line-height: 1.1; font-weight: 800; letter-spacing: -0.032em; color: #111827; }
+    .caption-copy span { margin-top: 7px; font-size: 23px; line-height: 1.24; font-weight: 500; color: #687384; }
+  `;
+  return { width, height, css, body, outWidth: 1600, outHeight: 980, transparent: false, quality: 88 };
+}
+
+function chatShowcase(iconSource, fonts, backdropData) {
+  const html = `<article class="ui-card chat-card">
+    <div class="chat-head">
+      <div class="mini-avatar">${dropletSvg(iconSource, 'chat-avatar', 'mini-droplet')}</div>
+      <div class="chat-title"><strong>Mizu</strong><span>finished in an isolated worktree</span></div>
+      <div class="model-badge">Claude Sonnet · effort: high</div>
+    </div>
+    <div class="chat-message">Session rotation is implemented and verified. The daemon token remains file-backed, browser sign-in stays one-time, and expired links are rejected cleanly.</div>
+    <div class="proof-row"><span>feat/session-rotation</span><span>worktree isolated</span><strong>18 tests passed</strong></div>
+    <div class="queued-row"><em>Queued · Steer live</em><span>“Rebase onto main, then prepare the PR review guide.”</span></div>
+  </article>`;
+  const extra = `
+    .chat-card { padding: 31px 34px 30px; }
+    .chat-head { display: flex; align-items: center; gap: 18px; }
+    .mini-avatar { width: 62px; height: 62px; display: grid; place-items: center; border-radius: 21px; background: linear-gradient(145deg,#e0f2fe,#f0fdff); border: 1px solid rgba(2,132,199,.12); }
+    .mini-droplet { width: 50px; height: 50px; }
+    .chat-title { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+    .chat-title strong { font-size: 27px; font-weight: 800; letter-spacing: -0.02em; }
+    .chat-title span { margin-top: 2px; font-size: 19px; color: #64748b; }
+    .model-badge { padding: 10px 15px; border-radius: 999px; color: #075985; background: #e0f2fe; border: 1px solid rgba(2,132,199,.14); font-size: 18px; font-weight: 700; }
+    .chat-message { margin-top: 28px; padding: 24px 26px; border-radius: 18px; background: #f4f8fb; border: 1px solid rgba(15,23,42,.06); font-size: 23px; line-height: 1.39; letter-spacing: -0.012em; color: #1e293b; }
+    .proof-row { margin-top: 22px; display: flex; align-items: center; flex-wrap: wrap; gap: 11px; }
+    .proof-row span, .proof-row strong { padding: 9px 13px; border-radius: 999px; font-family: 'JetBrains Mono', monospace; font-size: 18px; font-weight: 650; }
+    .proof-row span { color: #475569; background: #eef2f7; }
+    .proof-row strong { color: #047857; background: #d1fae5; }
+    .queued-row { margin-top: 25px; display: flex; align-items: center; gap: 16px; padding: 16px 18px; border-radius: 16px; background: linear-gradient(90deg,#effaff,#f8fbff); border: 1px dashed rgba(2,132,199,.28); }
+    .queued-row em { flex: 0 0 auto; font-style: normal; font-family: 'JetBrains Mono', monospace; font-size: 18px; font-weight: 750; color: #0284c7; text-transform: uppercase; letter-spacing: .08em; }
+    .queued-row span { font-size: 20px; line-height: 1.3; color: #334155; }
+  `;
+  const result = showcaseScaffold({
+    key: 'chat-droplets', variant: 'glacier', iconSource, fonts,
+    stageInner: { html, backdropData },
+    captionTitle: 'Persistent AI teammates',
+    captionSubtitle: 'durable threads, isolated Git worktrees, and warm 3D Sui Droplets',
+  });
+  result.css += extra;
+  return result;
+}
+
+function approvalShowcase(iconSource, fonts, backdropData) {
+  const html = `<article class="ui-card approval-card">
+    <div class="approval-top"><span class="needs-pill">Needs You</span><span class="pr-meta">PR #142 · 30-day sliding browser sessions</span></div>
+    <h3>Refresh sign-in sessions without exposing the daemon token</h3>
+    <div class="review-stats"><strong>+84</strong><strong class="minus">−19</strong><span>2 files</span><span class="ci">CI green</span></div>
+    <p class="review-brief">60-second review brief: sliding browser sessions renew on use, one-time sign-in links still expire, and the raw daemon token is never printed or pasted into the UI.</p>
+    <div class="vault-row"><span class="vault-icon">◆</span><strong>GITHUB_TOKEN</strong><span>Vault brokered — never in prompt</span></div>
+    <div class="approval-actions"><button class="approve">Approve &amp; merge</button><button class="changes">Request changes</button></div>
+  </article>`;
+  const extra = `
+    .approval-card { width: 1088px; padding: 34px 38px 34px; }
+    .approval-top { display: flex; align-items: center; gap: 16px; }
+    .needs-pill { padding: 10px 16px; border-radius: 999px; background: #e0f2fe; color: #0369a1; font-size: 18px; font-weight: 800; text-transform: uppercase; letter-spacing: .08em; }
+    .pr-meta { font-family: 'JetBrains Mono', monospace; font-size: 18px; color: #64748b; font-weight: 650; }
+    .approval-card h3 { margin: 22px 0 0; font-size: 31px; line-height: 1.18; letter-spacing: -0.025em; color: #0f172a; }
+    .review-stats { margin-top: 22px; display: flex; align-items: center; gap: 12px; font-family: 'JetBrains Mono', monospace; font-size: 19px; }
+    .review-stats strong { color: #047857; font-weight: 800; }
+    .review-stats .minus { color: #be123c; }
+    .review-stats span { color: #475569; padding: 7px 11px; border-radius: 999px; background: #eef2f7; }
+    .review-stats .ci { color: #0369a1; background: #e0f2fe; }
+    .review-brief { margin: 21px 0 0; font-size: 21px; line-height: 1.42; color: #334155; }
+    .vault-row { margin-top: 22px; display: flex; align-items: center; gap: 11px; padding: 16px 18px; border-radius: 15px; background: #f8fafc; border: 1px solid rgba(15,23,42,.08); font-size: 19px; color: #475569; }
+    .vault-row strong { font-family: 'JetBrains Mono', monospace; color: #0f172a; font-size: 18px; }
+    .vault-icon { color: #0284c7; font-size: 17px; }
+    .approval-actions { margin-top: 26px; display: flex; gap: 14px; }
+    .approval-actions button { appearance: none; border: 0; height: 52px; padding: 0 24px; border-radius: 999px; font-family: inherit; font-size: 20px; font-weight: 800; letter-spacing: -0.012em; }
+    .approve { color: white; background: linear-gradient(145deg,#0284c7,#0369a1); box-shadow: 0 10px 20px rgba(2,132,199,.2); }
+    .changes { color: #334155; background: #eef2f7; border: 1px solid rgba(15,23,42,.07) !important; }
+  `;
+  const result = showcaseScaffold({
+    key: 'needs-you', variant: 'mint', iconSource, fonts,
+    stageInner: { html, backdropData },
+    captionTitle: 'Asks before it acts',
+    captionSubtitle: '60-second PR guides, command approvals, and Vault-isolated secrets',
+  });
+  result.css += extra;
+  return result;
+}
+
+function accessShowcase(iconSource, fonts, backdropData) {
+  const html = `<div class="access-cluster">
+    <article class="terminal-card">
+      <div class="window-dots"><i></i><i></i><i></i></div>
+      <div class="terminal-line command">$ opensui link</div>
+      <div class="terminal-line muted">On this computer:</div>
+      <div class="terminal-line">http://127.0.0.1:4310/#signin=••••</div>
+      <div class="terminal-line muted tail">Tailscale (Mac / Phone):</div>
+      <div class="terminal-line aqua">http://dev-box.ts.net:4310/#signin=••••</div>
+    </article>
+    <article class="session-card">
+      <div class="device-row"><span class="device-icon">⌘</span><span class="device-icon phone">▯</span><strong>MacBook &amp; iPhone connected</strong></div>
+      <p>via Tailscale · 30-day sliding session</p>
+      <div class="zero-row">Zero SSH tunnels</div>
+    </article>
+  </div>`;
+  const extra = `
+    .access-cluster { position: absolute; z-index: 5; left: 50%; top: 51%; transform: translate(-50%, -50%); width: 1168px; height: 500px; }
+    .terminal-card { position: absolute; left: 0; top: 28px; width: 720px; padding: 30px 34px; border-radius: 20px; color: #dbeafe; background: linear-gradient(145deg,#0a1020,#111a2e); border: 1px solid rgba(255,255,255,.1); box-shadow: 0 28px 65px rgba(15,23,42,.24), inset 0 1px 0 rgba(255,255,255,.08); font-family: 'JetBrains Mono', monospace; }
+    .window-dots { display: flex; gap: 8px; margin-bottom: 28px; }
+    .window-dots i { width: 12px; height: 12px; border-radius: 999px; background: #475569; }
+    .window-dots i:nth-child(1) { background: #fb7185; }.window-dots i:nth-child(2) { background: #fbbf24; }.window-dots i:nth-child(3) { background: #34d399; }
+    .terminal-line { font-size: 21px; line-height: 1.55; white-space: nowrap; }
+    .terminal-line.command { color: #f8fafc; font-weight: 750; margin-bottom: 16px; }
+    .terminal-line.muted { color: #7d8ca3; margin-top: 13px; }
+    .terminal-line.aqua { color: #67e8f9; }
+    .terminal-line.tail { margin-top: 23px; }
+    .session-card { position: absolute; right: 0; top: 164px; width: 520px; padding: 30px 32px; border-radius: 20px; background: rgba(255,255,255,.94); border: 1px solid rgba(15,23,42,.1); box-shadow: 0 28px 65px rgba(15,23,42,.16), inset 0 1px 0 rgba(255,255,255,.85); }
+    .device-row { display: flex; align-items: center; gap: 12px; }
+    .device-row strong { font-size: 23px; letter-spacing: -0.018em; color: #0f172a; }
+    .device-icon { width: 38px; height: 38px; display: grid; place-items: center; border-radius: 13px; color: #0369a1; background: #e0f2fe; font-size: 20px; font-weight: 800; }
+    .device-icon.phone { border-radius: 11px; color: #0f766e; background: #ccfbf1; }
+    .session-card p { margin: 17px 0 0; font-size: 21px; line-height: 1.35; color: #475569; }
+    .zero-row { margin-top: 20px; display: inline-flex; padding: 10px 14px; border-radius: 999px; color: #047857; background: #d1fae5; font-size: 18px; font-weight: 800; }
+  `;
+  const result = showcaseScaffold({
+    key: 'easy-access', variant: 'periwinkle', iconSource, fonts,
+    stageInner: { html, backdropData },
+    captionTitle: 'One tap from Mac or phone',
+    captionSubtitle: 'automatic Tailscale access with 30-day sliding sessions',
+  });
+  result.css += extra;
+  return result;
+}
+
+function appRow(initial, name, chip, tone) {
+  return `<div class="app-row"><span class="app-icon ${tone}">${initial}</span><strong>${name}</strong><span>${chip}</span></div>`;
+}
+
+function appsShowcase(iconSource, fonts, backdropData) {
+  const html = `<article class="ui-card apps-card">
+    <div class="apps-head"><div><strong>Applications &amp; Providers</strong><span>per-droplet tools, brokered secrets, sandboxed execution</span></div><em>Control plane</em></div>
+    <div class="provider-strip"><span>Claude</span><span>Codex</span><span>Devin</span><span>Gemini</span><span>Ollama</span><strong>+41 ACP</strong></div>
+    <div class="apps-list">
+      ${appRow('G', 'GitHub', 'Vault key · 3 tools allowed', 'ink')}
+      ${appRow('L', 'Linear', 'Vault key · scoped tools', 'violet')}
+      ${appRow('N', 'Notion', 'HTTP MCP · explicit grants', 'sand')}
+      ${appRow('P', 'Playwright', 'Bubblewrap stdio · private netns', 'aqua')}
+    </div>
+  </article>`;
+  const extra = `
+    .apps-card { width: 1158px; padding: 31px 34px 30px; }
+    .apps-head { display: flex; align-items: flex-start; justify-content: space-between; }
+    .apps-head div { display: flex; flex-direction: column; }
+    .apps-head strong { font-size: 28px; letter-spacing: -0.022em; }
+    .apps-head span { margin-top: 4px; color: #64748b; font-size: 19px; }
+    .apps-head em { font-style: normal; padding: 9px 13px; border-radius: 999px; background: #e0f2fe; color: #0369a1; font-size: 17px; font-weight: 800; text-transform: uppercase; letter-spacing: .07em; }
+    .provider-strip { margin-top: 24px; display: flex; align-items: center; gap: 10px; padding: 13px; border-radius: 17px; background: #f4f8fb; border: 1px solid rgba(15,23,42,.06); }
+    .provider-strip span, .provider-strip strong { padding: 9px 13px; border-radius: 999px; font-size: 18px; font-weight: 760; }
+    .provider-strip span { color: #334155; background: white; border: 1px solid rgba(15,23,42,.07); }
+    .provider-strip strong { margin-left: auto; color: #0369a1; background: #dff4ff; }
+    .apps-list { margin-top: 20px; display: grid; grid-template-columns: 1fr 1fr; gap: 13px; }
+    .app-row { min-height: 74px; display: flex; align-items: center; gap: 13px; padding: 13px 15px; border-radius: 17px; background: #fff; border: 1px solid rgba(15,23,42,.08); box-shadow: 0 4px 10px rgba(15,23,42,.035); }
+    .app-icon { width: 42px; height: 42px; flex: 0 0 42px; display: grid; place-items: center; border-radius: 14px; font-size: 20px; font-weight: 850; }
+    .app-icon.ink { color: white; background: #111827; }.app-icon.violet { color: white; background: #5e6ad2; }.app-icon.sand { color: #713f12; background: #fef3c7; }.app-icon.aqua { color: #075985; background: #bae6fd; }
+    .app-row strong { flex: 0 0 auto; font-size: 21px; letter-spacing: -0.015em; }
+    .app-row > span:last-child { margin-left: auto; padding: 8px 11px; border-radius: 999px; background: #eef2f7; color: #475569; font-size: 18px; font-weight: 700; white-space: nowrap; }
+  `;
+  const result = showcaseScaffold({
+    key: 'apps-providers', variant: 'linen', iconSource, fonts,
+    stageInner: { html, backdropData },
+    captionTitle: 'Every model & tool, isolated',
+    captionSubtitle: '46 ACP agents, 25 curated MCP apps, and per-droplet permissions',
+  });
+  result.css += extra;
+  return result;
+}
+
+const USE_CASES = [
+  {
+    key: 'repos', category: 'EXISTING REPOS', title: 'Drop into repos you own',
+    copy: 'Add existing projects in place; every turn runs in an isolated Git worktree',
+    texture: 'ledger', rotate: '-.35deg',
+  },
+  {
+    key: 'providers', category: 'MULTI-PROVIDER', title: 'Mix Claude, Codex & Ollama',
+    copy: 'Switch provider, model, and effort per thread across 46 official ACP agents',
+    texture: 'ruled', rotate: '.28deg',
+  },
+  {
+    key: 'line', category: 'TEAM CHANNELS', title: 'Run projects from LINE OA',
+    copy: 'Assign droplet rosters per repo and approve actions right inside chat',
+    texture: 'seaglass', rotate: '-.22deg',
+  },
+  {
+    key: 'missions', category: 'MISSIONS', title: '24/7 work with DAG state',
+    copy: 'Queue, steer, checkpoint, and recover safely without losing progress',
+    texture: 'parchment', rotate: '.24deg',
+  },
+  {
+    key: 'security', category: 'SECURITY', title: 'Secrets never hit prompts',
+    copy: 'Vault-brokered keys, live redaction, and Rust-enforced sandbox tiers',
+    texture: 'planner', rotate: '-.28deg',
+  },
+  {
+    key: 'anywhere', category: 'ANYWHERE', title: 'Your phone is the cockpit',
+    copy: 'One-click Tailscale links, zero-knowledge pairing, and 20% quota reserve',
+    texture: 'lavender', rotate: '.3deg',
+  },
+];
+
+function useCasesTemplate(fonts) {
+  const width = 1600;
+  const height = 1220;
+  const cards = USE_CASES.map((item, index) => `<article class="use-card ${item.texture}" style="--rotate:${item.rotate};--accent-hue:${index};">
+      <div class="paper-grain"></div>
+      <div class="use-copy">
+        <div class="category mono">${item.category}</div>
+        <h3>${escapeHtml(item.title)}</h3>
+        <p>${escapeHtml(item.copy)}</p>
+      </div>
+    </article>`).join('\n');
+  const body = `<main class="use-grid">${cards}</main>`;
+  const css = `${baseCss(fonts)}
+    .use-grid { width: ${width}px; height: ${height}px; display: grid; grid-template-columns: repeat(3, 1fr); grid-template-rows: repeat(2, 1fr); gap: 28px; }
+    .use-card { position: relative; overflow: hidden; padding: 44px 42px; display: flex; transform: rotate(var(--rotate)); clip-path: polygon(1% 3%, 7% 1.1%, 15% 2.1%, 25% .5%, 37% 1.8%, 49% .8%, 62% 2%, 75% .7%, 87% 2.1%, 97% 1%, 99.3% 4%, 98.7% 96%, 94% 98.7%, 84% 97.4%, 72% 99.5%, 58% 98%, 44% 99.5%, 30% 97.8%, 18% 99.5%, 8% 98%, 1.5% 99%, 0 95%); box-shadow: 0 15px 30px rgba(15,23,42,.08); }
+    .paper-grain { position: absolute; inset: 0; opacity: .9; }
+    .paper-grain::after { content: ''; position: absolute; inset: 0; background-image: radial-gradient(rgba(15,23,42,.05) .7px, transparent .8px); background-size: 9px 9px; opacity: .18; }
+    .use-copy { position: relative; z-index: 2; margin-top: auto; }
+    .category { color: rgba(15,23,42,.63); font-size: 18px; font-weight: 700; letter-spacing: .12em; }
+    h3 { margin: 19px 0 0; font-size: 34px; line-height: 1.11; font-weight: 800; letter-spacing: -0.027em; color: #1d2430; }
+    p { margin: 20px 0 0; max-width: 405px; font-size: 22px; line-height: 1.35; font-weight: 500; color: rgba(29,36,48,.78); }
+    .ledger { background: #edf1ea; }
+    .ledger .paper-grain { background-image: linear-gradient(rgba(83,101,91,.17) 1px, transparent 1px), linear-gradient(90deg, rgba(83,101,91,.17) 1px, transparent 1px); background-size: 31px 31px; }
+    .ruled { background: #f4fbff; }
+    .ruled .paper-grain { background-image: linear-gradient(rgba(56,189,248,.34) 1.5px, transparent 1.5px); background-size: 100% 43px; }
+    .ruled .paper-grain::before { content:''; position:absolute; inset:0 0 auto; height:76px; background:rgba(14,165,233,.09); border-bottom:1px solid rgba(14,165,233,.2); }
+    .seaglass { background: #eef8f6; }
+    .seaglass .paper-grain { background-image: linear-gradient(rgba(15,118,110,.13) 1px, transparent 1px), linear-gradient(90deg, rgba(15,118,110,.13) 1px, transparent 1px); background-size: 74px 74px; }
+    .seaglass .paper-grain::before { content:''; position:absolute; inset:34px; border:1px solid rgba(15,118,110,.18); }
+    .parchment { background: #f4efe5; }
+    .parchment .paper-grain { background-image: linear-gradient(rgba(120,93,55,.15) 1px, transparent 1px), linear-gradient(90deg, rgba(120,93,55,.15) 1px, transparent 1px); background-size: 27px 27px; }
+    .planner { background: #eceff1; }
+    .planner .paper-grain { background-image: linear-gradient(rgba(51,65,85,.18) 1px, transparent 1px), linear-gradient(90deg, rgba(51,65,85,.18) 1px, transparent 1px); background-size: 38px 38px; }
+    .planner .paper-grain::before { content:''; position:absolute; inset:0 0 auto; height:58px; background:rgba(51,65,85,.055); }
+    .lavender { background: #f0efff; }
+    .lavender .paper-grain { background-image: radial-gradient(rgba(99,102,241,.31) 1.45px, transparent 1.65px); background-size: 27px 27px; }
+  `;
+  return { width, height, css, body, outWidth: 1600, outHeight: 1220, transparent: true, quality: 90 };
+}
+
+function assetName(base, mode = null) {
+  return mode ? `${base}-${mode}.webp` : `${base}.webp`;
+}
+
+function buildAssets(context) {
+  const { iconSource, fonts, backdropData } = context;
+  const assets = [];
+  for (const mode of ['light', 'dark']) {
+    assets.push({
+      key: `hero-${mode}`,
+      logical: 'hero',
+      file: mode === 'light' ? 'hero.webp' : 'hero-dark.webp',
+      make: () => heroTemplate(mode, iconSource, fonts),
+    });
+    for (const [key, label, icon, width] of BUTTONS) {
+      assets.push({
+        key: `button-${key}-${mode}`,
+        logical: `button-${key}`,
+        file: mode === 'light' ? `button-${key}.webp` : `button-${key}-dark.webp`,
+        make: () => buttonTemplate(mode, key, label, icon, width, fonts),
+      });
+    }
+    for (const [key, before, accent] of HEADINGS) {
+      assets.push({
+        key: `heading-${key}-${mode}`,
+        logical: `heading-${key}`,
+        file: mode === 'light' ? `heading-${key}.webp` : `heading-${key}-dark.webp`,
+        make: () => headingTemplate(mode, key, before, accent, fonts),
+      });
+    }
+  }
+  assets.push(
+    { key: 'showcase-chat-droplets', logical: 'showcase-chat-droplets', file: 'showcase-chat-droplets.webp', make: () => chatShowcase(iconSource, fonts, backdropData) },
+    { key: 'showcase-needs-you', logical: 'showcase-needs-you', file: 'showcase-needs-you.webp', make: () => approvalShowcase(iconSource, fonts, backdropData) },
+    { key: 'showcase-easy-access', logical: 'showcase-easy-access', file: 'showcase-easy-access.webp', make: () => accessShowcase(iconSource, fonts, backdropData) },
+    { key: 'showcase-apps-providers', logical: 'showcase-apps-providers', file: 'showcase-apps-providers.webp', make: () => appsShowcase(iconSource, fonts, backdropData) },
+    { key: 'use-cases', logical: 'use-cases', file: 'use-cases.webp', make: () => useCasesTemplate(fonts) },
+  );
+  return assets;
+}
+
+async function encodeWebp({ pngPath, outPath, width, height, quality }) {
+  const ffmpeg = await binaryPath('FFMPEG_PATH', '/usr/bin/ffmpeg', 'ffmpeg');
+  const args = ['-hide_banner', '-loglevel', 'error', '-y', '-i', pngPath];
+  if (width && height) args.push('-vf', `scale=${width}:${height}:flags=lanczos`);
+  args.push('-c:v', 'libwebp', '-quality', String(quality), '-compression_level', '6', '-method', '6', outPath);
+  await execFileAsync(ffmpeg, args);
+}
+
+async function probeWebp(filePath) {
+  const ffprobe = await binaryPath('FFPROBE_PATH', '/usr/bin/ffprobe', 'ffprobe');
+  const { stdout } = await execFileAsync(ffprobe, [
+    '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'json', filePath,
+  ]);
+  const parsed = JSON.parse(stdout);
+  const stream = parsed.streams?.[0] ?? {};
+  const stat = await fsp.stat(filePath);
+  return { width: stream.width, height: stream.height, bytes: stat.size };
+}
+
+async function renderAsset(browser, asset, tempRoot) {
+  const spec = asset.make();
+  const context = await browser.newContext({
+    viewport: { width: spec.width, height: spec.height },
+    deviceScaleFactor: 2,
+    colorScheme: 'light',
+  });
+  const page = await context.newPage();
+  const html = documentHtml(spec);
+  await page.setContent(html, { waitUntil: 'load' });
+  const fontStatus = await page.evaluate(async () => {
+    await Promise.all([
+      document.fonts.load('800 32px "Plus Jakarta Sans"', 'Meet OpenSUI'),
+      document.fonts.load('700 16px "JetBrains Mono"', 'PERSISTENT'),
+    ]);
+    await document.fonts.ready;
+    return {
+      plus: document.fonts.check('800 32px "Plus Jakarta Sans"', 'Meet OpenSUI'),
+      mono: document.fonts.check('700 16px "JetBrains Mono"', 'PERSISTENT'),
+      cjk: document.fonts.check('700 28px IPAPGothic', '水') || document.fonts.check('700 28px "WenQuanYi Zen Hei"', '水'),
+    };
+  });
+  if (!fontStatus.plus || !fontStatus.mono) {
+    await context.close();
+    throw new Error(`required fonts did not load for ${asset.file}: ${JSON.stringify(fontStatus)}`);
+  }
+  if (!fontStatus.cjk) console.warn(`warning: CJK fallback was not detected for ${asset.file}; continuing because Latin assets embed their fonts`);
+  const pngPath = path.join(tempRoot, `${asset.key}.png`);
+  const outPath = path.join(OUT_DIR, asset.file);
+  await page.screenshot({ path: pngPath, omitBackground: spec.transparent, animations: 'disabled' });
+  await context.close();
+  await encodeWebp({ pngPath, outPath, width: spec.outWidth, height: spec.outHeight, quality: spec.quality });
+  const probed = await probeWebp(outPath);
+  if (!probed.width || !probed.height || probed.bytes < 500) {
+    throw new Error(`invalid or empty WebP output for ${asset.file}: ${JSON.stringify(probed)}`);
+  }
+  return { file: asset.file, ...probed };
+}
+
+function inlineMarkdown(text) {
+  let out = escapeHtml(text);
+  out = out.replace(/`([^`]+)`/g, '<code>$1</code>');
+  out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  out = out.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_match, label, href) => `<a href="${escapeHtml(href)}">${label}</a>`);
+  return out;
+}
+
+function markdownToHtml(markdown) {
+  const lines = markdown.split('\n');
+  const html = [];
+  let paragraph = [];
+  let list = [];
+  let inCode = false;
+  let codeLang = '';
+  let code = [];
+  let inTable = false;
+  let tableRows = [];
+  const flushParagraph = () => {
+    if (paragraph.length) {
+      html.push(`<p>${paragraph.map(inlineMarkdown).join('<br />')}</p>`);
+      paragraph = [];
+    }
+  };
+  const flushList = () => {
+    if (list.length) {
+      html.push(`<ul>${list.map((item) => `<li>${inlineMarkdown(item)}</li>`).join('')}</ul>`);
+      list = [];
+    }
+  };
+  const flushTable = () => {
+    if (!tableRows.length) return;
+    const rows = tableRows.map((row) => row.split('|').slice(1, -1).map((cell) => cell.trim()));
+    const bodyRows = rows.filter((row) => !row.every((cell) => /^:?-{3,}:?$/.test(cell)));
+    html.push(`<table>${bodyRows.map((row, rowIndex) => `<tr>${row.map((cell) => `<td>${rowIndex === 0 ? `<strong>${inlineMarkdown(cell)}</strong>` : inlineMarkdown(cell)}</td>`).join('')}</tr>`).join('')}</table>`);
+    tableRows = [];
+    inTable = false;
+  };
+  const flushAll = () => { flushParagraph(); flushList(); flushTable(); };
+  for (const line of lines) {
+    if (inCode) {
+      if (line.startsWith('```')) {
+        html.push(`<pre class="code-block"><code>${escapeHtml(code.join('\n'))}</code></pre>`);
+        inCode = false; code = []; codeLang = '';
+      } else code.push(line);
+      continue;
+    }
+    if (line.startsWith('```')) {
+      flushAll(); inCode = true; codeLang = line.slice(3); continue;
+    }
+    if (line.trim().startsWith('|') && line.trim().endsWith('|')) {
+      flushParagraph(); flushList(); inTable = true; tableRows.push(line.trim()); continue;
+    }
+    if (inTable) flushTable();
+    if (!line.trim()) { flushAll(); continue; }
+    if (line.trim().startsWith('<')) {
+      flushAll(); html.push(line); continue;
+    }
+    const heading = /^(#{1,4})\s+(.+)$/.exec(line);
+    if (heading) {
+      flushAll();
+      const level = heading[1].length;
+      html.push(`<h${level}>${inlineMarkdown(heading[2])}</h${level}>`);
+      continue;
+    }
+    const bullet = /^[-*]\s+(.+)$/.exec(line);
+    if (bullet) { flushParagraph(); list.push(bullet[1]); continue; }
+    if (/^>\s?/.test(line)) {
+      flushAll(); html.push(`<blockquote>${inlineMarkdown(line.replace(/^>\s?/, ''))}</blockquote>`); continue;
+    }
+    paragraph.push(line);
+  }
+  flushAll();
+  return html.join('\n');
+}
+
+function previewHtml(markdownHtml, mode) {
+  const dark = mode === 'dark';
+  return `<!doctype html><html><head><meta charset="utf-8" /><base href="${PREVIEW_BASE_HREF}" /><style>
+    ${fontCss({ plus: PREVIEW_FONTS.plus, mono: PREVIEW_FONTS.mono })}
+    * { box-sizing: border-box; }
+    body { margin: 0; background: ${dark ? '#0d1117' : '#ffffff'}; color: ${dark ? '#e6edf3' : '#1f2328'}; font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; -webkit-font-smoothing: antialiased; }
+    main { width: 1056px; margin: 0 auto; padding: 48px 48px 80px; font-size: 16px; line-height: 1.55; }
+    img { max-width: 100%; height: auto; vertical-align: middle; }
+    a { color: ${dark ? '#4493f8' : '#0969da'}; text-decoration: none; }
+    h1, h2, h3 { line-height: 1.25; margin: 28px 0 16px; }
+    p { margin: 0 0 16px; }
+    ul { margin: 0 0 16px 24px; padding: 0; }
+    li { margin: 5px 0; }
+    code { font-family: 'JetBrains Mono', monospace; font-size: .86em; border-radius: 6px; padding: .18em .4em; background: ${dark ? 'rgba(110,118,129,.24)' : 'rgba(175,184,193,.2)'}; }
+    pre.code-block { overflow-x: auto; padding: 16px; border-radius: 8px; background: ${dark ? '#161b22' : '#f6f8fa'}; border: 1px solid ${dark ? '#30363d' : '#d1d9e0'}; }
+    pre.code-block code { padding: 0; background: transparent; font-size: 13px; line-height: 1.5; }
+    table { border-collapse: collapse; width: 100%; margin: 16px 0; }
+    td { border: 1px solid ${dark ? '#30363d' : '#d1d9e0'}; padding: 9px 13px; vertical-align: top; }
+    a[href$='#gh-${dark ? 'light' : 'dark'}-mode-only'] { display: none; }
+    details { margin: 0 0 14px; padding: 10px 0; border-bottom: 1px solid ${dark ? '#30363d' : '#d1d9e0'}; }
+    summary { cursor: pointer; }
+    blockquote { margin: 0 0 16px; padding: 0 1em; color: ${dark ? '#9198a1' : '#59636e'}; border-left: 4px solid ${dark ? '#3d444d' : '#d1d9e0'}; }
+  </style></head><body><main>${markdownHtml}</main></body></html>`;
+}
+
+let PREVIEW_FONTS = { plus: '', mono: '' };
+
+async function inlineLocalPreviewImages(html) {
+  const cache = new Map();
+  const dataUrl = async (target) => {
+    if (!target || /^(https?:|data:|#)/.test(target)) return target;
+    if (!cache.has(target)) {
+      const filePath = path.join(ROOT, target.split('#')[0]);
+      const ext = path.extname(filePath).slice(1).toLowerCase() || 'webp';
+      const mime = ext === 'svg' ? 'image/svg+xml' : `image/${ext === 'jpg' ? 'jpeg' : ext}`;
+      cache.set(target, `data:${mime};base64,${await readBase64(filePath)}`);
+    }
+    return cache.get(target);
+  };
+  let out = html;
+  const matches = [...html.matchAll(/\b(src|srcset)="([^"]+)"/g)];
+  for (const match of matches) {
+    const [raw, attr, value] = match;
+    if (/^(https?:|data:)/.test(value)) continue;
+    const parts = value.split(',').map((part) => part.trim());
+    const rewritten = [];
+    for (const part of parts) {
+      const [url, ...descriptor] = part.split(/\s+/);
+      rewritten.push([await dataUrl(url), ...descriptor].join(' '));
+    }
+    out = out.replace(raw, `${attr}="${rewritten.join(', ')}"`);
+  }
+  return out;
+}
+
+async function renderReadmePreviews(browser, fonts) {
+  PREVIEW_FONTS = fonts;
+  const readme = await fsp.readFile(path.join(ROOT, 'README.md'), 'utf8');
+  const htmlBody = await inlineLocalPreviewImages(markdownToHtml(readme));
+  for (const mode of ['light', 'dark']) {
+    const context = await browser.newContext({ viewport: { width: 1152, height: 1200 }, deviceScaleFactor: 1, colorScheme: mode });
+    const page = await context.newPage();
+    await page.setContent(previewHtml(htmlBody, mode), { waitUntil: 'load' });
+    await page.evaluate(async () => { await document.fonts.ready; });
+    await page.screenshot({ path: `/tmp/opensui-readme-preview-${mode}.png`, fullPage: true });
+    await context.close();
+  }
+}
+
+function extractMarkdownLinks(markdown) {
+  const links = [];
+  const regex = /!?\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
+  for (const match of markdown.matchAll(regex)) {
+    links.push({ text: match[1], target: match[2], image: match[0].startsWith('![') });
+  }
+  return links;
+}
+
+function extractHtmlImages(markdown) {
+  const images = [];
+  const regex = /<(?:img|source)\b[^>]*(?:src|srcset)="([^"]+)"/g;
+  for (const match of markdown.matchAll(regex)) images.push(match[1]);
+  return images;
+}
+
+function stripAnchorAndHash(target) {
+  return target.split('#')[0];
+}
+
+async function validateReadme() {
+  const errors = [];
+  const readmePath = path.join(ROOT, 'README.md');
+  const markdown = await fsp.readFile(readmePath, 'utf8');
+  if (/[A-Za-z]:\\|\/home\/|\/Users\//.test(markdown)) errors.push('README.md contains an absolute local path');
+
+  const imageTargets = new Set([...extractHtmlImages(markdown), ...extractMarkdownLinks(markdown).filter((link) => link.image).map((link) => link.target)]);
+  for (const target of imageTargets) {
+    if (/^https?:/.test(target) || target.startsWith('data:')) continue;
+    const clean = stripAnchorAndHash(target);
+    if (!clean) continue;
+    const filePath = path.join(ROOT, clean);
+    if (!await pathExists(filePath)) errors.push(`missing image target: ${target}`);
+    else if (clean.endsWith('.webp')) {
+      const bytes = (await fsp.stat(filePath)).size;
+      if (bytes < 500) errors.push(`empty or suspiciously small WebP: ${target}`);
+      const head = await fsp.readFile(filePath);
+      if (!(head.length > 12 && head.subarray(0, 4).toString('ascii') === 'RIFF' && head.subarray(8, 12).toString('ascii') === 'WEBP')) {
+        errors.push(`invalid WebP signature: ${target}`);
+      }
+    }
+  }
+
+  for (const link of extractMarkdownLinks(markdown)) {
+    if (link.image || /^(https?:|mailto:|#)/.test(link.target)) continue;
+    const clean = stripAnchorAndHash(link.target);
+    if (!clean) continue;
+    if (!await pathExists(path.join(ROOT, clean))) errors.push(`missing markdown link target: ${link.target}`);
+  }
+
+  const stack = [];
+  const tagRegex = /<\/?(picture|details|summary|p|table|tr|td|source|img|a|strong|sub|br)\b[^>]*>/g;
+  for (const match of markdown.matchAll(tagRegex)) {
+    const raw = match[0];
+    const tag = match[1];
+    if (['img', 'source', 'br'].includes(tag) || raw.endsWith('/>')) continue;
+    if (raw.startsWith('</')) {
+      const open = stack.pop();
+      if (open !== tag) errors.push(`HTML tag mismatch: expected </${open ?? 'none'}>, saw </${tag}>`);
+    } else stack.push(tag);
+  }
+  if (stack.length) errors.push(`unclosed HTML tags: ${stack.join(', ')}`);
+
+  const scriptsDir = path.join(ROOT, 'scripts', 'readme');
+  for (const entry of await fsp.readdir(scriptsDir)) {
+    if (!entry.endsWith('.mjs')) continue;
+    const content = await fsp.readFile(path.join(scriptsDir, entry), 'utf8');
+    if (/\/home\/|\/Users\//.test(content)) errors.push(`absolute local path leaked into scripts/readme/${entry}`);
+  }
+
+  if (errors.length) throw new Error(`README validation failed:\n- ${errors.join('\n- ')}`);
+  return { images: imageTargets.size, links: extractMarkdownLinks(markdown).length };
+}
+
+async function main() {
+  const options = parseArgs(process.argv.slice(2));
+  if (options.help) { usage(); return; }
+
+  for (const [key, file] of Object.entries(FONT_FILES)) {
+    if (!await pathExists(file)) throw new Error(`missing ${key} font at ${file}; run pnpm --dir apps/web-ui install --frozen-lockfile`);
+  }
+  if (!await pathExists(BACKDROP_PATH)) throw new Error('missing scripts/readme/assets/backdrop-mist-collage.webp');
+
+  const [plus, mono, backdropData, rawIcon] = await Promise.all([
+    readBase64(FONT_FILES.plus),
+    readBase64(FONT_FILES.mono),
+    readBase64(BACKDROP_PATH),
+    fsp.readFile(path.join(ROOT, 'apps', 'web-ui', 'public', 'icon.svg'), 'utf8'),
+  ]);
+  const contextData = { fonts: { plus, mono }, backdropData, iconSource: stripIconBackground(rawIcon) };
+  const assets = buildAssets(contextData);
+
+  if (options.list) {
+    for (const asset of assets) console.log(`${asset.key}\t${asset.file}`);
+    return;
+  }
+
+  await fsp.mkdir(OUT_DIR, { recursive: true });
+  const chromiumPath = await discoverChromium();
+  const browser = await chromium.launch({
+    executablePath: chromiumPath,
+    headless: true,
+    args: ['--disable-dev-shm-usage', '--font-render-hinting=none'],
+  });
+  const results = [];
+  const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'opensui-readme-render-'));
+  try {
+    let selected = assets;
+    if (options.only) {
+      selected = assets.filter((asset) => asset.key === options.only || asset.logical === options.only || asset.file === options.only);
+      if (!selected.length) throw new Error(`unknown renderer target '${options.only}'; use --list`);
+    }
+    if (!options.previewReadme || options.only) {
+      for (const asset of selected) results.push(await renderAsset(browser, asset, tempRoot));
+    }
+    if (options.previewReadme) await renderReadmePreviews(browser, contextData.fonts);
+  } finally {
+    await browser.close();
+    await fsp.rm(tempRoot, { recursive: true, force: true });
+  }
+
+  if (options.validate) {
+    const validation = await validateReadme();
+    console.log(`README validation passed (${validation.images} images, ${validation.links} markdown links).`);
+  }
+
+  if (results.length) {
+    const total = results.reduce((sum, item) => sum + item.bytes, 0);
+    for (const item of results) console.log(`${item.file}\t${item.width}×${item.height}\t${(item.bytes / 1024).toFixed(1)} KiB`);
+    console.log(`rendered ${results.length} assets, ${(total / 1024).toFixed(1)} KiB in docs/assets/readme`);
+  }
+  if (options.previewReadme) console.log('README previews written to /tmp/opensui-readme-preview-light.png and /tmp/opensui-readme-preview-dark.png');
+}
+
+main().catch((error) => {
+  console.error(error.stack || error.message || error);
+  process.exitCode = 1;
+});
