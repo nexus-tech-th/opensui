@@ -13,21 +13,21 @@
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/button-install-dark.webp" />
       <source media="(prefers-color-scheme: light)" srcset="docs/assets/readme/button-install.webp" />
-      <img src="docs/assets/readme/button-install.webp" alt="One-Line Install" width="252" />
+      <img src="docs/assets/readme/button-install.webp" alt="One-Line Install" width="210" height="44" />
     </picture>
-  </a>
+  </a>&nbsp;&nbsp;
   <a href="#quick-start">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/button-quickstart-dark.webp" />
       <source media="(prefers-color-scheme: light)" srcset="docs/assets/readme/button-quickstart.webp" />
-      <img src="docs/assets/readme/button-quickstart.webp" alt="Quick Start" width="222" />
+      <img src="docs/assets/readme/button-quickstart.webp" alt="Quick Start" width="186" height="44" />
     </picture>
-  </a>
+  </a>&nbsp;&nbsp;
   <a href="docs/INSTALL.md">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/button-docs-dark.webp" />
       <source media="(prefers-color-scheme: light)" srcset="docs/assets/readme/button-docs.webp" />
-      <img src="docs/assets/readme/button-docs.webp" alt="Read the Docs" width="230" />
+      <img src="docs/assets/readme/button-docs.webp" alt="Read the Docs" width="198" height="44" />
     </picture>
   </a>
 </p>
@@ -102,7 +102,7 @@
 
 The current daily-driver slice already includes:
 
-- **Bring the projects you already have:** **Add project** lists the git repositories already on the daemon host, or lets you browse to any folder. It adds the folder where it is, and you can then summon a droplet to work in it.
+- **Bring the projects you already have:** **Add project** scans the daemon user's home folder up to four levels deep for existing Git repositories, or lets you browse to any directory on the host. It registers the project in place, and you can then summon a droplet to work in it.
 - **Chat with Queue / Steer / Restart:** queue follow-ups first-in-first-out, steer the active turn, or restart with fresh provider context while keeping durable thread history.
 - **Provider Accounts Hub:** Settings → Providers & Accounts supports in-app browser OAuth, device-code sign-in, and vault-backed API keys rather than hand-editing daemon environment files.
 - **46-Agent ACP Registry:** sync, inspect, install, and auto-update the official cross-provider ACP agent catalog.
@@ -218,7 +218,7 @@ The current daily-driver slice already includes:
 </table>
 
 <p align="center">
-  <a href="#verification">Verification commands</a> · <a href="docs/testing/playbook-secret-guard-vectors.json">Secret-guard vectors</a> · <a href="docs/releases/v0.1.0.md">v0.1.0 release notes</a>
+  <a href="#verification">Verification commands</a> · <a href="docs/testing/playbook-secret-guard-vectors.json">Secret-guard vectors</a> · <a href="docs/releases/v0.2.0.md">v0.2.0 release notes</a>
 </p>
 
 <br />
@@ -256,6 +256,7 @@ flowchart TB
   relay -.-> daemon
 
   classDef aqua fill:#e0f2fe,stroke:#0284c7,stroke-width:2px,color:#0f172a
+  linkStyle default stroke:#0ea5e9,stroke-width:1.5px
 ```
 
 **Runs on the daemon host** — the machine running `opensui serve`:
@@ -332,7 +333,7 @@ Install or run the daemon on the Ubuntu machine, connect it to Tailscale, then r
 <summary><strong>Can I use existing repositories without cloning them again?</strong></summary>
 <br />
 
-Yes. **Add project** lists git repositories already present on the daemon host, and the folder picker can add a repository in place. OpenSUI then uses isolated Git worktrees for agent execution so the checkout you are using is not the same working tree the Droplet edits.
+Yes. **Add project** scans the daemon user's home folder up to four levels deep for existing Git repositories, or lets you browse to any directory on the host and register it in place. OpenSUI then uses isolated Git worktrees for agent execution so the checkout you are using is not the same working tree the Droplet edits.
 
 </details>
 
@@ -348,7 +349,7 @@ Local stdio MCP commands run on the daemon host and currently require Linux with
 <summary><strong>What about Windows, npm, Homebrew, and Docker?</strong></summary>
 <br />
 
-Windows PowerShell install is experimental in v0.1.0, and the test suite does not run on Windows yet. The npm package is not published for v0.1.0. [packaging/homebrew/opensui.rb](packaging/homebrew/opensui.rb) is a maintainer formula template for a future tap, not a published Homebrew installation command. A checkout-based Docker Compose file exists but is not verified for v0.1.0; use a release installer or source build instead.
+Windows PowerShell install is experimental in v0.2.0, and the full Rust test suite does not compile on Windows yet. The npm package is not published for v0.2.0. [packaging/homebrew/opensui.rb](packaging/homebrew/opensui.rb) is a maintainer formula template for a future tap, not a published Homebrew installation command. A checkout-based Docker Compose file exists but is not verified for v0.2.0; use a release installer or source build instead.
 
 </details>
 
@@ -377,16 +378,16 @@ curl -fsSL https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/
 ```
 
 ```powershell
-# Windows PowerShell — experimental in v0.1.0; the test suite does not run on Windows yet
+# Windows PowerShell — experimental in v0.2.0; the full Rust test suite does not compile on Windows yet
 irm https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.ps1 | iex
 ```
 
-The installer detects headless servers, containers, WSL, SSH sessions, and GUI desktops; `--mode auto|server|desktop|cli` can override it. After installation use the printed one-click sign-in link, then manage the lifecycle with `opensui service status`, `opensui update`, and `opensui uninstall`. Read the full matrix, headless server playbook, Tailscale/Connect access patterns, security model, and fallback source build in [docs/INSTALL.md](docs/INSTALL.md).
+The installer detects headless servers, containers, WSL, SSH sessions, and GUI desktops; `--mode auto|server|desktop|cli` can override it. On supported non-CI, non-container desktop and headless hosts with `systemd` or `launchd`, it installs and starts the operating-system service automatically; pass `--no-service` to opt out. Re-running the installer is the upgrade path: after it replaces the binary for an active service, run `opensui service restart` and `opensui link` for a user service, or `sudo opensui service restart --system` and `sudo opensui --data-dir /var/lib/opensui link` for a `--system` service. After installation use the printed one-click sign-in link, then manage the lifecycle with `opensui service status`, `opensui update`, and `opensui uninstall`. Read the full matrix, headless server playbook, Tailscale/Connect access patterns, security model, and fallback source build in [docs/INSTALL.md](docs/INSTALL.md).
 
 Other channels:
 
-- **npm (coming later):** `npm i -g @opensui/cli` and `npx @opensui/cli doctor` are not available because the package is not published for v0.1.0.
-- **Docker:** a checkout-based compose file exists, but it is **not verified for v0.1.0**. Use a release installer or the source build instead; see [docs/INSTALL.md](docs/INSTALL.md#4-docker-headless-installation).
+- **npm (coming later):** `npm i -g @opensui/cli` and `npx @opensui/cli doctor` are not available because the package is not published for v0.2.0.
+- **Docker:** a checkout-based compose file exists, but it is **not verified for v0.2.0**. Use a release installer or the source build instead; see [docs/INSTALL.md](docs/INSTALL.md#4-docker-headless-installation).
 - **Homebrew (pre-tap):** [packaging/homebrew/opensui.rb](packaging/homebrew/opensui.rb) is a maintainer formula template prepared for future publication. It is not a published tap yet, so `brew install nexus-tech-th/tap/opensui` is not a current one-line install command.
 
 <a name="quick-start"></a>
@@ -416,7 +417,7 @@ cargo run -p opensui-cli -- link
 
 You never need to paste the daemon token into the browser. API/WS access remains authenticated.
 
-Next, choose **Add existing project** and pick a folder you already work in. OpenSUI lists the git repositories it finds on the daemon host, or you can browse to any folder. Then choose **Summon a droplet here**. See [Add your first project](docs/INSTALL.md#add-your-first-project).
+Next, choose **Add existing project** and pick a folder you already work in. **Add project** scans the daemon user's home folder up to four levels deep for existing Git repositories, or lets you browse to any directory on the host. Then choose **Summon a droplet here**. See [Add your first project](docs/INSTALL.md#add-your-first-project).
 
 Check the machine at any time with:
 

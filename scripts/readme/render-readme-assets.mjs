@@ -22,13 +22,17 @@ const FONT_FILES = {
   plus: path.join(ROOT, 'apps', 'web-ui', 'node_modules', '@fontsource-variable', 'plus-jakarta-sans', 'files', 'plus-jakarta-sans-latin-wght-normal.woff2'),
   mono: path.join(ROOT, 'apps', 'web-ui', 'node_modules', '@fontsource-variable', 'jetbrains-mono', 'files', 'jetbrains-mono-latin-wght-normal.woff2'),
 };
+const FORBIDDEN_TEMPLATE_GLYPH = /[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{25A0}-\u{25FF}\u{2318}\u{2022}]/u;
+const MAX_README_ASSET_BYTES = 2.5 * 1024 * 1024;
 
 const MODES = {
   light: {
     ink: '#0f172a',
     body: '#475569',
     muted: '#64748b',
-    dot: '#cbd5e1',
+    dot: '#b9c7d8',
+    dotOpacity: 0.62,
+    headingDot: '#bccad9',
     accent: '#0ea5e9',
     headingAccent: '#0284c7',
     eyebrow: '#64748b',
@@ -40,7 +44,9 @@ const MODES = {
     ink: '#f8fafc',
     body: '#94a3b8',
     muted: '#a8b6c8',
-    dot: '#253349',
+    dot: '#384c66',
+    dotOpacity: 0.58,
+    headingDot: '#354963',
     accent: '#38bdf8',
     headingAccent: '#38bdf8',
     eyebrow: '#8fa2b8',
@@ -51,23 +57,23 @@ const MODES = {
 };
 
 const HEADINGS = [
-  ['workspace', 'On your machine, ', 'under your control'],
-  ['capabilities', 'Hand it ', 'the hard engineering'],
-  ['access', 'Open from Mac or phone ', 'in one tap'],
-  ['apps', 'Connected to your stack, ', 'vault-isolated'],
-  ['rules', 'Your machine. Your models. ', 'Your rules.'],
-  ['verified', 'Engineered & verified, ', 'not promised'],
-  ['hood', 'Under ', 'the hood'],
-  ['next', 'On ', 'the roadmap'],
-  ['answers', 'Straight ', 'answers'],
-  ['get', 'Get ', 'OpenSUI'],
-  ['build', 'Build ', 'with us'],
+  ['workspace', 'On your machine,', 'under your control'],
+  ['capabilities', 'Hand it', 'the hard engineering'],
+  ['access', 'Open from Mac or phone', 'in one tap'],
+  ['apps', 'Connected to your stack,', 'vault-isolated'],
+  ['rules', 'Your machine. Your models.', 'Your rules.'],
+  ['verified', 'Engineered & verified,', 'not promised'],
+  ['hood', 'Under', 'the hood'],
+  ['next', 'On', 'the roadmap'],
+  ['answers', 'Straight', 'answers'],
+  ['get', 'Get', 'OpenSUI'],
+  ['build', 'Build', 'with us'],
 ];
 
 const BUTTONS = [
-  ['install', 'One-Line Install', 'terminal', 252],
-  ['quickstart', 'Quick Start', 'droplet', 222],
-  ['docs', 'Read the Docs', 'book', 230],
+  ['install', 'One-Line Install', 'terminal', 267],
+  ['quickstart', 'Quick Start', 'droplet', 237],
+  ['docs', 'Read the Docs', 'book', 252],
 ];
 
 function escapeHtml(value) {
@@ -167,18 +173,18 @@ function dropletSvg(iconSource, uid, className = '') {
     .replaceAll('url(#pool)', `url(#pool-${uid})`);
 }
 
-function dotMatrixSvg({ id, width, height, color, spacing = 18, radius = 1.35, top = 0 }) {
+function dotMatrixSvg({ id, width, height, color, opacity = 0.62, spacing = 20, radius = 1.7, top = 0 }) {
   return `<svg class="dot-matrix" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" aria-hidden="true">
     <defs>
       <pattern id="dots-${id}" width="${spacing}" height="${spacing}" patternUnits="userSpaceOnUse">
-        <circle cx="2" cy="2" r="${radius}" fill="${color}" />
+        <circle cx="2" cy="2" r="${radius}" fill="${color}" fill-opacity="${opacity}" />
       </pattern>
-      <radialGradient id="fade-${id}" cx="50%" cy="48%" r="72%">
-        <stop offset="0%" stop-color="white" stop-opacity="0.035" />
-        <stop offset="34%" stop-color="white" stop-opacity="0.14" />
-        <stop offset="57%" stop-color="white" stop-opacity="0.66" />
-        <stop offset="80%" stop-color="white" stop-opacity="0.94" />
-        <stop offset="100%" stop-color="white" stop-opacity="0" />
+      <radialGradient id="fade-${id}" cx="50%" cy="38%" r="74%">
+        <stop offset="0%" stop-color="white" stop-opacity="0.18" />
+        <stop offset="30%" stop-color="white" stop-opacity="0.34" />
+        <stop offset="48%" stop-color="white" stop-opacity="0.68" />
+        <stop offset="64%" stop-color="white" stop-opacity="1" />
+        <stop offset="100%" stop-color="white" stop-opacity="1" />
       </radialGradient>
       <mask id="mask-${id}">
         <rect width="${width}" height="${height}" fill="url(#fade-${id})" />
@@ -186,6 +192,22 @@ function dotMatrixSvg({ id, width, height, color, spacing = 18, radius = 1.35, t
     </defs>
     <rect x="0" y="${top}" width="${width}" height="${height - top}" fill="url(#dots-${id})" mask="url(#mask-${id})" />
   </svg>`;
+}
+
+function headingDotsSvg({ width, height, color, spacing = 15, radius = 1.35 }) {
+  const circles = [];
+  const centerX = width / 2;
+  for (let y = 8; y <= height - 6; y += spacing) {
+    for (let x = 8; x <= width - 6; x += spacing) {
+      const edgeFade = Math.min(1, x / 135, (width - x) / 135);
+      const centerFade = 0.38 + 0.62 * Math.min(1, Math.abs(x - centerX) / 430);
+      const opacity = edgeFade * centerFade;
+      if (opacity > 0.025) {
+        circles.push(`<circle cx="${x}" cy="${y}" r="${radius}" fill="${color}" fill-opacity="${opacity.toFixed(3)}" />`);
+      }
+    }
+  }
+  return `<svg class="dot-matrix heading-dots" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" aria-hidden="true" shape-rendering="geometricPrecision">${circles.join('')}</svg>`;
 }
 
 function iconGlyph(kind, color = 'currentColor') {
@@ -196,6 +218,34 @@ function iconGlyph(kind, color = 'currentColor') {
     return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3.2c-.8 0-1.5 1.1-2.5 2.8-2 3.4-4 5.9-4 9 0 3.4 2.8 5 6.5 5s6.5-1.6 6.5-5c0-3.1-2-5.6-4-9-1-1.7-1.7-2.8-2.5-2.8Z" fill="${color}" opacity=".92"/><path d="M8.6 13.1c.5 2 1.7 3 3.4 3" stroke="white" stroke-width="1.7" stroke-linecap="round" opacity=".72"/></svg>`;
   }
   return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5.2 4.8c0-.9.7-1.6 1.6-1.6H19v15.4H7a2 2 0 0 0-1.8 1.1V4.8Z" stroke="${color}" stroke-width="1.8" stroke-linejoin="round"/><path d="M5.2 19.7c0-1 .8-1.8 1.8-1.8h12" stroke="${color}" stroke-width="1.8" stroke-linecap="round"/><path d="M9 7.3h6" stroke="${color}" stroke-width="1.8" stroke-linecap="round"/></svg>`;
+}
+
+function deviceIconSvg(kind, color = 'currentColor') {
+  if (kind === 'laptop') {
+    return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="4.2" y="4.7" width="15.6" height="10.8" rx="2.1" stroke="${color}" stroke-width="1.85"/><path d="M2.9 18.8h18.2" stroke="${color}" stroke-width="1.85" stroke-linecap="round"/><path d="M9.4 18.8h5.2" stroke="${color}" stroke-width="1.2" stroke-linecap="round" opacity=".45"/></svg>`;
+  }
+  return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="7.1" y="2.8" width="9.8" height="18.4" rx="2.35" stroke="${color}" stroke-width="1.85"/><path d="M10.9 18.2h2.2" stroke="${color}" stroke-width="1.85" stroke-linecap="round"/></svg>`;
+}
+
+function redactedDots() {
+  return '<span class="redaction" aria-hidden="true"><i></i><i></i><i></i><i></i></span>';
+}
+
+function vaultIconSvg(color = 'currentColor') {
+  return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 2.9 19.1 10 12 21.1 4.9 10Z" stroke="${color}" stroke-width="1.8" stroke-linejoin="round"/><path d="M12 8.1v4.1" stroke="${color}" stroke-width="1.8" stroke-linecap="round"/><circle cx="12" cy="14.9" r="1.15" fill="${color}"/></svg>`;
+}
+
+function appIconSvg(kind) {
+  if (kind === 'github') {
+    return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="6.4" cy="5.7" r="2.15" stroke="currentColor" stroke-width="1.75"/><circle cx="6.4" cy="18.3" r="2.15" stroke="currentColor" stroke-width="1.75"/><circle cx="17.6" cy="8.1" r="2.15" stroke="currentColor" stroke-width="1.75"/><path d="M6.4 7.9v8.2" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><path d="M17.6 10.3c0 3.1-2.6 4.7-6.1 4.7H8.7" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/></svg>`;
+  }
+  if (kind === 'linear') {
+    return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="6.1" y="6.1" width="11.8" height="11.8" rx="2.5" transform="rotate(45 12 12)" stroke="currentColor" stroke-width="1.75"/><path d="M8.9 10.6h6.2" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/><path d="M10.1 13.5h3.8" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/></svg>`;
+  }
+  if (kind === 'notion') {
+    return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M7 3.9h6.8l3.2 3.2v13H7Z" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round"/><path d="M13.5 4.2v3.3h3.2" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M9.4 12h5.2M9.4 15.2h5.2" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"/></svg>`;
+  }
+  return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3.4" y="4.4" width="17.2" height="15.2" rx="3" stroke="currentColor" stroke-width="1.75"/><path d="M3.9 8.2h16.2" stroke="currentColor" stroke-width="1.45"/><circle cx="6.3" cy="6.3" r=".8" fill="currentColor"/><circle cx="8.8" cy="6.3" r=".8" fill="currentColor"/><path d="m10.5 11.2 4.6 2.7-4.6 2.7Z" fill="currentColor"/></svg>`;
 }
 
 function fontCss(fonts) {
@@ -240,7 +290,7 @@ function heroTemplate(mode, iconSource, fonts) {
   const c = MODES[mode];
   const width = 1600;
   const height = 580;
-  const grid = dotMatrixSvg({ id: `hero-${mode}`, width: 1480, height: 400, color: c.dot, spacing: 17, radius: 1.35 });
+  const grid = dotMatrixSvg({ id: `hero-${mode}`, width: 1472, height: 418, color: c.dot, opacity: c.dotOpacity, spacing: 20, radius: 1.7 });
   const icon = dropletSvg(iconSource, `hero-${mode}`, 'hero-droplet');
   const body = `<main class="hero ${mode}">
     <div class="hero-grid">${grid}</div>
@@ -257,7 +307,7 @@ function heroTemplate(mode, iconSource, fonts) {
   </main>`;
   const css = `${baseCss(fonts)}
     .hero { position: relative; width: ${width}px; height: ${height}px; overflow: hidden; color: ${c.ink}; }
-    .hero-grid { position: absolute; left: 60px; right: 60px; top: 158px; bottom: 12px; }
+    .hero-grid { position: absolute; left: 64px; right: 64px; top: 150px; height: 418px; }
     .hero-content { position: relative; z-index: 2; height: 100%; display: flex; flex-direction: column; align-items: center; }
     .lockup { margin-top: 22px; height: 62px; display: flex; align-items: center; justify-content: center; gap: 15px; }
     .hero-droplet { width: 54px; height: 54px; filter: drop-shadow(0 8px 13px rgba(14,116,180,.22)); }
@@ -265,21 +315,21 @@ function heroTemplate(mode, iconSource, fonts) {
     .water-mark { width: 42px; height: 42px; border-radius: 15px; display: grid; place-items: center; font-family: 'IPAPGothic', 'WenQuanYi Zen Hei', sans-serif; font-size: 27px; font-weight: 700; line-height: 1; color: white; background: linear-gradient(145deg, ${c.accent}, #0369a1); box-shadow: inset 0 1px 0 rgba(255,255,255,.36), 0 10px 24px rgba(14,165,233,.24); }
     .eyebrow { margin-top: 31px; display: flex; align-items: center; gap: 18px; color: ${c.eyebrow}; font-size: 15px; line-height: 1; font-weight: 700; letter-spacing: .18em; }
     .eyebrow .dot { width: 9px; height: 9px; border-radius: 999px; background: ${c.accent}; box-shadow: 0 0 0 5px color-mix(in srgb, ${c.accent} 12%, transparent); }
-    h1 { position: relative; margin: 54px 0 0; font-size: 96px; line-height: .98; font-weight: 800; letter-spacing: -0.035em; color: ${c.ink}; }
+    h1 { position: relative; margin: 50px 0 0; font-size: 102px; line-height: .97; font-weight: 800; letter-spacing: -0.036em; color: ${c.ink}; }
     .accent-i { position: relative; display: inline-block; }
-    .accent-i i { position: absolute; width: 17px; height: 17px; border-radius: 999px; background: linear-gradient(145deg, #67e8f9, ${c.accent}); left: 50%; top: -2px; transform: translateX(-50%); box-shadow: inset 0 2px 3px rgba(255,255,255,.45), 0 5px 12px rgba(14,165,233,.28); }
+    .accent-i i { position: absolute; width: 17px; height: 17px; border-radius: 999px; background: linear-gradient(145deg, #67e8f9, ${c.accent}); left: calc(50% - 11px); top: 0; transform: translateX(-50%); box-shadow: inset 0 2px 3px rgba(255,255,255,.45), 0 5px 12px rgba(14,165,233,.28); }
     .hero p { margin: 30px 0 0; font-size: 30px; line-height: 1.3; font-weight: 500; letter-spacing: -0.018em; text-align: center; color: ${c.body}; }
   `;
-  return { width, height, css, body, outWidth: 1600, outHeight: 580, transparent: true, quality: 88 };
+  return { width, height, css, body, outWidth: 1600, outHeight: 580, transparent: true, quality: 90 };
 }
 
 function buttonTemplate(mode, key, label, iconKind, width, fonts) {
   const c = MODES[mode];
-  const height = 48;
+  const height = 56;
   const primary = key === 'install';
   const bg = primary
     ? (mode === 'light' ? '#0f172a' : '#38bdf8')
-    : (mode === 'light' ? 'rgba(255,255,255,.9)' : '#161b22');
+    : (mode === 'light' ? 'rgba(255,255,255,.92)' : '#161b22');
   const ink = primary
     ? (mode === 'light' ? '#f8fafc' : '#082f49')
     : c.pillInk;
@@ -287,13 +337,13 @@ function buttonTemplate(mode, key, label, iconKind, width, fonts) {
     ? (mode === 'light' ? 'rgba(255,255,255,.18)' : 'rgba(8,47,73,.16)')
     : c.pillBorder;
   const shadow = mode === 'light'
-    ? '0 11px 24px rgba(15,23,42,.12), inset 0 1px 0 rgba(255,255,255,.32)'
-    : (primary ? '0 11px 25px rgba(56,189,248,.19), inset 0 1px 0 rgba(255,255,255,.22)' : '0 11px 24px rgba(0,0,0,.27), inset 0 1px 0 rgba(255,255,255,.06)');
+    ? '0 5px 10px rgba(15,23,42,.11), 0 1px 2px rgba(15,23,42,.08), inset 0 1px 0 rgba(255,255,255,.32)'
+    : (primary ? '0 5px 11px rgba(56,189,248,.18), 0 1px 2px rgba(0,0,0,.16), inset 0 1px 0 rgba(255,255,255,.22)' : '0 5px 10px rgba(0,0,0,.25), 0 1px 2px rgba(0,0,0,.18), inset 0 1px 0 rgba(255,255,255,.06)');
   const body = `<div class="button-wrap"><div class="pill">${iconGlyph(iconKind)}<span>${escapeHtml(label)}</span></div></div>`;
   const css = `${baseCss(fonts)}
-    .button-wrap { width: ${width}px; height: ${height}px; display: grid; place-items: center; }
-    .pill { width: ${width - 8}px; height: 48px; border-radius: 999px; display: flex; align-items: center; justify-content: center; gap: 10px; color: ${ink}; background: ${bg}; border: 1px solid ${border}; box-shadow: ${shadow}; font-size: 18px; font-weight: 760; letter-spacing: -0.012em; }
-    .pill svg { width: 20px; height: 20px; flex: 0 0 auto; }
+    .button-wrap { width: ${width}px; height: ${height}px; padding: 6px; display: grid; place-items: center; }
+    .pill { width: ${width - 12}px; height: 44px; border-radius: 999px; display: flex; align-items: center; justify-content: center; gap: 10px; color: ${ink}; background: ${bg}; border: 1px solid ${border}; box-shadow: ${shadow}; font-size: 19px; font-weight: 760; letter-spacing: -0.012em; }
+    .pill svg { width: 21px; height: 21px; flex: 0 0 auto; }
   `;
   return { width, height, css, body, outWidth: width * 2, outHeight: height * 2, transparent: true, quality: 92 };
 }
@@ -302,16 +352,16 @@ function headingTemplate(mode, key, before, accent, fonts) {
   const c = MODES[mode];
   const width = 1200;
   const height = 136;
-  const grid = dotMatrixSvg({ id: `heading-${key}-${mode}`, width: 1110, height: 104, color: c.dot, spacing: 15, radius: 1.15 });
+  const grid = headingDotsSvg({ width: 1110, height: 104, color: c.headingDot, spacing: 15, radius: 1.2 });
   const body = `<section class="heading-scene">
     <div class="heading-grid">${grid}</div>
-    <h2>${escapeHtml(before)}<span>${escapeHtml(accent)}</span></h2>
+    <h2><span class="base">${escapeHtml(before)}</span><span class="accent">${escapeHtml(accent)}</span></h2>
   </section>`;
   const css = `${baseCss(fonts)}
     .heading-scene { position: relative; width: ${width}px; height: ${height}px; overflow: hidden; display: grid; place-items: center; }
-    .heading-grid { position: absolute; left: 45px; right: 45px; top: 16px; height: 104px; }
-    h2 { position: relative; z-index: 2; margin: 0; padding: 0 30px; font-size: 44px; line-height: 1.1; font-weight: 800; letter-spacing: -0.025em; color: ${c.ink}; white-space: nowrap; }
-    h2 span { color: ${c.headingAccent}; }
+    .heading-grid { position: absolute; left: 45px; top: 16px; width: 1110px; height: 104px; }
+    h2 { position: relative; z-index: 2; margin: 0; padding: 0 30px; display: flex; align-items: baseline; justify-content: center; gap: .27em; font-size: 44px; line-height: 1.1; font-weight: 800; letter-spacing: -0.025em; color: ${c.ink}; white-space: nowrap; }
+    h2 .accent { color: ${c.headingAccent}; }
   `;
   return { width, height, css, body, outWidth: 2400, outHeight: 272, transparent: true, quality: 92 };
 }
@@ -343,18 +393,18 @@ function showcaseScaffold({ key, variant, iconSource, fonts, stageInner, caption
     ${captionHtml(iconSource, `caption-${key}`, captionTitle, captionSubtitle)}
   </main>`;
   const css = `${baseCss(fonts)}
-    .showcase-frame { width: ${width}px; height: ${height}px; padding: 26px 26px 0; overflow: hidden; background: #f1f4f8; border: 1px solid rgba(15,23,42,.08); border-radius: 28px; color: #0f172a; }
+    .showcase-frame { width: ${width}px; height: ${height}px; padding: 26px 26px 0; overflow: hidden; background: #f2f5f9; border: 1px solid rgba(15,23,42,.08); border-radius: 28px; color: #0f172a; }
     .stage { position: relative; height: 704px; overflow: hidden; border-radius: 22px; background: #e8f1f5; isolation: isolate; }
-    .backdrop-photo { position: absolute; inset: -4%; width: 108%; height: 108%; object-fit: cover; filter: saturate(.95) brightness(1.02); transform-origin: center; }
+    .backdrop-photo { position: absolute; inset: -4%; width: 108%; height: 108%; object-fit: cover; filter: saturate(1.08) contrast(1.06) brightness(.985); transform-origin: center; }
     .stage.mint .backdrop-photo { transform: scaleX(-1) scale(1.12) translate(2.5%, -1.5%); }
-    .stage.periwinkle .backdrop-photo { transform: rotate(2deg) scale(1.2) translate(-3%, 1%); filter: saturate(.9) brightness(1.025); }
-    .stage.linen .backdrop-photo { transform: scale(1.28) translate(5%, -4%); filter: saturate(.88) brightness(1.035); }
+    .stage.periwinkle .backdrop-photo { transform: rotate(2deg) scale(1.2) translate(-3%, 1%); filter: saturate(1.02) contrast(1.07) brightness(.99); }
+    .stage.linen .backdrop-photo { transform: scale(1.28) translate(5%, -4%); filter: saturate(1) contrast(1.06) brightness(.995); }
     .tone { position: absolute; inset: 0; z-index: 1; pointer-events: none; }
-    .stage.glacier .tone { background: linear-gradient(115deg, rgba(224,242,254,.36), rgba(14,165,233,.07) 48%, rgba(255,255,255,.12)); }
-    .stage.mint .tone { background: linear-gradient(115deg, rgba(220,252,231,.38), rgba(45,212,191,.08) 52%, rgba(255,255,255,.1)); }
-    .stage.periwinkle .tone { background: linear-gradient(115deg, rgba(224,231,255,.42), rgba(129,140,248,.09) 52%, rgba(255,255,255,.13)); }
-    .stage.linen .tone { background: linear-gradient(115deg, rgba(254,249,195,.22), rgba(14,165,233,.08) 48%, rgba(255,255,255,.16)); }
-    .paper-shape { position: absolute; z-index: 2; opacity: .86; box-shadow: 0 14px 30px rgba(78,98,118,.12); clip-path: polygon(1% 4%, 8% 1%, 18% 3%, 30% .5%, 44% 2%, 59% 1%, 73% 3%, 88% 1%, 99% 4%, 98% 96%, 90% 99%, 77% 97%, 63% 100%, 48% 98%, 32% 100%, 17% 97%, 5% 99%, 0 95%); }
+    .stage.glacier .tone { background: linear-gradient(115deg, rgba(224,242,254,.18), rgba(14,165,233,.035) 48%, rgba(255,255,255,.045)); }
+    .stage.mint .tone { background: linear-gradient(115deg, rgba(220,252,231,.2), rgba(45,212,191,.04) 52%, rgba(255,255,255,.04)); }
+    .stage.periwinkle .tone { background: linear-gradient(115deg, rgba(224,231,255,.22), rgba(129,140,248,.045) 52%, rgba(255,255,255,.05)); }
+    .stage.linen .tone { background: linear-gradient(115deg, rgba(254,249,195,.13), rgba(14,165,233,.04) 48%, rgba(255,255,255,.05)); }
+    .paper-shape { position: absolute; z-index: 2; opacity: .68; box-shadow: 0 14px 30px rgba(78,98,118,.12); clip-path: polygon(1% 4%, 8% 1%, 18% 3%, 30% .5%, 44% 2%, 59% 1%, 73% 3%, 88% 1%, 99% 4%, 98% 96%, 90% 99%, 77% 97%, 63% 100%, 48% 98%, 32% 100%, 17% 97%, 5% 99%, 0 95%); }
     .paper-a { width: 360px; height: 480px; left: 100px; top: 82px; transform: rotate(-4deg); background: rgba(255,255,252,.58); }
     .paper-b { width: 390px; height: 500px; right: 95px; top: 66px; transform: rotate(3deg); background: rgba(224,242,254,.48); }
     .stage.glacier .paper-a { left: 72px; top: 88px; transform: rotate(-6deg); }
@@ -369,7 +419,7 @@ function showcaseScaffold({ key, variant, iconSource, fonts, stageInner, caption
     .glass-a { width: 72px; height: 72px; left: 182px; bottom: 105px; }
     .glass-b { width: 44px; height: 44px; right: 238px; top: 106px; }
     .glass-c { width: 30px; height: 30px; left: 345px; top: 142px; opacity: .64; }
-    .ui-card { position: absolute; z-index: 5; left: 50%; top: 51%; transform: translate(-50%, -50%); width: 1148px; border-radius: 20px; border: 1px solid rgba(15,23,42,.09); background: rgba(255,255,255,.965); box-shadow: 0 28px 65px rgba(15,23,42,.14), 0 4px 14px rgba(15,23,42,.07), inset 0 1px 0 rgba(255,255,255,.85); }
+    .ui-card { position: absolute; z-index: 5; left: 50%; top: 51%; transform: translate(-50%, -50%); width: 1148px; border-radius: 20px; border: 1px solid rgba(15,23,42,.09); background: rgba(255,255,255,.965); box-shadow: 0 32px 70px rgba(15,23,42,.17), 0 5px 16px rgba(15,23,42,.08), inset 0 1px 0 rgba(255,255,255,.85); }
     .caption-strip { height: 224px; display: flex; align-items: center; padding: 0 84px 26px; gap: 28px; }
     .caption-emblem { width: 60px; height: 60px; flex: 0 0 60px; display: grid; place-items: center; border-radius: 20px; background: rgba(255,255,255,.66); border: 1px solid rgba(15,23,42,.06); box-shadow: 0 8px 18px rgba(15,23,42,.07); }
     .caption-droplet { width: 47px; height: 47px; }
@@ -377,7 +427,7 @@ function showcaseScaffold({ key, variant, iconSource, fonts, stageInner, caption
     .caption-copy strong { font-size: 37px; line-height: 1.1; font-weight: 800; letter-spacing: -0.032em; color: #111827; }
     .caption-copy span { margin-top: 7px; font-size: 23px; line-height: 1.24; font-weight: 500; color: #687384; }
   `;
-  return { width, height, css, body, outWidth: 1600, outHeight: 980, transparent: false, quality: 88 };
+  return { width, height, css, body, outWidth: 1600, outHeight: 980, transparent: true, quality: 89 };
 }
 
 function chatShowcase(iconSource, fonts, backdropData) {
@@ -425,7 +475,7 @@ function approvalShowcase(iconSource, fonts, backdropData) {
     <h3>Refresh sign-in sessions without exposing the daemon token</h3>
     <div class="review-stats"><strong>+84</strong><strong class="minus">−19</strong><span>2 files</span><span class="ci">CI green</span></div>
     <p class="review-brief">60-second review brief: sliding browser sessions renew on use, one-time sign-in links still expire, and the raw daemon token is never printed or pasted into the UI.</p>
-    <div class="vault-row"><span class="vault-icon">◆</span><strong>GITHUB_TOKEN</strong><span>Vault brokered — never in prompt</span></div>
+    <div class="vault-row"><span class="vault-icon">${vaultIconSvg('#0284c7')}</span><strong>GITHUB_TOKEN</strong><span>Vault brokered — never in prompt</span></div>
     <div class="approval-actions"><button class="approve">Approve &amp; merge</button><button class="changes">Request changes</button></div>
   </article>`;
   const extra = `
@@ -442,7 +492,8 @@ function approvalShowcase(iconSource, fonts, backdropData) {
     .review-brief { margin: 21px 0 0; font-size: 21px; line-height: 1.42; color: #334155; }
     .vault-row { margin-top: 22px; display: flex; align-items: center; gap: 11px; padding: 16px 18px; border-radius: 15px; background: #f8fafc; border: 1px solid rgba(15,23,42,.08); font-size: 19px; color: #475569; }
     .vault-row strong { font-family: 'JetBrains Mono', monospace; color: #0f172a; font-size: 18px; }
-    .vault-icon { color: #0284c7; font-size: 17px; }
+    .vault-icon { width: 23px; height: 23px; display: grid; place-items: center; color: #0284c7; }
+    .vault-icon svg { width: 21px; height: 21px; }
     .approval-actions { margin-top: 26px; display: flex; gap: 14px; }
     .approval-actions button { appearance: none; border: 0; height: 52px; padding: 0 24px; border-radius: 999px; font-family: inherit; font-size: 20px; font-weight: 800; letter-spacing: -0.012em; }
     .approve { color: white; background: linear-gradient(145deg,#0284c7,#0369a1); box-shadow: 0 10px 20px rgba(2,132,199,.2); }
@@ -464,12 +515,12 @@ function accessShowcase(iconSource, fonts, backdropData) {
       <div class="window-dots"><i></i><i></i><i></i></div>
       <div class="terminal-line command">$ opensui link</div>
       <div class="terminal-line muted">On this computer:</div>
-      <div class="terminal-line">http://127.0.0.1:4310/#signin=••••</div>
+      <div class="terminal-line">http://127.0.0.1:4310/#signin=${redactedDots()}</div>
       <div class="terminal-line muted tail">Tailscale (Mac / Phone):</div>
-      <div class="terminal-line aqua">http://dev-box.ts.net:4310/#signin=••••</div>
+      <div class="terminal-line aqua">http://dev-box.ts.net:4310/#signin=${redactedDots()}</div>
     </article>
     <article class="session-card">
-      <div class="device-row"><span class="device-icon">⌘</span><span class="device-icon phone">▯</span><strong>MacBook &amp; iPhone connected</strong></div>
+      <div class="device-row"><span class="device-icon">${deviceIconSvg('laptop')}</span><span class="device-icon phone">${deviceIconSvg('phone')}</span><strong>MacBook &amp; iPhone connected</strong></div>
       <p>via Tailscale · 30-day sliding session</p>
       <div class="zero-row">Zero SSH tunnels</div>
     </article>
@@ -485,11 +536,14 @@ function accessShowcase(iconSource, fonts, backdropData) {
     .terminal-line.muted { color: #7d8ca3; margin-top: 13px; }
     .terminal-line.aqua { color: #67e8f9; }
     .terminal-line.tail { margin-top: 23px; }
+    .redaction { display: inline-flex; align-items: center; gap: 3.5px; margin-left: 1px; transform: translateY(-1px); }
+    .redaction i { width: 4px; height: 4px; border-radius: 999px; background: currentColor; opacity: .86; }
     .session-card { position: absolute; right: 0; top: 164px; width: 520px; padding: 30px 32px; border-radius: 20px; background: rgba(255,255,255,.94); border: 1px solid rgba(15,23,42,.1); box-shadow: 0 28px 65px rgba(15,23,42,.16), inset 0 1px 0 rgba(255,255,255,.85); }
     .device-row { display: flex; align-items: center; gap: 12px; }
     .device-row strong { font-size: 23px; letter-spacing: -0.018em; color: #0f172a; }
     .device-icon { width: 38px; height: 38px; display: grid; place-items: center; border-radius: 13px; color: #0369a1; background: #e0f2fe; font-size: 20px; font-weight: 800; }
     .device-icon.phone { border-radius: 11px; color: #0f766e; background: #ccfbf1; }
+    .device-icon svg { width: 22px; height: 22px; }
     .session-card p { margin: 17px 0 0; font-size: 21px; line-height: 1.35; color: #475569; }
     .zero-row { margin-top: 20px; display: inline-flex; padding: 10px 14px; border-radius: 999px; color: #047857; background: #d1fae5; font-size: 18px; font-weight: 800; }
   `;
@@ -503,8 +557,8 @@ function accessShowcase(iconSource, fonts, backdropData) {
   return result;
 }
 
-function appRow(initial, name, chip, tone) {
-  return `<div class="app-row"><span class="app-icon ${tone}">${initial}</span><strong>${name}</strong><span>${chip}</span></div>`;
+function appRow(kind, name, chip, tone) {
+  return `<div class="app-row"><span class="app-icon ${tone}">${appIconSvg(kind)}</span><strong>${name}</strong><span>${chip}</span></div>`;
 }
 
 function appsShowcase(iconSource, fonts, backdropData) {
@@ -512,10 +566,10 @@ function appsShowcase(iconSource, fonts, backdropData) {
     <div class="apps-head"><div><strong>Applications &amp; Providers</strong><span>per-droplet tools, brokered secrets, sandboxed execution</span></div><em>Control plane</em></div>
     <div class="provider-strip"><span>Claude</span><span>Codex</span><span>Devin</span><span>Gemini</span><span>Ollama</span><strong>+41 ACP</strong></div>
     <div class="apps-list">
-      ${appRow('G', 'GitHub', 'Vault key · 3 tools allowed', 'ink')}
-      ${appRow('L', 'Linear', 'Vault key · scoped tools', 'violet')}
-      ${appRow('N', 'Notion', 'HTTP MCP · explicit grants', 'sand')}
-      ${appRow('P', 'Playwright', 'Bubblewrap stdio · private netns', 'aqua')}
+      ${appRow('github', 'GitHub', 'Vault key · 3 tools allowed', 'ink')}
+      ${appRow('linear', 'Linear', 'Vault key · scoped tools', 'violet')}
+      ${appRow('notion', 'Notion', 'HTTP MCP · explicit grants', 'sand')}
+      ${appRow('playwright', 'Playwright', 'Bubblewrap stdio · private netns', 'aqua')}
     </div>
   </article>`;
   const extra = `
@@ -531,7 +585,8 @@ function appsShowcase(iconSource, fonts, backdropData) {
     .provider-strip strong { margin-left: auto; color: #0369a1; background: #dff4ff; }
     .apps-list { margin-top: 20px; display: grid; grid-template-columns: 1fr 1fr; gap: 13px; }
     .app-row { min-height: 74px; display: flex; align-items: center; gap: 13px; padding: 13px 15px; border-radius: 17px; background: #fff; border: 1px solid rgba(15,23,42,.08); box-shadow: 0 4px 10px rgba(15,23,42,.035); }
-    .app-icon { width: 42px; height: 42px; flex: 0 0 42px; display: grid; place-items: center; border-radius: 14px; font-size: 20px; font-weight: 850; }
+    .app-icon { width: 42px; height: 42px; flex: 0 0 42px; display: grid; place-items: center; border-radius: 14px; }
+    .app-icon svg { width: 24px; height: 24px; }
     .app-icon.ink { color: white; background: #111827; }.app-icon.violet { color: white; background: #5e6ad2; }.app-icon.sand { color: #713f12; background: #fef3c7; }.app-icon.aqua { color: #075985; background: #bae6fd; }
     .app-row strong { flex: 0 0 auto; font-size: 21px; letter-spacing: -0.015em; }
     .app-row > span:last-child { margin-left: auto; padding: 8px 11px; border-radius: 999px; background: #eef2f7; color: #475569; font-size: 18px; font-weight: 700; white-space: nowrap; }
@@ -550,53 +605,100 @@ const USE_CASES = [
   {
     key: 'repos', category: 'EXISTING REPOS', title: 'Drop into repos you own',
     copy: 'Add existing projects in place; every turn runs in an isolated Git worktree',
-    texture: 'ledger', rotate: '-.35deg',
+    texture: 'ledger', rotate: '-.35deg', align: 'bottom',
   },
   {
     key: 'providers', category: 'MULTI-PROVIDER', title: 'Mix Claude, Codex & Ollama',
     copy: 'Switch provider, model, and effort per thread across 46 official ACP agents',
-    texture: 'ruled', rotate: '.28deg',
+    texture: 'ruled', rotate: '.28deg', align: 'top',
   },
   {
     key: 'line', category: 'TEAM CHANNELS', title: 'Run projects from LINE OA',
     copy: 'Assign droplet rosters per repo and approve actions right inside chat',
-    texture: 'seaglass', rotate: '-.22deg',
+    texture: 'seaglass', rotate: '-.22deg', align: 'mid-lower',
   },
   {
     key: 'missions', category: 'MISSIONS', title: '24/7 work with DAG state',
     copy: 'Queue, steer, checkpoint, and recover safely without losing progress',
-    texture: 'parchment', rotate: '.24deg',
+    texture: 'parchment', rotate: '.24deg', align: 'top',
   },
   {
     key: 'security', category: 'SECURITY', title: 'Secrets never hit prompts',
     copy: 'Vault-brokered keys, live redaction, and Rust-enforced sandbox tiers',
-    texture: 'planner', rotate: '-.28deg',
+    texture: 'planner', rotate: '-.28deg', align: 'bottom',
   },
   {
     key: 'anywhere', category: 'ANYWHERE', title: 'Your phone is the cockpit',
     copy: 'One-click Tailscale links, zero-knowledge pairing, and 20% quota reserve',
-    texture: 'lavender', rotate: '.3deg',
+    texture: 'lavender', rotate: '.3deg', align: 'bottom',
   },
 ];
+
+function hashSeed(value) {
+  let hash = 2166136261;
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return hash >>> 0;
+}
+
+function mulberry32(seed) {
+  return () => {
+    let value = seed += 0x6D2B79F5;
+    value = Math.imul(value ^ (value >>> 15), value | 1);
+    value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
+    return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function deckleClipPath(key) {
+  const random = mulberry32(hashSeed(key));
+  const points = [];
+  const steps = 32;
+  const xInset = () => 0.06 + random() * 0.42;
+  const yInset = () => 0.05 + random() * 0.38;
+  for (let index = 0; index <= steps; index += 1) {
+    points.push(`${(index / steps * 100).toFixed(2)}% ${yInset().toFixed(2)}%`);
+  }
+  for (let index = 1; index <= steps; index += 1) {
+    points.push(`${(100 - xInset()).toFixed(2)}% ${(index / steps * 100).toFixed(2)}%`);
+  }
+  for (let index = steps - 1; index >= 0; index -= 1) {
+    points.push(`${(index / steps * 100).toFixed(2)}% ${(100 - yInset()).toFixed(2)}%`);
+  }
+  for (let index = steps - 1; index >= 1; index -= 1) {
+    points.push(`${xInset().toFixed(2)}% ${(index / steps * 100).toFixed(2)}%`);
+  }
+  return `polygon(${points.join(', ')})`;
+}
 
 function useCasesTemplate(fonts) {
   const width = 1600;
   const height = 1220;
-  const cards = USE_CASES.map((item, index) => `<article class="use-card ${item.texture}" style="--rotate:${item.rotate};--accent-hue:${index};">
-      <div class="paper-grain"></div>
-      <div class="use-copy">
-        <div class="category mono">${item.category}</div>
-        <h3>${escapeHtml(item.title)}</h3>
-        <p>${escapeHtml(item.copy)}</p>
-      </div>
-    </article>`).join('\n');
+  const cards = USE_CASES.map((item) => `<div class="use-cell" style="--rotate:${item.rotate};">
+      <article class="use-card ${item.texture} align-${item.align}" style="clip-path:${deckleClipPath(item.key)};">
+        <div class="paper-grain"></div>
+        <div class="surface-detail"></div>
+        <div class="use-copy">
+          <div class="category mono">${item.category}</div>
+          <h3>${escapeHtml(item.title)}</h3>
+          <p>${escapeHtml(item.copy)}</p>
+        </div>
+      </article>
+    </div>`).join('\n');
   const body = `<main class="use-grid">${cards}</main>`;
   const css = `${baseCss(fonts)}
-    .use-grid { width: ${width}px; height: ${height}px; display: grid; grid-template-columns: repeat(3, 1fr); grid-template-rows: repeat(2, 1fr); gap: 28px; }
-    .use-card { position: relative; overflow: hidden; padding: 44px 42px; display: flex; transform: rotate(var(--rotate)); clip-path: polygon(1% 3%, 7% 1.1%, 15% 2.1%, 25% .5%, 37% 1.8%, 49% .8%, 62% 2%, 75% .7%, 87% 2.1%, 97% 1%, 99.3% 4%, 98.7% 96%, 94% 98.7%, 84% 97.4%, 72% 99.5%, 58% 98%, 44% 99.5%, 30% 97.8%, 18% 99.5%, 8% 98%, 1.5% 99%, 0 95%); box-shadow: 0 15px 30px rgba(15,23,42,.08); }
-    .paper-grain { position: absolute; inset: 0; opacity: .9; }
-    .paper-grain::after { content: ''; position: absolute; inset: 0; background-image: radial-gradient(rgba(15,23,42,.05) .7px, transparent .8px); background-size: 9px 9px; opacity: .18; }
+    .use-grid { width: ${width}px; height: ${height}px; padding: 9px; display: grid; grid-template-columns: repeat(3, 1fr); grid-template-rows: repeat(2, 1fr); gap: 28px; }
+    .use-cell { position: relative; transform: rotate(var(--rotate)); filter: drop-shadow(0 13px 17px rgba(15,23,42,.085)); }
+    .use-card { position: relative; width: 100%; height: 100%; overflow: hidden; padding: 44px 42px; display: flex; flex-direction: column; box-shadow: inset 0 0 0 1px rgba(42,53,66,.09); }
+    .paper-grain { position: absolute; inset: 0; z-index: 0; opacity: .94; }
+    .paper-grain::after { content: ''; position: absolute; inset: 0; background-image: radial-gradient(rgba(15,23,42,.055) .65px, transparent .75px), repeating-linear-gradient(97deg, rgba(15,23,42,.038) 0, rgba(15,23,42,.038) .6px, transparent .6px, transparent 7px), repeating-linear-gradient(8deg, rgba(255,255,255,.3) 0, rgba(255,255,255,.3) .7px, transparent .7px, transparent 9px); background-size: 8px 8px, 13px 13px, 17px 17px; opacity: .28; mix-blend-mode: multiply; pointer-events: none; }
+    .surface-detail { position: absolute; inset: 0; z-index: 1; pointer-events: none; }
     .use-copy { position: relative; z-index: 2; margin-top: auto; }
+    .align-top { padding-top: 28px; }
+    .align-top .use-copy { margin-top: 0; }
+    .align-mid-lower .use-copy { margin-top: 236px; }
     .category { color: rgba(15,23,42,.63); font-size: 18px; font-weight: 700; letter-spacing: .12em; }
     h3 { margin: 19px 0 0; font-size: 34px; line-height: 1.11; font-weight: 800; letter-spacing: -0.027em; color: #1d2430; }
     p { margin: 20px 0 0; max-width: 405px; font-size: 22px; line-height: 1.35; font-weight: 500; color: rgba(29,36,48,.78); }
@@ -606,13 +708,15 @@ function useCasesTemplate(fonts) {
     .ruled .paper-grain { background-image: linear-gradient(rgba(56,189,248,.34) 1.5px, transparent 1.5px); background-size: 100% 43px; }
     .ruled .paper-grain::before { content:''; position:absolute; inset:0 0 auto; height:76px; background:rgba(14,165,233,.09); border-bottom:1px solid rgba(14,165,233,.2); }
     .seaglass { background: #eef8f6; }
-    .seaglass .paper-grain { background-image: linear-gradient(rgba(15,118,110,.13) 1px, transparent 1px), linear-gradient(90deg, rgba(15,118,110,.13) 1px, transparent 1px); background-size: 74px 74px; }
-    .seaglass .paper-grain::before { content:''; position:absolute; inset:34px; border:1px solid rgba(15,118,110,.18); }
+    .seaglass .paper-grain { background-image: linear-gradient(rgba(15,118,110,.05) 1px, transparent 1px); background-size: 100% 37px; }
+    .seaglass .paper-grain::before { content:''; position:absolute; inset:34px; border:1px solid rgba(15,118,110,.2); }
+    .seaglass .surface-detail::before { content:''; position:absolute; left:34px; right:34px; top:34px; height:38px; border-bottom:1px solid rgba(15,118,110,.16); background-image:repeating-linear-gradient(90deg, rgba(15,118,110,.28) 0, rgba(15,118,110,.28) 1px, transparent 1px, transparent 17px); background-size:100% 10px; background-repeat:no-repeat; opacity:.55; }
     .parchment { background: #f4efe5; }
     .parchment .paper-grain { background-image: linear-gradient(rgba(120,93,55,.15) 1px, transparent 1px), linear-gradient(90deg, rgba(120,93,55,.15) 1px, transparent 1px); background-size: 27px 27px; }
     .planner { background: #eceff1; }
     .planner .paper-grain { background-image: linear-gradient(rgba(51,65,85,.18) 1px, transparent 1px), linear-gradient(90deg, rgba(51,65,85,.18) 1px, transparent 1px); background-size: 38px 38px; }
     .planner .paper-grain::before { content:''; position:absolute; inset:0 0 auto; height:58px; background:rgba(51,65,85,.055); }
+    .planner .surface-detail::before { content:''; position:absolute; left:0; right:0; top:0; height:58px; background-image:repeating-linear-gradient(90deg, rgba(51,65,85,.24) 0, rgba(51,65,85,.24) 1px, transparent 1px, transparent 76px); background-size:100% 13px; background-position:0 8px; background-repeat:no-repeat; opacity:.46; }
     .lavender { background: #f0efff; }
     .lavender .paper-grain { background-image: radial-gradient(rgba(99,102,241,.31) 1.45px, transparent 1.65px); background-size: 27px 27px; }
   `;
@@ -671,16 +775,20 @@ async function encodeWebp({ pngPath, outPath, width, height, quality }) {
 async function probeWebp(filePath) {
   const ffprobe = await binaryPath('FFPROBE_PATH', '/usr/bin/ffprobe', 'ffprobe');
   const { stdout } = await execFileAsync(ffprobe, [
-    '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'json', filePath,
+    '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height,pix_fmt', '-of', 'json', filePath,
   ]);
   const parsed = JSON.parse(stdout);
   const stream = parsed.streams?.[0] ?? {};
   const stat = await fsp.stat(filePath);
-  return { width: stream.width, height: stream.height, bytes: stat.size };
+  return { width: stream.width, height: stream.height, pixFmt: stream.pix_fmt, bytes: stat.size };
 }
 
 async function renderAsset(browser, asset, tempRoot) {
   const spec = asset.make();
+  const forbiddenGlyph = `${spec.body}\n${spec.css}`.match(FORBIDDEN_TEMPLATE_GLYPH)?.[0];
+  if (forbiddenGlyph) {
+    throw new Error(`unverified icon glyph ${JSON.stringify(forbiddenGlyph)} in ${asset.file}; use an inline SVG instead`);
+  }
   const context = await browser.newContext({
     viewport: { width: spec.width, height: spec.height },
     deviceScaleFactor: 2,
@@ -714,6 +822,9 @@ async function renderAsset(browser, asset, tempRoot) {
   const probed = await probeWebp(outPath);
   if (!probed.width || !probed.height || probed.bytes < 500) {
     throw new Error(`invalid or empty WebP output for ${asset.file}: ${JSON.stringify(probed)}`);
+  }
+  if (spec.transparent && !probed.pixFmt?.includes('a')) {
+    throw new Error(`missing alpha channel in transparent asset ${asset.file}: ${JSON.stringify(probed)}`);
   }
   return { file: asset.file, ...probed };
 }
@@ -931,10 +1042,27 @@ async function validateReadme() {
     if (!entry.endsWith('.mjs')) continue;
     const content = await fsp.readFile(path.join(scriptsDir, entry), 'utf8');
     if (/\/home\/|\/Users\//.test(content)) errors.push(`absolute local path leaked into scripts/readme/${entry}`);
+    const forbiddenGlyph = content.match(FORBIDDEN_TEMPLATE_GLYPH)?.[0];
+    if (forbiddenGlyph) errors.push(`unverified icon glyph ${JSON.stringify(forbiddenGlyph)} in scripts/readme/${entry}`);
+  }
+
+  let assetBytes = 0;
+  let alphaAssets = 0;
+  if (await pathExists(OUT_DIR)) {
+    for (const entry of (await fsp.readdir(OUT_DIR)).sort()) {
+      if (!entry.endsWith('.webp')) continue;
+      const probed = await probeWebp(path.join(OUT_DIR, entry));
+      assetBytes += probed.bytes;
+      if (probed.pixFmt?.includes('a')) alphaAssets += 1;
+      else errors.push(`missing alpha channel: docs/assets/readme/${entry} (${probed.pixFmt ?? 'unknown pixel format'})`);
+    }
+  }
+  if (assetBytes > MAX_README_ASSET_BYTES) {
+    errors.push(`README WebP assets are ${(assetBytes / 1024 / 1024).toFixed(2)} MiB, over the 2.5 MB budget`);
   }
 
   if (errors.length) throw new Error(`README validation failed:\n- ${errors.join('\n- ')}`);
-  return { images: imageTargets.size, links: extractMarkdownLinks(markdown).length };
+  return { images: imageTargets.size, links: extractMarkdownLinks(markdown).length, assetBytes, alphaAssets };
 }
 
 async function main() {
@@ -975,7 +1103,7 @@ async function main() {
       selected = assets.filter((asset) => asset.key === options.only || asset.logical === options.only || asset.file === options.only);
       if (!selected.length) throw new Error(`unknown renderer target '${options.only}'; use --list`);
     }
-    if (!options.previewReadme || options.only) {
+    if (!options.previewReadme || options.only || options.validate) {
       for (const asset of selected) results.push(await renderAsset(browser, asset, tempRoot));
     }
     if (options.previewReadme) await renderReadmePreviews(browser, contextData.fonts);
@@ -986,7 +1114,7 @@ async function main() {
 
   if (options.validate) {
     const validation = await validateReadme();
-    console.log(`README validation passed (${validation.images} images, ${validation.links} markdown links).`);
+    console.log(`README validation passed (${validation.images} images, ${validation.links} markdown links, ${validation.alphaAssets} alpha WebP assets, ${(validation.assetBytes / 1024).toFixed(1)} KiB).`);
   }
 
   if (results.length) {
