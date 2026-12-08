@@ -1,7 +1,7 @@
 class Opensui < Formula
   desc "Open, secure control plane for persistent autonomous software organizations"
   homepage "https://github.com/nexus-tech-th/opensui"
-  version "0.1.0"
+  version "0.2.0"
   license "MIT"
 
   # Tap maintainers: replace every zero-filled placeholder below with the exact

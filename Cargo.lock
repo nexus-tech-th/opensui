@@ -1709,7 +1709,7 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 
 [[package]]
 name = "opensui-acp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bzip2",
@@ -1735,7 +1735,7 @@ dependencies = [
 
 [[package]]
 name = "opensui-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1770,7 +1770,7 @@ dependencies = [
 
 [[package]]
 name = "opensui-connect"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "blake2",
@@ -1803,7 +1803,7 @@ dependencies = [
 
 [[package]]
 name = "opensui-db"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -1820,7 +1820,7 @@ dependencies = [
 
 [[package]]
 name = "opensui-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1866,7 +1866,7 @@ dependencies = [
 
 [[package]]
 name = "opensui-forge"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1887,7 +1887,7 @@ dependencies = [
 
 [[package]]
 name = "opensui-github"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1909,7 +1909,7 @@ dependencies = [
 
 [[package]]
 name = "opensui-index"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -1931,7 +1931,7 @@ dependencies = [
 
 [[package]]
 name = "opensui-knowledge"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -1952,7 +1952,7 @@ dependencies = [
 
 [[package]]
 name = "opensui-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "jsonschema",
@@ -1966,7 +1966,7 @@ dependencies = [
 
 [[package]]
 name = "opensui-missions"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -1983,7 +1983,7 @@ dependencies = [
 
 [[package]]
 name = "opensui-notify"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2002,7 +2002,7 @@ dependencies = [
 
 [[package]]
 name = "opensui-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "serde",
@@ -2013,7 +2013,7 @@ dependencies = [
 
 [[package]]
 name = "opensui-quota"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2031,7 +2031,7 @@ dependencies = [
 
 [[package]]
 name = "opensui-relay"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2061,7 +2061,7 @@ dependencies = [
 
 [[package]]
 name = "opensui-router"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "opensui-db",
@@ -2076,7 +2076,7 @@ dependencies = [
 
 [[package]]
 name = "opensui-sandbox"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -2098,7 +2098,7 @@ dependencies = [
 
 [[package]]
 name = "opensui-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2134,7 +2134,7 @@ dependencies = [
 
 [[package]]
 name = "opensui-vault"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -2155,7 +2155,7 @@ dependencies = [
 
 [[package]]
 name = "opensui-verify"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -2175,7 +2175,7 @@ dependencies = [
 
 [[package]]
 name = "opensui-worktree"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "tempfile",

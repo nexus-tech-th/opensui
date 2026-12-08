@@ -10,10 +10,10 @@ OpenSUI ships as a single self-contained `opensui` binary with the Web UI PWA em
 | Headless Linux server with systemd service | `curl -fsSL https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.sh \| sh -s -- --mode server --service` |
 | Windows PowerShell 5.1+ / pwsh 7+ (experimental; the test suite does not run on Windows yet) | `irm https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.ps1 \| iex` |
 | Homebrew (pre-tap) | Not published yet; see [Homebrew Packaging Template](#6-homebrew-packaging-template-pre-tap) |
-| Docker headless server | From a checkout, but **not verified for v0.1.0**; see [Docker headless installation](#4-docker-headless-installation) |
+| Docker headless server | From a checkout, but **not verified for v0.2.0**; see [Docker headless installation](#4-docker-headless-installation) |
 | From source | See [From source](#7-from-source) |
 
-The `@opensui/cli` npm package is not published for v0.1.0, so npm and npx installation are coming later rather than current install options.
+The `@opensui/cli` npm package is not published for v0.2.0, so npm and npx installation are coming later rather than current install options.
 
 After installation, verify the binary:
 
@@ -144,7 +144,7 @@ Useful installer flags:
 --yes, -y            accept non-interactive defaults
 ```
 
-On an interactive headless systemd host the installer may offer service installation. In a non-interactive pipe it skips that prompt unless `--service` is explicit.
+Service installation is non-interactive: on supported desktop and headless hosts with `systemd` or `launchd` (outside containers and CI), the installer installs and starts the operating-system service by default. Pass `--no-service` to install only the binary and initialize the data directory, or `--service` to require service installation explicitly.
 
 ## 3. Headless Linux server playbook
 
@@ -266,9 +266,9 @@ Replace `<public-hostname>` with the exact DNS hostname clients use (for example
 
 Never expose `0.0.0.0:4310` directly on a public interface merely to make the port reachable. Prefer SSH, Tailscale Serve, or OpenSUI Connect.
 
-## 4. Docker headless installation (not verified for v0.1.0)
+## 4. Docker headless installation (not verified for v0.2.0)
 
-The repository contains a multi-stage [Dockerfile](../Dockerfile) and [docker-compose.yml](../docker-compose.yml) for a checkout-based headless deployment, but they are **not a verified install channel for v0.1.0**. A local build attempt fails in the Rust builder because the Dockerfile still uses Rust 1.85; the locked dependency graph already requires Rust 1.86–1.89, and the repository is only CI-tested with the pinned Rust 1.97.1 toolchain. No container reaches `/health`, so do not use `docker compose up -d` as a v0.1.0 installation command.
+The repository contains a multi-stage [Dockerfile](../Dockerfile) and [docker-compose.yml](../docker-compose.yml) for a checkout-based headless deployment, but they are **not a verified install channel for v0.2.0**. A local build attempt fails in the Rust builder because the Dockerfile still uses Rust 1.85; the locked dependency graph already requires Rust 1.86–1.89, and the repository is only CI-tested with the pinned Rust 1.97.1 toolchain. No container reaches `/health`, so do not use `docker compose up -d` as a v0.2.0 installation command.
 
 Use a release installer or the [from-source installation](#7-from-source) instead. Once the Docker toolchain is updated and a container health check is verified, this section can again document a supported compose command.
 
@@ -276,7 +276,7 @@ The existing compose design is worth preserving for that future verification pas
 
 ## 5. npm / npx installation (coming later)
 
-`@opensui/cli` is not published for v0.1.0. These commands are planned for a later release but are not install commands today:
+`@opensui/cli` is not published for v0.2.0. These commands are planned for a later release but are not install commands today:
 
 ```bash
 npm i -g @opensui/cli
@@ -350,14 +350,22 @@ opensui update
 Upgrade or pin to a specific version:
 
 ```bash
-opensui update --version v0.1.0
+opensui update --version v0.2.0
 ```
 
-If OpenSUI is running as a service, restart it after an upgrade:
+If OpenSUI is running as a user service, restart it after an upgrade:
 
 ```bash
 opensui service restart
 opensui service status
+```
+
+For a system-wide installation in `/usr/local/bin` with a system systemd unit, run the upgrade and restart with root privileges (or re-run the installer with `sudo sh -s -- --mode server --service --system` and then restart the unit):
+
+```bash
+sudo opensui update
+sudo opensui service restart --system
+sudo opensui service status --system
 ```
 
 `opensui update` downloads only the archive for the current target triple plus `SHA256SUMS.txt`, verifies the exact lowercase 64-character SHA-256 entry before extraction, rejects archive path traversal and links, writes the replacement in the destination directory, and atomically renames it into place. A missing or mismatched checksum is a hard failure; the existing binary is left untouched.

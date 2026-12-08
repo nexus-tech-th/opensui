@@ -8,6 +8,7 @@ const desktopRoot = path.resolve(scriptDir, '..');
 const srcTauri = path.join(desktopRoot, 'src-tauri');
 const configPath = path.join(srcTauri, 'tauri.conf.json');
 const capabilityPath = path.join(srcTauri, 'capabilities', 'default.json');
+const packagePath = path.join(desktopRoot, 'package.json');
 
 const errors = [];
 const notes = [];
@@ -43,6 +44,7 @@ function expectType(value, type, label) {
 
 const config = readJson(configPath);
 const capability = readJson(capabilityPath);
+const desktopPackage = readJson(packagePath);
 
 async function schemaValidate() {
   if (!config) return { validateCapability: null };
@@ -89,7 +91,10 @@ function validateDesktopContract() {
   if (!config) return;
   expectEqual(config.productName, 'OpenSUI', 'productName');
   expectEqual(config.identifier, 'dev.opensui.desktop', 'identifier');
-  expectEqual(config.version, '0.1.0', 'version');
+  expectType(desktopPackage?.version, 'string', 'package.json version');
+  if (typeof desktopPackage?.version === 'string') {
+    expectEqual(config.version, desktopPackage.version, 'version');
+  }
 
   expectEqual(config.build?.beforeDevCommand, 'pnpm --dir ../web-ui dev', 'build.beforeDevCommand');
   expectEqual(config.build?.devUrl, 'http://127.0.0.1:5173', 'build.devUrl');
