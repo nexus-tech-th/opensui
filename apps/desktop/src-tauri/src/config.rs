@@ -8,7 +8,7 @@ use std::str::FromStr;
 use url::{Host, Url};
 
 pub const PRODUCT_NAME: &str = "OpenSUI";
-pub const DESKTOP_VERSION: &str = "0.1.0";
+pub const DESKTOP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const MAIN_WINDOW_LABEL: &str = "main";
 pub const DESK_PET_WINDOW_LABEL: &str = "desk-pet";
 pub const DEFAULT_DAEMON_ENDPOINT: &str = "http://127.0.0.1:4310";

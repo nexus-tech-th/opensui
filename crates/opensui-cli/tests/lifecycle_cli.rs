@@ -156,7 +156,7 @@ async fn version_and_service_print_unit_expose_installer_contract() {
     let temp = tempfile::tempdir().unwrap();
     let version = run_cli(temp.path(), &["--version"]).await;
     let stdout = stdout_success(&version);
-    assert!(stdout.starts_with("opensui 0.1.0"));
+    assert!(stdout.starts_with(concat!("opensui ", env!("CARGO_PKG_VERSION"))));
 
     let unit = run_cli(
         temp.path(),
@@ -309,7 +309,10 @@ async fn doctor_prints_version_binary_environment_web_ui_and_service_status() {
     let temp = tempfile::tempdir().unwrap();
     let output = run_cli(temp.path(), &["doctor"]).await;
     let stdout = stdout_success(&output);
-    assert!(stdout.contains("Version:              0.1.0"), "{stdout}");
+    assert!(
+        stdout.contains(concat!("Version:              ", env!("CARGO_PKG_VERSION"))),
+        "{stdout}"
+    );
     assert!(stdout.contains("Binary:               "), "{stdout}");
     assert!(stdout.contains("Environment profile:  "), "{stdout}");
     assert!(stdout.contains("Background service:   "), "{stdout}");
