@@ -284,7 +284,7 @@ Replace `<public-hostname>` with the exact DNS hostname clients use (for example
 
 Never expose `0.0.0.0:4310` directly on a public interface merely to make the port reachable. Prefer SSH, Tailscale Serve, or OpenSUI Connect.
 
-## 4. Docker headless installation (not verified for v0.2.1)
+## 4. Docker headless installation
 
 The repository contains a multi-stage [Dockerfile](../Dockerfile) and [docker-compose.yml](../docker-compose.yml) for a checkout-based headless deployment, but they are **not a verified install channel for v0.2.1**. A local build attempt fails in the Rust builder because the Dockerfile still uses Rust 1.85; the locked dependency graph already requires Rust 1.86–1.89, and the repository is only CI-tested with the pinned Rust 1.97.1 toolchain. No container reaches `/health`, so do not use `docker compose up -d` as a v0.2.1 installation command.
 
