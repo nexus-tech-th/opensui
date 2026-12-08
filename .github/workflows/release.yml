@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       build_desktop:
-        description: "Build the optional unsigned macOS desktop DMG artifact."
+        description: "Build unsigned native desktop installer artifacts."
         required: false
-        default: false
+        default: true
         type: boolean
 
 # The workflow starts with no token permissions. Each job grants back only what it needs;
@@ -179,15 +179,32 @@ jobs:
           retention-days: 1
 
   build-desktop:
-    name: Build macOS Desktop DMG
+    name: Build Desktop (${{ matrix.target }})
     needs: build-web-ui
-    if: vars.ENABLE_DESKTOP_RELEASE == 'true' || inputs.build_desktop == true
-    runs-on: macos-15
+    if: github.event_name == 'push' || inputs.build_desktop == true
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     permissions:
       contents: read
-    outputs:
-      dmg_asset: ${{ steps.package-desktop.outputs.asset }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-15
+            bundles: dmg
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+            bundles: dmg
+          - target: x86_64-pc-windows-msvc
+            os: windows-2022
+            bundles: nsis
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            bundles: deb,appimage
     env:
+      TARGET: ${{ matrix.target }}
+      BUNDLES: ${{ matrix.bundles }}
       RELEASE_VERSION: ${{ needs.build-web-ui.outputs.version }}
     steps:
       - name: Checkout
@@ -209,9 +226,25 @@ jobs:
 
       - name: Install pinned Rust toolchain
         shell: bash
-        run: scripts/release/install-rust-toolchain.sh
+        run: scripts/release/install-rust-toolchain.sh "$TARGET"
+
+      - name: Install Linux desktop build dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libgtk-3-dev \
+            libssl-dev \
+            libxdo-dev
 
       - name: Install desktop build dependencies
+        shell: bash
         run: |
           set -euo pipefail
           pnpm --dir apps/web-ui install --frozen-lockfile
@@ -221,18 +254,30 @@ jobs:
         shell: bash
         run: node scripts/release/verify_desktop_version.mjs
 
-      - name: Build Tauri desktop DMG
-        run: pnpm --dir apps/desktop build
-
-      - name: Package canonical DMG asset
-        id: package-desktop
+      - name: Validate desktop configuration
         shell: bash
-        run: scripts/release/package-desktop-dmg.sh apps/desktop/src-tauri/target/release/bundle/dmg "$RELEASE_VERSION" dist
+        run: pnpm --dir apps/desktop check
 
-      - name: Upload desktop DMG
+      - name: Build Tauri desktop bundles
+        shell: bash
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: pnpm --dir apps/desktop exec tauri build --bundles "$BUNDLES" --target "$TARGET"
+
+      - name: Package Unix desktop artifacts
+        if: runner.os != 'Windows'
+        shell: bash
+        run: scripts/release/package-desktop-unix.sh "apps/desktop/src-tauri/target/${TARGET}/release/bundle" "$TARGET" "$RELEASE_VERSION" dist
+
+      - name: Package Windows desktop artifact
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: scripts/release/Package-DesktopWindows.ps1 -BundleDir "apps\desktop\src-tauri\target\${env:TARGET}\release\bundle\nsis" -Target "${env:TARGET}" -Version "${env:RELEASE_VERSION}" -DistDir dist
+
+      - name: Upload desktop artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: desktop-macos-dmg
+          name: desktop-${{ matrix.target }}
           path: dist/
           if-no-files-found: error
           retention-days: 1
@@ -254,11 +299,11 @@ jobs:
     outputs:
       version: ${{ steps.release-metadata.outputs.version }}
       tag: ${{ steps.release-metadata.outputs.tag }}
-      desktop_asset: ${{ steps.release-metadata.outputs.desktop_asset }}
+      include_desktop: ${{ steps.release-metadata.outputs.include_desktop }}
     env:
       RELEASE_VERSION: ${{ needs.build-web-ui.outputs.version }}
       RELEASE_TAG: ${{ needs.build-web-ui.outputs.tag }}
-      DESKTOP_ASSET: ${{ needs.build-desktop.outputs.dmg_asset || '' }}
+      INCLUDE_DESKTOP: ${{ needs.build-desktop.result == 'success' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -272,12 +317,13 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Download desktop DMG
+      - name: Download desktop installers
         if: needs.build-desktop.result == 'success'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: desktop-macos-dmg
+          pattern: desktop-*
           path: release-assets
+          merge-multiple: true
 
       - name: Record release metadata
         id: release-metadata
@@ -286,17 +332,22 @@ jobs:
           {
             echo "version=$RELEASE_VERSION"
             echo "tag=$RELEASE_TAG"
-            echo "desktop_asset=$DESKTOP_ASSET"
+            echo "include_desktop=$INCLUDE_DESKTOP"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Validate archives and generate SHA256SUMS.txt
+      - name: Validate artifacts and generate SHA256SUMS.txt
         shell: bash
         run: |
-          python3 scripts/release/validate_release_assets.py \
-            --assets-dir release-assets \
-            --version "$RELEASE_VERSION" \
-            --desktop-asset "$DESKTOP_ASSET" \
+          set -euo pipefail
+          validation_args=(
+            --assets-dir release-assets
+            --version "$RELEASE_VERSION"
             --write-manifest
+          )
+          if [[ "$INCLUDE_DESKTOP" == true ]]; then
+            validation_args+=(--include-desktop)
+          fi
+          python3 scripts/release/validate_release_assets.py "${validation_args[@]}"
           (cd release-assets && sha256sum --check SHA256SUMS.txt)
 
       - name: Upload canonical release assets
@@ -309,8 +360,9 @@ jobs:
 
   test-install-linux:
     # Every job downstream of stage-release states its needs explicitly. The implicit
-    # success() also looks at skipped jobs further up the chain (build-desktop is usually
-    # skipped), which would silently skip these jobs, including publishing.
+    # success() also looks at skipped jobs further up the chain (build-desktop can be
+    # skipped for an explicit workflow-dispatch opt-out), which would silently skip these
+    # jobs, including publishing.
     name: Installer smoke (Linux x64)
     needs: stage-release
     if: ${{ !cancelled() && needs.stage-release.result == 'success' }}
@@ -482,7 +534,7 @@ jobs:
     env:
       RELEASE_VERSION: ${{ needs.stage-release.outputs.version }}
       RELEASE_TAG: ${{ needs.stage-release.outputs.tag }}
-      DESKTOP_ASSET: ${{ needs.stage-release.outputs.desktop_asset || '' }}
+      INCLUDE_DESKTOP: ${{ needs.stage-release.outputs.include_desktop }}
       RELEASE_COMMIT: ${{ needs.build-web-ui.outputs.commit }}
     steps:
       - name: Checkout

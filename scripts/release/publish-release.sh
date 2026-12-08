@@ -36,11 +36,17 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-python3 scripts/release/validate_release_assets.py \
-    --assets-dir "$assets_dir" \
-    --version "$RELEASE_VERSION" \
-    --desktop-asset "${DESKTOP_ASSET:-}" \
+validation_args=(
+    --assets-dir "$assets_dir"
+    --version "$RELEASE_VERSION"
     --write-asset-list "$expected_file"
+)
+case ${INCLUDE_DESKTOP:-false} in
+    true) validation_args+=(--include-desktop) ;;
+    false) ;;
+    *) fail 'INCLUDE_DESKTOP must be exactly true or false when set' ;;
+esac
+python3 scripts/release/validate_release_assets.py "${validation_args[@]}"
 
 while IFS= read -r asset_name; do
     [[ -f "$assets_dir/$asset_name" ]] || fail "expected upload asset is missing: $assets_dir/$asset_name"
