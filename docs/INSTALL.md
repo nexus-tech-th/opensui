@@ -144,7 +144,7 @@ Useful installer flags:
 --yes, -y            accept non-interactive defaults
 ```
 
-On an interactive headless systemd host the installer may offer service installation. In a non-interactive pipe it skips that prompt unless `--service` is explicit.
+Service installation is non-interactive: on supported desktop and headless hosts with `systemd` or `launchd` (outside containers and CI), the installer installs and starts the operating-system service by default. Pass `--no-service` to install only the binary and initialize the data directory, or `--service` to require service installation explicitly.
 
 ## 3. Headless Linux server playbook
 
@@ -353,11 +353,19 @@ Upgrade or pin to a specific version:
 opensui update --version v0.2.0
 ```
 
-If OpenSUI is running as a service, restart it after an upgrade:
+If OpenSUI is running as a user service, restart it after an upgrade:
 
 ```bash
 opensui service restart
 opensui service status
+```
+
+For a system-wide installation in `/usr/local/bin` with a system systemd unit, run the upgrade and restart with root privileges (or re-run the installer with `sudo sh -s -- --mode server --service --system` and then restart the unit):
+
+```bash
+sudo opensui update
+sudo opensui service restart --system
+sudo opensui service status --system
 ```
 
 `opensui update` downloads only the archive for the current target triple plus `SHA256SUMS.txt`, verifies the exact lowercase 64-character SHA-256 entry before extraction, rejects archive path traversal and links, writes the replacement in the destination directory, and atomically renames it into place. A missing or mismatched checksum is a hard failure; the existing binary is left untouched.
