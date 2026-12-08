@@ -1,7 +1,7 @@
 {
   "name": "@opensui/desktop",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "description": "Tauri v2 desktop wrapper for the OpenSUI web control plane and floating Sui Droplet desk pet.",
   "scripts": {
