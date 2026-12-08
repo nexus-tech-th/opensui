@@ -299,8 +299,11 @@ jobs:
       - name: Test MCP stdio provisioning script
         run: scripts/test-provision-mcp-stdio.sh
 
+      - name: Test release asset validator
+        run: python3 -m unittest discover -s scripts/release -p 'test_*.py' -v
+
       - name: ShellCheck scripts
-        run: shellcheck scripts/*.sh scripts/ci/*.sh
+        run: shellcheck scripts/*.sh scripts/ci/*.sh scripts/release/*.sh
 
   deps:
     name: Dependencies
