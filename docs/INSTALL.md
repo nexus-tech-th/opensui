@@ -30,6 +30,24 @@ When a source build has no embedded UI and no valid `OPENSUI_WEB_DIST` override,
 2. `<current executable directory>/../share/opensui/web-ui`
 3. `<OPENSUI_DATA_DIR>/web-ui`
 
+## Desktop app installers
+
+Every `v*.*.*` release publishes unsigned alpha desktop installers alongside the CLI archives and `SHA256SUMS.txt`:
+
+| Platform | Release artifact | Installation |
+| --- | --- | --- |
+| macOS Apple Silicon | `opensui-desktop-v<version>-aarch64-apple-darwin.dmg` | Open the DMG and drag **OpenSUI** into Applications. |
+| macOS Intel | `opensui-desktop-v<version>-x86_64-apple-darwin.dmg` | Open the DMG and drag **OpenSUI** into Applications. |
+| Windows x64 | `opensui-desktop-v<version>-x86_64-pc-windows-msvc-setup.exe` | Run the NSIS installer. |
+| Linux x64, Debian/Ubuntu | `opensui-desktop-v<version>-x86_64-unknown-linux-gnu.deb` | Install with `sudo apt install ./opensui-desktop-v<version>-x86_64-unknown-linux-gnu.deb`. |
+| Linux x64, portable | `opensui-desktop-v<version>-x86_64-unknown-linux-gnu.AppImage` | Make it executable with `chmod +x` and run it. If the host has no FUSE, run it with `--appimage-extract-and-run`. |
+
+These macOS and Windows installers are **unsigned alpha artifacts**. macOS Gatekeeper may require an explicit confirmation (for example, right-click **Open** after verifying the download), and Windows SmartScreen may show a publisher warning on first launch. Before overriding either warning, verify the exact file SHA-256 against the release `SHA256SUMS.txt` and, when possible, verify the GitHub build-provenance attestation with `gh attestation verify <downloaded-file> --repo nexus-tech-th/opensui`.
+
+The desktop shell is a control-plane companion, not a standalone daemon bundle. Install the `opensui` CLI first and start or install its daemon service as described above. The desktop app embeds the Web UI, connects to `http://127.0.0.1:4310` by default, reads the owner-only daemon token from `<OPENSUI_DATA_DIR or ~/.opensui>/daemon.token` at invocation time, and refuses non-loopback endpoints unless both `OPENSUI_DAEMON_URL` and `OPENSUI_ALLOW_REMOTE_DAEMON=true` are deliberately set.
+
+When `OPENSUI_AUTOSTART_DAEMON=true` and the endpoint is loopback, the desktop host can supervise a local daemon instead: it resolves `opensui` from `OPENSUI_CLI_PATH`, a sibling executable, a source checkout, or `PATH`; starts `opensui serve --bind <loopback-address>`; polls `/health`; and terminates and reaps that child on application exit. Remote daemon endpoints are never spawned locally by the desktop app.
+
 ## First browser sign-in
 
 Start OpenSUI, then run:

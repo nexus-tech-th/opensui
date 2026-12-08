@@ -12,7 +12,7 @@ import sys
 import tarfile
 import zipfile
 
-TARGETS = [
+CLI_TARGETS = [
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
     "aarch64-apple-darwin",
@@ -25,6 +25,9 @@ SEMVER_RE = re.compile(
     r"(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?"
 )
 MANIFEST_NAME = "SHA256SUMS.txt"
+DMG_TRAILER_SIZE = 512
+DMG_TRAILER_MAGIC = b"koly"
+DMG_TRAILER_VERSION = 4
 
 
 def sha256_file(path: pathlib.Path) -> str:
@@ -35,24 +38,45 @@ def sha256_file(path: pathlib.Path) -> str:
     return digest.hexdigest()
 
 
-def canonical_assets(version: str, desktop_asset: str) -> list[str]:
+def canonical_assets(version: str, include_desktop: bool = False) -> list[str]:
     if not SEMVER_RE.fullmatch(version):
         raise ValueError(f"invalid bare semver version: {version!r}")
     assets = []
-    for target in TARGETS:
+    for target in CLI_TARGETS:
         extension = "zip" if target.endswith("windows-msvc") else "tar.gz"
         assets.append(f"opensui-v{version}-{target}.{extension}")
-    if desktop_asset:
-        desktop_pattern = re.compile(
-            rf"opensui-desktop-v{re.escape(version)}-(?:aarch64|x86_64)-apple-darwin\.dmg"
+    if include_desktop:
+        assets.extend(
+            [
+                f"opensui-desktop-v{version}-aarch64-apple-darwin.dmg",
+                f"opensui-desktop-v{version}-x86_64-apple-darwin.dmg",
+                f"opensui-desktop-v{version}-x86_64-pc-windows-msvc-setup.exe",
+                f"opensui-desktop-v{version}-x86_64-unknown-linux-gnu.deb",
+                f"opensui-desktop-v{version}-x86_64-unknown-linux-gnu.AppImage",
+            ]
         )
-        if not desktop_pattern.fullmatch(desktop_asset):
-            raise ValueError(f"desktop asset has a non-canonical name: {desktop_asset!r}")
-        assets.append(desktop_asset)
     return assets
 
 
-def validate_archive(path: pathlib.Path) -> str | None:
+def validate_dmg(path: pathlib.Path) -> str | None:
+    size = path.stat().st_size
+    if size == 0:
+        return f"{path.name} is empty"
+    if size < DMG_TRAILER_SIZE:
+        return f"{path.name} is too small to contain a 512-byte UDIF trailer"
+    with path.open("rb") as handle:
+        handle.seek(-DMG_TRAILER_SIZE, 2)
+        trailer = handle.read(DMG_TRAILER_SIZE)
+    if len(trailer) != DMG_TRAILER_SIZE or not trailer.startswith(DMG_TRAILER_MAGIC):
+        return f"{path.name} does not end with a UDIF 'koly' trailer"
+    version = int.from_bytes(trailer[4:8], "big")
+    trailer_size = int.from_bytes(trailer[8:12], "big")
+    if version != DMG_TRAILER_VERSION or trailer_size != DMG_TRAILER_SIZE:
+        return f"{path.name} has an invalid UDIF trailer version or size"
+    return None
+
+
+def validate_asset(path: pathlib.Path) -> str | None:
     name = path.name
     if name.endswith(".tar.gz"):
         with tarfile.open(path, "r:gz") as archive:
@@ -78,8 +102,22 @@ def validate_archive(path: pathlib.Path) -> str | None:
             return f"{name}: 'opensui.exe' must be a regular file"
         return None
     if name.endswith(".dmg"):
-        if path.stat().st_size == 0:
-            return f"{name} is empty"
+        return validate_dmg(path)
+    if path.stat().st_size == 0:
+        return f"{name} is empty"
+    with path.open("rb") as handle:
+        prefix = handle.read(8)
+    if name.endswith(".exe"):
+        if not prefix.startswith(b"MZ"):
+            return f"{name} does not start with the PE 'MZ' header"
+        return None
+    if name.endswith(".deb"):
+        if prefix != b"!<arch>\n":
+            return f"{name} does not start with the Debian ar '!<arch>\\n' header"
+        return None
+    if name.endswith(".AppImage"):
+        if not prefix.startswith(b"\x7fELF"):
+            return f"{name} does not start with the ELF header"
         return None
     return f"{name} is not a supported release asset type"
 
@@ -104,10 +142,15 @@ def read_manifest(path: pathlib.Path) -> tuple[dict[str, str], list[str]]:
     return entries, errors
 
 
-def validate(root: pathlib.Path, version: str, desktop_asset: str, write_manifest: bool) -> tuple[list[str], list[str]]:
+def validate(
+    root: pathlib.Path,
+    version: str,
+    include_desktop: bool,
+    write_manifest: bool,
+) -> tuple[list[str], list[str]]:
     errors: list[str] = []
     try:
-        expected = canonical_assets(version, desktop_asset)
+        expected = canonical_assets(version, include_desktop)
     except ValueError as error:
         return [], [str(error)]
 
@@ -121,11 +164,11 @@ def validate(root: pathlib.Path, version: str, desktop_asset: str, write_manifes
             errors.append(f"missing release asset: {name}")
             continue
         try:
-            archive_error = validate_archive(path)
+            asset_error = validate_asset(path)
         except (OSError, tarfile.TarError, zipfile.BadZipFile) as error:
-            archive_error = f"could not inspect {name}: {error}"
-        if archive_error:
-            errors.append(archive_error)
+            asset_error = f"could not inspect {name}: {error}"
+        if asset_error:
+            errors.append(asset_error)
             continue
         actual_digests[name] = sha256_file(path)
 
@@ -177,12 +220,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--assets-dir", required=True, type=pathlib.Path)
     parser.add_argument("--version", required=True)
-    parser.add_argument("--desktop-asset", default="")
+    parser.add_argument("--include-desktop", action="store_true")
     parser.add_argument("--write-manifest", action="store_true")
     parser.add_argument("--write-asset-list", type=pathlib.Path)
     args = parser.parse_args()
 
-    expected, errors = validate(args.assets_dir, args.version, args.desktop_asset, args.write_manifest)
+    expected, errors = validate(args.assets_dir, args.version, args.include_desktop, args.write_manifest)
     if errors:
         for error in errors:
             print(f"error: {error}", file=sys.stderr)

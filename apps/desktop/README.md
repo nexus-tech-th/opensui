@@ -10,6 +10,20 @@
 
 Tauri resolves `build.frontendDist` relative to `src-tauri/tauri.conf.json`. The direct `../../web-ui/dist` path resolves to the real `apps/web-ui/dist` identically on Linux, macOS, and Windows; no Unix-only symlink or copied frontend is required.
 
+## Release installers
+
+Release builds produce these canonical artifacts for each `v*.*.*` tag:
+
+- `opensui-desktop-v<version>-aarch64-apple-darwin.dmg`
+- `opensui-desktop-v<version>-x86_64-apple-darwin.dmg`
+- `opensui-desktop-v<version>-x86_64-pc-windows-msvc-setup.exe`
+- `opensui-desktop-v<version>-x86_64-unknown-linux-gnu.deb`
+- `opensui-desktop-v<version>-x86_64-unknown-linux-gnu.AppImage`
+
+They are currently unsigned alpha installers. macOS Gatekeeper and Windows SmartScreen may therefore require an explicit first-launch confirmation after the user verifies the release checksum and provenance attestation. The Linux `.deb` uses Tauri's distribution package integration; the `.AppImage` is the portable Linux artifact.
+
+The release workflow builds macOS `.dmg` files with `tauri build --bundles dmg --target <apple-target>`, the Windows installer with `tauri build --bundles nsis --target x86_64-pc-windows-msvc`, and both Linux artifacts with `tauri build --bundles deb,appimage --target x86_64-unknown-linux-gnu`. Tauri v2 synthesizes the macOS `.icns` bundle icon from the configured PNG icons, so `icons/icon.icns` is intentionally not a required source file.
+
 ## Commands
 
 Run from `apps/desktop`:
