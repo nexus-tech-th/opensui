@@ -39,16 +39,6 @@ need_command() {
     command -v "$1" >/dev/null 2>&1 || fail "required command '$1' is missing"
 }
 
-free_loopback_port() {
-    python3 - <<'PY'
-import socket
-
-with socket.socket() as sock:
-    sock.bind(("127.0.0.1", 0))
-    print(sock.getsockname()[1])
-PY
-}
-
 dump_container_logs() {
     local name=$1
     if [[ -n "$name" ]]; then
@@ -77,7 +67,9 @@ cleanup() {
     fi
     exit "$status"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -103,7 +95,6 @@ done
 need_command docker
 need_command curl
 need_command grep
-need_command python3
 need_command timeout
 
 docker info >/dev/null 2>&1 || fail "docker daemon is not reachable (check docker service/permissions)"
@@ -182,9 +173,13 @@ printf 'docker-smoke: default loopback /health returned 200 OK\n'
 container_uid=$(docker exec "$CONTAINER_NAME" id -u)
 [[ "$container_uid" == "10001" ]] || fail "expected container UID 10001, got '$container_uid'"
 
-if docker exec "$CONTAINER_NAME" sh -c 'touch /read-only-probe 2>/dev/null'; then
-    fail "root filesystem inside container was unexpectedly writable"
-fi
+readonly_rootfs=$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' "$CONTAINER_NAME")
+[[ "$readonly_rootfs" == "true" ]] || fail "expected HostConfig.ReadonlyRootfs=true, got '$readonly_rootfs'"
+root_mount_opts=$(docker exec "$CONTAINER_NAME" awk '$5 == "/" { print $6; exit }' /proc/1/mountinfo)
+case ",$root_mount_opts," in
+    *,ro,*) ;;
+    *) fail "expected container root mount in /proc/1/mountinfo to be read-only (ro), got '$root_mount_opts'" ;;
+esac
 
 root_html=$(docker exec "$CONTAINER_NAME" curl -fsS --connect-timeout 2 --max-time 5 http://127.0.0.1:4310/) ||
     fail "GET / inside container failed"
@@ -228,8 +223,8 @@ CONTAINER_NAME=""
 printf 'docker-smoke: graceful shutdown with --init passed (exit 0)\n'
 
 # Phase 2: Reverse-proxy / bridge port publish mode + PID 1 SIGTERM without --init,
-# reusing the persisted /data volume from Phase 1.
-HOST_PORT=$(free_loopback_port)
+# reusing the persisted /data volume from Phase 1. Let Docker assign an ephemeral
+# loopback port to avoid a TOCTOU port race on the host.
 BRIDGE_CONTAINER_NAME="opensui-smoke-bridge-$SUFFIX"
 docker run -d \
     --name "$BRIDGE_CONTAINER_NAME" \
@@ -240,11 +235,16 @@ docker run -d \
     -e OPENSUI_DATA_DIR=/data \
     -e HOME=/home/opensui \
     -e TMPDIR=/tmp \
-    -p "127.0.0.1:${HOST_PORT}:4310" \
+    -p "127.0.0.1::4310" \
     -v "$DATA_VOL:/data" \
     -v "$HOME_VOL:/home/opensui" \
     "$IMAGE_TAG" \
     serve --bind 0.0.0.0:4310 --allow-remote >/dev/null
+
+port_mapping=$(docker port "$BRIDGE_CONTAINER_NAME" 4310/tcp | head -n 1) ||
+    fail "failed to query Docker-assigned host port for bridge container"
+HOST_PORT=${port_mapping##*:}
+[[ "$HOST_PORT" =~ ^[0-9]+$ ]] || fail "unexpected docker port mapping: '$port_mapping'"
 
 host_health=""
 for ((attempt = 0; attempt < 150; attempt++)); do

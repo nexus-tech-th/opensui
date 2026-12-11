@@ -10,3 +10,8 @@ shots/
 *.sqlite*
 **/*.sqlite*
 .env*
+**/.env*
+**/*.pem
+**/*.key
+**/daemon.token
+**/vault.key

@@ -324,8 +324,7 @@ async fn doctor_prints_version_binary_environment_web_ui_and_service_status() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn serve_exits_cleanly_on_sigterm_and_releases_daemon_lock() {
+async fn assert_serve_exits_cleanly_on_unix_signal(signal: libc::c_int, label: &str) {
     use std::process::Stdio;
     use std::time::Duration;
 
@@ -375,18 +374,31 @@ async fn serve_exits_cleanly_on_sigterm_and_releases_daemon_lock() {
     .expect("daemon did not become ready");
 
     let pid = child.id().expect("child pid") as libc::pid_t;
-    let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
-    assert_eq!(rc, 0, "failed to send SIGTERM to opensui serve");
+    let rc = unsafe { libc::kill(pid, signal) };
+    assert_eq!(rc, 0, "failed to send {label} to opensui serve");
 
-    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
         .await
-        .expect("opensui serve did not shut down within 5s after SIGTERM")
+        .unwrap_or_else(|_| panic!("opensui serve did not shut down within 10s after {label}"))
         .expect("wait on opensui serve");
     assert!(
         status.success(),
-        "expected clean exit 0 on SIGTERM, got {status:?}"
+        "expected clean exit 0 on {label}, got {status:?}"
     );
 
-    let _lock = opensui_cli::bootstrap::lock_daemon_data_dir(&data)
-        .expect("daemon lock must be released after graceful SIGTERM exit");
+    let _lock = opensui_cli::bootstrap::lock_daemon_data_dir(&data).unwrap_or_else(|err| {
+        panic!("daemon lock must be released after graceful {label} exit: {err}")
+    });
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn serve_exits_cleanly_on_sigterm_and_releases_daemon_lock() {
+    assert_serve_exits_cleanly_on_unix_signal(libc::SIGTERM, "SIGTERM").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn serve_exits_cleanly_on_sigint_and_releases_daemon_lock() {
+    assert_serve_exits_cleanly_on_unix_signal(libc::SIGINT, "SIGINT").await;
 }

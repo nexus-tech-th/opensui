@@ -925,6 +925,10 @@ pub struct OrchestratorEngine {
     /// Serializes pre-reserved vault store tickets against background cleanup so a
     /// reconciliation worker can never interpret an in-flight reservation as abandonment.
     pub(crate) vault_recovery_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Broadcasts coordinated daemon shutdown to background loops, relay client, and WebSocket sessions.
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    /// Tracks background daemon supervisor tasks so shutdown can quiesce and join them cleanly.
+    background_workers: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 /// RAII cleanup for a turn's cancellation registration: once the turn ends (for any
@@ -1510,7 +1514,70 @@ impl OrchestratorEngine {
             project_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             fs_io_gate: Arc::new(tokio::sync::Semaphore::new(4)),
             vault_recovery_lock: Arc::new(tokio::sync::Mutex::new(())),
+            shutdown_tx: tokio::sync::watch::channel(false).0,
+            background_workers: std::sync::Mutex::new(Vec::new()),
         })
+    }
+
+    pub fn subscribe_shutdown(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    pub fn request_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        *self.shutdown_tx.borrow()
+    }
+
+    fn spawn_background_worker<F>(&self, future: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        if self.is_shutting_down() {
+            return;
+        }
+        let handle = tokio::spawn(future);
+        if let Ok(mut workers) = self.background_workers.lock() {
+            workers.push(handle);
+        }
+    }
+
+    /// Signal all background daemon workers to stop claiming new work and boundedly join them.
+    /// Returns `Err(TimedOut)` and aborts stragglers if workers do not settle within `timeout`.
+    pub async fn shutdown_background_workers(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<(), std::io::Error> {
+        self.request_shutdown();
+        let handles = self
+            .background_workers
+            .lock()
+            .map(|mut workers| std::mem::take(&mut *workers))
+            .unwrap_or_default();
+        if handles.is_empty() {
+            return Ok(());
+        }
+        let abort_handles: Vec<_> = handles.iter().map(|h| h.abort_handle()).collect();
+        match tokio::time::timeout(timeout, async {
+            for handle in handles {
+                let _ = handle.await;
+            }
+        })
+        .await
+        {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                for abort in abort_handles {
+                    abort.abort();
+                }
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "background daemon workers did not finish draining before shutdown timeout",
+                ))
+            }
+        }
     }
 
     pub fn db(&self) -> &Database {
@@ -3598,17 +3665,34 @@ impl OrchestratorEngine {
     /// Start durable runtime hygiene workers for the real daemon. Tests can simply not call
     /// this; production `opensui serve` invokes it exactly once after constructing the engine.
     pub fn start_background_workers(self: &Arc<Self>) {
+        async fn wait_for_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
+            let _ = rx.wait_for(|shutting_down| *shutting_down).await;
+        }
+
         // Pairing approval expiry is daemon-owned durable state, not relay-stream task state.
         // Reap once immediately for restart recovery and then independently of every stream.
         let pairing_reaper = Arc::clone(self);
-        tokio::spawn(async move {
+        let mut pairing_shutdown = self.subscribe_shutdown();
+        self.spawn_background_worker(async move {
+            if *pairing_shutdown.borrow() {
+                return;
+            }
             let _ = pairing_reaper.reap_expired_device_pairing_attention().await;
             let _ = pairing_reaper
                 .reap_unterminal_device_pairing_enrollments()
                 .await;
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.tick().await;
             loop {
-                interval.tick().await;
+                tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut pairing_shutdown) => break,
+                    _ = interval.tick() => {}
+                }
+                if *pairing_shutdown.borrow() {
+                    break;
+                }
                 let _ = pairing_reaper.reap_expired_device_pairing_attention().await;
                 let _ = pairing_reaper
                     .reap_unterminal_device_pairing_enrollments()
@@ -3617,22 +3701,38 @@ impl OrchestratorEngine {
         });
 
         let playbook_gate_engine = Arc::clone(self);
-        tokio::spawn(async move {
+        let mut playbook_shutdown = self.subscribe_shutdown();
+        self.spawn_background_worker(async move {
+            if *playbook_shutdown.borrow() {
+                return;
+            }
             if let Err(err) = playbook_gate_engine
                 .reconcile_playbook_crash_recovery()
                 .await
             {
                 tracing::error!(error = %playbook_gate_engine.redaction().redact_text(&err.to_string()), "startup playbook crash recovery failed; the periodic pass retries it");
             }
+            if *playbook_shutdown.borrow() {
+                return;
+            }
             let _ = playbook_gate_engine.reconcile_playbook_human_gates().await;
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.tick().await;
             // Low-frequency crash recovery keeps the no-churn rules (fail dead-boot
             // claims closed with alerts; insert a driver only when none is active and
             // work is due; never move rows earlier) and retries per-run startup
             // failures. With the exhaustion invariant it cannot loop on a poisoned run.
             let mut crash_recovery_ticks = 0u32;
             loop {
-                interval.tick().await;
+                tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut playbook_shutdown) => break,
+                    _ = interval.tick() => {}
+                }
+                if *playbook_shutdown.borrow() {
+                    break;
+                }
                 crash_recovery_ticks += 1;
                 if crash_recovery_ticks >= 300 {
                     crash_recovery_ticks = 0;
@@ -3653,21 +3753,33 @@ impl OrchestratorEngine {
         // periodically as vault/SQLite storage recovers. Logs deliberately carry only a
         // count or a fixed message: never handles, scopes, plaintext, MACs, or source errors.
         let recovery_engine = Arc::clone(self);
-        tokio::spawn(async move {
+        let mut recovery_shutdown = self.subscribe_shutdown();
+        self.spawn_background_worker(async move {
             loop {
+                if *recovery_shutdown.borrow() {
+                    break;
+                }
                 match recovery_engine.reconcile_vault_recovery_tickets().await {
                     Ok(0) => {}
                     Ok(count) => tracing::info!(count, "vault recovery tickets reconciled"),
                     Err(_) => tracing::warn!("vault recovery reconciliation could not complete"),
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut recovery_shutdown) => break,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                }
             }
         });
 
         // Rehydrate persisted vault secret ciphertext metadata into the central redaction
         // registry before any worker can log, persist, or broadcast text derived from it.
         let rehydrate_engine = Arc::clone(self);
-        tokio::spawn(async move {
+        let rehydrate_shutdown = self.subscribe_shutdown();
+        self.spawn_background_worker(async move {
+            if *rehydrate_shutdown.borrow() {
+                return;
+            }
             match rehydrate_engine
                 .vault
                 .rehydrate_redaction_from_db(rehydrate_engine.db.pool())
@@ -3686,12 +3798,24 @@ impl OrchestratorEngine {
         // Live mission scheduler: deterministic ticks, zero-LLM git watching, DAG dispatch,
         // target-path locking, stuck detection, and MissionUpdated websocket projection.
         let mission_engine = Arc::clone(self);
-        tokio::spawn(async move {
+        let mut mission_shutdown = self.subscribe_shutdown();
+        self.spawn_background_worker(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(20));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                interval.tick().await;
+                tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut mission_shutdown) => break,
+                    _ = interval.tick() => {}
+                }
+                if *mission_shutdown.borrow() {
+                    break;
+                }
                 if let Ok(missions) = mission_engine.mission_repo.list_missions().await {
                     for mission in missions {
+                        if *mission_shutdown.borrow() {
+                            break;
+                        }
                         if matches!(mission.status, opensui_missions::MissionStatus::Active) {
                             if let Err(err) = mission_engine.mission_tick(&mission.id).await {
                                 tracing::warn!(mission_id = %mission.id, error = %mission_engine.redaction().redact_text(&err.to_string()), "mission scheduler tick failed");
@@ -3705,22 +3829,33 @@ impl OrchestratorEngine {
         // Startup + periodic live quota collection. Snapshots are normalized in opensui-quota;
         // every successful collection emits the QuotaUpdated control-plane projection.
         let quota_engine = Arc::clone(self);
-        tokio::spawn(async move {
+        let mut quota_shutdown = self.subscribe_shutdown();
+        self.spawn_background_worker(async move {
             let mut first = true;
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 if !first {
-                    interval.tick().await;
+                    tokio::select! {
+                        biased;
+                        _ = wait_for_shutdown(&mut quota_shutdown) => break,
+                        _ = interval.tick() => {}
+                    }
                 }
                 first = false;
+                if *quota_shutdown.borrow() {
+                    break;
+                }
                 let collector = opensui_quota::QuotaCollector::new(
                     crate::runtime_services::default_probe_registry(),
                     quota_engine.db.clone(),
                 );
-                match collector
-                    .collect_discovered_accounts(opensui_quota::ProbeReason::Periodic, true)
-                    .await
-                {
+                let outcome = tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut quota_shutdown) => break,
+                    res = collector.collect_discovered_accounts(opensui_quota::ProbeReason::Periodic, true) => res,
+                };
+                match outcome {
                     Ok(outcomes) => {
                         let payload = serde_json::json!({
                             "probed_at": chrono::Utc::now(),
@@ -3737,7 +3872,11 @@ impl OrchestratorEngine {
         });
 
         let engine = Arc::clone(self);
-        tokio::spawn(async move {
+        let mut outbox_shutdown = self.subscribe_shutdown();
+        self.spawn_background_worker(async move {
+            if *outbox_shutdown.borrow() {
+                return;
+            }
             // P1-12 crash recovery: rows left RUNNING by a previous crashed process are
             // immediately requeued at startup, stale ephemeral Tier-1 sandbox homes from
             // dead daemon PIDs are swept off the async worker pool, and the visibility
@@ -3749,11 +3888,25 @@ impl OrchestratorEngine {
                     tracing::warn!(error = %engine.redaction().redact_text(&err.to_string()), "orphaned active turn reconciliation failed")
                 }
             }
+            if *outbox_shutdown.borrow() {
+                return;
+            }
             let _ = engine.db.requeue_stale_running_outbox(0).await;
             let _ = tokio::task::spawn_blocking(opensui_acp::sweep_stale_sandbox_homes).await;
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(750));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.tick().await;
+            let mut in_flight = tokio::task::JoinSet::new();
             loop {
-                interval.tick().await;
+                tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut outbox_shutdown) => break,
+                    Some(_) = in_flight.join_next(), if !in_flight.is_empty() => continue,
+                    _ = interval.tick() => {}
+                }
+                if *outbox_shutdown.borrow() {
+                    break;
+                }
                 let _ = engine.db.requeue_stale_running_outbox(5 * 60 * 1_000).await;
                 let effects = match engine.db.claim_due_outbox(16).await {
                     Ok(v) => v,
@@ -3764,22 +3917,37 @@ impl OrchestratorEngine {
                 };
                 for effect in effects {
                     let engine = Arc::clone(&engine);
-                    tokio::spawn(async move {
+                    in_flight.spawn(async move {
                         if let Err(err) = engine.run_claimed_outbox_effect(&effect).await {
                             tracing::warn!(error = %engine.redaction().redact_text(&err.to_string()), "outbox settlement failed");
                         }
                     });
                 }
             }
+            while in_flight.join_next().await.is_some() {}
         });
 
         let engine = Arc::clone(self);
-        tokio::spawn(async move {
+        let mut mailbox_shutdown = self.subscribe_shutdown();
+        self.spawn_background_worker(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(1_000));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut in_flight = tokio::task::JoinSet::new();
             loop {
-                interval.tick().await;
+                tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut mailbox_shutdown) => break,
+                    Some(_) = in_flight.join_next(), if !in_flight.is_empty() => continue,
+                    _ = interval.tick() => {}
+                }
+                if *mailbox_shutdown.borrow() {
+                    break;
+                }
                 if let Ok(threads) = engine.db.list_threads(None).await {
                     for thread in threads {
+                        if *mailbox_shutdown.borrow() {
+                            break;
+                        }
                         // P1-1: never pop or spawn a second turn while one is in flight for
                         // this thread. `try_lock_owned` failing means either a turn is
                         // actively running or another dispatcher pass already claimed the
@@ -3793,7 +3961,7 @@ impl OrchestratorEngine {
                                 let engine = Arc::clone(&engine);
                                 let slot = Arc::clone(&slot);
                                 let thread_id = thread.id.clone();
-                                tokio::spawn(async move {
+                                in_flight.spawn(async move {
                                     let created = msg.created_by;
                                     let teammate_wake = msg
                                         .metadata
@@ -3831,6 +3999,7 @@ impl OrchestratorEngine {
                     }
                 }
             }
+            while in_flight.join_next().await.is_some() {}
         });
 
         // Optional real outbound Connect relay client. OPENSUI_RELAY_URL is the sole opt-in;
@@ -3839,7 +4008,8 @@ impl OrchestratorEngine {
         if let Ok(relay_url) = std::env::var("OPENSUI_RELAY_URL") {
             if !relay_url.trim().is_empty() {
                 let relay_engine = Arc::clone(self);
-                tokio::spawn(async move {
+                let relay_shutdown = self.subscribe_shutdown();
+                self.spawn_background_worker(async move {
                     let approval_engine = Arc::clone(&relay_engine);
                     let pairing_approver: opensui_connect::PairingApprovalHandler =
                         Arc::new(move |request| {
@@ -3862,8 +4032,18 @@ impl OrchestratorEngine {
                                 );
                                 let deadline = pairing_attention_deadline(&item)
                                     .unwrap_or_else(|| item.created_at + Duration::seconds(90));
+                                let mut shutdown = engine.subscribe_shutdown();
                                 while Utc::now() < deadline {
-                                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                                    tokio::select! {
+                                        biased;
+                                        _ = wait_for_shutdown(&mut shutdown) => {
+                                            return Ok(opensui_connect::PairingApprovalDecision {
+                                                approved: false,
+                                                attempt_id: Some(item.id.clone()),
+                                            });
+                                        }
+                                        _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+                                    }
                                     let current =
                                         engine.db.get_attention_item(&item.id).await.map_err(
                                             |e| {
@@ -3969,10 +4149,7 @@ impl OrchestratorEngine {
                     };
                     match opensui_connect::RelayClient::new(config) {
                         Ok(client) => {
-                            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-                            // The daemon never drops this supervisor sender; relay service lifetime is process lifetime.
-                            std::mem::forget(shutdown_tx);
-                            if let Err(err) = client.run_with_reconnect(shutdown_rx).await {
+                            if let Err(err) = client.run_with_reconnect(relay_shutdown).await {
                                 tracing::warn!(error = %relay_engine.redaction().redact_text(&err.to_string()), "connect relay client exited");
                             }
                         }
@@ -3988,18 +4165,36 @@ impl OrchestratorEngine {
         // The coordinator owns canonical reads, durable fingerprints, stale invalidation, and
         // anti-runaway action intents; this loop only persists/wakes control-plane work.
         let forge_engine = Arc::clone(self);
-        tokio::spawn(async move {
+        let mut forge_shutdown = self.subscribe_shutdown();
+        self.spawn_background_worker(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                interval.tick().await;
-                let Ok(adapter) = opensui_github::GitHubForgeAdapter::from_env_or_gh_cli().await
-                else {
+                tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut forge_shutdown) => break,
+                    _ = interval.tick() => {}
+                }
+                if *forge_shutdown.borrow() {
+                    break;
+                }
+                let adapter = tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut forge_shutdown) => break,
+                    res = opensui_github::GitHubForgeAdapter::from_env_or_gh_cli() => res,
+                };
+                let Ok(adapter) = adapter else {
                     continue;
                 };
                 let repository = opensui_forge::ForgeRepository::new(&forge_engine.db);
                 let coordinator = opensui_forge::ForgeWatchCoordinator::new(adapter, repository)
                     .with_redaction(forge_engine.redaction().clone());
-                match coordinator.tick(Utc::now()).await {
+                let tick_res = tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut forge_shutdown) => break,
+                    res = coordinator.tick(Utc::now()) => res,
+                };
+                match tick_res {
                     Ok(report) => {
                         for wake in report.wake_intents {
                             let text = format!(
@@ -4078,10 +4273,19 @@ impl OrchestratorEngine {
         // Idle cognition-maintenance loop. It consolidates the Git-backed memory drive only when
         // no thread is actively working, keeping dreaming I/O out of interactive turn latency.
         let dream_engine = Arc::clone(self);
-        tokio::spawn(async move {
+        let mut dream_shutdown = self.subscribe_shutdown();
+        self.spawn_background_worker(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(120));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                interval.tick().await;
+                tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut dream_shutdown) => break,
+                    _ = interval.tick() => {}
+                }
+                if *dream_shutdown.borrow() {
+                    break;
+                }
                 let busy = dream_engine
                     .db
                     .list_threads(None)
@@ -4138,7 +4342,8 @@ impl OrchestratorEngine {
             let mode = opensui_acp::auto_update_mode_from_env();
             if mode != opensui_acp::AcpAutoUpdateMode::Disabled {
                 let acp_engine = Arc::clone(self);
-                tokio::spawn(async move {
+                let mut acp_shutdown = self.subscribe_shutdown();
+                self.spawn_background_worker(async move {
                     let interval_secs = std::env::var("OPENSUI_ACP_SYNC_INTERVAL_SECS")
                         .ok()
                         .and_then(|value| value.parse::<u64>().ok())
@@ -4148,12 +4353,25 @@ impl OrchestratorEngine {
                         .ok()
                         .and_then(|value| value.parse::<u64>().ok())
                         .unwrap_or(2_000);
-                    tokio::time::sleep(std::time::Duration::from_millis(initial_delay_ms)).await;
+                    tokio::select! {
+                        biased;
+                        _ = wait_for_shutdown(&mut acp_shutdown) => return,
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(initial_delay_ms)) => {}
+                    }
                     loop {
-                        let result = if mode == opensui_acp::AcpAutoUpdateMode::SyncOnly {
-                            acp_engine.acp_sync_registry_now().await.map(|_| ())
-                        } else {
-                            acp_engine.acp_auto_update_now().await.map(|_| ())
+                        if *acp_shutdown.borrow() {
+                            break;
+                        }
+                        let result = tokio::select! {
+                            biased;
+                            _ = wait_for_shutdown(&mut acp_shutdown) => break,
+                            res = async {
+                                if mode == opensui_acp::AcpAutoUpdateMode::SyncOnly {
+                                    acp_engine.acp_sync_registry_now().await.map(|_| ())
+                                } else {
+                                    acp_engine.acp_auto_update_now().await.map(|_| ())
+                                }
+                            } => res,
                         };
                         if let Err(err) = result {
                             tracing::debug!(
@@ -4161,17 +4379,30 @@ impl OrchestratorEngine {
                                 "ACP registry background sync/update unavailable"
                             );
                         }
-                        tokio::time::sleep(std::time::Duration::from_secs(interval_secs)).await;
+                        tokio::select! {
+                            biased;
+                            _ = wait_for_shutdown(&mut acp_shutdown) => break,
+                            _ = tokio::time::sleep(std::time::Duration::from_secs(interval_secs)) => {}
+                        }
                     }
                 });
             }
         }
 
         let engine = Arc::clone(self);
-        tokio::spawn(async move {
+        let mut purge_shutdown = self.subscribe_shutdown();
+        self.spawn_background_worker(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                interval.tick().await;
+                tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut purge_shutdown) => break,
+                    _ = interval.tick() => {}
+                }
+                if *purge_shutdown.borrow() {
+                    break;
+                }
                 let removed = engine.pairing_engine.purge_expired();
                 if removed > 0 {
                     tracing::debug!(removed, "expired pairing sessions purged");
