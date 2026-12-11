@@ -1524,11 +1524,17 @@ impl OrchestratorEngine {
     }
 
     pub fn request_shutdown(&self) {
-        let _ = self.shutdown_tx.send(true);
+        self.shutdown_tx.send_modify(|shutting_down| {
+            *shutting_down = true;
+        });
     }
 
     pub fn is_shutting_down(&self) -> bool {
         *self.shutdown_tx.borrow()
+    }
+
+    pub fn ws_receiver_count(&self) -> usize {
+        self.ws_tx.receiver_count()
     }
 
     fn spawn_background_worker<F>(&self, future: F)

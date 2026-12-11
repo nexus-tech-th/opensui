@@ -256,6 +256,20 @@ pub struct RelayClient {
     config: RelayClientConfig,
 }
 
+async fn wait_for_relay_shutdown(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            if *rx.borrow() {
+                return;
+            }
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 impl RelayClient {
     pub fn new(config: RelayClientConfig) -> ConnectResult<Self> {
         validate_relay_url(&config.relay_url)?;
@@ -361,7 +375,14 @@ impl RelayClient {
                 return Ok(());
             }
             let started = Instant::now();
-            let _run_result = self.run_once().await;
+            let connect_result = tokio::select! {
+                biased;
+                _ = wait_for_relay_shutdown(&mut shutdown) => return Ok(()),
+                res = self.connect() => res,
+            };
+            if let Ok(connection) = connect_result {
+                let _run_result = connection.run_until_shutdown(shutdown.clone()).await;
+            }
             if *shutdown.borrow() {
                 return Ok(());
             }
@@ -380,12 +401,9 @@ impl RelayClient {
             );
             attempts = attempts.saturating_add(1);
             tokio::select! {
+                biased;
+                _ = wait_for_relay_shutdown(&mut shutdown) => return Ok(()),
                 _ = tokio::time::sleep(delay) => {}
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
-                        return Ok(());
-                    }
-                }
             }
         }
     }
@@ -429,15 +447,24 @@ impl RelayHostConnection {
     }
 
     pub async fn run(self) -> ConnectResult<()> {
+        let (_tx, rx) = watch::channel(false);
+        self.run_until_shutdown(rx).await
+    }
+
+    pub async fn run_until_shutdown(
+        self,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> ConnectResult<()> {
         let (sink, mut stream) = self.ws.split();
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<Message>(256);
-        let writer = tokio::spawn(async move {
+        let mut writer = tokio::spawn(async move {
             let mut sink = sink;
             while let Some(message) = outbound_rx.recv().await {
                 if sink.send(message).await.is_err() {
                     break;
                 }
             }
+            let _ = sink.close().await;
         });
 
         let mut streams: HashMap<
@@ -448,7 +475,20 @@ impl RelayHostConnection {
             ),
         > = HashMap::new();
         let mut result = Ok(());
-        while let Some(message) = stream.next().await {
+        let mut shutting_down = false;
+        loop {
+            let next_message = tokio::select! {
+                biased;
+                _ = wait_for_relay_shutdown(&mut shutdown) => {
+                    shutting_down = true;
+                    let _ = outbound_tx.send(Message::Close(None)).await;
+                    break;
+                }
+                msg = stream.next() => msg,
+            };
+            let Some(message) = next_message else {
+                break;
+            };
             streams.retain(|_, (_, task)| !task.is_finished());
             match message {
                 Ok(Message::Binary(bytes)) => {
@@ -545,7 +585,16 @@ impl RelayHostConnection {
             task.abort();
         }
         drop(outbound_tx);
-        writer.abort();
+        if shutting_down {
+            if tokio::time::timeout(Duration::from_millis(250), &mut writer)
+                .await
+                .is_err()
+            {
+                writer.abort();
+            }
+        } else {
+            writer.abort();
+        }
         result
     }
 }
@@ -1557,5 +1606,109 @@ mod tests {
         let mailbox = derive_relay_mailbox_id(&key, "epoch").unwrap();
         assert_eq!(mailbox, derive_relay_mailbox_id(&key, "epoch").unwrap());
         assert_ne!(mailbox, derive_relay_mailbox_id(&key, "epoch2").unwrap());
+    }
+
+    #[tokio::test]
+    async fn relay_client_exits_promptly_on_shutdown_while_connection_is_healthy() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (connected_tx, connected_rx) = tokio::sync::oneshot::channel();
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let hello = WireControlMessage::ServerHello {
+                v: RELAY_CONTROL_VERSION,
+                nonce: "0123456789abcdef0123456789abcdef".into(),
+                relay_epoch: "epoch-test".into(),
+            };
+            ws.send(Message::Text(serde_json::to_string(&hello).unwrap().into()))
+                .await
+                .unwrap();
+            let first = ws.next().await.unwrap().unwrap();
+            let Message::Text(text) = first else {
+                panic!("expected text RegisterHost control message");
+            };
+            let WireControlMessage::RegisterHost { .. } = serde_json::from_str(&text).unwrap()
+            else {
+                panic!("expected RegisterHost control message");
+            };
+            let ack = WireControlMessage::RegisterHostAck {
+                accepted: true,
+                error: None,
+            };
+            ws.send(Message::Text(serde_json::to_string(&ack).unwrap().into()))
+                .await
+                .unwrap();
+            // Ping/Pong proves the client has exited connect() and entered run_until_shutdown().
+            ws.send(Message::Ping(b"alive".to_vec().into()))
+                .await
+                .unwrap();
+            let pong = ws.next().await.unwrap().unwrap();
+            assert!(matches!(pong, Message::Pong(_)));
+            let _ = connected_tx.send(());
+            while let Some(frame) = ws.next().await {
+                match frame {
+                    Ok(Message::Close(_)) => {
+                        let _ = closed_tx.send(true);
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let db = opensui_db::Database::connect_in_memory().await.unwrap();
+        let identity = IdentityKeypair::generate();
+        let pairing_engine = Arc::new(crate::PairingEngine::new());
+        let repo = crate::ConnectRepository::new(db);
+        let client = RelayClient::new(RelayClientConfig {
+            relay_url: format!("ws://{addr}/ws"),
+            environment_id: "env-relay-shutdown".into(),
+            environment_label: "Test Host".into(),
+            identity,
+            pairing_engine,
+            repository: repo,
+            parent_scopes: vec!["chat".into()],
+            rpc_handler: Arc::new(|_, _| Box::pin(async { Ok(Vec::new()) })),
+            pairing_approver: Arc::new(|_| {
+                Box::pin(async {
+                    Ok(crate::PairingApprovalDecision {
+                        approved: false,
+                        attempt_id: None,
+                    })
+                })
+            }),
+            pairing_enrollment_outcome: None,
+            initial_reconnect_delay: Duration::from_secs(1),
+            max_reconnect_delay: Duration::from_secs(5),
+            max_reconnect_attempts: None,
+            max_streams: 4,
+        })
+        .unwrap();
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let client_task = tokio::spawn(async move { client.run_with_reconnect(shutdown_rx).await });
+
+        tokio::time::timeout(Duration::from_secs(3), connected_rx)
+            .await
+            .expect("relay client did not register within 3s")
+            .unwrap();
+
+        shutdown_tx.send_modify(|v| *v = true);
+
+        let res = tokio::time::timeout(Duration::from_secs(2), client_task)
+            .await
+            .expect("relay client did not exit promptly after shutdown while healthy")
+            .unwrap();
+        assert!(res.is_ok(), "expected clean Ok(()), got {res:?}");
+        let saw_close = tokio::time::timeout(Duration::from_secs(2), closed_rx)
+            .await
+            .expect("relay server did not observe Close frame")
+            .unwrap();
+        assert!(saw_close);
+        server_task.await.unwrap();
     }
 }

@@ -5001,7 +5001,7 @@ async fn handle_ws(socket: WebSocket, state: AppState) {
     let mut recv_shutdown = state.engine.subscribe_shutdown();
 
     let boot_id = state.boot_id.clone();
-    let send_task = tokio::spawn(async move {
+    let mut send_task = tokio::spawn(async move {
         // The hello is always the first frame: a reconnecting client learns which world it
         // has attached to before applying any broadcast ordering facts.
         let hello = opensui_protocol::ws::WsServerEvent::ServerHello { boot_id };
@@ -5035,10 +5035,14 @@ async fn handle_ws(socket: WebSocket, state: AppState) {
         }
     });
 
+    let mut exited_due_to_shutdown = false;
     loop {
         tokio::select! {
             biased;
-            _ = wait_for_watch_true(&mut recv_shutdown) => break,
+            _ = wait_for_watch_true(&mut recv_shutdown) => {
+                exited_due_to_shutdown = true;
+                break;
+            }
             next = receiver.next() => match next {
                 Some(Ok(Message::Close(_))) | None => break,
                 Some(Ok(_)) => {}
@@ -5046,7 +5050,16 @@ async fn handle_ws(socket: WebSocket, state: AppState) {
             }
         }
     }
-    let _ = tokio::time::timeout(Duration::from_millis(250), send_task).await;
+    if exited_due_to_shutdown {
+        if tokio::time::timeout(Duration::from_millis(250), &mut send_task)
+            .await
+            .is_err()
+        {
+            send_task.abort();
+        }
+    } else {
+        send_task.abort();
+    }
 }
 
 #[cfg(test)]
@@ -5768,27 +5781,36 @@ mod boot_id_tests {
         let token = engine.daemon_token().to_string();
         engine.start_background_workers();
 
+        let secondary_loopback_available =
+            tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 2], 0)))
+                .await
+                .is_ok();
+
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let mut options =
             ServeOptions::new(SocketAddr::from(([127, 0, 0, 1], 0)), Arc::clone(&engine));
         options.web_dist = None;
-        options.tailscale_mode = remote_access::TailscaleMode::Auto;
-        options.tailscale_config = remote_access::TailscaleRuntimeConfig {
-            probe: Arc::new(|| {
-                Box::pin(async {
-                    remote_access::TailscaleProbeResult::Running(remote_access::TailscaleNode {
-                        ipv4: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2))),
-                        ipv6: None,
-                        ips: vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2))],
-                        dns_name: None,
-                        short_name: None,
+        if secondary_loopback_available {
+            options.tailscale_mode = remote_access::TailscaleMode::Auto;
+            options.tailscale_config = remote_access::TailscaleRuntimeConfig {
+                probe: Arc::new(|| {
+                    Box::pin(async {
+                        remote_access::TailscaleProbeResult::Running(remote_access::TailscaleNode {
+                            ipv4: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2))),
+                            ipv6: None,
+                            ips: vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2))],
+                            dns_name: None,
+                            short_name: None,
+                        })
                     })
-                })
-            }),
-            peer_predicate: Arc::new(|_| true),
-            reprobe_interval: Duration::from_secs(60),
-        };
+                }),
+                peer_predicate: Arc::new(|_| true),
+                reprobe_interval: Duration::from_secs(60),
+            };
+        } else {
+            options.tailscale_mode = remote_access::TailscaleMode::Off;
+        }
         options.shutdown_rx = Some(shutdown_rx);
 
         let serve_task = tokio::spawn(async move {
@@ -5812,16 +5834,37 @@ mod boot_id_tests {
             .unwrap()
             .status()
             .is_success());
-        assert!(client
-            .get(format!("http://{ts_addr}/health"))
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .is_success());
+        if secondary_loopback_available {
+            assert!(client
+                .get(format!("http://{ts_addr}/health"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success());
+        }
+
+        // Verify abrupt client WebSocket disconnects abort sender tasks and release subscribers.
+        let url = format!("ws://{main_addr}/ws?token={token}");
+        for _ in 0..4 {
+            let req =
+                tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
+                    &url,
+                )
+                .unwrap();
+            let (mut ws_probe, _resp) = tokio_tungstenite::connect_async(req).await.unwrap();
+            let _hello = ws_probe.next().await.expect("hello frame").unwrap();
+            drop(ws_probe);
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while engine.ws_receiver_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("abruptly closed WebSockets must abort their sender tasks and drop subscribers");
 
         // Hold an active WebSocket connection open across shutdown to prove WS drains cleanly.
-        let url = format!("ws://{main_addr}/ws?token={token}");
         let req =
             tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(&url)
                 .unwrap();
@@ -5840,10 +5883,20 @@ mod boot_id_tests {
             tokio::net::TcpStream::connect(main_addr).await.is_err(),
             "main listener must stop accepting connections after shutdown"
         );
-        assert!(
-            tokio::net::TcpStream::connect(ts_addr).await.is_err(),
-            "Tailscale listener must stop accepting connections after shutdown"
-        );
+        if secondary_loopback_available {
+            assert!(
+                tokio::net::TcpStream::connect(ts_addr).await.is_err(),
+                "Tailscale listener must stop accepting connections after shutdown"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn early_request_shutdown_latches_even_with_zero_subscribers() {
+        let (_tmp, engine) = test_engine().await;
+        engine.request_shutdown();
+        assert!(engine.is_shutting_down());
+        assert!(*engine.subscribe_shutdown().borrow());
     }
 
     #[tokio::test]
