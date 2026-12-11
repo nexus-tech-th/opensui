@@ -130,7 +130,7 @@ def read_manifest(path: pathlib.Path) -> tuple[dict[str, str], list[str]]:
     except OSError as error:
         return {}, [f"could not read {MANIFEST_NAME}: {error}"]
     for line_number, line in enumerate(lines, start=1):
-        match = re.fullmatch(r"([0-9a-f]{64})  (\S+)", line)
+        match = re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9][A-Za-z0-9._-]*)", line)
         if not match:
             errors.append(f"{MANIFEST_NAME}:{line_number} is not '<64 lowercase hex>  <filename>'")
             continue
