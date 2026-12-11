@@ -112,7 +112,7 @@ describe('offline IndexedDB cache and action outbox', () => {
     online.mockRestore();
   });
 
-  it('serializes replay through navigator.locks when Web Locks are available', async () => {
+  it('uses navigator.locks with the flush lock name when Web Locks are available', async () => {
     const descriptor = Object.getOwnPropertyDescriptor(navigator, 'locks');
     const request = vi.fn(async (_name: string, callback: () => Promise<unknown>) => callback());
     Object.defineProperty(navigator, 'locks', { configurable: true, value: { request } });
