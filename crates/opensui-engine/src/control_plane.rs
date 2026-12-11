@@ -3,8 +3,9 @@ use std::path::Path;
 use chrono::{DateTime, Datelike, Utc};
 use opensui_connect::pairing::normalize_short_code;
 use opensui_connect::{
-    sas_from_transcript_hash, ConnectPairingCancellationStatus, PairingSessionConfig,
-    RevocationRecord,
+    new_pairing_correlation_id, sas_from_transcript_hash, ConnectPairingCancellationStatus,
+    DevicePairingAckV1, NewPairingSessionMetadata, PairingActorOutcome, PairingCommandHeader,
+    PairingPostCommitStage, PairingSessionConfig, RegisterPairingActorSession, RevocationRecord,
 };
 use opensui_forge::{
     ActorIdentity, CheckRun, CoalescePolicy, DeliveryOutcome, DeliveryRecordInput, ForgeRepository,
@@ -190,6 +191,9 @@ pub struct ForgePrDto {
 #[ts(export)]
 pub struct ConnectPairingDto {
     pub session_id: String,
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_generation: Option<u64>,
     pub qr_uri: String,
     pub short_code: String,
     pub sas_fingerprint: String,
@@ -2399,20 +2403,36 @@ impl OrchestratorEngine {
         routes_vec
             .push(json!({"kind":"localhost","base_url":"http://127.0.0.1:4310","priority":0,"device_name":device_name}));
         let routes = json!(routes_vec);
-        sqlx::query(
-            "INSERT INTO connect_pairing_sessions (id, environment_id, code_hash, lookup_key_hash, psk_secret_ref, routes_json, scopes_json, requires_approval, remaining_uses, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
-        )
-        .bind(&offer.session_id)
-        .bind(&self.environment_id)
-        .bind(&code_hash)
-        .bind(&offer.lookup_key_hash)
-        .bind(&psk_ref)
-        .bind(serde_json::to_string(&routes)?)
-        .bind(serde_json::to_string(&scopes_json)?)
-        .bind(1_i64)
-        .bind(ts(offer.expires_at))
-        .execute(self.db().pool())
-        .await?;
+        self.connect_repo
+            .insert_pairing_session_metadata_with_id(
+                &offer.session_id,
+                NewPairingSessionMetadata {
+                    environment_id: self.environment_id.clone(),
+                    code_hash: Some(code_hash),
+                    lookup_key_hash: Some(offer.lookup_key_hash.clone()),
+                    psk_secret_ref: psk_ref,
+                    routes,
+                    scopes: scopes_json,
+                    requires_approval: true,
+                    expires_at: offer.expires_at,
+                },
+                offer.session_generation,
+            )
+            .await?;
+        let _ = self
+            .pairing_actors
+            .register_session(
+                &offer.session_id,
+                PairingCommandHeader::new(
+                    offer.session_generation,
+                    new_pairing_correlation_id("pair-start"),
+                ),
+                RegisterPairingActorSession {
+                    expires_at: offer.expires_at,
+                    session_generation: offer.session_generation,
+                },
+            )
+            .await?;
         // Pairing-time verification fingerprint. Noise's true transcript SAS exists only
         // after the ephemeral XX handshake, so this pre-handoff fingerprint is additionally
         // bound to the one-time PSK; it must never be treated as a durable device identity.
@@ -2426,6 +2446,7 @@ impl OrchestratorEngine {
         hash32.copy_from_slice(sas_material.as_bytes());
         Ok(ConnectPairingDto {
             session_id: offer.session_id,
+            session_generation: Some(offer.session_generation),
             qr_uri: offer.qr_uri,
             short_code: offer.short_code,
             sas_fingerprint: sas_from_transcript_hash(&hash32),
@@ -2504,52 +2525,226 @@ impl OrchestratorEngine {
             ],
             device_expires_at: None,
         };
-        let enrollment = self
-            .pairing_engine
-            .complete_local_tofu_enrollment(&self.connect_identity, input)?;
-        let device = self
-            .connect_repo
-            .persist_trusted_local_device_enrollment(
-                &enrollment.grant.device_id,
-                enrollment.new_device,
+        let outcome = self
+            .pairing_actors
+            .commit_local_tofu(
+                session_id,
+                PairingCommandHeader::current(new_pairing_correlation_id("local-tofu")),
+                self.connect_identity.clone(),
+                input,
             )
             .await?;
-        let sas = enrollment.sas.clone();
+        let res = match outcome {
+            PairingActorOutcome::Applied(res) => res,
+            PairingActorOutcome::StaleGeneration { .. }
+            | PairingActorOutcome::StaleCorrelation { .. }
+            | PairingActorOutcome::AlreadyCommitted { .. }
+            | PairingActorOutcome::AlreadyTerminal { .. } => {
+                return Err(EngineError::Conflict(
+                    "pairing session is no longer eligible for local enrollment".into(),
+                ));
+            }
+        };
+        let sas = res.enrollment.sas.clone();
         Ok(json!({
-            "device": device,
-            "device_id": device.id,
-            "name": device.label,
+            "device": res.device,
+            "device_id": res.device.id,
+            "name": res.device.label,
             "access_level": "operator_tofu",
             "verification_state": "operator_tofu",
             "sas_fingerprint": sas,
             "verified": true,
+            "session_generation": res.session_generation,
+            "post_commit_stage": PairingPostCommitStage::EnrollmentCommitted.as_str(),
+            "enrollment_committed": true,
+            "device_acknowledged": false,
+            "ready": false,
         }))
     }
 
-    /// Durably cancel a live pairing offer. The in-memory cancel is serialized with approval
-    /// claim generations and consumption; the repository transaction then races the durable
-    /// enrollment terminal claim. Committed enrollment is reported honestly instead of being
-    /// hidden or half-undone — revocation is the correct operator action for that state.
-    pub async fn cancel_connect_pairing(&self, session_id: &str) -> EngineResult<Value> {
+    /// Resolve a `DEVICE_PAIRING` attention item through the per-session pairing actor so approvals
+    /// and rejections are strictly serialized with cancellations, retries, and enrollment commits.
+    pub async fn resolve_device_pairing_attention(
+        &self,
+        attention_id: &str,
+        redacted_payload: Value,
+    ) -> EngineResult<(
+        opensui_protocol::AttentionItem,
+        Vec<opensui_protocol::AttentionItem>,
+    )> {
+        let existing = self.db().get_attention_item(attention_id).await?;
+        let session_id = existing
+            .context
+            .as_ref()
+            .and_then(|c| c.get("pairing_session_id"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| {
+                EngineError::InvalidState("pairing attention item lacks pairing_session_id".into())
+            })?;
+        let expected_generation = existing
+            .context
+            .as_ref()
+            .and_then(|c| c.get("session_generation"))
+            .and_then(Value::as_u64);
+        let header = match expected_generation {
+            Some(gen) => PairingCommandHeader::new(gen, new_pairing_correlation_id("resolve-att")),
+            None => PairingCommandHeader::current(new_pairing_correlation_id("resolve-att")),
+        };
+        match self
+            .pairing_actors
+            .resolve_attention(&session_id, header, attention_id, redacted_payload, true)
+            .await?
+        {
+            PairingActorOutcome::Applied((item, siblings, _)) => Ok((item, siblings)),
+            PairingActorOutcome::StaleGeneration {
+                expected_generation,
+                current_generation,
+            } => Err(EngineError::Conflict(format!(
+                "stale generation {expected_generation}; current pairing generation is {current_generation}"
+            ))),
+            PairingActorOutcome::StaleCorrelation { .. }
+            | PairingActorOutcome::AlreadyCommitted { .. }
+            | PairingActorOutcome::AlreadyTerminal { .. } => Err(EngineError::Conflict(
+                "this pairing session already ended".into(),
+            )),
+        }
+    }
+
+    /// Strictly verify a cryptographic Ed25519 `DevicePairingAckV1` payload and promote the
+    /// session from `enrollment_committed` to `device_acknowledged`.
+    pub async fn acknowledge_connect_pairing_json(
+        &self,
+        session_id: &str,
+        body: &Value,
+    ) -> EngineResult<Value> {
+        let ack: DevicePairingAckV1 = serde_json::from_value(body.clone()).map_err(|err| {
+            EngineError::InvalidState(format!(
+                "device pairing acknowledgement failed: invalid payload ({err})"
+            ))
+        })?;
+        if ack.pairing_session_id != session_id {
+            return Err(EngineError::InvalidState(
+                "device pairing acknowledgement failed: path session_id mismatch".into(),
+            ));
+        }
+        self.acknowledge_connect_pairing(session_id, ack).await
+    }
+
+    /// Strictly verify a cryptographic Ed25519 `DevicePairingAckV1` payload and promote the
+    /// session from `enrollment_committed` to `device_acknowledged`.
+    pub async fn acknowledge_connect_pairing(
+        &self,
+        session_id: &str,
+        ack: DevicePairingAckV1,
+    ) -> EngineResult<Value> {
         if session_id.trim().is_empty() || session_id.len() > 128 {
             return Err(EngineError::InvalidState(
                 "pairing session id must be 1..128 characters".into(),
             ));
         }
+        let outcome = self
+            .pairing_actors
+            .acknowledge_device(
+                session_id,
+                PairingCommandHeader::new(
+                    ack.enrollment_generation,
+                    new_pairing_correlation_id("http-ack"),
+                ),
+                ack,
+            )
+            .await?;
+        let ack_res = match outcome {
+            PairingActorOutcome::Applied(res) => res,
+            PairingActorOutcome::StaleGeneration {
+                expected_generation,
+                current_generation,
+            } => {
+                return Err(EngineError::Conflict(format!(
+                    "stale generation {expected_generation}; current pairing generation is {current_generation}"
+                )));
+            }
+            PairingActorOutcome::StaleCorrelation { .. }
+            | PairingActorOutcome::AlreadyCommitted { .. }
+            | PairingActorOutcome::AlreadyTerminal { .. } => {
+                return Err(EngineError::Conflict(
+                    "pairing session cannot accept device acknowledgement".into(),
+                ));
+            }
+        };
+        Ok(json!({
+            "session_id": ack_res.pairing_session_id,
+            "session_generation": ack_res.session_generation,
+            "device_id": ack_res.device_id,
+            "post_commit_stage": ack_res.post_commit_stage.as_str(),
+            "enrollment_committed": true,
+            "device_acknowledged": ack_res.post_commit_stage.is_acknowledged_or_ready(),
+            "ready": ack_res.post_commit_stage == PairingPostCommitStage::Ready,
+            "acknowledged_at": ack_res.acknowledged_at.to_rfc3339(),
+            "ready_at": ack_res.ready_at.map(|dt| dt.to_rfc3339()),
+            "idempotent_replay": ack_res.idempotent_replay,
+        }))
+    }
+
+    /// Durably cancel a live pairing offer. Serialization through the per-session pairing actor
+    /// guarantees stale-generation cancellations after retry/commit are deterministic no-ops, and
+    /// committed enrollment is preserved honestly instead of being hidden or undone.
+    pub async fn cancel_connect_pairing(&self, session_id: &str) -> EngineResult<Value> {
+        self.cancel_connect_pairing_for_generation(session_id, None, None)
+            .await
+    }
+
+    pub async fn cancel_connect_pairing_for_generation(
+        &self,
+        session_id: &str,
+        expected_generation: Option<u64>,
+        correlation_id: Option<&str>,
+    ) -> EngineResult<Value> {
+        if session_id.trim().is_empty() || session_id.len() > 128 {
+            return Err(EngineError::InvalidState(
+                "pairing session id must be 1..128 characters".into(),
+            ));
+        }
+        let corr = correlation_id
+            .map(str::to_string)
+            .unwrap_or_else(|| new_pairing_correlation_id("cancel"));
         // Hold the ordering lock across the durable terminal write as well as the websocket
         // emissions. A scan's final recheck + raise uses the same lock, so cancellation cannot
         // commit in the narrow gap between that recheck and AttentionRaised.
         let _ordering = self.pairing_attention_broadcast_lock.lock().await;
-        match self.pairing_engine.cancel_session(session_id) {
-            Ok(_) | Err(opensui_connect::ConnectError::PairingNotFound) => {}
-            Err(err) => return Err(EngineError::Connect(err)),
-        }
         #[cfg(test)]
-        if let Some(hook) = self.pairing_cancel_test_hook(session_id) {
+        let outcome = if let Some(hook) = self.pairing_cancel_test_hook(session_id) {
+            match self
+                .pairing_engine
+                .cancel_session_for_generation(session_id, expected_generation)
+            {
+                Ok(_) | Err(opensui_connect::ConnectError::PairingNotFound) => {}
+                Err(err) => return Err(EngineError::Connect(err)),
+            }
             hook.after_memory_enter.wait().await;
             hook.after_memory_resume.wait().await;
-        }
-        let outcome = self.connect_repo.cancel_pairing_session(session_id).await?;
+            self.connect_repo
+                .cancel_pairing_session_for_generation(session_id, expected_generation, &corr)
+                .await?
+        } else {
+            let header = PairingCommandHeader {
+                session_generation: expected_generation,
+                correlation_id: corr.clone(),
+            };
+            self.pairing_actors
+                .cancel_session(session_id, header)
+                .await?
+        };
+        #[cfg(not(test))]
+        let outcome = {
+            let header = PairingCommandHeader {
+                session_generation: expected_generation,
+                correlation_id: corr.clone(),
+            };
+            self.pairing_actors
+                .cancel_session(session_id, header)
+                .await?
+        };
         for item in &outcome.attention_items {
             self.broadcast_ws(opensui_protocol::WsServerEvent::AttentionResolved {
                 attention_id: item.id.clone(),
@@ -2557,17 +2752,21 @@ impl OrchestratorEngine {
             });
         }
         drop(_ordering);
-        let already_cancelled =
-            outcome.status == ConnectPairingCancellationStatus::AlreadyCancelled;
-        let cancelled = matches!(
-            outcome.status,
-            ConnectPairingCancellationStatus::Cancelled
-                | ConnectPairingCancellationStatus::AlreadyCancelled
-        );
+        let already_cancelled = !outcome.stale_generation
+            && outcome.status == ConnectPairingCancellationStatus::AlreadyCancelled;
+        let cancelled = !outcome.stale_generation
+            && matches!(
+                outcome.status,
+                ConnectPairingCancellationStatus::Cancelled
+                    | ConnectPairingCancellationStatus::AlreadyCancelled
+            );
         let message = match outcome.status {
             ConnectPairingCancellationStatus::Cancelled => "pairing session cancelled",
             ConnectPairingCancellationStatus::AlreadyCancelled => {
                 "pairing session was already cancelled"
+            }
+            ConnectPairingCancellationStatus::StaleGeneration => {
+                "stale generation cancellation ignored"
             }
             ConnectPairingCancellationStatus::Expired => "pairing session already expired",
             ConnectPairingCancellationStatus::Rejected => "pairing was already rejected",
@@ -2581,15 +2780,102 @@ impl OrchestratorEngine {
         };
         Ok(json!({
             "session_id": session_id,
+            "session_generation": outcome.session_generation,
+            "stale_generation": outcome.stale_generation,
             "cancelled": cancelled,
             "already_cancelled": already_cancelled,
             "status": outcome.status.as_str(),
             "enrollment_committed": outcome.enrollment_committed,
+            "post_commit_stage": outcome.post_commit_stage.map(|s| s.as_str()),
+            "device_acknowledged": outcome.post_commit_stage.is_some_and(PairingPostCommitStage::is_acknowledged_or_ready),
+            "ready": outcome.post_commit_stage == Some(PairingPostCommitStage::Ready),
+            "committed_at": outcome.committed_at.map(|dt| dt.to_rfc3339()),
+            "acknowledged_at": outcome.acknowledged_at.map(|dt| dt.to_rfc3339()),
+            "ready_at": outcome.ready_at.map(|dt| dt.to_rfc3339()),
             "preexisting_terminal": outcome.preexisting_terminal,
             "device_id": outcome.device_id,
             "cancelled_at": outcome.cancelled_at.map(|dt| dt.to_rfc3339()),
             "resolved_attention_ids": outcome.attention_items.iter().map(|item| item.id.clone()).collect::<Vec<_>>(),
             "message": message,
+        }))
+    }
+
+    /// Secret-free terminal recovery and post-commit progression outcome for `/pairing/{id}/outcome`.
+    /// Combines durable pairing stage/generation state with causal attention metadata without ever
+    /// exposing SAS strings, transcript hashes, PSKs, short codes, or raw attention payloads.
+    pub async fn connect_pairing_outcome(&self, session_id: &str) -> EngineResult<Value> {
+        let durable = self
+            .connect_repo
+            .pairing_outcome_snapshot(session_id)
+            .await?;
+        let item = self
+            .db()
+            .get_device_pairing_terminal_outcome(session_id)
+            .await?;
+        let context = item.as_ref().and_then(|it| it.context.as_ref());
+        let payload = item.as_ref().and_then(|it| it.resolution_payload.as_ref());
+        let sibling = payload
+            .and_then(|p| p.get("sibling"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let attn_id = item.as_ref().map(|it| it.id.clone());
+        let attn_created_at = item.as_ref().map(|it| it.created_at.to_rfc3339());
+        let attn_expires_at = context
+            .and_then(|c| c.get("expires_at"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let attn_device_id = context
+            .and_then(|c| c.get("device_id"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+
+        if let Some(snap) = durable {
+            return Ok(json!({
+                "session_id": session_id,
+                "session_generation": snap.session_generation,
+                "status": snap.status,
+                "reason": snap.reason,
+                "cause": snap.cause,
+                "sibling": sibling,
+                "device_id": snap.device_id.or(attn_device_id),
+                "attention_id": attn_id,
+                "created_at": attn_created_at,
+                "resolved_at": snap.resolved_at.map(|dt| dt.to_rfc3339()),
+                "expires_at": attn_expires_at,
+                "post_commit_stage": snap.post_commit_stage.map(|s| s.as_str()),
+                "enrollment_committed": snap.enrolled,
+                "device_acknowledged": snap.device_acknowledged,
+                "ready": snap.ready,
+                "committed_at": snap.committed_at.map(|dt| dt.to_rfc3339()),
+                "acknowledged_at": snap.acknowledged_at.map(|dt| dt.to_rfc3339()),
+                "ready_at": snap.ready_at.map(|dt| dt.to_rfc3339()),
+            }));
+        }
+
+        let current_gen = self
+            .connect_repo
+            .load_pairing_session_generation(session_id)
+            .await?
+            .unwrap_or(1);
+        Ok(json!({
+            "session_id": session_id,
+            "session_generation": current_gen,
+            "status": "pending",
+            "reason": null,
+            "cause": null,
+            "sibling": false,
+            "device_id": attn_device_id,
+            "attention_id": attn_id,
+            "created_at": attn_created_at,
+            "resolved_at": null,
+            "expires_at": attn_expires_at,
+            "post_commit_stage": null,
+            "enrollment_committed": false,
+            "device_acknowledged": false,
+            "ready": false,
+            "committed_at": null,
+            "acknowledged_at": null,
+            "ready_at": null,
         }))
     }
 
@@ -2600,73 +2886,33 @@ impl OrchestratorEngine {
         &self,
         session_id: &str,
     ) -> EngineResult<Option<Value>> {
-        let device = sqlx::query(
-            "SELECT id, enrolled_at FROM connect_devices WHERE pairing_session_id = ? ORDER BY created_at ASC LIMIT 1",
-        )
-        .bind(session_id)
-        .fetch_optional(self.db().pool())
-        .await?;
-        if let Some(row) = device {
-            let device_id: String = row.get("id");
-            let enrolled_at: Option<String> = row.get("enrolled_at");
-            return Ok(Some(json!({
-                "session_id": session_id,
-                "status": "enrolled",
-                "reason": "device enrollment committed",
-                "cause": null,
-                "sibling": false,
-                "device_id": device_id,
-                "attention_id": null,
-                "created_at": null,
-                "resolved_at": enrolled_at,
-                "expires_at": null,
-            })));
-        }
-        let pairing_row = sqlx::query(
-            "SELECT created_at, expires_at, cancelled_at FROM connect_pairing_sessions WHERE id = ?",
-        )
-        .bind(session_id)
-        .fetch_optional(self.db().pool())
-        .await?;
-        let Some(row) = pairing_row else {
+        let Some(snap) = self
+            .connect_repo
+            .pairing_outcome_snapshot(session_id)
+            .await?
+        else {
             return Ok(None);
         };
-        let created_at: Option<String> = row.get("created_at");
-        let expires_at: Option<String> = row.get("expires_at");
-        let cancelled_at: Option<String> = row.get("cancelled_at");
-        if let Some(cancelled_at) = cancelled_at {
-            return Ok(Some(json!({
-                "session_id": session_id,
-                "status": "cancelled",
-                "reason": "pairing cancelled by owner",
-                "cause": "cancelled",
-                "sibling": false,
-                "device_id": null,
-                "attention_id": null,
-                "created_at": created_at,
-                "resolved_at": cancelled_at,
-                "expires_at": expires_at,
-            })));
-        }
-        let now = Utc::now().to_rfc3339();
-        if expires_at
-            .as_deref()
-            .is_some_and(|expires| expires <= now.as_str())
-        {
-            return Ok(Some(json!({
-                "session_id": session_id,
-                "status": "expired",
-                "reason": "pairing session expired",
-                "cause": "expired",
-                "sibling": false,
-                "device_id": null,
-                "attention_id": null,
-                "created_at": created_at,
-                "resolved_at": expires_at,
-                "expires_at": expires_at,
-            })));
-        }
-        Ok(None)
+        Ok(Some(json!({
+            "session_id": session_id,
+            "session_generation": snap.session_generation,
+            "status": snap.status,
+            "reason": snap.reason,
+            "cause": snap.cause,
+            "sibling": false,
+            "device_id": snap.device_id,
+            "attention_id": null,
+            "created_at": null,
+            "resolved_at": snap.resolved_at.map(|dt| dt.to_rfc3339()),
+            "expires_at": null,
+            "post_commit_stage": snap.post_commit_stage.map(|s| s.as_str()),
+            "enrollment_committed": snap.enrolled,
+            "device_acknowledged": snap.device_acknowledged,
+            "ready": snap.ready,
+            "committed_at": snap.committed_at.map(|dt| dt.to_rfc3339()),
+            "acknowledged_at": snap.acknowledged_at.map(|dt| dt.to_rfc3339()),
+            "ready_at": snap.ready_at.map(|dt| dt.to_rfc3339()),
+        })))
     }
 
     pub async fn list_connect_devices(&self) -> EngineResult<Value> {
@@ -2678,6 +2924,23 @@ impl OrchestratorEngine {
             let access = if scopes.iter().any(|s| s == "full-access") { "full-access" }
                 else if scopes.iter().any(|s| s == "task-delegate") { "task-delegate" }
                 else if scopes.iter().any(|s| s == "approval-required") { "approval-required" } else { "read-only" };
+            let pairing_generation = r
+                .try_get::<Option<i64>, _>("pairing_generation")
+                .ok()
+                .flatten()
+                .map(|g| g.max(1) as u64);
+            let pairing_stage = r
+                .try_get::<Option<String>, _>("pairing_stage")
+                .ok()
+                .flatten();
+            let acknowledged_at = r
+                .try_get::<Option<String>, _>("acknowledged_at")
+                .ok()
+                .flatten();
+            let ready_at = r
+                .try_get::<Option<String>, _>("ready_at")
+                .ok()
+                .flatten();
             json!({
                 "device_id": r.get::<String,_>("id"),
                 "name": r.get::<String,_>("label"),
@@ -2689,6 +2952,10 @@ impl OrchestratorEngine {
                 "paired_via": r.get::<String,_>("paired_via"),
                 "enrolled_at": r.get::<Option<String>,_>("enrolled_at"),
                 "pairing_session_id": r.get::<Option<String>,_>("pairing_session_id"),
+                "pairing_generation": pairing_generation,
+                "pairing_stage": pairing_stage,
+                "acknowledged_at": acknowledged_at,
+                "ready_at": ready_at,
                 "revoked": r.get::<Option<String>,_>("revoked_at").is_some() || r.get::<String,_>("trust_state") == "revoked",
             })
         }).collect::<Vec<_>>();

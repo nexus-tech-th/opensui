@@ -10,6 +10,7 @@ import type {
   AttentionItem,
   ConnectDeviceDto,
   ConnectPairingOutcomeDto,
+  PairingPostCommitStage,
   ConnectPairingSessionDto,
   DelegatedTask,
   ForgePrGuideDto,
@@ -77,6 +78,9 @@ export interface ActivePairingSession {
   approvedDeviceId: string | null;
   /** Exact attention item whose terminal enrolled outcome approved polling, when known. */
   approvedAttentionId: string | null;
+  sessionGeneration: number | null;
+  /** Explicit daemon post-commit stage when reported (`enrollment_committed` -> `device_acknowledged` -> `ready`). */
+  postCommitStage: PairingPostCommitStage | null;
 }
 
 export type PairingEndReason = 'expired' | 'stopped' | 'cancelled' | 'paired' | 'disconnected' | 'failed' | 'rejected';
@@ -90,6 +94,31 @@ export interface PairingSessionEnd {
   /** Terminal enrolled device recovered before its trusted row appeared. */
   enrolledDeviceId: string | null;
   approvedAttentionId: string | null;
+  sessionGeneration: number | null;
+  postCommitStage: PairingPostCommitStage | null;
+}
+
+export function normalizePairingPostCommitStage(value: unknown): PairingPostCommitStage | null {
+  if (value === 'enrollment_committed' || value === 'device_acknowledged' || value === 'ready') {
+    return value;
+  }
+  return null;
+}
+
+function pairingStageRank(stage: PairingPostCommitStage | null | undefined): number {
+  if (stage === 'enrollment_committed') return 1;
+  if (stage === 'device_acknowledged') return 2;
+  if (stage === 'ready') return 3;
+  return 0;
+}
+
+function maxPairingStage(
+  a: PairingPostCommitStage | null | undefined,
+  b: PairingPostCommitStage | null | undefined,
+): PairingPostCommitStage | null {
+  const normA = normalizePairingPostCommitStage(a);
+  const normB = normalizePairingPostCommitStage(b);
+  return pairingStageRank(normA) >= pairingStageRank(normB) ? normA : normB;
 }
 
 export interface StudioPrefill {
@@ -233,8 +262,14 @@ export type Action =
   | { type: 'set-notification-webhooks'; webhooks: NotificationWebhookDto[] }
   | { type: 'set-ics-tokens'; tokens: IcsFeedTokenDto[] }
   | { type: 'start-pairing'; pairing: ConnectPairingSessionDto; baselineDeviceIds: string[] }
-  | { type: 'pairing-device-approved'; deviceId: string; attentionId?: string }
-  | { type: 'end-pairing'; reason: PairingEndReason; deviceId?: string | null }
+  | {
+      type: 'pairing-device-approved';
+      deviceId: string;
+      attentionId?: string;
+      sessionGeneration?: number | null;
+      postCommitStage?: PairingPostCommitStage | null;
+    }
+  | { type: 'end-pairing'; reason: PairingEndReason; deviceId?: string | null; postCommitStage?: PairingPostCommitStage | null }
   | { type: 'set-pairing-poll-error'; error: 'auth' | 'failed' | null }
   | { type: 'retry-pairing-poll' }
   | { type: 'set-connect-devices'; devices: ConnectDeviceDto[] }
@@ -485,12 +520,25 @@ function hydrate(state: WorkspaceState, result: WorkspaceHydrationResult, resetG
 
 function upgradeEndedPairingIfTrusted(state: WorkspaceState, devices: ConnectDeviceDto[]): WorkspaceState {
   const end = state.pairingEnd;
-  if (!end?.enrolledDeviceId || end.reason === 'paired') return state;
-  const trusted = devices.some((device) => device.device_id === end.enrolledDeviceId && device.trust_state === 'trusted' && !device.revoked);
-  if (!trusted) return state;
+  if (!end) return state;
+  const targetId = end.enrolledDeviceId ?? end.deviceId;
+  if (!targetId) return state;
+  const trustedDevice = devices.find((device) => device.device_id === targetId && device.trust_state === 'trusted' && !device.revoked);
+  if (!trustedDevice) return state;
+  const deviceStage = normalizePairingPostCommitStage(trustedDevice.pairing_stage);
+  const nextStage = maxPairingStage(end.postCommitStage, deviceStage);
+  if (end.reason === 'paired' && nextStage === end.postCommitStage && end.deviceId === targetId) {
+    return state;
+  }
+  if (!end.enrolledDeviceId && end.reason !== 'paired') return state;
   return {
     ...state,
-    pairingEnd: { ...end, reason: 'paired', deviceId: end.enrolledDeviceId },
+    pairingEnd: {
+      ...end,
+      reason: 'paired',
+      deviceId: targetId,
+      postCommitStage: nextStage,
+    },
   };
 }
 
@@ -746,6 +794,8 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
           baselineDeviceIds: [...new Set(action.baselineDeviceIds)],
           approvedDeviceId: null,
           approvedAttentionId: null,
+          sessionGeneration: action.pairing.session_generation ?? 1,
+          postCommitStage: null,
         },
         pairingEnd: null,
         pairingPollError: null,
@@ -758,10 +808,13 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
           ...state.activePairing,
           approvedDeviceId: action.deviceId,
           approvedAttentionId: action.attentionId ?? state.activePairing.approvedAttentionId,
+          sessionGeneration: action.sessionGeneration ?? state.activePairing.sessionGeneration,
+          postCommitStage: maxPairingStage(state.activePairing.postCommitStage, action.postCommitStage),
         },
       };
     case 'end-pairing': {
       if (!state.activePairing) return state;
+      const resolvedStage = maxPairingStage(action.postCommitStage, state.activePairing.postCommitStage);
       return {
         ...state,
         activePairing: null,
@@ -771,8 +824,10 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
           expiresAt: state.activePairing.offer.expires_at,
           deviceId: action.deviceId ?? state.activePairing.approvedDeviceId,
           sessionId: state.activePairing.offer.session_id,
-          enrolledDeviceId: null,
+          enrolledDeviceId: action.reason === 'paired' ? (action.deviceId ?? state.activePairing.approvedDeviceId) : null,
           approvedAttentionId: state.activePairing.approvedAttentionId,
+          sessionGeneration: state.activePairing.sessionGeneration,
+          postCommitStage: resolvedStage,
         },
       };
     }
@@ -866,9 +921,13 @@ function reduceDevicePairingResolution(state: WorkspaceState, evidence: DevicePa
   let next = removeAttention(state, evidence.attentionId);
   const payload = evidence.payload;
   const preliminary = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload as Record<string, unknown> : {};
+  const payloadStage = normalizePairingPostCommitStage(preliminary.post_commit_stage);
+  const payloadGeneration = typeof preliminary.session_generation === 'number' && Number.isFinite(preliminary.session_generation)
+    ? preliminary.session_generation
+    : undefined;
   // Enrollment success is dominant even if a failure/sibling event already ended the QR.
-  // Preserve the recovered device id here; the trusted-row check upgrades the end state when
-  // that row is already present, or later when the device poll/upsert observes it.
+  // Preserve the recovered device id and post-commit stage here; the trusted-row check upgrades
+  // the end state when that row is already present, or later when the device poll observes it.
   const ended = next.pairingEnd;
   if (!next.activePairing && ended && ended.sessionId === evidence.sessionId && preliminary.enrolled === true) {
     const recovered = {
@@ -881,12 +940,21 @@ function reduceDevicePairingResolution(state: WorkspaceState, evidence: DevicePa
         sessionId: ended.sessionId,
         enrolledDeviceId: evidence.deviceId,
         approvedAttentionId: evidence.attentionId,
+        sessionGeneration: payloadGeneration ?? ended.sessionGeneration,
+        postCommitStage: maxPairingStage(ended.postCommitStage, payloadStage),
       },
     };
     return upgradeEndedPairingIfTrusted(recovered, recovered.connectDevices);
   }
   const active = next.activePairing;
   if (!active || evidence.sessionId !== active.offer.session_id) return next;
+  if (
+    payloadGeneration !== undefined
+    && active.sessionGeneration !== null
+    && payloadGeneration < active.sessionGeneration
+  ) {
+    return next;
+  }
   const record = preliminary;
   const cause = typeof record.cause === 'string' ? record.cause : typeof record.reason === 'string' ? record.reason : null;
   const sibling = record.sibling === true || record.reason === 'this pairing session already ended';
@@ -924,7 +992,13 @@ function reduceDevicePairingResolution(state: WorkspaceState, evidence: DevicePa
   // A bare approval is only a handshake decision. Polling starts after the daemon commits
   // the terminal `enrolled: true` outcome for this exact attention item.
   if (record.choice === 'Approve pairing' && record.enrolled === true) {
-    return workspaceReducer(next, { type: 'pairing-device-approved', deviceId: evidence.deviceId, attentionId: evidence.attentionId });
+    return workspaceReducer(next, {
+      type: 'pairing-device-approved',
+      deviceId: evidence.deviceId,
+      attentionId: evidence.attentionId,
+      sessionGeneration: payloadGeneration,
+      postCommitStage: payloadStage,
+    });
   }
   if (record.choice === 'Approve pairing') return next;
   return workspaceReducer(next, { type: 'end-pairing', reason: 'rejected', deviceId: evidence.deviceId });
@@ -934,8 +1008,21 @@ function pairingOutcomePayload(outcome: ConnectPairingOutcomeDto): Record<string
   const reason = typeof outcome.reason === 'string' ? outcome.reason : undefined;
   const cause = typeof outcome.cause === 'string' ? outcome.cause : undefined;
   const sibling = outcome.sibling === true ? { sibling: true } : {};
+  const stageMeta = {
+    ...(outcome.post_commit_stage ? { post_commit_stage: outcome.post_commit_stage } : {}),
+    ...(typeof outcome.session_generation === 'number' ? { session_generation: outcome.session_generation } : {}),
+    ...(typeof outcome.device_acknowledged === 'boolean' ? { device_acknowledged: outcome.device_acknowledged } : {}),
+    ...(typeof outcome.ready === 'boolean' ? { ready: outcome.ready } : {}),
+  };
   if (outcome.status === 'enrolled') {
-    return { choice: 'Approve pairing', approved: true, enrolled: true, reason: reason ?? 'device enrollment committed', ...sibling };
+    return {
+      choice: 'Approve pairing',
+      approved: true,
+      enrolled: true,
+      reason: reason ?? 'device enrollment committed',
+      ...stageMeta,
+      ...sibling,
+    };
   }
   if (outcome.status === 'disconnected') {
     return { choice: 'Approve pairing', approved: true, enrolled: false, reason: reason ?? 'the phone disconnected before pairing finished', cause: cause ?? 'disconnected', ...sibling };
@@ -958,16 +1045,39 @@ function reduceRecoveredPairingOutcome(state: WorkspaceState, outcome: ConnectPa
     return workspaceReducer(state, { type: 'end-pairing', reason: 'cancelled', deviceId: outcome.device_id ?? null });
   }
   if (outcome.status === 'expired' && state.activePairing?.offer.session_id === outcome.session_id) {
+    if (state.activePairing.postCommitStage === 'enrollment_committed' || outcome.enrollment_committed === true) {
+      return workspaceReducer(state, {
+        type: 'end-pairing',
+        reason: 'paired',
+        deviceId: outcome.device_id ?? state.activePairing.approvedDeviceId,
+        postCommitStage: normalizePairingPostCommitStage(outcome.post_commit_stage) ?? 'enrollment_committed',
+      });
+    }
     return workspaceReducer(state, { type: 'end-pairing', reason: 'expired', deviceId: outcome.device_id ?? null });
   }
+  const outcomeStage = normalizePairingPostCommitStage(outcome.post_commit_stage);
   // Durable local-TOFU recovery has no attention row (`attention_id: null`). It is still
   // device-backed proof: once that exact trusted device is visible, settle the active QR session
-  // instead of polling until the offer expires.
+  // (or hold at `enrollment_committed` until acknowledged/ready when Phase 2 stages are reported).
   if (outcome.status === 'enrolled' && !outcome.attention_id && outcome.device_id && state.activePairing?.offer.session_id === outcome.session_id) {
-    const trusted = state.connectDevices.some((device) => device.device_id === outcome.device_id && device.trust_state === 'trusted' && !device.revoked);
-    if (trusted) {
-      const approved = workspaceReducer(state, { type: 'pairing-device-approved', deviceId: outcome.device_id });
-      return workspaceReducer(approved, { type: 'end-pairing', reason: 'paired', deviceId: outcome.device_id });
+    const matchedDevice = state.connectDevices.find((device) => device.device_id === outcome.device_id && device.trust_state === 'trusted' && !device.revoked);
+    if (matchedDevice) {
+      const effectiveStage = maxPairingStage(outcomeStage, normalizePairingPostCommitStage(matchedDevice.pairing_stage));
+      const approved = workspaceReducer(state, {
+        type: 'pairing-device-approved',
+        deviceId: outcome.device_id,
+        sessionGeneration: outcome.session_generation ?? undefined,
+        postCommitStage: effectiveStage,
+      });
+      if (effectiveStage === 'enrollment_committed') {
+        return approved;
+      }
+      return workspaceReducer(approved, {
+        type: 'end-pairing',
+        reason: 'paired',
+        deviceId: outcome.device_id,
+        postCommitStage: effectiveStage,
+      });
     }
     return state;
   }

@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 use crate::error::{ConnectError, ConnectResult};
 use crate::identity::RevocationRecord;
+use crate::pairing::{DevicePairingAckV1, PairingPostCommitStage};
 use crate::push::NotificationKind;
 use crate::sync::{
     is_safe_auto_replay_command, CommandReceipt, CommandReceiptStatus, OfflineAction,
@@ -15,6 +16,8 @@ use crate::sync::{
 #[derive(Clone, Debug)]
 pub struct PersistedTrustedDeviceEnrollment {
     pub device: ConnectDeviceRecord,
+    pub session_generation: u64,
+    pub post_commit_stage: PairingPostCommitStage,
     /// Snapshot returned by the exact attention-item claim inside the enrollment transaction.
     /// `None` is used only by legacy/local enrollment paths that have no pairing approval row.
     pub outcome_item: Option<opensui_protocol::AttentionItem>,
@@ -24,6 +27,7 @@ pub struct PersistedTrustedDeviceEnrollment {
 pub enum ConnectPairingCancellationStatus {
     Cancelled,
     AlreadyCancelled,
+    StaleGeneration,
     Expired,
     Rejected,
     Failed,
@@ -35,6 +39,7 @@ impl ConnectPairingCancellationStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Cancelled | Self::AlreadyCancelled => "cancelled",
+            Self::StaleGeneration => "stale_generation",
             Self::Expired => "expired",
             Self::Rejected => "rejected",
             Self::Failed => "failed",
@@ -47,8 +52,16 @@ impl ConnectPairingCancellationStatus {
 #[derive(Clone, Debug)]
 pub struct ConnectPairingCancellation {
     pub status: ConnectPairingCancellationStatus,
+    pub session_generation: u64,
     pub cancelled_at: Option<DateTime<Utc>>,
     pub enrollment_committed: bool,
+    pub post_commit_stage: Option<PairingPostCommitStage>,
+    pub committed_at: Option<DateTime<Utc>>,
+    pub acknowledged_at: Option<DateTime<Utc>>,
+    pub ready_at: Option<DateTime<Utc>>,
+    /// True when cancellation carried an older epoch (`expected_generation < current_generation`)
+    /// and was ignored as a deterministic no-op without mutating the newer generation.
+    pub stale_generation: bool,
     /// True when cancellation did not write a new terminal state because cancellation, expiry,
     /// rejection, failure, disconnection, or enrollment had already won.
     pub preexisting_terminal: bool,
@@ -56,6 +69,48 @@ pub struct ConnectPairingCancellation {
     /// Attention rows newly terminated by this cancellation. Already-cancelled retries return
     /// an empty list so websocket clients do not see duplicate resolution events.
     pub attention_items: Vec<opensui_protocol::AttentionItem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectPairingOutcomeSnapshot {
+    pub pairing_session_id: String,
+    pub session_generation: u64,
+    pub status: String,
+    pub approved: bool,
+    pub enrolled: bool,
+    pub cancelled: bool,
+    pub expired: bool,
+    pub reason: Option<String>,
+    pub cause: Option<String>,
+    pub device_id: Option<String>,
+    pub post_commit_stage: Option<PairingPostCommitStage>,
+    pub device_acknowledged: bool,
+    pub ready: bool,
+    pub committed_at: Option<DateTime<Utc>>,
+    pub acknowledged_at: Option<DateTime<Utc>>,
+    pub ready_at: Option<DateTime<Utc>>,
+    pub resolved_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairingAckVerificationOutcome {
+    pub pairing_session_id: String,
+    pub session_generation: u64,
+    pub device_id: String,
+    pub post_commit_stage: PairingPostCommitStage,
+    pub acknowledged_at: DateTime<Utc>,
+    pub ready_at: Option<DateTime<Utc>>,
+    pub idempotent_replay: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairingReadyPromotionOutcome {
+    pub pairing_session_id: String,
+    pub session_generation: u64,
+    pub device_id: String,
+    pub post_commit_stage: PairingPostCommitStage,
+    pub ready_at: DateTime<Utc>,
+    pub already_ready: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -222,15 +277,33 @@ impl ConnectRepository {
         req: NewPairingSessionMetadata,
     ) -> ConnectResult<String> {
         let id = format!("pair_{}", Uuid::new_v4().simple());
+        self.insert_pairing_session_metadata_with_id(&id, req, 1)
+            .await
+    }
+
+    pub async fn insert_pairing_session_metadata_with_id(
+        &self,
+        pairing_session_id: &str,
+        req: NewPairingSessionMetadata,
+        initial_generation: u64,
+    ) -> ConnectResult<String> {
+        if pairing_session_id.trim().is_empty() || pairing_session_id.len() > 128 {
+            return Err(ConnectError::InvalidInput(
+                "pairing session id must be 1..128 characters".into(),
+            ));
+        }
+        let gen = initial_generation.max(1);
+        let now = sqlite_now();
+        let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
             r#"
             INSERT INTO connect_pairing_sessions (
               id, environment_id, code_hash, lookup_key_hash, psk_secret_ref, routes_json,
-              scopes_json, requires_approval, remaining_uses, expires_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+              scopes_json, requires_approval, remaining_uses, session_generation, expires_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
             "#,
         )
-        .bind(&id)
+        .bind(pairing_session_id)
         .bind(&req.environment_id)
         .bind(&req.code_hash)
         .bind(&req.lookup_key_hash)
@@ -238,19 +311,274 @@ impl ConnectRepository {
         .bind(serde_json::to_string(&req.routes)?)
         .bind(serde_json::to_string(&req.scopes)?)
         .bind(req.requires_approval as i64)
+        .bind(gen as i64)
         .bind(sqlite_timestamp(req.expires_at))
-        .execute(self.db.pool())
+        .execute(&mut *tx)
         .await?;
-        Ok(id)
+        sqlx::query(
+            r#"
+            INSERT INTO connect_pairing_outcomes (
+              pairing_session_id, session_generation, correlation_id, outcome, created_at, updated_at
+            ) VALUES (?, ?, 'session-created', 'pending', ?, ?)
+            "#,
+        )
+        .bind(pairing_session_id)
+        .bind(gen as i64)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(pairing_session_id.to_string())
     }
 
-    /// Count one typed-code/connection attempt. Expiry, consumption, and the five-attempt
-    /// cap are enforced in the host database as well as in the in-memory pairing engine.
+    pub async fn load_pairing_session_generation(
+        &self,
+        pairing_session_id: &str,
+    ) -> ConnectResult<Option<u64>> {
+        let gen: Option<i64> = sqlx::query_scalar(
+            "SELECT session_generation FROM connect_pairing_sessions WHERE id = ?",
+        )
+        .bind(pairing_session_id)
+        .fetch_optional(self.db.pool())
+        .await?;
+        Ok(gen.map(|v| v.max(1) as u64))
+    }
+
+    pub async fn advance_pairing_session_generation(
+        &self,
+        pairing_session_id: &str,
+        correlation_id: &str,
+    ) -> ConnectResult<u64> {
+        let now = sqlite_now();
+        let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let row = sqlx::query(
+            r#"
+            SELECT session_generation, cancelled_at, consumed_at, committed_generation, expires_at
+            FROM connect_pairing_sessions
+            WHERE id = ?
+            "#,
+        )
+        .bind(pairing_session_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(ConnectError::PairingNotFound)?;
+        let current_gen = row.try_get::<i64, _>("session_generation")?.max(1) as u64;
+        let cancelled_at: Option<String> = row.try_get("cancelled_at")?;
+        let consumed_at: Option<String> = row.try_get("consumed_at")?;
+        let committed_generation: Option<i64> = row.try_get("committed_generation")?;
+        let expires_at: String = row.try_get("expires_at")?;
+        if cancelled_at.is_some() || consumed_at.is_some() || committed_generation.is_some() {
+            return Err(ConnectError::PairingConsumed);
+        }
+        let expired: bool = sqlx::query_scalar("SELECT julianday(?) <= julianday(?)")
+            .bind(&expires_at)
+            .bind(&now)
+            .fetch_one(&mut *tx)
+            .await?;
+        if expired {
+            return Err(ConnectError::PairingExpired);
+        }
+        let next_gen = current_gen.saturating_add(1);
+        sqlx::query(
+            r#"
+            UPDATE connect_pairing_sessions
+            SET session_generation = ?
+            WHERE id = ? AND session_generation = ? AND cancelled_at IS NULL AND committed_generation IS NULL
+            "#,
+        )
+        .bind(next_gen as i64)
+        .bind(pairing_session_id)
+        .bind(current_gen as i64)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            r#"
+            INSERT INTO connect_pairing_outcomes (
+              pairing_session_id, session_generation, correlation_id, outcome, created_at, updated_at
+            ) VALUES (?, ?, ?, 'pending', ?, ?)
+            "#,
+        )
+        .bind(pairing_session_id)
+        .bind(next_gen as i64)
+        .bind(correlation_id)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(next_gen)
+    }
+
+    /// Record a lifecycle outcome (`claimed`, `approved`, `rejected`, `failed`, `disconnected`,
+    /// `expired`) strictly guarded by `(pairing_session_id, session_generation)`. Stale epochs
+    /// and attempts to overwrite an already-committed generation are rejected cleanly (`Ok(false)`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_pairing_lifecycle_outcome(
+        &self,
+        pairing_session_id: &str,
+        session_generation: u64,
+        correlation_id: &str,
+        attention_id: Option<&str>,
+        device_id: Option<&str>,
+        outcome: &str,
+        reason: Option<&str>,
+        cause: Option<&str>,
+        resolved_at: Option<DateTime<Utc>>,
+    ) -> ConnectResult<bool> {
+        let gen = session_generation.max(1);
+        let now = sqlite_now();
+        let resolved_str = resolved_at.map(sqlite_timestamp);
+        let is_terminal_failure = matches!(
+            outcome,
+            "cancelled" | "expired" | "rejected" | "failed" | "disconnected"
+        );
+        let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(session_row) = sqlx::query(
+            r#"
+            SELECT session_generation, committed_generation, cancelled_at
+            FROM connect_pairing_sessions
+            WHERE id = ?
+            "#,
+        )
+        .bind(pairing_session_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            let db_gen = session_row.try_get::<i64, _>("session_generation")?.max(1) as u64;
+            let committed_generation: Option<i64> = session_row.try_get("committed_generation")?;
+            let cancelled_at: Option<String> = session_row.try_get("cancelled_at")?;
+            if db_gen != gen || committed_generation.is_some() {
+                tx.commit().await?;
+                return Ok(false);
+            }
+            if cancelled_at.is_some() && is_terminal_failure && outcome != "cancelled" {
+                tx.commit().await?;
+                return Ok(false);
+            }
+        }
+        let existing_outcome: Option<String> = sqlx::query_scalar(
+            "SELECT outcome FROM connect_pairing_outcomes WHERE pairing_session_id = ? AND session_generation = ?",
+        )
+        .bind(pairing_session_id)
+        .bind(gen as i64)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(existing) = existing_outcome.as_deref() {
+            if matches!(
+                existing,
+                "enrollment_committed"
+                    | "device_acknowledged"
+                    | "ready"
+                    | "cancelled"
+                    | "expired"
+                    | "rejected"
+            ) {
+                tx.commit().await?;
+                return Ok(false);
+            }
+        }
+        if is_terminal_failure {
+            let cancel_row: Option<String> = sqlx::query_scalar(
+                "SELECT status FROM connect_pairing_cancellations WHERE pairing_session_id = ? AND session_generation = ?",
+            )
+            .bind(pairing_session_id)
+            .bind(gen as i64)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if cancel_row.is_some() {
+                tx.commit().await?;
+                return Ok(false);
+            }
+            let cancel_at = resolved_str.clone().unwrap_or_else(|| now.clone());
+            sqlx::query(
+                r#"
+                INSERT INTO connect_pairing_cancellations (
+                  pairing_session_id, session_generation, correlation_id, status, reason, cause, cancelled_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(pairing_session_id, session_generation) DO NOTHING
+                "#,
+            )
+            .bind(pairing_session_id)
+            .bind(gen as i64)
+            .bind(correlation_id)
+            .bind(outcome)
+            .bind(reason)
+            .bind(cause.or(Some(outcome)))
+            .bind(&cancel_at)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                r#"
+                UPDATE connect_pairing_sessions
+                SET terminal_outcome = ?,
+                    terminal_generation = ?,
+                    terminal_reason = ?,
+                    terminal_cause = ?,
+                    terminal_at = ?,
+                    remaining_uses = CASE WHEN ? IN ('cancelled','expired','rejected') THEN 0 ELSE remaining_uses END,
+                    consumed_at = CASE WHEN ? IN ('cancelled','expired','rejected') THEN COALESCE(consumed_at, ?) ELSE consumed_at END
+                WHERE id = ?
+                  AND session_generation = ?
+                  AND committed_generation IS NULL
+                "#,
+            )
+            .bind(outcome)
+            .bind(gen as i64)
+            .bind(reason)
+            .bind(cause.or(Some(outcome)))
+            .bind(&cancel_at)
+            .bind(outcome)
+            .bind(outcome)
+            .bind(&now)
+            .bind(pairing_session_id)
+            .bind(gen as i64)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO connect_pairing_outcomes (
+              pairing_session_id, session_generation, correlation_id, attention_id, device_id,
+              outcome, reason, cause, resolved_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(pairing_session_id, session_generation) DO UPDATE SET
+              correlation_id = excluded.correlation_id,
+              attention_id = COALESCE(excluded.attention_id, connect_pairing_outcomes.attention_id),
+              device_id = COALESCE(excluded.device_id, connect_pairing_outcomes.device_id),
+              outcome = excluded.outcome,
+              reason = COALESCE(excluded.reason, connect_pairing_outcomes.reason),
+              cause = COALESCE(excluded.cause, connect_pairing_outcomes.cause),
+              resolved_at = COALESCE(excluded.resolved_at, connect_pairing_outcomes.resolved_at),
+              updated_at = excluded.updated_at
+            WHERE connect_pairing_outcomes.outcome NOT IN ('enrollment_committed', 'device_acknowledged', 'ready')
+            "#,
+        )
+        .bind(pairing_session_id)
+        .bind(gen as i64)
+        .bind(correlation_id)
+        .bind(attention_id)
+        .bind(device_id)
+        .bind(outcome)
+        .bind(reason)
+        .bind(cause)
+        .bind(&resolved_str)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Count one typed-code/connection attempt. Expiry, cancellation, consumption, and the
+    /// five-attempt cap are enforced in the host database as well as in the in-memory engine.
     pub async fn record_pairing_attempt(&self, pairing_session_id: &str) -> ConnectResult<u32> {
         let now = sqlite_now();
         let mut tx = self.db.pool().begin().await?;
         let row = sqlx::query(
-            "SELECT attempt_count, expires_at, consumed_at FROM connect_pairing_sessions WHERE id = ?",
+            "SELECT attempt_count, expires_at, consumed_at, cancelled_at, committed_generation FROM connect_pairing_sessions WHERE id = ?",
         )
         .bind(pairing_session_id)
         .fetch_optional(&mut *tx)
@@ -259,7 +587,9 @@ impl ConnectRepository {
         let attempt_count: i64 = row.try_get("attempt_count")?;
         let expires_at: String = row.try_get("expires_at")?;
         let consumed_at: Option<String> = row.try_get("consumed_at")?;
-        if consumed_at.is_some() {
+        let cancelled_at: Option<String> = row.try_get("cancelled_at")?;
+        let committed_generation: Option<i64> = row.try_get("committed_generation")?;
+        if consumed_at.is_some() || cancelled_at.is_some() || committed_generation.is_some() {
             return Err(ConnectError::PairingConsumed);
         }
         if expires_at <= now {
@@ -284,7 +614,7 @@ impl ConnectRepository {
             r#"
             UPDATE connect_pairing_sessions
             SET remaining_uses = 0, consumed_at = ?
-            WHERE id = ? AND consumed_at IS NULL AND remaining_uses > 0 AND expires_at > ?
+            WHERE id = ? AND cancelled_at IS NULL AND consumed_at IS NULL AND remaining_uses > 0 AND expires_at > ?
             "#,
         )
         .bind(&now)
@@ -326,6 +656,29 @@ impl ConnectRepository {
         session: NewConnectSession,
         outcome_attention_id: Option<&str>,
     ) -> ConnectResult<PersistedTrustedDeviceEnrollment> {
+        self.persist_trusted_device_enrollment_with_outcome_and_generation(
+            device_id,
+            req,
+            session,
+            outcome_attention_id,
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn persist_trusted_device_enrollment_with_outcome_and_generation(
+        &self,
+        device_id: &str,
+        req: NewConnectDevice,
+        session: NewConnectSession,
+        outcome_attention_id: Option<&str>,
+        expected_generation: Option<u64>,
+        transcript_hash_b64: Option<&str>,
+        correlation_id: Option<&str>,
+    ) -> ConnectResult<PersistedTrustedDeviceEnrollment> {
         if device_id.trim().is_empty()
             || device_id.len() > 128
             || device_id.chars().any(char::is_control)
@@ -343,14 +696,95 @@ impl ConnectRepository {
         let now = sqlite_now();
         let scopes_json = serde_json::to_string(&req.scopes)?;
         let session_id = format!("csess_{}", Uuid::new_v4().simple());
-        let mut tx = self.db.pool().begin().await?;
+        let corr = correlation_id.unwrap_or("enrollment-commit");
+        let tx_hash = transcript_hash_b64.unwrap_or(&session.transcript_hash);
+        let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let effective_generation: u64 = if let Some(pairing_sid) = req.pairing_session_id.as_deref()
+        {
+            if let Some(session_row) = sqlx::query(
+                r#"
+                SELECT session_generation, cancelled_at, committed_generation, expires_at
+                FROM connect_pairing_sessions
+                WHERE id = ?
+                "#,
+            )
+            .bind(pairing_sid)
+            .fetch_optional(&mut *tx)
+            .await?
+            {
+                let db_gen = session_row.try_get::<i64, _>("session_generation")?.max(1) as u64;
+                let cancelled_at: Option<String> = session_row.try_get("cancelled_at")?;
+                let committed_generation: Option<i64> =
+                    session_row.try_get("committed_generation")?;
+                let expires_at: String = session_row.try_get("expires_at")?;
+                if let Some(expected) = expected_generation {
+                    if expected != db_gen {
+                        return Err(ConnectError::PairingStaleGeneration {
+                            expected_generation: expected,
+                            current_generation: db_gen,
+                        });
+                    }
+                }
+                if cancelled_at.is_some() || committed_generation.is_some() {
+                    return Err(ConnectError::PairingConsumed);
+                }
+                let expired: bool = sqlx::query_scalar("SELECT julianday(?) <= julianday(?)")
+                    .bind(&expires_at)
+                    .bind(&now)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                if expired {
+                    return Err(ConnectError::PairingExpired);
+                }
+                db_gen
+            } else {
+                expected_generation.unwrap_or(1).max(1)
+            }
+        } else {
+            expected_generation.unwrap_or(1).max(1)
+        };
+        if let Some(pairing_sid) = req.pairing_session_id.as_deref() {
+            let cancelled: Option<String> = sqlx::query_scalar(
+                "SELECT status FROM connect_pairing_cancellations WHERE pairing_session_id = ? AND session_generation = ?",
+            )
+            .bind(pairing_sid)
+            .bind(effective_generation as i64)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if cancelled.is_some() {
+                return Err(ConnectError::PairingConsumed);
+            }
+            let existing_outcome: Option<String> = sqlx::query_scalar(
+                "SELECT outcome FROM connect_pairing_outcomes WHERE pairing_session_id = ? AND session_generation = ?",
+            )
+            .bind(pairing_sid)
+            .bind(effective_generation as i64)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if matches!(
+                existing_outcome.as_deref(),
+                Some(
+                    "cancelled"
+                        | "expired"
+                        | "rejected"
+                        | "failed"
+                        | "disconnected"
+                        | "enrollment_committed"
+                        | "device_acknowledged"
+                        | "ready"
+                )
+            ) {
+                return Err(ConnectError::PairingConsumed);
+            }
+        }
         sqlx::query(
             r#"
             INSERT INTO connect_devices (
               id, environment_id, label, platform, app_version, noise_public_key,
               signing_public_key, key_fingerprint, signing_key_fingerprint, scopes_json,
-              trust_state, paired_via, enrolled_at, pairing_session_id, expires_at, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'trusted', ?, ?, ?, ?, ?, ?)
+              trust_state, paired_via, enrolled_at, pairing_session_id,
+              pairing_generation, pairing_stage, expires_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'trusted', ?, ?, ?, ?, 'enrollment_committed', ?, ?, ?)
             "#,
         )
         .bind(&id)
@@ -366,6 +800,7 @@ impl ConnectRepository {
         .bind(&req.paired_via)
         .bind(&now)
         .bind(&req.pairing_session_id)
+        .bind(effective_generation as i64)
         .bind(req.expires_at.map(sqlite_timestamp))
         .bind(&now)
         .bind(&now)
@@ -395,6 +830,11 @@ impl ConnectRepository {
                 "choice": "Approve pairing",
                 "approved": true,
                 "enrolled": true,
+                "post_commit_stage": PairingPostCommitStage::EnrollmentCommitted.as_str(),
+                "session_generation": effective_generation,
+                "device_acknowledged": false,
+                "ready": false,
+                "committed_at": now,
                 "reason": "device enrollment committed",
             })
             .to_string();
@@ -411,11 +851,16 @@ impl ConnectRepository {
                     WHERE json_each.key <> 'choice'
                   )
                   AND json_extract(resolution_payload, '$.enrolled') IS NULL
+                  AND (
+                    json_extract(context_json, '$.session_generation') IS NULL
+                    OR CAST(json_extract(context_json, '$.session_generation') AS INTEGER) = ?
+                  )
                 RETURNING *
                 "#,
             )
             .bind(payload)
             .bind(attention_id)
+            .bind(effective_generation as i64)
             .fetch_optional(&mut *tx)
             .await?;
             let Some(row) = claimed else {
@@ -427,6 +872,66 @@ impl ConnectRepository {
         } else {
             None
         };
+        if let Some(pairing_sid) = req.pairing_session_id.as_deref() {
+            sqlx::query(
+                r#"
+                UPDATE connect_pairing_sessions
+                SET remaining_uses = 0,
+                    consumed_at = COALESCE(consumed_at, ?),
+                    post_commit_stage = 'enrollment_committed',
+                    committed_generation = ?,
+                    committed_device_id = ?,
+                    committed_at = ?
+                WHERE id = ?
+                  AND session_generation = ?
+                  AND cancelled_at IS NULL
+                  AND committed_generation IS NULL
+                "#,
+            )
+            .bind(&now)
+            .bind(effective_generation as i64)
+            .bind(&id)
+            .bind(&now)
+            .bind(pairing_sid)
+            .bind(effective_generation as i64)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                r#"
+                INSERT INTO connect_pairing_outcomes (
+                  pairing_session_id, session_generation, correlation_id, attention_id, device_id,
+                  outcome, reason, transcript_hash_b64, device_signing_public_key,
+                  committed_at, resolved_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 'enrollment_committed', 'device enrollment committed', ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(pairing_session_id, session_generation) DO UPDATE SET
+                  correlation_id = excluded.correlation_id,
+                  attention_id = COALESCE(excluded.attention_id, connect_pairing_outcomes.attention_id),
+                  device_id = excluded.device_id,
+                  outcome = 'enrollment_committed',
+                  reason = excluded.reason,
+                  cause = NULL,
+                  transcript_hash_b64 = excluded.transcript_hash_b64,
+                  device_signing_public_key = excluded.device_signing_public_key,
+                  committed_at = excluded.committed_at,
+                  resolved_at = COALESCE(connect_pairing_outcomes.resolved_at, excluded.resolved_at),
+                  updated_at = excluded.updated_at
+                WHERE connect_pairing_outcomes.outcome NOT IN ('device_acknowledged', 'ready')
+                "#,
+            )
+            .bind(pairing_sid)
+            .bind(effective_generation as i64)
+            .bind(corr)
+            .bind(outcome_attention_id)
+            .bind(&id)
+            .bind(tx_hash)
+            .bind(&req.signing_public_key)
+            .bind(&now)
+            .bind(&now)
+            .bind(&now)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        }
         let row = sqlx::query("SELECT * FROM connect_devices WHERE id = ?")
             .bind(&id)
             .fetch_one(&mut *tx)
@@ -435,6 +940,8 @@ impl ConnectRepository {
         tx.commit().await?;
         Ok(PersistedTrustedDeviceEnrollment {
             device,
+            session_generation: effective_generation,
+            post_commit_stage: PairingPostCommitStage::EnrollmentCommitted,
             outcome_item,
         })
     }
@@ -446,6 +953,17 @@ impl ConnectRepository {
         &self,
         device_id: &str,
         req: NewConnectDevice,
+    ) -> ConnectResult<ConnectDeviceRecord> {
+        self.persist_trusted_local_device_enrollment_at_generation(device_id, req, None, None)
+            .await
+    }
+
+    pub async fn persist_trusted_local_device_enrollment_at_generation(
+        &self,
+        device_id: &str,
+        req: NewConnectDevice,
+        expected_generation: Option<u64>,
+        correlation_id: Option<&str>,
     ) -> ConnectResult<ConnectDeviceRecord> {
         if device_id.trim().is_empty()
             || device_id.len() > 128
@@ -462,20 +980,82 @@ impl ConnectRepository {
         })?;
         let now = sqlite_now();
         let scopes_json = serde_json::to_string(&req.scopes)?;
+        let corr = correlation_id.unwrap_or("local-tofu-commit");
         let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let session_row = sqlx::query(
+            r#"
+            SELECT session_generation, cancelled_at, consumed_at, committed_generation, remaining_uses, expires_at
+            FROM connect_pairing_sessions
+            WHERE id = ?
+            "#,
+        )
+        .bind(&pairing_session_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(ConnectError::PairingNotFound)?;
+        let db_gen = session_row.try_get::<i64, _>("session_generation")?.max(1) as u64;
+        if let Some(expected) = expected_generation {
+            if expected != db_gen {
+                return Err(ConnectError::PairingStaleGeneration {
+                    expected_generation: expected,
+                    current_generation: db_gen,
+                });
+            }
+        }
+        let cancelled_at: Option<String> = session_row.try_get("cancelled_at")?;
+        let consumed_at: Option<String> = session_row.try_get("consumed_at")?;
+        let committed_generation: Option<i64> = session_row.try_get("committed_generation")?;
+        let remaining_uses: i64 = session_row.try_get("remaining_uses")?;
+        let expires_at: String = session_row.try_get("expires_at")?;
+        if cancelled_at.is_some()
+            || consumed_at.is_some()
+            || committed_generation.is_some()
+            || remaining_uses <= 0
+        {
+            return Err(ConnectError::PairingConsumed);
+        }
+        let expired: bool = sqlx::query_scalar("SELECT julianday(?) <= julianday(?)")
+            .bind(&expires_at)
+            .bind(&now)
+            .fetch_one(&mut *tx)
+            .await?;
+        if expired {
+            return Err(ConnectError::PairingExpired);
+        }
+        let has_cancel: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM connect_pairing_cancellations WHERE pairing_session_id = ? AND session_generation = ?",
+        )
+        .bind(&pairing_session_id)
+        .bind(db_gen as i64)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if has_cancel.is_some() {
+            return Err(ConnectError::PairingConsumed);
+        }
         let consumed = sqlx::query(
             r#"
             UPDATE connect_pairing_sessions
-            SET remaining_uses = 0, consumed_at = ?
+            SET remaining_uses = 0,
+                consumed_at = ?,
+                post_commit_stage = 'enrollment_committed',
+                committed_generation = ?,
+                committed_device_id = ?,
+                committed_at = ?
             WHERE id = ?
+              AND session_generation = ?
               AND cancelled_at IS NULL
               AND consumed_at IS NULL
+              AND committed_generation IS NULL
               AND remaining_uses > 0
-              AND expires_at > ?
+              AND julianday(expires_at) > julianday(?)
             "#,
         )
         .bind(&now)
+        .bind(db_gen as i64)
+        .bind(device_id)
+        .bind(&now)
         .bind(&pairing_session_id)
+        .bind(db_gen as i64)
         .bind(&now)
         .execute(&mut *tx)
         .await?;
@@ -487,8 +1067,9 @@ impl ConnectRepository {
             INSERT INTO connect_devices (
               id, environment_id, label, platform, app_version, noise_public_key,
               signing_public_key, key_fingerprint, signing_key_fingerprint, scopes_json,
-              trust_state, paired_via, enrolled_at, pairing_session_id, expires_at, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'trusted', ?, ?, ?, ?, ?, ?)
+              trust_state, paired_via, enrolled_at, pairing_session_id,
+              pairing_generation, pairing_stage, expires_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'trusted', ?, ?, ?, ?, 'enrollment_committed', ?, ?, ?)
             "#,
         )
         .bind(device_id)
@@ -504,7 +1085,40 @@ impl ConnectRepository {
         .bind(&req.paired_via)
         .bind(&now)
         .bind(&pairing_session_id)
+        .bind(db_gen as i64)
         .bind(req.expires_at.map(sqlite_timestamp))
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            r#"
+            INSERT INTO connect_pairing_outcomes (
+              pairing_session_id, session_generation, correlation_id, device_id,
+              outcome, reason, transcript_hash_b64, device_signing_public_key,
+              committed_at, resolved_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, 'enrollment_committed', 'local-tofu enrollment committed', '', ?, ?, ?, ?, ?)
+            ON CONFLICT(pairing_session_id, session_generation) DO UPDATE SET
+              correlation_id = excluded.correlation_id,
+              device_id = excluded.device_id,
+              outcome = 'enrollment_committed',
+              reason = excluded.reason,
+              cause = NULL,
+              transcript_hash_b64 = '',
+              device_signing_public_key = excluded.device_signing_public_key,
+              committed_at = excluded.committed_at,
+              resolved_at = COALESCE(connect_pairing_outcomes.resolved_at, excluded.resolved_at),
+              updated_at = excluded.updated_at
+            WHERE connect_pairing_outcomes.outcome NOT IN ('device_acknowledged', 'ready')
+            "#,
+        )
+        .bind(&pairing_session_id)
+        .bind(db_gen as i64)
+        .bind(corr)
+        .bind(device_id)
+        .bind(&req.signing_public_key)
+        .bind(&now)
+        .bind(&now)
         .bind(&now)
         .bind(&now)
         .execute(&mut *tx)
@@ -528,6 +1142,16 @@ impl ConnectRepository {
         &self,
         pairing_session_id: &str,
     ) -> ConnectResult<ConnectPairingCancellation> {
+        self.cancel_pairing_session_for_generation(pairing_session_id, None, "cancel-request")
+            .await
+    }
+
+    pub async fn cancel_pairing_session_for_generation(
+        &self,
+        pairing_session_id: &str,
+        expected_generation: Option<u64>,
+        correlation_id: &str,
+    ) -> ConnectResult<ConnectPairingCancellation> {
         if pairing_session_id.trim().is_empty() || pairing_session_id.len() > 128 {
             return Err(ConnectError::InvalidInput(
                 "pairing session id must be 1..128 characters".into(),
@@ -536,7 +1160,12 @@ impl ConnectRepository {
         let now = sqlite_now();
         let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
         let session_row = sqlx::query(
-            "SELECT expires_at, cancelled_at FROM connect_pairing_sessions WHERE id = ?",
+            r#"
+            SELECT expires_at, cancelled_at, session_generation, post_commit_stage,
+                   committed_generation, committed_device_id, committed_at, acknowledged_at, ready_at
+            FROM connect_pairing_sessions
+            WHERE id = ?
+            "#,
         )
         .bind(pairing_session_id)
         .fetch_optional(&mut *tx)
@@ -544,44 +1173,166 @@ impl ConnectRepository {
         .ok_or(ConnectError::PairingNotFound)?;
         let expires_at: String = session_row.try_get("expires_at")?;
         let cancelled_at: Option<String> = session_row.try_get("cancelled_at")?;
+        let current_gen = session_row.try_get::<i64, _>("session_generation")?.max(1) as u64;
+        let row_stage = session_row
+            .try_get::<Option<String>, _>("post_commit_stage")?
+            .as_deref()
+            .and_then(PairingPostCommitStage::parse);
+        let committed_generation: Option<i64> = session_row.try_get("committed_generation")?;
+        let committed_device_id: Option<String> = session_row.try_get("committed_device_id")?;
+        let committed_at = parse_opt_dt(session_row.try_get("committed_at")?)?;
+        let acknowledged_at = parse_opt_dt(session_row.try_get("acknowledged_at")?)?;
+        let ready_at = parse_opt_dt(session_row.try_get("ready_at")?)?;
+
+        let device_row = sqlx::query(
+            "SELECT * FROM connect_devices WHERE pairing_session_id = ? ORDER BY created_at ASC LIMIT 1",
+        )
+        .bind(pairing_session_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let device = device_row.map(row_to_device).transpose()?;
+        let device_id = committed_device_id.or_else(|| device.as_ref().map(|d| d.id.clone()));
+        let post_commit_stage = row_stage
+            .or_else(|| device.as_ref().and_then(|d| d.pairing_stage))
+            .or_else(|| {
+                if device_id.is_some() || committed_generation.is_some() {
+                    Some(PairingPostCommitStage::EnrollmentCommitted)
+                } else {
+                    None
+                }
+            });
+        let acknowledged_at =
+            acknowledged_at.or_else(|| device.as_ref().and_then(|d| d.acknowledged_at));
+        let ready_at = ready_at.or_else(|| device.as_ref().and_then(|d| d.ready_at));
+
+        if let Some(expected) = expected_generation {
+            if expected < current_gen {
+                let cancelled_parsed = cancelled_at.as_deref().map(parse_dt).transpose()?;
+                let status = if device_id.is_some() || post_commit_stage.is_some() {
+                    ConnectPairingCancellationStatus::EnrollmentCommitted
+                } else if cancelled_parsed.is_some() {
+                    ConnectPairingCancellationStatus::AlreadyCancelled
+                } else {
+                    ConnectPairingCancellationStatus::StaleGeneration
+                };
+                tx.commit().await?;
+                return Ok(ConnectPairingCancellation {
+                    status,
+                    session_generation: current_gen,
+                    cancelled_at: cancelled_parsed,
+                    enrollment_committed: post_commit_stage.is_some(),
+                    post_commit_stage,
+                    committed_at,
+                    acknowledged_at,
+                    ready_at,
+                    stale_generation: true,
+                    preexisting_terminal: true,
+                    device_id,
+                    attention_items: Vec::new(),
+                });
+            }
+            if expected > current_gen {
+                return Err(ConnectError::PairingStaleGeneration {
+                    expected_generation: expected,
+                    current_generation: current_gen,
+                });
+            }
+        }
+
         if let Some(cancelled_at) = cancelled_at {
             let parsed = parse_dt(&cancelled_at)?;
             tx.commit().await?;
             return Ok(ConnectPairingCancellation {
                 status: ConnectPairingCancellationStatus::AlreadyCancelled,
+                session_generation: current_gen,
                 cancelled_at: Some(parsed),
                 enrollment_committed: false,
+                post_commit_stage: None,
+                committed_at: None,
+                acknowledged_at: None,
+                ready_at: None,
+                stale_generation: false,
                 preexisting_terminal: true,
                 device_id: None,
                 attention_items: Vec::new(),
             });
         }
 
-        let device_id: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM connect_devices WHERE pairing_session_id = ? ORDER BY created_at ASC LIMIT 1",
-        )
-        .bind(pairing_session_id)
-        .fetch_optional(&mut *tx)
-        .await?;
         let enrolled_attention: i64 = sqlx::query_scalar(
             r#"
             SELECT COUNT(*) FROM attention_items
             WHERE kind = 'DEVICE_PAIRING'
               AND json_extract(context_json, '$.pairing_session_id') = ?
               AND json_extract(resolution_payload, '$.enrolled') = 1
+              AND (
+                json_extract(context_json, '$.session_generation') IS NULL
+                OR CAST(json_extract(context_json, '$.session_generation') AS INTEGER) = ?
+              )
             "#,
         )
         .bind(pairing_session_id)
+        .bind(current_gen as i64)
         .fetch_one(&mut *tx)
         .await?;
-        if device_id.is_some() || enrolled_attention > 0 {
+        if device_id.is_some() || committed_generation.is_some() || enrolled_attention > 0 {
+            let resolved_stage =
+                post_commit_stage.or(Some(PairingPostCommitStage::EnrollmentCommitted));
             tx.commit().await?;
             return Ok(ConnectPairingCancellation {
                 status: ConnectPairingCancellationStatus::EnrollmentCommitted,
+                session_generation: current_gen,
                 cancelled_at: None,
                 enrollment_committed: true,
+                post_commit_stage: resolved_stage,
+                committed_at,
+                acknowledged_at,
+                ready_at,
+                stale_generation: false,
                 preexisting_terminal: true,
                 device_id,
+                attention_items: Vec::new(),
+            });
+        }
+
+        let existing_cancel_row: Option<(String, String)> = sqlx::query(
+            r#"
+            SELECT status, cancelled_at
+            FROM connect_pairing_cancellations
+            WHERE pairing_session_id = ? AND session_generation = ?
+            "#,
+        )
+        .bind(pairing_session_id)
+        .bind(current_gen as i64)
+        .fetch_optional(&mut *tx)
+        .await?
+        .map(|row| Ok::<_, sqlx::Error>((row.try_get("status")?, row.try_get("cancelled_at")?)))
+        .transpose()?;
+        if let Some((status_str, cancelled_ts)) = existing_cancel_row {
+            let status = match status_str.as_str() {
+                "expired" => ConnectPairingCancellationStatus::Expired,
+                "rejected" => ConnectPairingCancellationStatus::Rejected,
+                "failed" => ConnectPairingCancellationStatus::Failed,
+                "disconnected" => ConnectPairingCancellationStatus::Disconnected,
+                _ => ConnectPairingCancellationStatus::AlreadyCancelled,
+            };
+            let parsed = if status == ConnectPairingCancellationStatus::AlreadyCancelled {
+                Some(parse_dt(&cancelled_ts)?)
+            } else {
+                None
+            };
+            tx.commit().await?;
+            return Ok(ConnectPairingCancellation {
+                status,
+                session_generation: current_gen,
+                cancelled_at: parsed,
+                enrollment_committed: false,
+                post_commit_stage: None,
+                committed_at: None,
+                acknowledged_at: None,
+                ready_at: None,
+                stale_generation: false,
+                preexisting_terminal: true,
+                device_id: None,
                 attention_items: Vec::new(),
             });
         }
@@ -595,11 +1346,16 @@ impl ConnectRepository {
             WHERE kind = 'DEVICE_PAIRING'
               AND resolved_at IS NOT NULL
               AND json_extract(context_json, '$.pairing_session_id') = ?
+              AND (
+                json_extract(context_json, '$.session_generation') IS NULL
+                OR CAST(json_extract(context_json, '$.session_generation') AS INTEGER) = ?
+              )
             ORDER BY resolved_at DESC
             LIMIT 32
             "#,
         )
         .bind(pairing_session_id)
+        .bind(current_gen as i64)
         .fetch_all(&mut *tx)
         .await?;
         let terminal_items = terminal_rows
@@ -663,8 +1419,14 @@ impl ConnectRepository {
             tx.commit().await?;
             return Ok(ConnectPairingCancellation {
                 status,
+                session_generation: current_gen,
                 cancelled_at: None,
                 enrollment_committed: false,
+                post_commit_stage: None,
+                committed_at: None,
+                acknowledged_at: None,
+                ready_at: None,
+                stale_generation: false,
                 preexisting_terminal: true,
                 device_id: outcome_device_id,
                 attention_items: Vec::new(),
@@ -677,12 +1439,67 @@ impl ConnectRepository {
             .fetch_one(&mut *tx)
             .await?;
         if session_expired {
-            // A daemon/session expiry is already the terminal truth. Cancellation must report that
-            // truth, but it still owns cleanup of rows that were open when the operator pressed
-            // cancel: leaving them actionable would allow a late approval after expiry.
+            sqlx::query(
+                r#"
+                INSERT INTO connect_pairing_cancellations (
+                  pairing_session_id, session_generation, correlation_id, status, reason, cause, cancelled_at, created_at
+                ) VALUES (?, ?, ?, 'expired', 'pairing session expired', 'expired', ?, ?)
+                ON CONFLICT(pairing_session_id, session_generation) DO NOTHING
+                "#,
+            )
+            .bind(pairing_session_id)
+            .bind(current_gen as i64)
+            .bind(correlation_id)
+            .bind(&now)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                r#"
+                UPDATE connect_pairing_sessions
+                SET remaining_uses = 0,
+                    consumed_at = COALESCE(consumed_at, ?),
+                    terminal_outcome = COALESCE(terminal_outcome, 'expired'),
+                    terminal_generation = COALESCE(terminal_generation, ?),
+                    terminal_reason = COALESCE(terminal_reason, 'pairing session expired'),
+                    terminal_cause = COALESCE(terminal_cause, 'expired'),
+                    terminal_at = COALESCE(terminal_at, ?)
+                WHERE id = ? AND session_generation = ?
+                "#,
+            )
+            .bind(&now)
+            .bind(current_gen as i64)
+            .bind(&now)
+            .bind(pairing_session_id)
+            .bind(current_gen as i64)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                r#"
+                INSERT INTO connect_pairing_outcomes (
+                  pairing_session_id, session_generation, correlation_id, outcome, reason, cause, resolved_at, created_at, updated_at
+                ) VALUES (?, ?, ?, 'expired', 'pairing session expired', 'expired', ?, ?, ?)
+                ON CONFLICT(pairing_session_id, session_generation) DO UPDATE SET
+                  outcome = 'expired',
+                  reason = excluded.reason,
+                  cause = excluded.cause,
+                  resolved_at = COALESCE(connect_pairing_outcomes.resolved_at, excluded.resolved_at),
+                  updated_at = excluded.updated_at
+                WHERE connect_pairing_outcomes.outcome NOT IN ('enrollment_committed', 'device_acknowledged', 'ready')
+                "#,
+            )
+            .bind(pairing_session_id)
+            .bind(current_gen as i64)
+            .bind(correlation_id)
+            .bind(&now)
+            .bind(&now)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
             let open_payload = serde_json::json!({
                 "expired": true,
                 "approved": false,
+                "session_generation": current_gen,
                 "reason": "pairing session expired",
                 "cause": "expired",
             })
@@ -694,12 +1511,17 @@ impl ConnectRepository {
                 WHERE kind = 'DEVICE_PAIRING'
                   AND resolved_at IS NULL
                   AND json_extract(context_json, '$.pairing_session_id') = ?
+                  AND (
+                    json_extract(context_json, '$.session_generation') IS NULL
+                    OR CAST(json_extract(context_json, '$.session_generation') AS INTEGER) = ?
+                  )
                 RETURNING *
                 "#,
             )
             .bind(&now)
             .bind(&open_payload)
             .bind(pairing_session_id)
+            .bind(current_gen as i64)
             .fetch_all(&mut *tx)
             .await?;
             let approved_payload = serde_json::json!({
@@ -707,6 +1529,7 @@ impl ConnectRepository {
                 "approved": true,
                 "expired": true,
                 "enrolled": false,
+                "session_generation": current_gen,
                 "reason": "pairing session expired before enrollment completed",
                 "cause": "expired",
             })
@@ -718,6 +1541,10 @@ impl ConnectRepository {
                 WHERE kind = 'DEVICE_PAIRING'
                   AND resolved_at IS NOT NULL
                   AND json_extract(context_json, '$.pairing_session_id') = ?
+                  AND (
+                    json_extract(context_json, '$.session_generation') IS NULL
+                    OR CAST(json_extract(context_json, '$.session_generation') AS INTEGER) = ?
+                  )
                   AND json_extract(resolution_payload, '$.choice') = 'Approve pairing'
                   AND NOT EXISTS (
                     SELECT 1 FROM json_each(attention_items.resolution_payload)
@@ -729,6 +1556,7 @@ impl ConnectRepository {
             )
             .bind(&approved_payload)
             .bind(pairing_session_id)
+            .bind(current_gen as i64)
             .fetch_all(&mut *tx)
             .await?;
             let mut attention_items = Vec::new();
@@ -738,8 +1566,14 @@ impl ConnectRepository {
             tx.commit().await?;
             return Ok(ConnectPairingCancellation {
                 status: ConnectPairingCancellationStatus::Expired,
+                session_generation: current_gen,
                 cancelled_at: None,
                 enrollment_committed: false,
+                post_commit_stage: None,
+                committed_at: None,
+                acknowledged_at: None,
+                ready_at: None,
+                stale_generation: false,
                 preexisting_terminal: true,
                 device_id: None,
                 attention_items,
@@ -749,13 +1583,27 @@ impl ConnectRepository {
         let updated = sqlx::query(
             r#"
             UPDATE connect_pairing_sessions
-            SET cancelled_at = ?, remaining_uses = 0, consumed_at = COALESCE(consumed_at, ?)
-            WHERE id = ? AND cancelled_at IS NULL AND julianday(expires_at) > julianday(?)
+            SET cancelled_at = ?,
+                remaining_uses = 0,
+                consumed_at = COALESCE(consumed_at, ?),
+                terminal_outcome = 'cancelled',
+                terminal_generation = ?,
+                terminal_reason = 'pairing cancelled by owner',
+                terminal_cause = 'cancelled',
+                terminal_at = ?
+            WHERE id = ?
+              AND session_generation = ?
+              AND cancelled_at IS NULL
+              AND committed_generation IS NULL
+              AND julianday(expires_at) > julianday(?)
             "#,
         )
         .bind(&now)
         .bind(&now)
+        .bind(current_gen as i64)
+        .bind(&now)
         .bind(pairing_session_id)
+        .bind(current_gen as i64)
         .bind(&now)
         .execute(&mut *tx)
         .await?;
@@ -763,9 +1611,48 @@ impl ConnectRepository {
             return Err(ConnectError::PairingConsumed);
         }
 
+        sqlx::query(
+            r#"
+            INSERT INTO connect_pairing_cancellations (
+              pairing_session_id, session_generation, correlation_id, status, reason, cause, cancelled_at, created_at
+            ) VALUES (?, ?, ?, 'cancelled', 'pairing cancelled by owner', 'cancelled', ?, ?)
+            "#,
+        )
+        .bind(pairing_session_id)
+        .bind(current_gen as i64)
+        .bind(correlation_id)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            r#"
+            INSERT INTO connect_pairing_outcomes (
+              pairing_session_id, session_generation, correlation_id, outcome, reason, cause, resolved_at, created_at, updated_at
+            ) VALUES (?, ?, ?, 'cancelled', 'pairing cancelled by owner', 'cancelled', ?, ?, ?)
+            ON CONFLICT(pairing_session_id, session_generation) DO UPDATE SET
+              correlation_id = excluded.correlation_id,
+              outcome = 'cancelled',
+              reason = excluded.reason,
+              cause = excluded.cause,
+              resolved_at = COALESCE(connect_pairing_outcomes.resolved_at, excluded.resolved_at),
+              updated_at = excluded.updated_at
+            WHERE connect_pairing_outcomes.outcome NOT IN ('enrollment_committed', 'device_acknowledged', 'ready')
+            "#,
+        )
+        .bind(pairing_session_id)
+        .bind(current_gen as i64)
+        .bind(correlation_id)
+        .bind(&now)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+
         let open_payload = serde_json::json!({
             "approved": false,
             "cancelled": true,
+            "session_generation": current_gen,
             "reason": "pairing cancelled by owner",
             "cause": "cancelled",
         })
@@ -777,12 +1664,17 @@ impl ConnectRepository {
             WHERE kind = 'DEVICE_PAIRING'
               AND resolved_at IS NULL
               AND json_extract(context_json, '$.pairing_session_id') = ?
+              AND (
+                json_extract(context_json, '$.session_generation') IS NULL
+                OR CAST(json_extract(context_json, '$.session_generation') AS INTEGER) = ?
+              )
             RETURNING *
             "#,
         )
         .bind(&now)
         .bind(&open_payload)
         .bind(pairing_session_id)
+        .bind(current_gen as i64)
         .fetch_all(&mut *tx)
         .await?;
         let approved_payload = serde_json::json!({
@@ -790,6 +1682,7 @@ impl ConnectRepository {
             "approved": true,
             "enrolled": false,
             "cancelled": true,
+            "session_generation": current_gen,
             "reason": "pairing cancelled before enrollment completed",
             "cause": "cancelled",
         })
@@ -801,6 +1694,10 @@ impl ConnectRepository {
             WHERE kind = 'DEVICE_PAIRING'
               AND resolved_at IS NOT NULL
               AND json_extract(context_json, '$.pairing_session_id') = ?
+              AND (
+                json_extract(context_json, '$.session_generation') IS NULL
+                OR CAST(json_extract(context_json, '$.session_generation') AS INTEGER) = ?
+              )
               AND json_extract(resolution_payload, '$.choice') = 'Approve pairing'
               AND NOT EXISTS (
                 SELECT 1 FROM json_each(attention_items.resolution_payload)
@@ -812,6 +1709,7 @@ impl ConnectRepository {
         )
         .bind(&approved_payload)
         .bind(pairing_session_id)
+        .bind(current_gen as i64)
         .fetch_all(&mut *tx)
         .await?;
         let mut attention_items = Vec::new();
@@ -822,12 +1720,774 @@ impl ConnectRepository {
         tx.commit().await?;
         Ok(ConnectPairingCancellation {
             status: ConnectPairingCancellationStatus::Cancelled,
+            session_generation: current_gen,
             cancelled_at: Some(cancelled_at),
             enrollment_committed: false,
+            post_commit_stage: None,
+            committed_at: None,
+            acknowledged_at: None,
+            ready_at: None,
+            stale_generation: false,
             preexisting_terminal: false,
             device_id: None,
             attention_items,
         })
+    }
+
+    /// Strictly verify an Ed25519 signed `DevicePairingAckV1` payload against the durably
+    /// committed device's public verifying key, session id, epoch generation, and transcript
+    /// hash before recording `device_acknowledged`. Idempotent replays at the same key and
+    /// signature never downgrade an already-`ready` pairing.
+    pub async fn verify_and_record_device_acknowledgement(
+        &self,
+        pairing_session_id: &str,
+        ack: &DevicePairingAckV1,
+        correlation_id: &str,
+    ) -> ConnectResult<PairingAckVerificationOutcome> {
+        if pairing_session_id.trim().is_empty() || pairing_session_id.len() > 128 {
+            return Err(ConnectError::InvalidInput(
+                "pairing session id must be 1..128 characters".into(),
+            ));
+        }
+        let now = sqlite_now();
+        let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let device_row = sqlx::query(
+            r#"
+            SELECT * FROM connect_devices
+            WHERE id = ? AND pairing_session_id = ?
+            LIMIT 1
+            "#,
+        )
+        .bind(&ack.device_id)
+        .bind(pairing_session_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| {
+            ConnectError::DeviceAcknowledgementFailed(
+                "enrolled device not found for pairing session".to_string(),
+            )
+        })?;
+        let device = row_to_device(device_row)?;
+        if device.trust_state != "trusted" || device.revoked_at.is_some() {
+            return Err(ConnectError::RemoteDeviceRejected);
+        }
+        if device.expires_at.is_some_and(|exp| exp <= Utc::now()) {
+            return Err(ConnectError::RemoteDeviceRejected);
+        }
+
+        let outcome_row = sqlx::query(
+            r#"
+            SELECT session_generation, transcript_hash_b64, outcome
+            FROM connect_pairing_outcomes
+            WHERE pairing_session_id = ? AND device_id = ?
+            ORDER BY session_generation DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(pairing_session_id)
+        .bind(&device.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let committed_gen = device
+            .pairing_generation
+            .or_else(|| {
+                outcome_row
+                    .as_ref()
+                    .and_then(|r| r.try_get::<i64, _>("session_generation").ok())
+                    .map(|g| g.max(1) as u64)
+            })
+            .unwrap_or(1);
+
+        let stored_tx_hash: Option<String> = outcome_row
+            .as_ref()
+            .and_then(|r| r.try_get::<Option<String>, _>("transcript_hash_b64").ok())
+            .flatten();
+        let expected_transcript = if device.paired_via == "remote-noise-xxpsk3" {
+            let from_outcome = stored_tx_hash.filter(|s| !s.is_empty());
+            if let Some(hash) = from_outcome {
+                hash
+            } else {
+                let from_session: Option<String> = sqlx::query_scalar(
+                    "SELECT transcript_hash FROM connect_sessions WHERE device_id = ? ORDER BY connected_at ASC LIMIT 1",
+                )
+                .bind(&device.id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                from_session.filter(|s| !s.is_empty()).ok_or_else(|| {
+                    ConnectError::DeviceAcknowledgementFailed(
+                        "missing handshake transcript hash for remote Noise enrollment".to_string(),
+                    )
+                })?
+            }
+        } else {
+            stored_tx_hash.unwrap_or_default()
+        };
+
+        ack.verify_strict(
+            &device.id,
+            &device.signing_public_key,
+            pairing_session_id,
+            committed_gen,
+            Some(&expected_transcript),
+        )?;
+
+        let existing_ack = sqlx::query(
+            r#"
+            SELECT device_id, device_signing_public_key, transcript_hash_b64, signature, verified_at, ready_at
+            FROM connect_pairing_acknowledgements
+            WHERE pairing_session_id = ? AND session_generation = ?
+            "#,
+        )
+        .bind(pairing_session_id)
+        .bind(committed_gen as i64)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(row) = existing_ack {
+            let prev_device_id: String = row.try_get("device_id")?;
+            let prev_sig: String = row.try_get("signature")?;
+            let prev_tx: String = row.try_get("transcript_hash_b64")?;
+            if prev_device_id != ack.device_id
+                || prev_tx != ack.transcript_hash_b64
+                || prev_sig != ack.signature
+            {
+                return Err(ConnectError::DeviceAcknowledgementFailed(
+                    "conflicting acknowledgement already recorded for this generation".to_string(),
+                ));
+            }
+            let verified_at = parse_dt(&row.try_get::<String, _>("verified_at")?)?;
+            let ready_at = parse_opt_dt(row.try_get("ready_at")?)?;
+            let stage = if device.pairing_stage == Some(PairingPostCommitStage::Ready)
+                || ready_at.is_some()
+            {
+                PairingPostCommitStage::Ready
+            } else {
+                PairingPostCommitStage::DeviceAcknowledged
+            };
+            tx.commit().await?;
+            return Ok(PairingAckVerificationOutcome {
+                pairing_session_id: pairing_session_id.to_string(),
+                session_generation: committed_gen,
+                device_id: device.id,
+                post_commit_stage: stage,
+                acknowledged_at: verified_at,
+                ready_at,
+                idempotent_replay: true,
+            });
+        }
+
+        let acknowledged_dt = parse_dt(&now)?;
+        sqlx::query(
+            r#"
+            INSERT INTO connect_pairing_acknowledgements (
+              pairing_session_id, session_generation, device_id, device_signing_public_key,
+              transcript_hash_b64, ack_nonce, signature, verified_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(pairing_session_id)
+        .bind(committed_gen as i64)
+        .bind(&device.id)
+        .bind(&ack.device_signing_public_key)
+        .bind(&ack.transcript_hash_b64)
+        .bind(correlation_id)
+        .bind(&ack.signature)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            r#"
+            UPDATE connect_devices
+            SET pairing_generation = COALESCE(pairing_generation, ?),
+                pairing_stage = CASE WHEN pairing_stage = 'ready' THEN 'ready' ELSE 'device_acknowledged' END,
+                acknowledged_at = COALESCE(acknowledged_at, ?),
+                updated_at = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(committed_gen as i64)
+        .bind(&now)
+        .bind(&now)
+        .bind(&device.id)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            r#"
+            UPDATE connect_pairing_sessions
+            SET post_commit_stage = CASE WHEN post_commit_stage = 'ready' THEN 'ready' ELSE 'device_acknowledged' END,
+                acknowledged_at = COALESCE(acknowledged_at, ?)
+            WHERE id = ? AND committed_generation = ?
+            "#,
+        )
+        .bind(&now)
+        .bind(pairing_session_id)
+        .bind(committed_gen as i64)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO connect_pairing_outcomes (
+              pairing_session_id, session_generation, correlation_id, device_id,
+              outcome, reason, transcript_hash_b64, device_signing_public_key,
+              committed_at, acknowledged_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, 'device_acknowledged', 'device cryptographically acknowledged enrollment', ?, ?, COALESCE(?, ?), ?, ?, ?)
+            ON CONFLICT(pairing_session_id, session_generation) DO UPDATE SET
+              correlation_id = excluded.correlation_id,
+              device_id = excluded.device_id,
+              outcome = CASE
+                WHEN connect_pairing_outcomes.outcome = 'ready' THEN 'ready'
+                ELSE 'device_acknowledged'
+              END,
+              reason = CASE
+                WHEN connect_pairing_outcomes.outcome = 'ready' THEN connect_pairing_outcomes.reason
+                ELSE 'device cryptographically acknowledged enrollment'
+              END,
+              acknowledged_at = COALESCE(connect_pairing_outcomes.acknowledged_at, excluded.acknowledged_at),
+              updated_at = excluded.updated_at
+            "#,
+        )
+        .bind(pairing_session_id)
+        .bind(committed_gen as i64)
+        .bind(correlation_id)
+        .bind(&device.id)
+        .bind(&ack.transcript_hash_b64)
+        .bind(&device.signing_public_key)
+        .bind(device.enrolled_at.map(sqlite_timestamp))
+        .bind(&now)
+        .bind(&now)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            r#"
+            UPDATE attention_items
+            SET resolution_payload = json_set(
+                  resolution_payload,
+                  '$.post_commit_stage',
+                  CASE
+                    WHEN json_extract(resolution_payload, '$.post_commit_stage') = 'ready' THEN 'ready'
+                    ELSE 'device_acknowledged'
+                  END,
+                  '$.device_acknowledged',
+                  json('true'),
+                  '$.acknowledged_at',
+                  COALESCE(json_extract(resolution_payload, '$.acknowledged_at'), ?)
+                )
+            WHERE kind = 'DEVICE_PAIRING'
+              AND resolved_at IS NOT NULL
+              AND json_extract(context_json, '$.pairing_session_id') = ?
+              AND json_extract(resolution_payload, '$.enrolled') = 1
+            "#,
+        )
+        .bind(&now)
+        .bind(pairing_session_id)
+        .execute(&mut *tx)
+        .await?;
+
+        let final_stage = if device.pairing_stage == Some(PairingPostCommitStage::Ready) {
+            PairingPostCommitStage::Ready
+        } else {
+            PairingPostCommitStage::DeviceAcknowledged
+        };
+        tx.commit().await?;
+        Ok(PairingAckVerificationOutcome {
+            pairing_session_id: pairing_session_id.to_string(),
+            session_generation: committed_gen,
+            device_id: device.id,
+            post_commit_stage: final_stage,
+            acknowledged_at: acknowledged_dt,
+            ready_at: device.ready_at,
+            idempotent_replay: false,
+        })
+    }
+
+    /// Promote an `enrollment_committed` or `device_acknowledged` pairing to `ready` once an
+    /// authenticated reconnect/resume succeeds using the newly enrolled device credentials.
+    pub async fn mark_pairing_ready_for_reconnect(
+        &self,
+        device_id: &str,
+        connect_session_id: &str,
+        expected_generation: Option<u64>,
+    ) -> ConnectResult<Option<PairingReadyPromotionOutcome>> {
+        let now = sqlite_now();
+        let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let Some(device_row) = sqlx::query("SELECT * FROM connect_devices WHERE id = ?")
+            .bind(device_id)
+            .fetch_optional(&mut *tx)
+            .await?
+        else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        let device = row_to_device(device_row)?;
+        if device.trust_state != "trusted" || device.revoked_at.is_some() {
+            return Err(ConnectError::RemoteDeviceRejected);
+        }
+        let Some(pairing_sid) = device.pairing_session_id.clone() else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        let gen = device.pairing_generation.unwrap_or(1).max(1);
+        if let Some(expected) = expected_generation {
+            if expected != gen {
+                return Err(ConnectError::PairingStaleGeneration {
+                    expected_generation: expected,
+                    current_generation: gen,
+                });
+            }
+        }
+        let already_ready = device.pairing_stage == Some(PairingPostCommitStage::Ready);
+        let ready_ts = device
+            .ready_at
+            .map(sqlite_timestamp)
+            .unwrap_or_else(|| now.clone());
+        let ready_dt = parse_dt(&ready_ts)?;
+
+        sqlx::query(
+            r#"
+            UPDATE connect_devices
+            SET pairing_generation = COALESCE(pairing_generation, ?),
+                pairing_stage = 'ready',
+                ready_at = COALESCE(ready_at, ?),
+                last_seen_at = ?,
+                updated_at = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(gen as i64)
+        .bind(&ready_ts)
+        .bind(&now)
+        .bind(&now)
+        .bind(&device.id)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            r#"
+            UPDATE connect_pairing_sessions
+            SET post_commit_stage = 'ready',
+                ready_at = COALESCE(ready_at, ?)
+            WHERE id = ? AND (committed_generation IS NULL OR committed_generation = ?)
+            "#,
+        )
+        .bind(&ready_ts)
+        .bind(&pairing_sid)
+        .bind(gen as i64)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO connect_pairing_outcomes (
+              pairing_session_id, session_generation, correlation_id, device_id,
+              outcome, reason, device_signing_public_key,
+              committed_at, acknowledged_at, ready_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, 'ready', 'device completed authenticated reconnect', ?, COALESCE(?, ?), ?, ?, ?, ?)
+            ON CONFLICT(pairing_session_id, session_generation) DO UPDATE SET
+              correlation_id = excluded.correlation_id,
+              device_id = excluded.device_id,
+              outcome = 'ready',
+              reason = 'device completed authenticated reconnect',
+              ready_at = COALESCE(connect_pairing_outcomes.ready_at, excluded.ready_at),
+              updated_at = excluded.updated_at
+            "#,
+        )
+        .bind(&pairing_sid)
+        .bind(gen as i64)
+        .bind(connect_session_id)
+        .bind(&device.id)
+        .bind(&device.signing_public_key)
+        .bind(device.enrolled_at.map(sqlite_timestamp))
+        .bind(&now)
+        .bind(device.acknowledged_at.map(sqlite_timestamp))
+        .bind(&ready_ts)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            r#"
+            UPDATE connect_pairing_acknowledgements
+            SET ready_at = COALESCE(ready_at, ?),
+                ready_connect_session_id = COALESCE(ready_connect_session_id, ?)
+            WHERE pairing_session_id = ? AND session_generation = ?
+            "#,
+        )
+        .bind(&ready_ts)
+        .bind(connect_session_id)
+        .bind(&pairing_sid)
+        .bind(gen as i64)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            r#"
+            UPDATE attention_items
+            SET resolution_payload = json_set(
+                  resolution_payload,
+                  '$.post_commit_stage',
+                  'ready',
+                  '$.ready',
+                  json('true'),
+                  '$.ready_at',
+                  COALESCE(json_extract(resolution_payload, '$.ready_at'), ?)
+                )
+            WHERE kind = 'DEVICE_PAIRING'
+              AND resolved_at IS NOT NULL
+              AND json_extract(context_json, '$.pairing_session_id') = ?
+              AND json_extract(resolution_payload, '$.enrolled') = 1
+            "#,
+        )
+        .bind(&ready_ts)
+        .bind(&pairing_sid)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(Some(PairingReadyPromotionOutcome {
+            pairing_session_id: pairing_sid,
+            session_generation: gen,
+            device_id: device.id,
+            post_commit_stage: PairingPostCommitStage::Ready,
+            ready_at: ready_dt,
+            already_ready,
+        }))
+    }
+
+    /// Durable recovery snapshot for a pairing session across HTTP polling and daemon restarts.
+    /// Never exposes verification material (PSKs, short codes, QR URIs, SAS, or transcript hashes).
+    pub async fn pairing_outcome_snapshot(
+        &self,
+        pairing_session_id: &str,
+    ) -> ConnectResult<Option<ConnectPairingOutcomeSnapshot>> {
+        if pairing_session_id.trim().is_empty() || pairing_session_id.len() > 128 {
+            return Err(ConnectError::InvalidInput(
+                "pairing session id must be 1..128 characters".into(),
+            ));
+        }
+        let session_row = sqlx::query(
+            r#"
+            SELECT expires_at, cancelled_at, consumed_at, session_generation, post_commit_stage,
+                   committed_generation, committed_device_id, committed_at, acknowledged_at,
+                   ready_at, terminal_outcome, terminal_generation, terminal_reason, terminal_cause, terminal_at
+            FROM connect_pairing_sessions
+            WHERE id = ?
+            "#,
+        )
+        .bind(pairing_session_id)
+        .fetch_optional(self.db.pool())
+        .await?;
+
+        let device_row = sqlx::query(
+            "SELECT * FROM connect_devices WHERE pairing_session_id = ? ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(pairing_session_id)
+        .fetch_optional(self.db.pool())
+        .await?;
+        let device = device_row.map(row_to_device).transpose()?;
+
+        let outcome_row = sqlx::query(
+            r#"
+            SELECT session_generation, device_id, outcome, reason, cause,
+                   committed_at, acknowledged_at, ready_at, resolved_at
+            FROM connect_pairing_outcomes
+            WHERE pairing_session_id = ?
+            ORDER BY
+              CASE outcome
+                WHEN 'ready' THEN 5
+                WHEN 'device_acknowledged' THEN 4
+                WHEN 'enrollment_committed' THEN 3
+                ELSE 1
+              END DESC,
+              session_generation DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(pairing_session_id)
+        .fetch_optional(self.db.pool())
+        .await?;
+
+        let cancel_row = sqlx::query(
+            r#"
+            SELECT session_generation, status, reason, cause, cancelled_at
+            FROM connect_pairing_cancellations
+            WHERE pairing_session_id = ?
+            ORDER BY session_generation DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(pairing_session_id)
+        .fetch_optional(self.db.pool())
+        .await?;
+
+        if let Some(srow) = session_row {
+            let current_gen = srow.try_get::<i64, _>("session_generation")?.max(1) as u64;
+            let s_stage = srow
+                .try_get::<Option<String>, _>("post_commit_stage")?
+                .as_deref()
+                .and_then(PairingPostCommitStage::parse);
+            let s_cancelled = parse_opt_dt(srow.try_get("cancelled_at")?)?;
+            let s_expires_at = parse_dt(&srow.try_get::<String, _>("expires_at")?)?;
+            let s_committed_gen = srow.try_get::<Option<i64>, _>("committed_generation")?;
+            let s_device_id: Option<String> = srow.try_get("committed_device_id")?;
+            let s_committed_at = parse_opt_dt(srow.try_get("committed_at")?)?;
+            let s_ack_at = parse_opt_dt(srow.try_get("acknowledged_at")?)?;
+            let s_ready_at = parse_opt_dt(srow.try_get("ready_at")?)?;
+            let s_term_outcome: Option<String> = srow.try_get("terminal_outcome")?;
+            let s_term_gen: Option<i64> = srow.try_get("terminal_generation")?;
+            let s_term_reason: Option<String> = srow.try_get("terminal_reason")?;
+            let s_term_cause: Option<String> = srow.try_get("terminal_cause")?;
+            let s_term_at = parse_opt_dt(srow.try_get("terminal_at")?)?;
+
+            let out_stage = outcome_row
+                .as_ref()
+                .and_then(|r| r.try_get::<String, _>("outcome").ok())
+                .and_then(|o| PairingPostCommitStage::parse(&o));
+            let stage = [
+                s_stage,
+                device.as_ref().and_then(|d| d.pairing_stage),
+                out_stage,
+                if s_committed_gen.is_some() || device.is_some() {
+                    Some(PairingPostCommitStage::EnrollmentCommitted)
+                } else {
+                    None
+                },
+            ]
+            .into_iter()
+            .flatten()
+            .max_by_key(|s| s.rank());
+
+            let ack_at = s_ack_at
+                .or_else(|| device.as_ref().and_then(|d| d.acknowledged_at))
+                .or_else(|| {
+                    outcome_row
+                        .as_ref()
+                        .and_then(|r| {
+                            r.try_get::<Option<String>, _>("acknowledged_at")
+                                .ok()
+                                .flatten()
+                        })
+                        .and_then(|v| parse_dt(&v).ok())
+                });
+            let ready_at = s_ready_at
+                .or_else(|| device.as_ref().and_then(|d| d.ready_at))
+                .or_else(|| {
+                    outcome_row
+                        .as_ref()
+                        .and_then(|r| r.try_get::<Option<String>, _>("ready_at").ok().flatten())
+                        .and_then(|v| parse_dt(&v).ok())
+                });
+            let committed_at = s_committed_at
+                .or_else(|| device.as_ref().and_then(|d| d.enrolled_at))
+                .or_else(|| {
+                    outcome_row
+                        .as_ref()
+                        .and_then(|r| {
+                            r.try_get::<Option<String>, _>("committed_at")
+                                .ok()
+                                .flatten()
+                        })
+                        .and_then(|v| parse_dt(&v).ok())
+                });
+
+            if let Some(post_stage) = stage {
+                let device_id = s_device_id
+                    .or_else(|| device.as_ref().map(|d| d.id.clone()))
+                    .or_else(|| {
+                        outcome_row.as_ref().and_then(|r| {
+                            r.try_get::<Option<String>, _>("device_id").ok().flatten()
+                        })
+                    });
+                let effective_gen = s_committed_gen
+                    .map(|g| g.max(1) as u64)
+                    .or_else(|| device.as_ref().and_then(|d| d.pairing_generation))
+                    .unwrap_or(current_gen);
+                let reason = match post_stage {
+                    PairingPostCommitStage::Ready => {
+                        Some("device completed authenticated reconnect".to_string())
+                    }
+                    PairingPostCommitStage::DeviceAcknowledged => {
+                        Some("device cryptographically acknowledged enrollment".to_string())
+                    }
+                    PairingPostCommitStage::EnrollmentCommitted => {
+                        Some("device enrollment committed".to_string())
+                    }
+                };
+                return Ok(Some(ConnectPairingOutcomeSnapshot {
+                    pairing_session_id: pairing_session_id.to_string(),
+                    session_generation: effective_gen,
+                    status: "enrolled".to_string(),
+                    approved: true,
+                    enrolled: true,
+                    cancelled: false,
+                    expired: false,
+                    reason,
+                    cause: None,
+                    device_id,
+                    post_commit_stage: Some(post_stage),
+                    device_acknowledged: post_stage.is_acknowledged_or_ready(),
+                    ready: post_stage == PairingPostCommitStage::Ready,
+                    committed_at,
+                    acknowledged_at: ack_at,
+                    ready_at,
+                    resolved_at: committed_at,
+                }));
+            }
+
+            if s_cancelled.is_some() {
+                return Ok(Some(ConnectPairingOutcomeSnapshot {
+                    pairing_session_id: pairing_session_id.to_string(),
+                    session_generation: current_gen,
+                    status: "cancelled".to_string(),
+                    approved: false,
+                    enrolled: false,
+                    cancelled: true,
+                    expired: false,
+                    reason: Some("pairing cancelled by owner".to_string()),
+                    cause: Some("cancelled".to_string()),
+                    device_id: None,
+                    post_commit_stage: None,
+                    device_acknowledged: false,
+                    ready: false,
+                    committed_at: None,
+                    acknowledged_at: None,
+                    ready_at: None,
+                    resolved_at: s_cancelled,
+                }));
+            }
+
+            if let Some(crow) = cancel_row.as_ref() {
+                let cgen = crow.try_get::<i64, _>("session_generation")?.max(1) as u64;
+                if cgen == current_gen {
+                    let status: String = crow.try_get("status")?;
+                    let cancelled = status == "cancelled";
+                    let expired = status == "expired";
+                    return Ok(Some(ConnectPairingOutcomeSnapshot {
+                        pairing_session_id: pairing_session_id.to_string(),
+                        session_generation: current_gen,
+                        status,
+                        approved: false,
+                        enrolled: false,
+                        cancelled,
+                        expired,
+                        reason: crow.try_get("reason")?,
+                        cause: crow.try_get("cause")?,
+                        device_id: None,
+                        post_commit_stage: None,
+                        device_acknowledged: false,
+                        ready: false,
+                        committed_at: None,
+                        acknowledged_at: None,
+                        ready_at: None,
+                        resolved_at: parse_opt_dt(crow.try_get("cancelled_at")?)?,
+                    }));
+                }
+            }
+
+            if let Some(term_outcome) = s_term_outcome {
+                if s_term_gen.is_none_or(|g| g.max(1) as u64 == current_gen) {
+                    return Ok(Some(ConnectPairingOutcomeSnapshot {
+                        pairing_session_id: pairing_session_id.to_string(),
+                        session_generation: current_gen,
+                        cancelled: term_outcome == "cancelled",
+                        expired: term_outcome == "expired",
+                        status: term_outcome,
+                        approved: false,
+                        enrolled: false,
+                        reason: s_term_reason,
+                        cause: s_term_cause,
+                        device_id: None,
+                        post_commit_stage: None,
+                        device_acknowledged: false,
+                        ready: false,
+                        committed_at: None,
+                        acknowledged_at: None,
+                        ready_at: None,
+                        resolved_at: s_term_at,
+                    }));
+                }
+            }
+
+            if let Some(item) = self
+                .db
+                .get_device_pairing_terminal_outcome_for_generation(
+                    pairing_session_id,
+                    Some(current_gen),
+                )
+                .await?
+            {
+                if let Some(snapshot) =
+                    snapshot_from_attention_item(pairing_session_id, current_gen, &item)
+                {
+                    return Ok(Some(snapshot));
+                }
+            }
+
+            if s_expires_at <= Utc::now() {
+                return Ok(Some(ConnectPairingOutcomeSnapshot {
+                    pairing_session_id: pairing_session_id.to_string(),
+                    session_generation: current_gen,
+                    status: "expired".to_string(),
+                    approved: false,
+                    enrolled: false,
+                    cancelled: false,
+                    expired: true,
+                    reason: Some("pairing session expired".to_string()),
+                    cause: Some("expired".to_string()),
+                    device_id: None,
+                    post_commit_stage: None,
+                    device_acknowledged: false,
+                    ready: false,
+                    committed_at: None,
+                    acknowledged_at: None,
+                    ready_at: None,
+                    resolved_at: Some(s_expires_at),
+                }));
+            }
+
+            return Ok(None);
+        }
+
+        // Fallback for callers/tests without a `connect_pairing_sessions` row.
+        if let Some(dev) = device {
+            let stage = dev
+                .pairing_stage
+                .unwrap_or(PairingPostCommitStage::EnrollmentCommitted);
+            return Ok(Some(ConnectPairingOutcomeSnapshot {
+                pairing_session_id: pairing_session_id.to_string(),
+                session_generation: dev.pairing_generation.unwrap_or(1),
+                status: "enrolled".to_string(),
+                approved: true,
+                enrolled: true,
+                cancelled: false,
+                expired: false,
+                reason: Some("device enrollment committed".to_string()),
+                cause: None,
+                device_id: Some(dev.id),
+                post_commit_stage: Some(stage),
+                device_acknowledged: stage.is_acknowledged_or_ready(),
+                ready: stage == PairingPostCommitStage::Ready,
+                committed_at: dev.enrolled_at,
+                acknowledged_at: dev.acknowledged_at,
+                ready_at: dev.ready_at,
+                resolved_at: dev.enrolled_at,
+            }));
+        }
+
+        if let Some(item) = self
+            .db
+            .get_device_pairing_terminal_outcome(pairing_session_id)
+            .await?
+        {
+            return Ok(snapshot_from_attention_item(pairing_session_id, 1, &item));
+        }
+
+        Ok(None)
     }
 
     // ---------------- sessions/routes/linked environments ----------------
@@ -1463,6 +3123,14 @@ pub struct ConnectDeviceRecord {
     pub paired_via: String,
     pub enrolled_at: Option<DateTime<Utc>>,
     pub pairing_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_stage: Option<PairingPostCommitStage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acknowledged_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_at: Option<DateTime<Utc>>,
     pub last_seen_at: Option<DateTime<Utc>>,
     pub expires_at: Option<DateTime<Utc>>,
     pub revoked_at: Option<DateTime<Utc>>,
@@ -1573,7 +3241,92 @@ pub struct PushOutboxRow {
     pub run_after: DateTime<Utc>,
 }
 
+fn snapshot_from_attention_item(
+    pairing_session_id: &str,
+    default_generation: u64,
+    item: &opensui_protocol::AttentionItem,
+) -> Option<ConnectPairingOutcomeSnapshot> {
+    let payload = item.resolution_payload.as_ref()?;
+    let bool_key = |key: &str| payload.get(key).and_then(|v| v.as_bool()) == Some(true);
+    let str_key = |key: &str| payload.get(key).and_then(|v| v.as_str());
+    let generation = item
+        .context
+        .as_ref()
+        .and_then(|ctx| ctx.get("session_generation"))
+        .and_then(|v| v.as_u64())
+        .or_else(|| payload.get("session_generation").and_then(|v| v.as_u64()))
+        .unwrap_or(default_generation)
+        .max(1);
+    let device_id = item
+        .context
+        .as_ref()
+        .and_then(|ctx| ctx.get("device_id"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let enrolled = bool_key("enrolled");
+    let expired = bool_key("expired") || str_key("cause") == Some("expired");
+    let cancelled = bool_key("cancelled") || str_key("cause") == Some("cancelled");
+    let approved = bool_key("approved") || str_key("choice") == Some("Approve pairing");
+    let post_commit_stage = if enrolled {
+        str_key("post_commit_stage")
+            .and_then(PairingPostCommitStage::parse)
+            .or(Some(PairingPostCommitStage::EnrollmentCommitted))
+    } else {
+        None
+    };
+    let status = if cancelled {
+        "cancelled"
+    } else if expired {
+        "expired"
+    } else if enrolled {
+        "enrolled"
+    } else if str_key("choice") == Some("Reject pairing") || str_key("cause") == Some("rejected") {
+        "rejected"
+    } else if payload.get("enrolled").and_then(|v| v.as_bool()) == Some(false) {
+        if str_key("cause") == Some("disconnected")
+            || str_key("reason") == Some("the phone disconnected before pairing finished")
+        {
+            "disconnected"
+        } else {
+            "failed"
+        }
+    } else if approved {
+        "approved"
+    } else {
+        return None;
+    };
+    Some(ConnectPairingOutcomeSnapshot {
+        pairing_session_id: pairing_session_id.to_string(),
+        session_generation: generation,
+        status: status.to_string(),
+        approved,
+        enrolled,
+        cancelled,
+        expired,
+        reason: str_key("reason").map(str::to_string),
+        cause: str_key("cause").map(str::to_string),
+        device_id,
+        post_commit_stage,
+        device_acknowledged: post_commit_stage
+            .is_some_and(PairingPostCommitStage::is_acknowledged_or_ready),
+        ready: post_commit_stage == Some(PairingPostCommitStage::Ready),
+        committed_at: str_key("committed_at").and_then(|s| parse_dt(s).ok()),
+        acknowledged_at: str_key("acknowledged_at").and_then(|s| parse_dt(s).ok()),
+        ready_at: str_key("ready_at").and_then(|s| parse_dt(s).ok()),
+        resolved_at: item.resolved_at,
+    })
+}
+
 fn row_to_device(row: sqlx::sqlite::SqliteRow) -> ConnectResult<ConnectDeviceRecord> {
+    let pairing_generation = row
+        .try_get::<Option<i64>, _>("pairing_generation")?
+        .map(|v| v.max(1) as u64);
+    let pairing_stage = row
+        .try_get::<Option<String>, _>("pairing_stage")?
+        .as_deref()
+        .and_then(PairingPostCommitStage::parse);
+    let acknowledged_at = parse_opt_dt(row.try_get("acknowledged_at")?)?;
+    let ready_at = parse_opt_dt(row.try_get("ready_at")?)?;
     Ok(ConnectDeviceRecord {
         id: row.try_get("id")?,
         environment_id: row.try_get("environment_id")?,
@@ -1589,6 +3342,10 @@ fn row_to_device(row: sqlx::sqlite::SqliteRow) -> ConnectResult<ConnectDeviceRec
         paired_via: row.try_get("paired_via")?,
         enrolled_at: parse_opt_dt(row.try_get("enrolled_at")?)?,
         pairing_session_id: row.try_get("pairing_session_id")?,
+        pairing_generation,
+        pairing_stage,
+        acknowledged_at,
+        ready_at,
         last_seen_at: parse_opt_dt(row.try_get("last_seen_at")?)?,
         expires_at: parse_opt_dt(row.try_get("expires_at")?)?,
         revoked_at: parse_opt_dt(row.try_get("revoked_at")?)?,
@@ -2194,5 +3951,152 @@ mod tests {
         .unwrap();
         assert_eq!(devices, 0);
         assert_eq!(sessions, 0);
+    }
+
+    #[tokio::test]
+    async fn generation_guarded_cancellation_and_cryptographic_ack_ready_flow_in_sqlite() {
+        let repo = repo().await;
+        let device_key = crate::IdentityKeypair::generate();
+        let tx_hash_b64 = crate::identity::encode_b64u(&[11u8; 32]);
+        let session_id = "sess_phase2_sqlite";
+        let secret_psk_sentinel = "SENSITIVE_PSK_SHOULD_NEVER_PERSIST";
+
+        repo.insert_pairing_session_metadata_with_id(
+            session_id,
+            NewPairingSessionMetadata {
+                environment_id: "env_phase2".into(),
+                code_hash: None,
+                lookup_key_hash: Some("lookup_hash_nonsecret".into()),
+                psk_secret_ref: "memory://pairing-psk/opaque-ref".into(),
+                routes: serde_json::json!([]),
+                scopes: vec!["task-delegate".into()],
+                requires_approval: true,
+                expires_at: Utc::now() + chrono::Duration::minutes(10),
+            },
+            1,
+        )
+        .await
+        .unwrap();
+
+        let gen2 = repo
+            .advance_pairing_session_generation(session_id, "retry-gen2")
+            .await
+            .unwrap();
+        assert_eq!(gen2, 2);
+
+        // Older generation 1 cancellation is a deterministic no-op in SQLite.
+        let stale_cancel = repo
+            .cancel_pairing_session_for_generation(session_id, Some(1), "stale-cancel-1")
+            .await
+            .unwrap();
+        assert!(stale_cancel.stale_generation);
+        assert_eq!(stale_cancel.session_generation, 2);
+
+        // Commit generation 2 remote enrollment.
+        let mut dev = new_device("dev:phase2-fp");
+        dev.environment_id = "env_phase2".into();
+        dev.pairing_session_id = Some(session_id.into());
+        dev.signing_public_key = device_key.signing_public_key_b64();
+        dev.signing_key_fingerprint = device_key.signing_fingerprint();
+        dev.noise_public_key = device_key.noise_public_key_b64();
+        dev.paired_via = "remote-noise-xxpsk3".into();
+        let mut sess = atomic_enrollment_session();
+        sess.device_id = "dev_phase2".into();
+        sess.environment_id = "env_phase2".into();
+        sess.transcript_hash = tx_hash_b64.clone();
+
+        let persisted = repo
+            .persist_trusted_device_enrollment_with_outcome_and_generation(
+                "dev_phase2",
+                dev,
+                sess,
+                None,
+                Some(2),
+                Some(&tx_hash_b64),
+                Some("commit-gen2"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(persisted.session_generation, 2);
+        assert_eq!(
+            persisted.post_commit_stage,
+            PairingPostCommitStage::EnrollmentCommitted
+        );
+
+        // Stale gen-1 cancellation arriving after commit is still a no-op and preserves floor.
+        let post_commit_cancel = repo
+            .cancel_pairing_session_for_generation(session_id, Some(1), "late-stale-cancel")
+            .await
+            .unwrap();
+        assert!(post_commit_cancel.stale_generation);
+        assert!(post_commit_cancel.enrollment_committed);
+        assert_eq!(
+            post_commit_cancel.post_commit_stage,
+            Some(PairingPostCommitStage::EnrollmentCommitted)
+        );
+
+        // Tampered ack or wrong signer fails closed.
+        let wrong_signer = crate::IdentityKeypair::generate();
+        let bad_ack =
+            DevicePairingAckV1::sign(&wrong_signer, "dev_phase2", session_id, 2, &tx_hash_b64);
+        assert!(repo
+            .verify_and_record_device_acknowledgement(session_id, &bad_ack, "ack-bad")
+            .await
+            .is_err());
+
+        let valid_ack =
+            DevicePairingAckV1::sign(&device_key, "dev_phase2", session_id, 2, &tx_hash_b64);
+        let ack_outcome = repo
+            .verify_and_record_device_acknowledgement(session_id, &valid_ack, "ack-ok")
+            .await
+            .unwrap();
+        assert!(!ack_outcome.idempotent_replay);
+        assert_eq!(
+            ack_outcome.post_commit_stage,
+            PairingPostCommitStage::DeviceAcknowledged
+        );
+
+        // Replay is idempotent.
+        let replay = repo
+            .verify_and_record_device_acknowledgement(session_id, &valid_ack, "ack-replay")
+            .await
+            .unwrap();
+        assert!(replay.idempotent_replay);
+        assert_eq!(
+            replay.post_commit_stage,
+            PairingPostCommitStage::DeviceAcknowledged
+        );
+
+        // First authenticated reconnect promotes to ready, and replay of ack never downgrades ready.
+        let ready = repo
+            .mark_pairing_ready_for_reconnect("dev_phase2", "csess_ready_1", Some(2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ready.post_commit_stage, PairingPostCommitStage::Ready);
+        let replay_after_ready = repo
+            .verify_and_record_device_acknowledgement(session_id, &valid_ack, "ack-after-ready")
+            .await
+            .unwrap();
+        assert_eq!(
+            replay_after_ready.post_commit_stage,
+            PairingPostCommitStage::Ready
+        );
+
+        let snapshot = repo
+            .pairing_outcome_snapshot(session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.session_generation, 2);
+        assert_eq!(
+            snapshot.post_commit_stage,
+            Some(PairingPostCommitStage::Ready)
+        );
+        assert!(snapshot.device_acknowledged);
+        assert!(snapshot.ready);
+        let serialized = format!("{snapshot:?}");
+        assert!(!serialized.contains(secret_psk_sentinel));
+        assert!(!serialized.contains(&tx_hash_b64));
     }
 }

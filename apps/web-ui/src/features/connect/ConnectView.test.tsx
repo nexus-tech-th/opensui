@@ -620,6 +620,50 @@ describe('honest companion pairing', () => {
     expect(screen.getByText('Just paired')).toBeTruthy();
     expect(daemon.callsTo('GET', '/api/connect/pairing/sess_pair/outcome').length).toBeGreaterThan(0);
   });
+
+  it('distinguishes enrollment_committed from device_acknowledged and ready in ConnectView', async () => {
+    const item = pairingAttention({
+      resolved_at: new Date().toISOString(),
+      resolution_payload: {
+        choice: 'Approve pairing',
+        approved: true,
+        enrolled: true,
+        session_generation: 1,
+        post_commit_stage: 'enrollment_committed',
+        reason: 'device enrollment committed',
+      },
+    });
+    daemon.data.attention = [item];
+    const harness = await renderConnect();
+    vi.useFakeTimers();
+    await startPairing();
+    await flushTimers();
+    daemon.data.devices = [device({ pairing_generation: 1, pairing_stage: 'enrollment_committed' })];
+    await flushTimers(3_100);
+    // Still waiting for phone ack while enrollment_committed is the recovery floor.
+    expect(harness.value().state.activePairing?.postCommitStage).toBe('enrollment_committed');
+    expect(screen.getByText(/Enrollment committed on host/)).toBeTruthy();
+    expect(screen.getByText('committed — awaiting phone')).toBeTruthy();
+
+    // Phone cryptographic acknowledgement settles the pairing flow and shows acknowledged badge.
+    daemon.data.devices = [device({ pairing_generation: 1, pairing_stage: 'device_acknowledged' })];
+    await flushTimers(3_100);
+    expect(harness.value().state.activePairing).toBeNull();
+    expect(harness.value().state.pairingEnd?.reason).toBe('paired');
+    expect(harness.value().state.pairingEnd?.postCommitStage).toBe('device_acknowledged');
+    expect(screen.getByText('Device paired — acknowledged')).toBeTruthy();
+
+    // First authenticated reconnect promotes the device badge to ready.
+    await act(async () => {
+      await harness.value().refreshConnectDevices();
+    });
+    daemon.data.devices = [device({ pairing_generation: 1, pairing_stage: 'ready' })];
+    await act(async () => {
+      await harness.value().refreshConnectDevices();
+    });
+    expect(screen.getByText('Device paired')).toBeTruthy();
+    expect(screen.getByText('ready')).toBeTruthy();
+  });
 });
 
 describe('paired device revocation', () => {

@@ -1130,6 +1130,7 @@ export function createFakeDaemon() {
               : payload?.expired === true ? 'expired'
                 : payload?.choice === 'Approve pairing' ? 'approved' : 'failed';
       const context = item?.context as Record<string, unknown> | null | undefined;
+      const postCommitStage = typeof payload?.post_commit_stage === 'string' ? payload.post_commit_stage : null;
       return json({
         session_id: sessionId,
         status: state,
@@ -1141,6 +1142,11 @@ export function createFakeDaemon() {
         created_at: item?.created_at ?? null,
         resolved_at: item?.resolved_at ?? null,
         expires_at: context?.expires_at ?? null,
+        ...(typeof payload?.session_generation === 'number' ? { session_generation: payload.session_generation } : {}),
+        ...(postCommitStage ? { post_commit_stage: postCommitStage } : {}),
+        ...(typeof payload?.enrolled === 'boolean' ? { enrollment_committed: payload.enrolled } : {}),
+        ...(typeof payload?.device_acknowledged === 'boolean' ? { device_acknowledged: payload.device_acknowledged } : {}),
+        ...(typeof payload?.ready === 'boolean' ? { ready: payload.ready } : {}),
       });
     }
 

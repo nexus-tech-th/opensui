@@ -3701,6 +3701,12 @@ impl Database {
                 serde_json::json!(deadline.to_rfc3339()),
             );
         }
+        let session_generation = context
+            .as_ref()
+            .and_then(|value| value.get("session_generation"))
+            .and_then(|value| value.as_u64())
+            .map(|value| value.max(1) as i64)
+            .unwrap_or(1);
         let context_json = context.as_ref().map(serde_json::to_string).transpose()?;
 
         let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
@@ -3708,10 +3714,18 @@ impl Database {
             r#"
             SELECT 1 FROM connect_pairing_sessions
             WHERE id = ?
+              AND session_generation = ?
               AND cancelled_at IS NULL
               AND consumed_at IS NULL
               AND remaining_uses > 0
+              AND committed_generation IS NULL
+              AND post_commit_stage IS NULL
               AND julianday(expires_at) > julianday(?)
+              AND NOT EXISTS (
+                SELECT 1 FROM connect_pairing_cancellations cpc
+                WHERE cpc.pairing_session_id = connect_pairing_sessions.id
+                  AND cpc.session_generation = connect_pairing_sessions.session_generation
+              )
               AND NOT EXISTS (
                 SELECT 1 FROM connect_devices
                 WHERE connect_devices.pairing_session_id = connect_pairing_sessions.id
@@ -3720,12 +3734,14 @@ impl Database {
                 SELECT 1 FROM attention_items
                 WHERE attention_items.kind = 'DEVICE_PAIRING'
                   AND json_extract(attention_items.context_json, '$.pairing_session_id') = connect_pairing_sessions.id
+                  AND COALESCE(CAST(json_extract(attention_items.context_json, '$.session_generation') AS INTEGER), 1) = connect_pairing_sessions.session_generation
                   AND json_extract(attention_items.resolution_payload, '$.enrolled') = 1
               )
             LIMIT 1
             "#,
         )
         .bind(&pairing_session_id)
+        .bind(session_generation)
         .bind(now.to_rfc3339())
         .fetch_optional(&mut *tx)
         .await?;
@@ -3911,12 +3927,25 @@ impl Database {
               AND julianday(json_extract(context_json, '$.expires_at')) > julianday(?)
               AND (
                 json_extract(?, '$.choice') != 'Approve pairing'
-                OR NOT EXISTS (
-                  SELECT 1 FROM attention_items other
-                  WHERE other.id != attention_items.id
-                    AND other.kind = 'DEVICE_PAIRING'
-                    AND json_extract(other.context_json, '$.pairing_session_id') = json_extract(attention_items.context_json, '$.pairing_session_id')
-                    AND json_extract(other.resolution_payload, '$.choice') = 'Approve pairing'
+                OR (
+                  NOT EXISTS (
+                    SELECT 1 FROM connect_pairing_sessions cps
+                    WHERE cps.id = json_extract(attention_items.context_json, '$.pairing_session_id')
+                      AND (
+                        cps.session_generation != COALESCE(CAST(json_extract(attention_items.context_json, '$.session_generation') AS INTEGER), 1)
+                        OR cps.cancelled_at IS NOT NULL
+                        OR cps.committed_generation IS NOT NULL
+                        OR julianday(cps.expires_at) <= julianday(?)
+                      )
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM attention_items other
+                    WHERE other.id != attention_items.id
+                      AND other.kind = 'DEVICE_PAIRING'
+                      AND json_extract(other.context_json, '$.pairing_session_id') = json_extract(attention_items.context_json, '$.pairing_session_id')
+                      AND COALESCE(CAST(json_extract(other.context_json, '$.session_generation') AS INTEGER), 1) = COALESCE(CAST(json_extract(attention_items.context_json, '$.session_generation') AS INTEGER), 1)
+                      AND json_extract(other.resolution_payload, '$.choice') = 'Approve pairing'
+                  )
                 )
               )
             RETURNING *
@@ -3927,6 +3956,7 @@ impl Database {
         .bind(attention_id)
         .bind(&now)
         .bind(&res_s)
+        .bind(&now)
         .fetch_optional(&mut *tx)
         .await?;
         let Some(primary) = primary else {
@@ -3938,6 +3968,11 @@ impl Database {
         let mut siblings = Vec::new();
         if resolution.get("choice").and_then(|v| v.as_str()) == Some("Approve pairing") {
             let sibling = serde_json::json!({"approved":false,"reason":"another request for this session was approved","cause":"paired_elsewhere","sibling":true}).to_string();
+            let context_str = item
+                .context
+                .as_ref()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "null".into());
             let rows = sqlx::query(
                 r#"
                 UPDATE attention_items
@@ -3946,13 +3981,15 @@ impl Database {
                   AND resolved_at IS NULL
                   AND id != ?
                   AND json_extract(context_json, '$.pairing_session_id') = json_extract(?, '$.pairing_session_id')
+                  AND COALESCE(CAST(json_extract(context_json, '$.session_generation') AS INTEGER), 1) = COALESCE(CAST(json_extract(?, '$.session_generation') AS INTEGER), 1)
                 RETURNING *
                 "#,
             )
             .bind(&now)
             .bind(sibling)
             .bind(attention_id)
-            .bind(item.context.as_ref().map(|c| c.to_string()).unwrap_or_else(|| "null".into()))
+            .bind(&context_str)
+            .bind(&context_str)
             .fetch_all(&mut *tx)
             .await?;
             siblings = rows
@@ -4109,12 +4146,22 @@ impl Database {
         enrolled: bool,
         reason: &str,
     ) -> DbResult<Option<AttentionItem>> {
-        let payload = serde_json::json!({
-            "choice": "Approve pairing",
-            "approved": true,
-            "enrolled": enrolled,
-            "reason": reason,
-        });
+        let payload = if enrolled {
+            serde_json::json!({
+                "choice": "Approve pairing",
+                "approved": true,
+                "enrolled": true,
+                "post_commit_stage": "enrollment_committed",
+                "reason": reason,
+            })
+        } else {
+            serde_json::json!({
+                "choice": "Approve pairing",
+                "approved": true,
+                "enrolled": false,
+                "reason": reason,
+            })
+        };
         let row = sqlx::query(
             r#"
             UPDATE attention_items
@@ -4173,19 +4220,58 @@ impl Database {
         &self,
         session_id: &str,
     ) -> DbResult<Option<AttentionItem>> {
-        let rows = sqlx::query(
-            r#"
-            SELECT * FROM attention_items
-            WHERE kind = 'DEVICE_PAIRING'
-              AND resolved_at IS NOT NULL
-              AND json_extract(context_json, '$.pairing_session_id') = ?
-            ORDER BY resolved_at DESC
-            LIMIT 32
-            "#,
+        let session_generation: Option<i64> = sqlx::query_scalar(
+            "SELECT session_generation FROM connect_pairing_sessions WHERE id = ?",
         )
         .bind(session_id)
-        .fetch_all(self.pool())
+        .fetch_optional(self.pool())
         .await?;
+        self.get_device_pairing_terminal_outcome_for_generation(
+            session_id,
+            session_generation.map(|gen| gen.max(1) as u64),
+        )
+        .await
+    }
+
+    /// Generation-scoped causal terminal outcome lookup. When `session_generation` is provided,
+    /// superseded items from earlier generations are excluded so an older cancellation or failure
+    /// can never mask a newer generation's outcome.
+    pub async fn get_device_pairing_terminal_outcome_for_generation(
+        &self,
+        session_id: &str,
+        session_generation: Option<u64>,
+    ) -> DbResult<Option<AttentionItem>> {
+        let rows = if let Some(gen) = session_generation {
+            sqlx::query(
+                r#"
+                SELECT * FROM attention_items
+                WHERE kind = 'DEVICE_PAIRING'
+                  AND resolved_at IS NOT NULL
+                  AND json_extract(context_json, '$.pairing_session_id') = ?
+                  AND COALESCE(CAST(json_extract(context_json, '$.session_generation') AS INTEGER), 1) = ?
+                ORDER BY resolved_at DESC
+                LIMIT 32
+                "#,
+            )
+            .bind(session_id)
+            .bind(gen as i64)
+            .fetch_all(self.pool())
+            .await?
+        } else {
+            sqlx::query(
+                r#"
+                SELECT * FROM attention_items
+                WHERE kind = 'DEVICE_PAIRING'
+                  AND resolved_at IS NOT NULL
+                  AND json_extract(context_json, '$.pairing_session_id') = ?
+                ORDER BY resolved_at DESC
+                LIMIT 32
+                "#,
+            )
+            .bind(session_id)
+            .fetch_all(self.pool())
+            .await?
+        };
         let items = rows
             .into_iter()
             .map(row_to_attention)
@@ -4221,21 +4307,53 @@ impl Database {
         except_id: Option<&str>,
         resolution: serde_json::Value,
     ) -> DbResult<Vec<AttentionItem>> {
-        let mut tx = self.pool().begin().await?;
-        let ids: Vec<String> = sqlx::query_scalar(
-            r#"
-            SELECT id FROM attention_items
-            WHERE kind = 'DEVICE_PAIRING'
-              AND resolved_at IS NULL
-              AND json_extract(context_json, '$.pairing_session_id') = ?
-              AND (? IS NULL OR id != ?)
-            "#,
+        self.resolve_open_device_pairing_siblings_for_generation(
+            session_id, None, except_id, resolution,
         )
-        .bind(session_id)
-        .bind(except_id)
-        .bind(except_id)
-        .fetch_all(&mut *tx)
-        .await?;
+        .await
+    }
+
+    pub async fn resolve_open_device_pairing_siblings_for_generation(
+        &self,
+        session_id: &str,
+        session_generation: Option<u64>,
+        except_id: Option<&str>,
+        resolution: serde_json::Value,
+    ) -> DbResult<Vec<AttentionItem>> {
+        let mut tx = self.pool().begin().await?;
+        let ids: Vec<String> = if let Some(gen) = session_generation {
+            sqlx::query_scalar(
+                r#"
+                SELECT id FROM attention_items
+                WHERE kind = 'DEVICE_PAIRING'
+                  AND resolved_at IS NULL
+                  AND json_extract(context_json, '$.pairing_session_id') = ?
+                  AND COALESCE(CAST(json_extract(context_json, '$.session_generation') AS INTEGER), 1) = ?
+                  AND (? IS NULL OR id != ?)
+                "#,
+            )
+            .bind(session_id)
+            .bind(gen as i64)
+            .bind(except_id)
+            .bind(except_id)
+            .fetch_all(&mut *tx)
+            .await?
+        } else {
+            sqlx::query_scalar(
+                r#"
+                SELECT id FROM attention_items
+                WHERE kind = 'DEVICE_PAIRING'
+                  AND resolved_at IS NULL
+                  AND json_extract(context_json, '$.pairing_session_id') = ?
+                  AND (? IS NULL OR id != ?)
+                "#,
+            )
+            .bind(session_id)
+            .bind(except_id)
+            .bind(except_id)
+            .fetch_all(&mut *tx)
+            .await?
+        };
         let now = Utc::now().to_rfc3339();
         let res_s = serde_json::to_string(&resolution)?;
         let rows = sqlx::query(

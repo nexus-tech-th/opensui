@@ -1104,6 +1104,10 @@ pub fn build_router_with_access(
             get(get_connect_pairing_outcome),
         )
         .route(
+            "/api/connect/pairing/{session_id}/ack",
+            post(acknowledge_connect_pairing),
+        )
+        .route(
             "/api/connect/pairing/{session_id}/cancel",
             post(cancel_connect_pairing),
         )
@@ -2568,15 +2572,11 @@ async fn resolve_attention(
         )
     } else {
         if existing_kind == Some(AttentionKind::DevicePairing) {
-            let db = state.engine.db().clone();
-            let claim_engine = Arc::clone(&state.engine);
-            db.resolve_device_pairing_attention_item_with_claim_hook(
-                &attention_id,
-                redacted.clone(),
-                claim_engine.pairing_approval_claim_hook(),
-            )
-            .await
-            .map_err(|e| api_err(&state, e))?
+            state
+                .engine
+                .resolve_device_pairing_attention(&attention_id, redacted.clone())
+                .await
+                .map_err(|e| api_err(&state, e))?
         } else {
             (
                 state
@@ -4556,11 +4556,20 @@ fn api_err(state: &AppState, err: impl std::fmt::Display) -> (StatusCode, String
     } else if lower.contains("not found") || lower.contains("notfound") {
         StatusCode::NOT_FOUND
     } else if lower.contains("already resolved")
+        || lower.contains("already committed")
+        || lower.contains("already consumed")
+        || lower.contains("already cancelled")
+        || lower.contains("already ended")
+        || lower.contains("stale generation")
+        || lower.contains("no longer eligible")
         || lower.contains("conflict")
         || lower.contains("unique constraint")
     {
         StatusCode::CONFLICT
-    } else if lower.contains("invalid")
+    } else if lower.contains("device pairing acknowledgement") && lower.contains("signature") {
+        StatusCode::FORBIDDEN
+    } else if lower.contains("device pairing acknowledgement")
+        || lower.contains("invalid")
         || lower.contains("validation failed")
         || lower.contains("playbook error:")
         || lower.contains("cannot")
@@ -4831,13 +4840,56 @@ async fn start_connect_pairing(
     Ok((StatusCode::CREATED, Json(dto)))
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+struct CancelPairingQuery {
+    session_generation: Option<u64>,
+    correlation_id: Option<String>,
+}
+
 async fn cancel_connect_pairing(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<CancelPairingQuery>,
+    body: axum::body::Bytes,
+) -> ApiResult<impl IntoResponse> {
+    let parsed_body = if body.is_empty() {
+        None
+    } else {
+        serde_json::from_slice::<Value>(&body).ok()
+    };
+    let expected_generation = query.session_generation.or_else(|| {
+        parsed_body
+            .as_ref()
+            .and_then(|v| v.get("session_generation"))
+            .and_then(Value::as_u64)
+    });
+    let correlation_id = query.correlation_id.or_else(|| {
+        parsed_body
+            .as_ref()
+            .and_then(|v| v.get("correlation_id"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    });
+    state
+        .engine
+        .cancel_connect_pairing_for_generation(
+            &session_id,
+            expected_generation,
+            correlation_id.as_deref(),
+        )
+        .await
+        .map(Json)
+        .map_err(|e| api_err(&state, e))
+}
+
+async fn acknowledge_connect_pairing(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Json(body): Json<Value>,
 ) -> ApiResult<impl IntoResponse> {
     state
         .engine
-        .cancel_connect_pairing(&session_id)
+        .acknowledge_connect_pairing_json(&session_id, &body)
         .await
         .map(Json)
         .map_err(|e| api_err(&state, e))
@@ -4847,71 +4899,12 @@ async fn get_connect_pairing_outcome(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
-    let item = state
+    state
         .engine
-        .db()
-        .get_device_pairing_terminal_outcome(&session_id)
+        .connect_pairing_outcome(&session_id)
         .await
-        .map_err(|e| api_err(&state, e))?;
-    let payload = item
-        .as_ref()
-        .and_then(|item| item.resolution_payload.clone());
-    let record = payload.as_ref().and_then(|payload| payload.as_object());
-    let get = |key: &str| record.and_then(|record| record.get(key));
-    let state_name = if item.is_none() {
-        "pending"
-    } else if get("cancelled").and_then(Value::as_bool) == Some(true)
-        || get("cause").and_then(Value::as_str) == Some("cancelled")
-    {
-        "cancelled"
-    } else if get("enrolled").and_then(Value::as_bool) == Some(true) {
-        "enrolled"
-    } else if get("expired").and_then(Value::as_bool) == Some(true)
-        || get("cause").and_then(Value::as_str) == Some("expired")
-    {
-        "expired"
-    } else if get("enrolled").and_then(Value::as_bool) == Some(false) {
-        if get("reason").and_then(Value::as_str)
-            == Some("the phone disconnected before pairing finished")
-            || get("cause").and_then(Value::as_str) == Some("disconnected")
-        {
-            "disconnected"
-        } else {
-            "failed"
-        }
-    } else if get("choice").and_then(Value::as_str) == Some("Reject pairing") {
-        "rejected"
-    } else if get("choice").and_then(Value::as_str) == Some("Approve pairing") {
-        "approved"
-    } else {
-        "failed"
-    };
-    if item.is_none() {
-        if let Some(recovery) = state
-            .engine
-            .connect_pairing_session_recovery(&session_id)
-            .await
-            .map_err(|e| api_err(&state, e))?
-        {
-            return Ok(Json(recovery));
-        }
-    }
-    // Terminal recovery is a narrow DTO, not a serialized attention row. Approval summaries embed
-    // the pairwise SAS for the interactive ceremony and contexts may carry verification metadata;
-    // neither belongs in a replayable recovery response.
-    let context = item.as_ref().and_then(|item| item.context.as_ref());
-    Ok(Json(json!({
-        "session_id": session_id,
-        "status": state_name,
-        "reason": get("reason").and_then(Value::as_str),
-        "cause": get("cause").and_then(Value::as_str),
-        "sibling": get("sibling").and_then(Value::as_bool).unwrap_or(false),
-        "device_id": context.and_then(|context| context.get("device_id")).and_then(Value::as_str),
-        "attention_id": item.as_ref().map(|item| item.id.as_str()),
-        "created_at": item.as_ref().map(|item| item.created_at.to_rfc3339()),
-        "resolved_at": item.as_ref().and_then(|item| item.resolved_at).map(|resolved| resolved.to_rfc3339()),
-        "expires_at": context.and_then(|context| context.get("expires_at")).and_then(Value::as_str),
-    })))
+        .map(Json)
+        .map_err(|e| api_err(&state, e))
 }
 
 async fn list_connect_devices(State(state): State<AppState>) -> ApiResult<impl IntoResponse> {

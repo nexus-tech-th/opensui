@@ -5,7 +5,9 @@ use std::time::Duration;
 use opensui_connect::identity::{
     DeviceIdentityV1, DevicePlatform, IdentityKeypair, RevocationRecord,
 };
-use opensui_connect::pairing::{parse_pairing_qr_uri, PairingEngine, PairingSessionConfig};
+use opensui_connect::pairing::{
+    parse_pairing_qr_uri, PairingEngine, PairingPostCommitStage, PairingSessionConfig,
+};
 use opensui_connect::relay_client::{
     BoxedConnectFuture, PairingApprovalDecision, PairingApprovalHandler, RelayClient,
     RelayClientConfig, RelayPeerClient, RelayRpcHandler,
@@ -167,6 +169,7 @@ async fn relay_clients_complete_real_pairing_e2ee_rpc_and_reject_revoked_devices
         environment_label: "Live Test Host".to_string(),
         identity: host_identity.clone(),
         pairing_engine: Arc::clone(&pairing_engine),
+        pairing_actors: None,
         repository: repository.clone(),
         parent_scopes: parent_scopes.clone(),
         rpc_handler,
@@ -228,6 +231,22 @@ async fn relay_clients_complete_real_pairing_e2ee_rpc_and_reject_revoked_devices
         .device_grant
         .clone()
         .expect("initial pairing returns a signed device grant");
+    assert_eq!(
+        paired_session
+            .ack_confirm()
+            .as_ref()
+            .map(|c| c.post_commit_stage.as_str()),
+        Some("device_acknowledged")
+    );
+    let snap_after_ack = repository
+        .pairing_outcome_snapshot(&offer.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        snap_after_ack.post_commit_stage,
+        Some(PairingPostCommitStage::DeviceAcknowledged)
+    );
     assert_eq!(grant.device_id, "dev-live-companion");
     assert_eq!(grant.scopes, vec!["rpc:read".to_string()]);
 
@@ -263,6 +282,15 @@ async fn relay_clients_complete_real_pairing_e2ee_rpc_and_reject_revoked_devices
         .await
         .unwrap();
     let resumed_response = resumed.rpc(b"post-pairing-ping".to_vec()).await.unwrap();
+    let snap_after_reconnect = repository
+        .pairing_outcome_snapshot(&offer.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        snap_after_reconnect.post_commit_stage,
+        Some(PairingPostCommitStage::Ready)
+    );
     assert_eq!(
         resumed_response,
         b"host-secret-response:post-pairing-ping".to_vec()
@@ -311,6 +339,132 @@ async fn relay_clients_complete_real_pairing_e2ee_rpc_and_reject_revoked_devices
         ],
         "only pre-revocation encrypted RPCs reached the application handler"
     );
+
+    host_task.abort();
+    relay_server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_disconnect_before_ack_preserves_enrollment_committed_floor_until_reconnect_ready() {
+    let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+    let (addr, relay_server) = start_relay().await;
+    let relay_url = format!("ws://{addr}/ws");
+
+    let database = Database::connect_in_memory().await.unwrap();
+    let repository = ConnectRepository::new(database);
+    let pairing_engine = Arc::new(PairingEngine::new());
+    let host_identity = IdentityKeypair::generate();
+    let environment_id = "env-floor-e2e".to_string();
+    let parent_scopes = vec!["rpc:read".to_string()];
+
+    let mut pairing_config = PairingSessionConfig::new(
+        environment_id.clone(),
+        host_identity.noise_fingerprint(true),
+    )
+    .with_environment_noise_public_key(host_identity.noise_public_key_b64());
+    pairing_config.relay_url = Some(relay_url.clone());
+    pairing_config.scopes = parent_scopes.clone();
+    pairing_config.requires_approval = true;
+    let offer = pairing_engine.create_session(pairing_config).unwrap();
+    let scanned_offer = parse_pairing_qr_uri(&offer.qr_uri).unwrap();
+
+    let host_client = RelayClient::new(RelayClientConfig {
+        relay_url: relay_url.clone(),
+        environment_id: environment_id.clone(),
+        environment_label: "Floor Host".to_string(),
+        identity: host_identity.clone(),
+        pairing_engine: Arc::clone(&pairing_engine),
+        pairing_actors: None,
+        repository: repository.clone(),
+        parent_scopes: parent_scopes.clone(),
+        rpc_handler: Arc::new(|_, _| Box::pin(async { Ok(b"pong".to_vec()) })),
+        pairing_approver: Arc::new(|_| {
+            Box::pin(async {
+                Ok(PairingApprovalDecision {
+                    approved: true,
+                    attempt_id: None,
+                })
+            })
+        }),
+        pairing_enrollment_outcome: None,
+        initial_reconnect_delay: Duration::from_millis(10),
+        max_reconnect_delay: Duration::from_millis(50),
+        max_reconnect_attempts: Some(3),
+        max_streams: 8,
+    })
+    .unwrap();
+    let host_connection = host_client.connect().await.unwrap();
+    let host_task = tokio::spawn(host_connection.run());
+
+    let companion_identity = IdentityKeypair::generate();
+    let companion = RelayPeerClient::new(
+        relay_url.clone(),
+        "companion-floor",
+        companion_identity.clone(),
+    )
+    .unwrap();
+
+    // Companion disconnects cleanly right after receiving SecureHostHelloV1 without sending ack.
+    let exchange = tokio::time::timeout(
+        Duration::from_secs(8),
+        companion.pair_with_offer_without_ack(
+            &scanned_offer,
+            device_identity(&companion_identity, "dev-floor-companion"),
+            vec!["rpc:read".to_string()],
+            vec![],
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(exchange.session.ack_confirm().is_none());
+    let grant = exchange
+        .session
+        .host_hello()
+        .device_grant
+        .clone()
+        .expect("host hello returned device grant");
+    exchange.session.close().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // SQLite preserves `enrollment_committed` as the durable recovery floor across disconnect.
+    let floor_snap = repository
+        .pairing_outcome_snapshot(&offer.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        floor_snap.post_commit_stage,
+        Some(PairingPostCommitStage::EnrollmentCommitted)
+    );
+    assert!(!floor_snap.device_acknowledged);
+    assert!(!floor_snap.ready);
+
+    // First authenticated reconnect promotes `enrollment_committed` directly -> `ready`.
+    let companion_reconnect =
+        RelayPeerClient::new(relay_url, "companion-floor-reconnect", companion_identity).unwrap();
+    let mut resumed = companion_reconnect
+        .connect_paired_device(
+            &environment_id,
+            &host_identity.noise_public_key_b64(),
+            &host_identity.noise_fingerprint(true),
+            grant,
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed.rpc(b"ping".to_vec()).await.unwrap(), b"pong");
+
+    let ready_snap = repository
+        .pairing_outcome_snapshot(&offer.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ready_snap.post_commit_stage,
+        Some(PairingPostCommitStage::Ready)
+    );
+    assert!(ready_snap.ready);
 
     host_task.abort();
     relay_server.abort();

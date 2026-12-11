@@ -185,4 +185,67 @@ describe('device pairing causal reducer ordering', () => {
     expect(state.activePairing?.approvedDeviceId).toBe('dev_approved');
     expect(state.pairingEnd).toBeNull();
   });
+
+  it('tracks enrollment_committed -> device_acknowledged -> ready monotonically and rejects stale generations', () => {
+    let state = workspaceReducer(createInitialWorkspaceState(), {
+      type: 'start-pairing',
+      pairing: { ...offer, session_generation: 2 },
+      baselineDeviceIds: [],
+    });
+    expect(state.activePairing?.sessionGeneration).toBe(2);
+
+    // Stale generation-1 cancellation cannot abort generation 2.
+    state = resolve(state, 'att_old_cancel', {
+      approved: false,
+      cancelled: true,
+      session_generation: 1,
+      cause: 'cancelled',
+    });
+    expect(state.activePairing).not.toBeNull();
+
+    // Enrollment committed holds active pairing with stage tracking.
+    state = resolve(state, 'att_gen2', {
+      choice: 'Approve pairing',
+      approved: true,
+      enrolled: true,
+      session_generation: 2,
+      post_commit_stage: 'enrollment_committed',
+    });
+    expect(state.activePairing?.postCommitStage).toBe('enrollment_committed');
+
+    // Device acknowledgement upgrades active stage before reconnect settles ready.
+    state = workspaceReducer(state, {
+      type: 'pairing-outcome',
+      outcome: {
+        session_id: 'sess_pair',
+        session_generation: 2,
+        status: 'enrolled',
+        device_id: 'dev_approved',
+        attention_id: 'att_gen2',
+        post_commit_stage: 'device_acknowledged',
+        device_acknowledged: true,
+      },
+    });
+    expect(state.activePairing?.postCommitStage).toBe('device_acknowledged');
+
+    // Settlement at acknowledged and later device upsert at ready upgrade monotonically.
+    state = workspaceReducer(state, { type: 'end-pairing', reason: 'paired', deviceId: 'dev_approved' });
+    expect(state.pairingEnd?.postCommitStage).toBe('device_acknowledged');
+    state = workspaceReducer(state, {
+      type: 'upsert-connect-device',
+      device: {
+        device_id: 'dev_approved',
+        name: 'Pocket Phone',
+        platform: 'android',
+        access_level: 'task-delegate',
+        fingerprint: 'noise:key-fingerprint',
+        last_seen_at: new Date().toISOString(),
+        trust_state: 'trusted',
+        pairing_generation: 2,
+        pairing_stage: 'ready',
+        revoked: false,
+      },
+    });
+    expect(state.pairingEnd?.postCommitStage).toBe('ready');
+  });
 });

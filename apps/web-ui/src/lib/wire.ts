@@ -262,6 +262,10 @@ export function normalizeConnectDevice(raw: unknown): ConnectDeviceDto | null {
   const scoped = ['full-access', 'task-delegate', 'approval-required'].find((scope) => scopes.includes(scope)) ?? 'read-only';
   const pairedVia = text(raw.paired_via);
   const sasFingerprint = text(raw.sas_fingerprint) ?? text(raw.sas);
+  const pairingGeneration = typeof raw.pairing_generation === 'number' && Number.isFinite(raw.pairing_generation)
+    ? raw.pairing_generation
+    : null;
+  const pairingStage = text(raw.pairing_stage);
   return {
     device_id: deviceId,
     name: text(raw.name) ?? text(raw.label) ?? 'Paired device',
@@ -271,6 +275,10 @@ export function normalizeConnectDevice(raw: unknown): ConnectDeviceDto | null {
     ...(pairedVia ? { paired_via: pairedVia } : {}),
     ...(Object.prototype.hasOwnProperty.call(raw, 'enrolled_at') ? { enrolled_at: text(raw.enrolled_at) } : {}),
     ...(Object.prototype.hasOwnProperty.call(raw, 'pairing_session_id') ? { pairing_session_id: text(raw.pairing_session_id) } : {}),
+    ...(pairingGeneration !== null ? { pairing_generation: pairingGeneration } : {}),
+    ...(pairingStage ? { pairing_stage: pairingStage } : {}),
+    ...(Object.prototype.hasOwnProperty.call(raw, 'acknowledged_at') ? { acknowledged_at: text(raw.acknowledged_at) } : {}),
+    ...(Object.prototype.hasOwnProperty.call(raw, 'ready_at') ? { ready_at: text(raw.ready_at) } : {}),
     ...(sasFingerprint ? { sas_fingerprint: sasFingerprint } : {}),
     last_seen_at: text(raw.last_seen_at),
     trust_state: text(raw.trust_state) ?? 'pending',

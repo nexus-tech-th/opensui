@@ -57,3 +57,22 @@ Cancellation records therefore need a session generation/epoch in durable state,
 ID. Every cancellation, claim, enrollment outcome, and recovery event should carry that generation;
 stale generations become no-ops. This should be designed together with the per-session actor so the
 epoch transition has exactly one writer.
+
+---
+
+## Phase 2 Implementation Status (2026-12-11)
+
+Items **1, 3, and 4** above are implemented in Phase 2 (`0031_connect_pairing_phase2_hardening.sql`), while **Item 2** (`begin_code_attempt` / typed short-code fallback) remains intentionally narrow and non-authoritative pending future consumer UI work:
+
+- **Item 1 — Cryptographic Device Acknowledgement & Readiness Progression:**
+  - `PairingPostCommitStage` (`enrollment_committed` -> `device_acknowledged` -> `ready`) is tracked durably across `connect_pairing_sessions`, `connect_devices`, `connect_pairing_outcomes`, and `connect_pairing_acknowledgements`, and exposed cleanly on `/api/connect/pairing/{session_id}/outcome`, `/cancel`, `/ack`, and `/api/connect/devices` without leaking verification secrets.
+  - `DevicePairingAckV1` binds `(device_id, device_signing_public_key, pairing_session_id, enrollment_generation, transcript_hash_b64)` under `DEVICE_PAIRING_ACK_DOMAIN` and is strictly verified in Rust via Ed25519 (`verify_strict`), never self-asserted.
+  - Host disconnects after `SecureHostHelloV1` leave the durable recovery floor at `enrollment_committed`; receiving the signed `DevicePairingAckV1` promotes to `device_acknowledged`; authenticated Noise reconnect/resume promotes either `enrollment_committed` or `device_acknowledged` monotonically to `ready`.
+- **Item 2 — Typed Short-Code Fallback:**
+  - Intentionally scoped narrowly (`PairingEngine::begin_code_attempt`, rate-limited constant-time/hashed lookup, never logging or persisting normalized codes, PSKs, or private keys); operator confirmation / consumer UI work remains documented above for a later consumer-focused pass.
+- **Item 3 — Per-Session Pairing Actor:**
+  - Implemented in `crates/opensui-connect/src/pairing_actor.rs` (`PairingActorRegistry`, `PairingSessionActor`), serializing scan/claim, approval/rejection resolution, generation advance, cancellation, local-TOFU & remote Noise commit, cryptographic acknowledgement, reconnect readiness, delayed disconnects/failures, and expiry without holding mutexes or blocking I/O across `.await` points.
+  - Commands carry `PairingCommandHeader { session_generation, correlation_id }` so superseded relay tasks, delayed disconnects, and stale HTTP requests are deterministic no-ops, and actors enforce bounded shutdown/drain with automatic cleanup when sessions reach terminal outcomes, `ready`, or expiry.
+- **Item 4 — Generation-Aware Durable Cancellation & Lifecycle Epochs:**
+  - Implemented in `crates/opensui-db/migrations/0031_connect_pairing_phase2_hardening.sql` and `crates/opensui-connect/src/repo.rs` (`connect_pairing_cancellations`, `connect_pairing_outcomes`, `connect_pairing_acknowledgements`, and epoch columns on `connect_pairing_sessions` / `connect_devices`).
+  - Older generation cancellations or delayed disconnect outcomes arriving after a retry bump or committed enrollment are rejected as idempotent no-ops both in memory and SQLite, and recovery hydrates cleanly across daemon restarts.

@@ -21,7 +21,13 @@ use crate::identity::{
     fingerprints_match, verify_signed_message, DeviceGrantV1, DeviceIdentityV1, IdentityKeypair,
 };
 use crate::noise::{connect_prologue, NoiseHandshake, NoiseTransport, CONNECT_PROTOCOL_VERSION};
-use crate::pairing::{PairingEngine, RemoteNoiseEnrollmentInput, ScannedPairingOffer};
+use crate::pairing::{
+    DevicePairingAckV1, PairingEngine, PairingPostCommitStage, RemoteNoiseEnrollmentInput,
+    ScannedPairingOffer,
+};
+use crate::pairing_actor::{
+    new_pairing_correlation_id, PairingActorOutcome, PairingActorRegistry, PairingCommandHeader,
+};
 use crate::relay_frames::{
     RelayCloseReason, RelayErrorCode, RelayFrame, DEFAULT_MAX_CHUNK_BYTES, MAX_RELAY_FRAME_BYTES,
     RELAY_FRAME_VERSION,
@@ -216,6 +222,22 @@ pub struct SecureHostHelloV1 {
     pub accepted: bool,
     pub error: Option<String>,
     pub device_grant: Option<DeviceGrantV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrollment_generation: Option<u64>,
+}
+
+/// Encrypted host confirmation emitted immediately after verifying the device's signed
+/// `DevicePairingAckV1` and durably recording `device_acknowledged` in SQLite.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecureHostAckConfirmV1 {
+    pub v: u8,
+    pub pairing_session_id: String,
+    pub enrollment_generation: u64,
+    pub accepted: bool,
+    pub post_commit_stage: String,
+    pub acknowledged_at: String,
 }
 
 /// Secret-free pairing approval input passed to the host approval authority. The SAS is
@@ -238,6 +260,9 @@ pub struct RelayClientConfig {
     pub environment_label: String,
     pub identity: IdentityKeypair,
     pub pairing_engine: Arc<PairingEngine>,
+    /// Shared per-session pairing actor registry. When `None`, `RelayClient::new` creates a
+    /// registry bound to `pairing_engine` and `repository` automatically.
+    pub pairing_actors: Option<Arc<PairingActorRegistry>>,
     pub repository: ConnectRepository,
     pub parent_scopes: Vec<String>,
     pub rpc_handler: RelayRpcHandler,
@@ -271,7 +296,7 @@ async fn wait_for_relay_shutdown(rx: &mut watch::Receiver<bool>) {
 }
 
 impl RelayClient {
-    pub fn new(config: RelayClientConfig) -> ConnectResult<Self> {
+    pub fn new(mut config: RelayClientConfig) -> ConnectResult<Self> {
         validate_relay_url(&config.relay_url)?;
         if config.environment_id.trim().is_empty()
             || config.environment_label.trim().is_empty()
@@ -288,6 +313,12 @@ impl RelayClient {
             return Err(ConnectError::InvalidInput(
                 "invalid relay reconnect or stream limits".to_string(),
             ));
+        }
+        if config.pairing_actors.is_none() {
+            config.pairing_actors = Some(Arc::new(PairingActorRegistry::new(
+                Arc::clone(&config.pairing_engine),
+                config.repository.clone(),
+            )));
         }
         Ok(Self { config })
     }
@@ -794,13 +825,43 @@ async fn host_stream_task_inner(
         ));
     }
     config.pairing_engine.purge_expired();
-    let (pairing_session_id, pairing_psk) = if let Some(session_id) = &open.pairing_session_id {
-        config.pairing_engine.record_remote_attempt(session_id)?;
-        let psk = config.pairing_engine.noise_psk_for_session(session_id)?;
-        (Some(session_id.clone()), Some(psk))
-    } else {
-        (None, None)
-    };
+    let pairing_actors = config.pairing_actors.clone().unwrap_or_else(|| {
+        Arc::new(PairingActorRegistry::new(
+            Arc::clone(&config.pairing_engine),
+            config.repository.clone(),
+        ))
+    });
+    let stream_correlation_id = new_pairing_correlation_id("relay");
+    let (pairing_session_id, pairing_psk, stream_generation) =
+        if let Some(session_id) = &open.pairing_session_id {
+            let attempt = pairing_actors
+                .record_scan_attempt(
+                    session_id,
+                    PairingCommandHeader::current(&stream_correlation_id),
+                )
+                .await?;
+            let stream_generation = match attempt {
+                PairingActorOutcome::Applied(res) => res.session_generation,
+                PairingActorOutcome::StaleGeneration {
+                    expected_generation,
+                    current_generation,
+                } => {
+                    return Err(ConnectError::PairingStaleGeneration {
+                        expected_generation,
+                        current_generation,
+                    });
+                }
+                PairingActorOutcome::StaleCorrelation { .. }
+                | PairingActorOutcome::AlreadyCommitted { .. }
+                | PairingActorOutcome::AlreadyTerminal { .. } => {
+                    return Err(ConnectError::PairingConsumed);
+                }
+            };
+            let psk = config.pairing_engine.noise_psk_for_session(session_id)?;
+            (Some(session_id.clone()), Some(psk), Some(stream_generation))
+        } else {
+            (None, None, None)
+        };
     let resume_psk = paired_device_resume_psk();
     let psk: &[u8; 32] = pairing_psk
         .as_ref()
@@ -814,11 +875,45 @@ async fn host_stream_task_inner(
     let prologue = connect_prologue(&config.environment_id, purpose);
     let mut responder = NoiseHandshake::new_responder(&config.identity, psk, &prologue)?;
 
-    let m1 = io.recv_data().await?;
+    let m1 = match io.recv_data().await {
+        Ok(m1) => m1,
+        Err(err) => {
+            if let (Some(sid), Some(gen)) = (&pairing_session_id, stream_generation) {
+                if matches!(err, ConnectError::RemoteStreamClosed) {
+                    let _ = pairing_actors
+                        .record_disconnect(
+                            sid,
+                            PairingCommandHeader::new(gen, &stream_correlation_id),
+                            None,
+                            None,
+                        )
+                        .await;
+                }
+            }
+            return Err(err);
+        }
+    };
     responder.read_message(&m1)?;
     let m2 = responder.write_message(&[])?;
     io.send_data(m2).await?;
-    let m3 = io.recv_data().await?;
+    let m3 = match io.recv_data().await {
+        Ok(m3) => m3,
+        Err(err) => {
+            if let (Some(sid), Some(gen)) = (&pairing_session_id, stream_generation) {
+                if matches!(err, ConnectError::RemoteStreamClosed) {
+                    let _ = pairing_actors
+                        .record_disconnect(
+                            sid,
+                            PairingCommandHeader::new(gen, &stream_correlation_id),
+                            None,
+                            None,
+                        )
+                        .await;
+                }
+            }
+            return Err(err);
+        }
+    };
     let client_hello_bytes = responder.read_message(&m3)?;
     if !responder.is_finished() {
         return Err(ConnectError::HandshakeIncomplete);
@@ -843,8 +938,11 @@ async fn host_stream_task_inner(
             }
             authenticate_pairing_device(
                 config,
+                &pairing_actors,
                 open,
                 pairing_hello,
+                stream_generation.unwrap_or(1),
+                &stream_correlation_id,
                 remote_static,
                 transcript_hash,
                 sas.clone(),
@@ -855,6 +953,7 @@ async fn host_stream_task_inner(
         (None, SecureClientHelloV1::Reconnect { hello }) => {
             authenticate_reconnecting_device(
                 config,
+                &pairing_actors,
                 hello,
                 remote_static,
                 transcript_hash,
@@ -878,6 +977,14 @@ async fn host_stream_task_inner(
         accepted: true,
         error: None,
         device_grant: authenticated.enrollment_grant,
+        pairing_session_id: authenticated
+            .pairing_ack_context
+            .as_ref()
+            .map(|(sid, _)| sid.clone()),
+        enrollment_generation: authenticated
+            .pairing_ack_context
+            .as_ref()
+            .map(|(_, gen)| *gen),
     };
     let host_hello_bytes = serde_json::to_vec(&host_hello)?;
     let encrypted = transport.encrypt(&host_hello_bytes)?;
@@ -894,6 +1001,48 @@ async fn host_stream_task_inner(
             tracing::warn!(error = %error, "pairing enrollment outcome could not be reported");
         }
         guard.disarm();
+    }
+
+    if let Some((ack_session_id, ack_generation)) = authenticated.pairing_ack_context.take() {
+        let encrypted_ack = match io.recv_data().await {
+            Ok(bytes) => bytes,
+            // Disconnect after `SecureHostHelloV1` leaves the durable SQLite state at
+            // `enrollment_committed` recovery floor so the device can reconnect directly.
+            Err(ConnectError::RemoteStreamClosed) => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let ack_bytes = transport.decrypt(&encrypted_ack)?;
+        let ack: DevicePairingAckV1 = serde_json::from_slice(&ack_bytes).map_err(|_| {
+            ConnectError::DeviceAcknowledgementFailed(
+                "invalid device acknowledgement payload".to_string(),
+            )
+        })?;
+        let ack_outcome = pairing_actors
+            .acknowledge_device(
+                &ack_session_id,
+                PairingCommandHeader::new(ack_generation, format!("{stream_correlation_id}-ack")),
+                ack,
+            )
+            .await?;
+        let ack_verified = match ack_outcome {
+            PairingActorOutcome::Applied(res) => res,
+            _ => {
+                return Err(ConnectError::DeviceAcknowledgementFailed(
+                    "pairing actor rejected device acknowledgement".to_string(),
+                ));
+            }
+        };
+        let confirm = SecureHostAckConfirmV1 {
+            v: 1,
+            pairing_session_id: ack_verified.pairing_session_id,
+            enrollment_generation: ack_verified.session_generation,
+            accepted: true,
+            post_commit_stage: ack_verified.post_commit_stage.as_str().to_string(),
+            acknowledged_at: ack_verified.acknowledged_at.to_rfc3339(),
+        };
+        let confirm_bytes = serde_json::to_vec(&confirm)?;
+        let encrypted_confirm = transport.encrypt(&confirm_bytes)?;
+        io.send_data(encrypted_confirm).await?;
     }
 
     loop {
@@ -942,12 +1091,17 @@ struct AuthenticatedDevice {
     enrollment_grant: Option<DeviceGrantV1>,
     enrollment_outcome_guard: Option<EnrollmentOutcomeDropGuard>,
     enrollment_outcome_item: Option<opensui_protocol::AttentionItem>,
+    pairing_ack_context: Option<(String, u64)>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn authenticate_pairing_device(
     config: &RelayClientConfig,
+    pairing_actors: &PairingActorRegistry,
     open: &OpenStreamMetadata,
     hello: ProvenPairingClientHelloV1,
+    stream_generation: u64,
+    stream_correlation_id: &str,
     remote_static: [u8; 32],
     transcript_hash: [u8; 32],
     sas: String,
@@ -995,52 +1149,73 @@ async fn authenticate_pairing_device(
                 attempt_id: pairing_attempt_id_for_outcome.clone(),
                 armed: true,
             });
-    let enrollment = config.pairing_engine.complete_remote_noise_enrollment(
-        &config.identity,
-        RemoteNoiseEnrollmentInput {
-            pairing_session_id: hello.pairing_session_id,
-            environment_id: config.environment_id.clone(),
-            device: hello.device,
-            requested_scopes: hello.requested_scopes,
-            parent_scopes: config.parent_scopes.clone(),
-            transcript_hash,
-            handshake_sas: sas,
-            host_approved_sas: transport.sas(),
-            device_expires_at: None,
-        },
-    )?;
-    if enrollment.sas != transport.sas() {
+    transport.verify_remote_fingerprint(&canonical_key_fingerprint("dev", &remote_noise_key))?;
+    let host_approved_sas = transport.sas();
+    if host_approved_sas != sas {
         return Err(ConnectError::PairingSasMismatch);
     }
-    transport.verify_remote_fingerprint(&enrollment.new_device.key_fingerprint)?;
-    let persisted = config
-        .repository
-        .persist_trusted_device_enrollment_with_outcome(
-            &enrollment.grant.device_id,
-            enrollment.new_device.clone(),
-            NewConnectSession {
-                device_id: enrollment.grant.device_id.clone(),
+    let connect_session = NewConnectSession {
+        device_id: hello.device.device_id.clone(),
+        environment_id: config.environment_id.clone(),
+        noise_session_id: format!("noise_{}", Uuid::new_v4().simple()),
+        transcript_hash: encode_b64u(&transcript_hash),
+        route_kind: "relay-ws".to_string(),
+        remote_addr_hash: None,
+        protocol_version: CONNECT_PROTOCOL_VERSION,
+        expires_at: None,
+    };
+    let commit_outcome = pairing_actors
+        .commit_remote_enrollment(
+            &pairing_session_id_for_outcome,
+            PairingCommandHeader::new(stream_generation, stream_correlation_id),
+            config.identity.clone(),
+            RemoteNoiseEnrollmentInput {
+                pairing_session_id: hello.pairing_session_id,
                 environment_id: config.environment_id.clone(),
-                noise_session_id: format!("noise_{}", Uuid::new_v4().simple()),
-                transcript_hash: enrollment.transcript_hash_b64.clone(),
-                route_kind: "relay-ws".to_string(),
-                remote_addr_hash: None,
-                protocol_version: CONNECT_PROTOCOL_VERSION,
-                expires_at: None,
+                device: hello.device,
+                requested_scopes: hello.requested_scopes,
+                parent_scopes: config.parent_scopes.clone(),
+                transcript_hash,
+                handshake_sas: sas,
+                host_approved_sas,
+                device_expires_at: None,
             },
-            pairing_attempt_id_for_outcome.as_deref(),
+            connect_session,
+            pairing_attempt_id_for_outcome,
         )
         .await?;
+    let committed = match commit_outcome {
+        PairingActorOutcome::Applied(res) => res,
+        PairingActorOutcome::StaleGeneration {
+            expected_generation,
+            current_generation,
+        } => {
+            return Err(ConnectError::PairingStaleGeneration {
+                expected_generation,
+                current_generation,
+            });
+        }
+        PairingActorOutcome::StaleCorrelation { .. }
+        | PairingActorOutcome::AlreadyCommitted { .. }
+        | PairingActorOutcome::AlreadyTerminal { .. } => {
+            return Err(ConnectError::PairingConsumed);
+        }
+    };
     Ok(AuthenticatedDevice {
-        device_id: persisted.device.id,
-        enrollment_grant: Some(enrollment.grant),
+        device_id: committed.persisted.device.id,
+        enrollment_grant: Some(committed.enrollment.grant),
         enrollment_outcome_guard: outcome_drop_guard,
-        enrollment_outcome_item: persisted.outcome_item,
+        enrollment_outcome_item: committed.persisted.outcome_item,
+        pairing_ack_context: Some((
+            pairing_session_id_for_outcome,
+            committed.persisted.session_generation,
+        )),
     })
 }
 
 async fn authenticate_reconnecting_device(
     config: &RelayClientConfig,
+    pairing_actors: &PairingActorRegistry,
     hello: ReconnectClientHelloV1,
     remote_static: [u8; 32],
     transcript_hash: [u8; 32],
@@ -1095,12 +1270,37 @@ async fn authenticate_reconnecting_device(
     // grant must not resurrect them.
     ensure_scope_narrowing(&device.scopes, &hello.grant.scopes)?;
     transport.verify_remote_fingerprint(&device.key_fingerprint)?;
-    insert_connect_session(&config.repository, &device, &encode_b64u(&transcript_hash)).await?;
+    let connect_session_id =
+        insert_connect_session(&config.repository, &device, &encode_b64u(&transcript_hash)).await?;
+    if let Some(pairing_sid) = device.pairing_session_id.as_deref() {
+        let ready_res = pairing_actors
+            .mark_ready(
+                pairing_sid,
+                PairingCommandHeader::new(
+                    device.pairing_generation.unwrap_or(1),
+                    new_pairing_correlation_id("reconnect"),
+                ),
+                &device.id,
+                &connect_session_id,
+            )
+            .await?;
+        if let PairingActorOutcome::StaleGeneration {
+            expected_generation,
+            current_generation,
+        } = ready_res
+        {
+            return Err(ConnectError::PairingStaleGeneration {
+                expected_generation,
+                current_generation,
+            });
+        }
+    }
     Ok(AuthenticatedDevice {
         device_id: device.id,
         enrollment_grant: None,
         enrollment_outcome_guard: None,
         enrollment_outcome_item: None,
+        pairing_ack_context: None,
     })
 }
 
@@ -1108,7 +1308,7 @@ async fn insert_connect_session(
     repository: &ConnectRepository,
     device: &ConnectDeviceRecord,
     transcript_hash_b64: &str,
-) -> ConnectResult<()> {
+) -> ConnectResult<String> {
     repository
         .insert_connect_session(NewConnectSession {
             device_id: device.id.clone(),
@@ -1120,8 +1320,7 @@ async fn insert_connect_session(
             protocol_version: CONNECT_PROTOCOL_VERSION,
             expires_at: None,
         })
-        .await?;
-    Ok(())
+        .await
 }
 
 fn decode_fixed_public_key(value: &str) -> ConnectResult<[u8; 32]> {
@@ -1266,6 +1465,32 @@ impl RelayPeerClient {
         requested_scopes: Vec<String>,
         capabilities: Vec<String>,
     ) -> ConnectResult<RelayPairingExchange> {
+        self.pair_with_offer_inner(offer, device, requested_scopes, capabilities, true)
+            .await
+    }
+
+    /// Pairing helper that stops cleanly right after receiving `SecureHostHelloV1` without
+    /// sending `DevicePairingAckV1`, modeling a client drop/crash at the `enrollment_committed`
+    /// recovery floor before cryptographic acknowledgement completes.
+    pub async fn pair_with_offer_without_ack(
+        &self,
+        offer: &ScannedPairingOffer,
+        device: DeviceIdentityV1,
+        requested_scopes: Vec<String>,
+        capabilities: Vec<String>,
+    ) -> ConnectResult<RelayPairingExchange> {
+        self.pair_with_offer_inner(offer, device, requested_scopes, capabilities, false)
+            .await
+    }
+
+    async fn pair_with_offer_inner(
+        &self,
+        offer: &ScannedPairingOffer,
+        device: DeviceIdentityV1,
+        requested_scopes: Vec<String>,
+        capabilities: Vec<String>,
+        send_ack: bool,
+    ) -> ConnectResult<RelayPairingExchange> {
         if offer.expires_at <= Utc::now() {
             return Err(ConnectError::PairingExpired);
         }
@@ -1303,6 +1528,7 @@ impl RelayPeerClient {
         let device_proof_signature = self
             .identity
             .sign_message(DEVICE_PAIRING_PROOF_DOMAIN, &proof_message);
+        let device_id = device.device_id.clone();
         let hello = ProvenPairingClientHelloV1 {
             v: 1,
             pairing_session_id: offer.session_id.clone(),
@@ -1320,7 +1546,23 @@ impl RelayPeerClient {
         }
         let mut transport = handshake.into_transport()?;
         transport.verify_remote_fingerprint(&offer.environment_noise_fingerprint)?;
-        let session = finish_peer_handshake(wire, transport, &offer.environment_id, true).await?;
+        let pairing_ack_ctx = if send_ack {
+            Some((
+                &self.identity,
+                device_id.as_str(),
+                offer.session_id.as_str(),
+            ))
+        } else {
+            None
+        };
+        let session = finish_peer_handshake(
+            wire,
+            transport,
+            &offer.environment_id,
+            true,
+            pairing_ack_ctx,
+        )
+        .await?;
         Ok(RelayPairingExchange {
             session,
             outbound_handshake_relay_frame_bytes: vec![m1_frame_bytes, m3_frame_bytes],
@@ -1361,7 +1603,7 @@ impl RelayPeerClient {
         }
         let mut transport = handshake.into_transport()?;
         transport.verify_remote_fingerprint(environment_noise_fingerprint)?;
-        finish_peer_handshake(wire, transport, environment_id, false).await
+        finish_peer_handshake(wire, transport, environment_id, false, None).await
     }
 
     async fn open_stream(
@@ -1536,6 +1778,7 @@ async fn finish_peer_handshake(
     mut transport: NoiseTransport,
     expected_environment_id: &str,
     pairing: bool,
+    pairing_ack_identity: Option<(&IdentityKeypair, &str, &str)>,
 ) -> ConnectResult<RelayPeerSession> {
     let encrypted_hello = wire.recv_data().await?;
     let hello_bytes = transport.decrypt(&encrypted_hello)?;
@@ -1554,11 +1797,50 @@ async fn finish_peer_handshake(
             "pairing host hello did not include a device grant".to_string(),
         ));
     }
+    let ack_confirm = if pairing {
+        if let Some((identity, device_id, fallback_session_id)) = pairing_ack_identity {
+            let session_id = host_hello
+                .pairing_session_id
+                .as_deref()
+                .unwrap_or(fallback_session_id);
+            let generation = host_hello.enrollment_generation.unwrap_or(1);
+            let transcript_hash_b64 = encode_b64u(transport.transcript_hash());
+            let ack = DevicePairingAckV1::sign(
+                identity,
+                device_id,
+                session_id,
+                generation,
+                &transcript_hash_b64,
+            );
+            let ack_bytes = serde_json::to_vec(&ack)?;
+            let encrypted_ack = transport.encrypt(&ack_bytes)?;
+            wire.send_data(encrypted_ack).await?;
+            let encrypted_confirm = wire.recv_data().await?;
+            let confirm_bytes = transport.decrypt(&encrypted_confirm)?;
+            let confirm: SecureHostAckConfirmV1 = serde_json::from_slice(&confirm_bytes)?;
+            if confirm.v != 1
+                || !confirm.accepted
+                || confirm.pairing_session_id != session_id
+                || confirm.enrollment_generation != generation
+                || confirm.post_commit_stage != PairingPostCommitStage::DeviceAcknowledged.as_str()
+            {
+                return Err(ConnectError::DeviceAcknowledgementFailed(
+                    "host acknowledgement confirmation invalid".to_string(),
+                ));
+            }
+            Some(confirm)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     Ok(RelayPeerSession {
         wire,
         transport,
         sas: host_hello.sas.clone(),
         host_hello,
+        ack_confirm,
     })
 }
 
@@ -1569,6 +1851,7 @@ pub struct RelayPeerSession {
     transport: NoiseTransport,
     sas: String,
     host_hello: SecureHostHelloV1,
+    ack_confirm: Option<SecureHostAckConfirmV1>,
 }
 
 impl RelayPeerSession {
@@ -1578,6 +1861,10 @@ impl RelayPeerSession {
 
     pub fn host_hello(&self) -> &SecureHostHelloV1 {
         &self.host_hello
+    }
+
+    pub fn ack_confirm(&self) -> Option<&SecureHostAckConfirmV1> {
+        self.ack_confirm.as_ref()
     }
 
     pub async fn rpc(&mut self, plaintext: Vec<u8>) -> ConnectResult<Vec<u8>> {
@@ -1745,6 +2032,7 @@ mod tests {
             environment_label: "Test Host".into(),
             identity,
             pairing_engine,
+            pairing_actors: None,
             repository: repo,
             parent_scopes: vec!["chat".into()],
             rpc_handler: Arc::new(|_, _| Box::pin(async { Ok(Vec::new()) })),
@@ -1797,6 +2085,7 @@ mod tests {
             environment_label: "Stalled Host".into(),
             identity,
             pairing_engine: Arc::new(crate::PairingEngine::new()),
+            pairing_actors: None,
             repository: crate::ConnectRepository::new(db),
             parent_scopes: vec!["chat".into()],
             rpc_handler: Arc::new(|_, _| Box::pin(async { Ok(Vec::new()) })),

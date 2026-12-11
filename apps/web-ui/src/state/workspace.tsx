@@ -103,6 +103,7 @@ import {
   PINNED_PREF_KEY,
   snapshotFromState,
   THEME_PREF_KEY,
+  normalizePairingPostCommitStage,
   workspaceReducer,
   type BackdropKey,
   type NoticeTone,
@@ -403,7 +404,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     }
     const enrolledDeviceVisible = outcome.status !== 'enrolled'
       || devices.some((device) => device.device_id === outcome.device_id && device.trust_state === 'trusted' && !device.revoked);
-    return isTerminalPairingOutcome(outcome) && enrolledDeviceVisible;
+    const awaitingAck = outcome.status === 'enrolled' && outcome.post_commit_stage === 'enrollment_committed';
+    return isTerminalPairingOutcome(outcome) && enrolledDeviceVisible && !awaitingAck;
   }, []);
 
   // Pairing approval arrival is a security-relevant event, not card chrome. Announce it once here;
@@ -433,7 +435,16 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     const expire = () => {
       const current = stateRef.current.activePairing;
       if (!current || current.offer.session_id !== sessionId) return;
-      dispatch({ type: 'end-pairing', reason: 'expired' });
+      if (current.postCommitStage === 'enrollment_committed') {
+        dispatch({
+          type: 'end-pairing',
+          reason: 'paired',
+          deviceId: current.approvedDeviceId,
+          postCommitStage: 'enrollment_committed',
+        });
+      } else {
+        dispatch({ type: 'end-pairing', reason: 'expired' });
+      }
       // A commit can win just before local expiry while its broadcast is lost. Do one final
       // outcome+device read immediately; the bounded recovery effect below covers late visibility.
       void reconcilePairingOutcome(sessionId).catch(() => undefined);
@@ -480,14 +491,28 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     };
   }, [state.pairingEnd?.sessionId, state.pairingEnd?.reason, state.pairingEnd?.endedAt, state.connectionMode, reconcilePairingOutcome]);
 
-  // Only the approved device id can settle the session. A merely new or unrelated row never does.
+  // Only the approved device id can settle the session. When the daemon reports explicit
+  // post-commit progression (`enrollment_committed`), wait for cryptographic
+  // `device_acknowledged` or `ready` before declaring the pairing ceremony complete.
   useEffect(() => {
     const active = state.activePairing;
     const approvedDeviceId = active?.approvedDeviceId;
     if (!active || !approvedDeviceId || active.baselineDeviceIds.includes(approvedDeviceId)) return;
     const device = state.connectDevices.find((candidate) => candidate.device_id === approvedDeviceId && candidate.trust_state === 'trusted' && !candidate.revoked);
     if (!device) return;
-    dispatch({ type: 'end-pairing', reason: 'paired', deviceId: approvedDeviceId });
+    const deviceStage = normalizePairingPostCommitStage(device.pairing_stage);
+    const effectiveStage = deviceStage === 'ready'
+      ? 'ready'
+      : deviceStage === 'device_acknowledged' || active.postCommitStage === 'device_acknowledged'
+        ? (active.postCommitStage === 'ready' ? 'ready' : 'device_acknowledged')
+        : (deviceStage ?? active.postCommitStage);
+    if (effectiveStage === 'enrollment_committed') return;
+    dispatch({
+      type: 'end-pairing',
+      reason: 'paired',
+      deviceId: approvedDeviceId,
+      postCommitStage: effectiveStage,
+    });
     const announcementKey = `${active.offer.session_id}:${approvedDeviceId}`;
     if (announcedPairedDeviceRef.current !== announcementKey) {
       announcedPairedDeviceRef.current = announcementKey;
