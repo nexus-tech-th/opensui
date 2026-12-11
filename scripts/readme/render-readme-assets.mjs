@@ -1238,10 +1238,17 @@ async function inspectAnimatedWebp(filePath) {
     const chunkSize = buf.readUInt32LE(offset + 4);
     const dataStart = offset + 8;
     const dataEnd = dataStart + chunkSize;
-    if (dataEnd > buf.length) {
+    const topPaddedEnd = dataEnd + (chunkSize % 2);
+    if (topPaddedEnd > buf.length) {
       throw new Error(`truncated WebP ${fourcc} chunk at byte ${offset}: ${filePath}`);
     }
+    if (chunkSize % 2 === 1 && buf[dataEnd] !== 0) {
+      throw new Error(`non-zero WebP ${fourcc} chunk padding byte at byte ${dataEnd}: ${filePath}`);
+    }
     if (fourcc === 'VP8X') {
+      if (offset !== 12 || sawVp8x) {
+        throw new Error(`VP8X chunk must appear first and at most once: ${filePath}`);
+      }
       if (chunkSize !== 10) {
         throw new Error(`unexpected VP8X chunk length ${chunkSize}: ${filePath}`);
       }
@@ -1252,13 +1259,16 @@ async function inspectAnimatedWebp(filePath) {
       height = 1 + buf.readUIntLE(dataStart + 7, 3);
       sawVp8x = true;
     } else if (fourcc === 'ANIM') {
-      if (chunkSize < 6) {
+      if (!sawVp8x || sawAnim || frames > 0) {
+        throw new Error(`ANIM chunk must appear once after VP8X and before ANMF: ${filePath}`);
+      }
+      if (chunkSize !== 6) {
         throw new Error(`invalid ANIM chunk length ${chunkSize}: ${filePath}`);
       }
       sawAnim = true;
     } else if (fourcc === 'ANMF') {
-      if (!sawVp8x) {
-        throw new Error(`ANMF chunk appeared before VP8X header: ${filePath}`);
+      if (!sawVp8x || !sawAnim) {
+        throw new Error(`ANMF chunk appeared before VP8X and ANIM headers: ${filePath}`);
       }
       if (chunkSize < 16) {
         throw new Error(`invalid ANMF chunk length ${chunkSize}: ${filePath}`);
@@ -1307,10 +1317,13 @@ async function inspectAnimatedWebp(filePath) {
           throw new Error(`unexpected inner chunk ${subFourcc} in ANMF frame ${frames}: ${filePath}`);
         }
         const paddedEnd = subDataEnd + (subSize % 2);
-        if (paddedEnd > dataEnd && !(subDataEnd === dataEnd && subSize % 2 === 1)) {
-          throw new Error(`inner ${subFourcc} chunk padding overruns ANMF frame ${frames}: ${filePath}`);
+        if (paddedEnd > dataEnd) {
+          throw new Error(`inner ${subFourcc} chunk padding missing or overruns ANMF frame ${frames}: ${filePath}`);
         }
-        subOffset = Math.min(paddedEnd, dataEnd);
+        if (subSize % 2 === 1 && buf[subDataEnd] !== 0) {
+          throw new Error(`non-zero inner ${subFourcc} chunk padding byte in ANMF frame ${frames}: ${filePath}`);
+        }
+        subOffset = paddedEnd;
       }
       if (!sawBitstream) {
         throw new Error(`ANMF frame ${frames} missing VP8/VP8L bitstream chunk: ${filePath}`);
@@ -1318,7 +1331,7 @@ async function inspectAnimatedWebp(filePath) {
       frames += 1;
       durationMs += buf.readUIntLE(dataStart + 12, 3);
     }
-    offset = dataEnd + (chunkSize % 2);
+    offset = topPaddedEnd;
   }
 
   if (!sawVp8x || !animated || !sawAnim || frames < MIN_LIVE_DEMO_FRAMES) {
