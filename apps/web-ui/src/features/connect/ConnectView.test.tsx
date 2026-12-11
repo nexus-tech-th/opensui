@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { attention, FakeSocket, installFakeDaemon, json, renderWithWorkspace, type FakeDaemon } from '../../test/fake-daemon';
 import type { AttentionItem, ConnectDeviceDto } from '../../types/protocol';
@@ -10,6 +10,12 @@ let daemon: FakeDaemon;
 async function renderConnect(mode: 'live' | 'demo' = 'live', ui = <ConnectView />) {
   const harness = renderWithWorkspace(ui);
   await harness.ready(mode);
+  if (mode === 'live') {
+    await waitFor(() => {
+      expect(FakeSocket.instances.length).toBeGreaterThan(0);
+      expect(screen.queryByLabelText('Loading remote access')).toBeNull();
+    });
+  }
   return harness;
 }
 
@@ -60,16 +66,23 @@ function device(overrides: Partial<ConnectDeviceDto> = {}): ConnectDeviceDto {
   };
 }
 
+async function flushMicrotasks(rounds = 12) {
+  for (let index = 0; index < rounds; index += 1) {
+    await Promise.resolve();
+  }
+}
+
 async function flushTimers(ms = 0) {
   await act(async () => {
     await vi.advanceTimersByTimeAsync(ms);
+    await flushMicrotasks();
   });
 }
 
 async function startPairing() {
   await act(async () => {
     fireEvent.click(screen.getByRole('button', { name: /Pair a companion device|Start a new pairing session/ }));
-    await Promise.resolve();
+    await flushMicrotasks();
   });
 }
 
@@ -80,6 +93,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  cleanup();
+  vi.clearAllTimers();
   vi.useRealTimers();
 });
 
@@ -149,16 +164,26 @@ describe('honest companion pairing', () => {
   });
 
   it('counts down the 90 second approval window, expires, and dismisses as a rejection', async () => {
-    daemon.data.attention = [pairingAttention({ created_at: new Date(Date.now() - 89_000).toISOString() })];
-    await renderConnect();
+    const harness = await renderConnect();
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-01T12:00:00.000Z'));
+    const item = pairingAttention({ created_at: new Date(Date.now() - 89_000).toISOString() });
+    daemon.data.attention = [item];
+    await act(async () => {
+      FakeSocket.latest().emit({ type: 'attention_raised', item });
+    });
     expect(screen.getByText(/About 0:01 left/)).toBeTruthy();
-    expect(await screen.findByText('The daemon stopped waiting and rejected this pairing; start a new session to try again', undefined, { timeout: 2_500 })).toBeTruthy();
+    await flushTimers(1_000);
+    expect(screen.getByText('The daemon stopped waiting and rejected this pairing; start a new session to try again')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Approve pairing' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Reject pairing' })).toBeNull();
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
-      await Promise.resolve();
+      await flushMicrotasks();
     });
+    await flushTimers();
+    expect(harness.value().state.attention).toHaveLength(0);
+    expect(daemon.callsTo('POST', '/api/attention/att_pairing/resolve')).toHaveLength(1);
     expect(daemon.callsTo('POST', '/api/attention/att_pairing/resolve')[0].rawBody).toBe('{"choice":"Reject pairing"}');
   });
 
@@ -172,7 +197,7 @@ describe('honest companion pairing', () => {
 
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Approve pairing' }));
-      await Promise.resolve();
+      await flushMicrotasks();
     });
     expect(harness.value().state.activePairing?.approvedDeviceId).toBeNull();
     const approvedItem = daemon.data.attention.find((item) => item.id === 'att_pairing')!;
@@ -217,11 +242,11 @@ describe('honest companion pairing', () => {
     expect(screen.getByText('The details of this request look malformed. Reject it unless you started this pairing.')).toBeTruthy();
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Approve pairing' }));
-      await Promise.resolve();
+      await flushMicrotasks();
     });
     expect(harness.value().state.activePairing?.approvedDeviceId).toBeNull();
     daemon.data.devices = [device()];
-    await flushTimers(3_000);
+    await flushTimers(3_100);
     expect(harness.value().state.activePairing).not.toBeNull();
     expect(screen.queryByText('Just paired')).toBeNull();
   });
@@ -249,7 +274,7 @@ describe('honest companion pairing', () => {
 
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Approve pairing' }));
-      await Promise.resolve();
+      await flushMicrotasks();
     });
     expect(harness.value().state.activePairing?.approvedDeviceId).toBeNull();
     daemon.data.devices = [device({ device_id: 'dev_a', name: 'Old Phone' })];
@@ -364,7 +389,7 @@ describe('honest companion pairing', () => {
     await flushTimers();
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Approve pairing' }));
-      await Promise.resolve();
+      await flushMicrotasks();
     });
     expect(harness.value().state.activePairing?.approvedDeviceId).toBeNull();
     const approvedItem = daemon.data.attention.find((item) => item.id === 'att_pairing')!;
@@ -397,8 +422,9 @@ describe('honest companion pairing', () => {
     await flushTimers();
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Approve pairing' }));
-      await Promise.resolve();
+      await flushMicrotasks();
     });
+    await flushTimers();
     expect(harness.value().state.activePairing?.approvedDeviceId).toBeNull();
     expect(harness.value().state.notices.some((notice) => notice.message === 'Too late: OpenSUI already stopped waiting for this pairing')).toBe(true);
   });
@@ -476,8 +502,9 @@ describe('honest companion pairing', () => {
     await flushTimers();
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Stop pairing' }));
-      await Promise.resolve();
+      await flushMicrotasks();
     });
+    await flushTimers();
     expect(daemon.callsTo('POST', '/api/connect/pairing/sess_pair/cancel')).toHaveLength(1);
     expect(harness.value().state.activePairing).toBeNull();
     expect(harness.value().state.pairingEnd?.reason).toBe('cancelled');
@@ -497,7 +524,7 @@ describe('honest companion pairing', () => {
     const cancelCalls = daemon.callsTo('POST', '/api/connect/pairing/sess_pair/cancel').length;
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Stop pairing' }));
-      await Promise.resolve();
+      await flushMicrotasks();
     });
     expect(daemon.callsTo('POST', '/api/connect/pairing/sess_pair/cancel')).toHaveLength(cancelCalls);
     expect(harness.value().state.pairingEnd?.reason).toBe('stopped');
@@ -532,7 +559,7 @@ describe('honest companion pairing', () => {
     expect(harness.value().state.connectDevices.some((item) => item.name === 'Pocket Demo Phone')).toBe(false);
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Approve pairing' }));
-      await Promise.resolve();
+      await flushMicrotasks();
     });
     expect(await screen.findByText('Pocket Demo Phone', undefined, { timeout: 2_000 })).toBeTruthy();
     expect(screen.getByText('Just paired')).toBeTruthy();
@@ -549,6 +576,7 @@ describe('honest companion pairing', () => {
     const harness = await renderConnect();
     vi.useFakeTimers();
     await startPairing();
+    await flushTimers();
     daemon.data.attention = [item];
     daemon.data.devices = [device()];
     await flushTimers(1_100);
@@ -562,6 +590,7 @@ describe('honest companion pairing', () => {
     const harness = await renderConnect();
     vi.useFakeTimers();
     await startPairing();
+    await flushTimers();
     await flushTimers(1_100);
     expect(harness.value().state.pairingEnd?.reason).toBe('expired');
     daemon.data.attention = [pairingAttention({
@@ -583,6 +612,7 @@ describe('honest companion pairing', () => {
     const harness = await renderConnect();
     vi.useFakeTimers();
     await startPairing();
+    await flushTimers();
     daemon.data.devices = [device()];
     await flushTimers(3_100);
     expect(harness.value().state.activePairing).toBeNull();

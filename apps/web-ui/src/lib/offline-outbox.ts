@@ -261,9 +261,9 @@ function errorMessage(error: unknown): string {
 }
 
 /** Serialize replay across tabs when Web Locks exist; single-tab/test environments use the direct path. */
-function withFlushLock<T>(callback: () => Promise<T>): Promise<T> {
+async function withFlushLock<T>(callback: () => Promise<T>): Promise<Awaited<T>> {
   const locks = typeof navigator === 'undefined' ? undefined : navigator.locks;
-  return locks?.request ? locks.request('opensui-offline-outbox-flush', callback) : callback();
+  return locks?.request ? await locks.request('opensui-offline-outbox-flush', callback) : await callback();
 }
 
 /** Replay queued mutations sequentially. Transient failures stop the queue; permanent 4xx are reported. */
