@@ -7,6 +7,7 @@ const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const desktopRoot = path.resolve(scriptDir, '..');
 const srcTauri = path.join(desktopRoot, 'src-tauri');
 const configPath = path.join(srcTauri, 'tauri.conf.json');
+const sidecarConfigPath = path.join(srcTauri, 'tauri.sidecar.conf.json');
 const capabilityPath = path.join(srcTauri, 'capabilities', 'default.json');
 const packagePath = path.join(desktopRoot, 'package.json');
 
@@ -43,6 +44,7 @@ function expectType(value, type, label) {
 }
 
 const config = readJson(configPath);
+const sidecarConfig = readJson(sidecarConfigPath);
 const capability = readJson(capabilityPath);
 const desktopPackage = readJson(packagePath);
 
@@ -67,6 +69,24 @@ async function schemaValidate() {
       }
     } else {
       note(`tauri.conf.json validates against ${schema.$id}`);
+    }
+
+    if (sidecarConfig) {
+      const mergedSidecarConfig = {
+        ...config,
+        ...sidecarConfig,
+        bundle: {
+          ...(config.bundle ?? {}),
+          ...(sidecarConfig.bundle ?? {}),
+        },
+      };
+      if (!validateConfig(mergedSidecarConfig)) {
+        for (const issue of validateConfig.errors ?? []) {
+          fail(`tauri.sidecar.conf.json merged schema violation at ${issue.instancePath || '/'}: ${issue.message}`);
+        }
+      } else {
+        note('tauri.conf.json + tauri.sidecar.conf.json validates against the Tauri v2 schema');
+      }
     }
 
     let validateCapability = null;
@@ -137,6 +157,16 @@ function validateDesktopContract() {
   if (typeof csp === 'string') {
     for (const required of ['http://127.0.0.1:4310', 'ws://127.0.0.1:4310', 'http://127.0.0.1:5173', 'ws://127.0.0.1:5173', 'ipc:', 'http://ipc.localhost']) {
       if (!csp.includes(required)) fail(`app.security.csp does not allow required daemon/IPC source ${required}`);
+    }
+  }
+
+  if (config.bundle?.externalBin !== undefined && config.bundle?.externalBin !== null) {
+    fail('tauri.conf.json must not set bundle.externalBin so CI cargo check succeeds without prebuilt binaries; use tauri.sidecar.conf.json instead');
+  }
+  if (sidecarConfig) {
+    const externalBin = sidecarConfig.bundle?.externalBin;
+    if (!Array.isArray(externalBin) || externalBin.length !== 1 || externalBin[0] !== 'binaries/opensui') {
+      fail('tauri.sidecar.conf.json bundle.externalBin must be exactly ["binaries/opensui"]');
     }
   }
 }

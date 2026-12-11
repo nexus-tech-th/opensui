@@ -448,6 +448,7 @@ impl DesktopConfig {
     {
         let mut config = Self::default();
         let mut endpoint_override = None;
+        let mut autostart_override = None;
         let mut data_dir = None;
         let mut home = None;
         let mut userprofile = None;
@@ -460,7 +461,7 @@ impl DesktopConfig {
                     config.allow_remote_daemon = parse_bool(value, key)?;
                 }
                 "OPENSUI_AUTOSTART_DAEMON" => {
-                    config.autostart_daemon = parse_bool(value, key)?;
+                    autostart_override = Some(parse_bool(value, key)?);
                 }
                 "OPENSUI_DATA_DIR" => data_dir = Some(value.to_owned()),
                 "HOME" => home = Some(value.to_owned()),
@@ -479,6 +480,8 @@ impl DesktopConfig {
             .daemon_endpoint
             .validate(config.allow_remote_daemon)
             .map_err(DesktopConfigError::InvalidDaemonEndpointPolicy)?;
+        config.autostart_daemon =
+            autostart_override.unwrap_or_else(|| config.daemon_endpoint.is_loopback());
         Ok(config)
     }
 
@@ -495,7 +498,7 @@ impl Default for DesktopConfig {
         Self {
             daemon_endpoint: endpoint,
             allow_remote_daemon: false,
-            autostart_daemon: false,
+            autostart_daemon: true,
             data_dir: data_dir_from_env(),
             desk_pet: DeskPetState::default(),
         }
@@ -638,6 +641,37 @@ mod tests {
         assert_eq!(config.daemon_endpoint.origin(), DEFAULT_DAEMON_ENDPOINT);
         assert!(config.autostart_daemon);
         assert!(!config.allow_remote_daemon);
+    }
+
+    #[test]
+    fn environment_config_enables_autostart_by_default_only_for_loopback() {
+        assert!(DesktopConfig::default().autostart_daemon);
+
+        for endpoint in [
+            "http://127.0.0.1:4310",
+            "http://localhost:4310",
+            "http://[::1]:4310",
+        ] {
+            let config = DesktopConfig::from_env_iter([("OPENSUI_DAEMON_URL", endpoint)])
+                .expect("loopback endpoint defaults autostart on");
+            assert!(config.autostart_daemon, "endpoint {endpoint}");
+        }
+
+        let remote = DesktopConfig::from_env_iter([
+            ("OPENSUI_ALLOW_REMOTE_DAEMON", "true"),
+            ("OPENSUI_DAEMON_URL", "https://daemon.example.com"),
+        ])
+        .expect("explicit remote config is valid");
+        assert!(!remote.autostart_daemon);
+    }
+
+    #[test]
+    fn environment_config_allows_explicit_autostart_opt_out_on_loopback() {
+        for flag in ["false", "0", "no", "off", "FALSE"] {
+            let config = DesktopConfig::from_env_iter([("OPENSUI_AUTOSTART_DAEMON", flag)])
+                .expect("explicit autostart opt-out is valid");
+            assert!(!config.autostart_daemon, "flag {flag}");
+        }
     }
 
     #[test]

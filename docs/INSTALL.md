@@ -44,9 +44,14 @@ Every `v*.*.*` release publishes unsigned alpha desktop installers alongside the
 
 These macOS and Windows installers are **unsigned alpha artifacts**. macOS Gatekeeper may require an explicit confirmation (for example, right-click **Open** after verifying the download), and Windows SmartScreen may show a publisher warning on first launch. Before overriding either warning, verify the exact file SHA-256 against the release `SHA256SUMS.txt` and, when possible, verify the GitHub build-provenance attestation with `gh attestation verify <downloaded-file> --repo nexus-tech-th/opensui`.
 
-The desktop shell is a control-plane companion, not a standalone daemon bundle. Install the `opensui` CLI first and start or install its daemon service as described above. The desktop app embeds the Web UI, connects to `http://127.0.0.1:4310` by default, reads the owner-only daemon token from `<OPENSUI_DATA_DIR or ~/.opensui>/daemon.token` at invocation time, and refuses non-loopback endpoints unless both `OPENSUI_DAEMON_URL` and `OPENSUI_ALLOW_REMOTE_DAEMON=true` are deliberately set.
+Release desktop installers bundle both the desktop shell (with embedded Web UI) and the `opensui` CLI daemon sidecar for a 1-click local launch. The desktop app connects to `http://127.0.0.1:4310` by default and reads the owner-only daemon token from `<OPENSUI_DATA_DIR or ~/.opensui>/daemon.token` at invocation time.
 
-When `OPENSUI_AUTOSTART_DAEMON=true` and the endpoint is loopback, the desktop host can supervise a local daemon instead: it resolves `opensui` from `OPENSUI_CLI_PATH`, a sibling executable, a source checkout, or `PATH`; starts `opensui serve --bind <loopback-address>`; polls `/health`; and terminates and reaps that child on application exit. Remote daemon endpoints are never spawned locally by the desktop app.
+By default on loopback endpoints (`127.0.0.1`, `localhost`, or `::1`), the desktop host uses **smart attach-or-autostart**:
+
+- If a healthy OpenSUI daemon is already listening on the loopback endpoint (verified via `/health` and the local `daemon.token` adoption proof), the desktop app attaches to it cleanly without spawning a duplicate process and does not kill it on exit.
+- Otherwise, it resolves `opensui` from `OPENSUI_CLI_PATH`, the bundled sibling executable next to the desktop binary, a source checkout, or `PATH`; starts `opensui serve --bind <loopback-address>`; waits for `/health` readiness and token availability; and terminates then reaps that child on application exit.
+- Set `OPENSUI_AUTOSTART_DAEMON=false` (or `0`/`no`) to strictly disable local spawning and run in attach-only mode (for example if you manage the daemon separately with `opensui service` or `opensui serve`).
+- **Security boundary:** Non-loopback endpoints are refused unless both `OPENSUI_DAEMON_URL` and `OPENSUI_ALLOW_REMOTE_DAEMON=true` are deliberately set, and remote daemon endpoints are never spawned locally by the desktop app.
 
 ## First browser sign-in
 

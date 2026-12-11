@@ -14,7 +14,7 @@ use url::Url;
 pub const DEFAULT_DAEMON_PORT: u16 = 4310;
 pub const DEFAULT_HEALTH_PATH: &str = "/health";
 pub const DEFAULT_ADOPTION_PROOF_PATH: &str = "/api/auth/adoption-proof";
-pub const MAX_HEALTH_ATTEMPTS: u8 = 20;
+pub const MAX_HEALTH_ATTEMPTS: u8 = 40;
 pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const ADOPTION_PROOF_MESSAGE_PREFIX: &str = "opensui-adoption-v1:";
 const ADOPTION_PROOF_MAX_RESPONSE_BYTES: u64 = 16 * 1024;
@@ -164,10 +164,22 @@ pub enum DaemonBinaryResolutionError {
 }
 
 pub fn opensui_cli_binary_name() -> &'static str {
-    if cfg!(windows) {
+    opensui_cli_binary_name_for_platform(cfg!(windows))
+}
+
+pub fn opensui_cli_binary_name_for_platform(is_windows: bool) -> &'static str {
+    if is_windows {
         "opensui.exe"
     } else {
         "opensui"
+    }
+}
+
+pub fn opensui_target_sidecar_name(target_triple: &str, is_windows: bool) -> String {
+    if is_windows {
+        format!("opensui-{target_triple}.exe")
+    } else {
+        format!("opensui-{target_triple}")
     }
 }
 
@@ -184,6 +196,22 @@ pub fn resolve_opensui_binary_with_inputs(
     executable_path: Option<&Path>,
     current_dir: Option<&Path>,
 ) -> Result<DaemonBinaryResolution, DaemonBinaryResolutionError> {
+    resolve_opensui_binary_with_platform_inputs(
+        env_override,
+        executable_path,
+        current_dir,
+        option_env!("TAURI_ENV_TARGET_TRIPLE"),
+        cfg!(windows),
+    )
+}
+
+pub fn resolve_opensui_binary_with_platform_inputs(
+    env_override: Option<OsString>,
+    executable_path: Option<&Path>,
+    current_dir: Option<&Path>,
+    target_triple: Option<&str>,
+    is_windows: bool,
+) -> Result<DaemonBinaryResolution, DaemonBinaryResolutionError> {
     if let Some(path) = env_override.filter(|value| !value.is_empty()) {
         let path = PathBuf::from(path);
         if !path.is_file() {
@@ -198,21 +226,20 @@ pub fn resolve_opensui_binary_with_inputs(
         });
     }
 
-    let binary_name = opensui_cli_binary_name();
-    if let Some(executable) = executable_path {
-        if let Some(parent) = executable.parent() {
-            let sibling = parent.join(binary_name);
-            if sibling.is_file() {
-                let sibling = normalize_path_lexically(&sibling);
-                return Ok(DaemonBinaryResolution {
-                    binary: sibling.to_string_lossy().into_owned(),
-                    source: DaemonBinarySource::Sibling,
-                });
-            }
+    let binary_name = opensui_cli_binary_name_for_platform(is_windows);
+    for sibling in sibling_binary_candidates(executable_path, target_triple, is_windows) {
+        if sibling.is_file() {
+            let sibling = normalize_path_lexically(&sibling);
+            return Ok(DaemonBinaryResolution {
+                binary: sibling.to_string_lossy().into_owned(),
+                source: DaemonBinarySource::Sibling,
+            });
         }
     }
 
-    for (candidate, source) in workspace_binary_candidates(executable_path, current_dir) {
+    for (candidate, source) in
+        workspace_binary_candidates_for_binary(executable_path, current_dir, binary_name)
+    {
         if candidate.is_file() {
             let candidate = normalize_path_lexically(&candidate);
             return Ok(DaemonBinaryResolution {
@@ -226,6 +253,41 @@ pub fn resolve_opensui_binary_with_inputs(
         binary: "opensui".to_owned(),
         source: DaemonBinarySource::Path,
     })
+}
+
+fn sibling_binary_candidates(
+    executable_path: Option<&Path>,
+    target_triple: Option<&str>,
+    is_windows: bool,
+) -> Vec<PathBuf> {
+    let Some(parent) = executable_path.and_then(Path::parent) else {
+        return Vec::new();
+    };
+
+    let binary_name = opensui_cli_binary_name_for_platform(is_windows);
+    let mut dirs = vec![parent];
+    if parent.file_name() == Some(std::ffi::OsStr::new("deps")) {
+        if let Some(cargo_profile_dir) = parent.parent() {
+            if cargo_profile_dir
+                .components()
+                .rev()
+                .skip(1)
+                .take(2)
+                .any(|component| component.as_os_str() == "target")
+            {
+                dirs.push(cargo_profile_dir);
+            }
+        }
+    }
+
+    let mut candidates = Vec::new();
+    for dir in dirs {
+        candidates.push(dir.join(binary_name));
+        if let Some(triple) = target_triple.filter(|value| !value.trim().is_empty()) {
+            candidates.push(dir.join(opensui_target_sidecar_name(triple, is_windows)));
+        }
+    }
+    candidates
 }
 
 fn normalize_path_lexically(path: &Path) -> PathBuf {
@@ -245,11 +307,11 @@ fn normalize_path_lexically(path: &Path) -> PathBuf {
     normalized
 }
 
-fn workspace_binary_candidates(
+fn workspace_binary_candidates_for_binary(
     executable_path: Option<&Path>,
     current_dir: Option<&Path>,
+    binary_name: &str,
 ) -> Vec<(PathBuf, DaemonBinarySource)> {
-    let binary_name = opensui_cli_binary_name();
     let mut candidates: Vec<(PathBuf, DaemonBinarySource)> = Vec::new();
     let mut push = |path: PathBuf, source: DaemonBinarySource| {
         if !candidates.iter().any(|(existing, _)| existing == &path) {
@@ -569,6 +631,12 @@ impl DaemonSupervisorModel {
         }
     }
 
+    pub fn reset_to_stopped(&mut self) {
+        if matches!(self.state, DaemonLifecycleState::Launching) {
+            self.state = DaemonLifecycleState::Stopped;
+        }
+    }
+
     pub fn mark_failed(&mut self, reason: impl Into<String>) {
         self.state = DaemonLifecycleState::Failed {
             reason: reason.into(),
@@ -845,6 +913,14 @@ impl DaemonProcessSupervisor {
         })
     }
 
+    pub fn new_attach_only(
+        bind: DaemonBind,
+        data_dir: impl AsRef<Path>,
+    ) -> Result<Self, DaemonBindValidationError> {
+        let plan = DaemonLaunchPlan::new("opensui", bind, false, DEFAULT_SHUTDOWN_GRACE, data_dir)?;
+        Self::new(plan)
+    }
+
     pub fn launch_plan(&self) -> &DaemonLaunchPlan {
         &self.launch_plan
     }
@@ -858,8 +934,28 @@ impl DaemonProcessSupervisor {
         self.spawn_after_begin()
     }
 
+    pub fn try_attach_existing(&self) -> Result<bool, DaemonProcessError> {
+        self.lock_model().begin_launch()?;
+        match self.probe_and_adopt_existing() {
+            Ok(true) => Ok(true),
+            Ok(false) => {
+                self.lock_model().reset_to_stopped();
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn launch_or_adopt(&self) -> Result<DaemonAttachOutcome, DaemonProcessError> {
         self.lock_model().begin_launch()?;
+        if self.probe_and_adopt_existing()? {
+            Ok(DaemonAttachOutcome::Adopted)
+        } else {
+            self.spawn_after_begin().map(DaemonAttachOutcome::Spawned)
+        }
+    }
+
+    fn probe_and_adopt_existing(&self) -> Result<bool, DaemonProcessError> {
         match probe_existing_daemon(
             &self.launch_plan.health_check_url,
             crate::loopback_http::LOOPBACK_HTTP_TIMEOUT,
@@ -876,7 +972,7 @@ impl DaemonProcessSupervisor {
                     return Err(error);
                 }
                 self.lock_model().mark_adopted()?;
-                Ok(DaemonAttachOutcome::Adopted)
+                Ok(true)
             }
             DaemonProbeOutcome::UnrecognizedService => {
                 let reason =
@@ -884,19 +980,24 @@ impl DaemonProcessSupervisor {
                 self.lock_model().mark_failed(reason);
                 Err(DaemonProcessError::EndpointOccupiedByUnrecognizedService)
             }
-            DaemonProbeOutcome::Unreachable => {
-                self.spawn_after_begin().map(DaemonAttachOutcome::Spawned)
-            }
+            DaemonProbeOutcome::Unreachable => Ok(false),
         }
     }
 
     fn spawn_after_begin(&self) -> Result<u32, DaemonProcessError> {
-        let spawn_result = Command::new(&self.launch_plan.binary)
+        let mut command = Command::new(&self.launch_plan.binary);
+        command
             .args(&self.launch_plan.args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let spawn_result = command.spawn();
 
         let mut child = match spawn_result {
             Ok(child) => child,
@@ -975,6 +1076,24 @@ impl DaemonProcessSupervisor {
             self.terminate_failed_startup_child(&reason);
         }
         next_state
+    }
+
+    pub fn wait_until_ready(&self, poll_interval: Duration) -> DaemonLifecycleState {
+        let poll_interval = poll_interval.max(Duration::from_millis(10));
+        loop {
+            let state = self.poll_once();
+            if state.is_ready()
+                || matches!(
+                    state,
+                    DaemonLifecycleState::Stopped
+                        | DaemonLifecycleState::Stopping { .. }
+                        | DaemonLifecycleState::Failed { .. }
+                )
+            {
+                return state;
+            }
+            thread::sleep(poll_interval);
+        }
     }
 
     fn terminate_failed_startup_child(&self, failure_reason: &str) {
@@ -1439,6 +1558,104 @@ mod tests {
         let error = resolve_opensui_binary_with_inputs(Some(OsString::from(&missing)), None, None)
             .expect_err("missing explicit override is a configuration error");
         assert!(error.to_string().contains("OPENSUI_CLI_PATH"));
+    }
+
+    #[test]
+    fn binary_resolution_handles_macos_app_linux_and_windows_sidecar_layouts() {
+        let root = unique_test_dir("platform-sidecars");
+
+        // macOS .app/Contents/MacOS/opensui sibling
+        let mac_dir = root.join("OpenSUI.app/Contents/MacOS");
+        std::fs::create_dir_all(&mac_dir).expect("macOS bundle dir");
+        let mac_desktop = mac_dir.join("opensui-desktop");
+        let mac_cli = mac_dir.join("opensui");
+        std::fs::write(&mac_desktop, "desktop").expect("mac desktop placeholder");
+        std::fs::write(&mac_cli, "cli").expect("mac cli placeholder");
+        let mac_resolution = resolve_opensui_binary_with_platform_inputs(
+            None,
+            Some(&mac_desktop),
+            None,
+            Some("aarch64-apple-darwin"),
+            false,
+        )
+        .expect("macOS sibling resolves");
+        assert_eq!(mac_resolution.binary, mac_cli.to_string_lossy());
+        assert_eq!(mac_resolution.source, DaemonBinarySource::Sibling);
+
+        // Linux AppImage/deb usr/bin/opensui sibling
+        let linux_dir = root.join("appimage/usr/bin");
+        std::fs::create_dir_all(&linux_dir).expect("linux bundle dir");
+        let linux_desktop = linux_dir.join("opensui-desktop");
+        let linux_cli = linux_dir.join("opensui");
+        std::fs::write(&linux_desktop, "desktop").expect("linux desktop placeholder");
+        std::fs::write(&linux_cli, "cli").expect("linux cli placeholder");
+        let linux_resolution = resolve_opensui_binary_with_platform_inputs(
+            None,
+            Some(&linux_desktop),
+            None,
+            Some("x86_64-unknown-linux-gnu"),
+            false,
+        )
+        .expect("linux sibling resolves");
+        assert_eq!(linux_resolution.binary, linux_cli.to_string_lossy());
+        assert_eq!(linux_resolution.source, DaemonBinarySource::Sibling);
+
+        // Windows NSIS install sibling opensui.exe (must ignore Unix `opensui` without `.exe`)
+        let win_dir = root.join("windows-install");
+        std::fs::create_dir_all(&win_dir).expect("windows dir");
+        let win_desktop = win_dir.join("opensui-desktop.exe");
+        let win_cli = win_dir.join("opensui.exe");
+        std::fs::write(&win_desktop, "desktop").expect("win desktop placeholder");
+        std::fs::write(win_dir.join("opensui"), "not-exe").expect("non-exe placeholder");
+        std::fs::write(&win_cli, "cli").expect("win cli placeholder");
+        let win_resolution = resolve_opensui_binary_with_platform_inputs(
+            None,
+            Some(&win_desktop),
+            None,
+            Some("x86_64-pc-windows-msvc"),
+            true,
+        )
+        .expect("Windows .exe sibling resolves");
+        assert_eq!(win_resolution.binary, win_cli.to_string_lossy());
+        assert_eq!(win_resolution.source, DaemonBinarySource::Sibling);
+
+        // Target-triple suffixed sidecar fallback (`opensui-<triple>.exe`)
+        std::fs::remove_file(&win_cli).expect("remove plain opensui.exe");
+        let win_triple_cli = win_dir.join("opensui-x86_64-pc-windows-msvc.exe");
+        std::fs::write(&win_triple_cli, "cli").expect("win target-triple cli placeholder");
+        let win_triple_resolution = resolve_opensui_binary_with_platform_inputs(
+            None,
+            Some(&win_desktop),
+            None,
+            Some("x86_64-pc-windows-msvc"),
+            true,
+        )
+        .expect("Windows target-triple sibling resolves");
+        assert_eq!(
+            win_triple_resolution.binary,
+            win_triple_cli.to_string_lossy()
+        );
+        assert_eq!(win_triple_resolution.source, DaemonBinarySource::Sibling);
+
+        // Cargo `target/<profile>/deps` test executable resolves sidecar in `target/<profile>`
+        let deps_dir = root.join("target/debug/deps");
+        std::fs::create_dir_all(&deps_dir).expect("cargo deps dir");
+        let deps_exe = deps_dir.join("opensui_desktop-test");
+        let profile_cli = root.join("target/debug/opensui");
+        std::fs::write(&deps_exe, "test-bin").expect("test bin placeholder");
+        std::fs::write(&profile_cli, "cli").expect("profile cli placeholder");
+        let deps_resolution = resolve_opensui_binary_with_platform_inputs(
+            None,
+            Some(&deps_exe),
+            None,
+            Some("x86_64-unknown-linux-gnu"),
+            false,
+        )
+        .expect("Cargo deps sibling resolves");
+        assert_eq!(deps_resolution.binary, profile_cli.to_string_lossy());
+        assert_eq!(deps_resolution.source, DaemonBinarySource::Sibling);
+
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[cfg(unix)]
@@ -2408,5 +2625,58 @@ mod tests {
         supervisor
             .shutdown()
             .expect("failed supervisor shutdown is a no-op");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn try_attach_existing_returns_false_without_spawning_on_closed_port() {
+        let port = unused_loopback_port();
+        let data_dir = test_data_dir("attach-only-closed", None);
+        let supervisor =
+            DaemonProcessSupervisor::new_attach_only(DaemonBind::loopback(port), &data_dir)
+                .expect("attach-only supervisor accepts loopback bind");
+
+        assert!(!supervisor
+            .try_attach_existing()
+            .expect("closed loopback port is non-fatal in attach-only mode"));
+        assert_eq!(supervisor.lifecycle(), DaemonLifecycleState::Stopped);
+        assert!(supervisor.lock_child().is_none());
+
+        supervisor
+            .shutdown()
+            .expect("stopping an unattached supervisor is a no-op");
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_until_ready_waits_for_token_and_health_then_reaps_only_spawned_child() {
+        let data_dir = test_data_dir("wait-until-ready", None);
+        let server = spawn_mock_daemon_server(TEST_DAEMON_TOKEN, TestAdoptionProofMode::Valid);
+        let supervisor = DaemonProcessSupervisor::new(sleep_process_plan_with_data_dir(
+            server.port,
+            Duration::from_millis(200),
+            &data_dir,
+        ))
+        .expect("supervisor accepts loopback plan");
+        let pid = supervisor.launch().expect("real child process spawns");
+
+        let token_path = crate::config::daemon_token_path(&data_dir);
+        let writer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            crate::config::write_test_daemon_token(&token_path, &format!("{TEST_DAEMON_TOKEN}\n"));
+        });
+
+        let final_state = supervisor.wait_until_ready(Duration::from_millis(20));
+        writer.join().expect("token writer thread finishes");
+        assert_eq!(final_state, DaemonLifecycleState::Healthy { pid });
+
+        supervisor
+            .shutdown()
+            .expect("spawned child shuts down and is reaped");
+        assert_eq!(supervisor.lifecycle(), DaemonLifecycleState::Stopped);
+        #[cfg(target_os = "linux")]
+        assert!(!linux_process_exists(pid));
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 }
