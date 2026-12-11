@@ -30,6 +30,11 @@ const FONT_FILES = {
 };
 const FORBIDDEN_TEMPLATE_GLYPH = /[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{25A0}-\u{25FF}\u{2318}\u{2022}]/u;
 const MAX_README_ASSET_BYTES = 2.5 * 1024 * 1024;
+const LIVE_DEMO_WEBP_FILE = 'live-demo.webp';
+const MAX_LIVE_DEMO_WEBP_BYTES = 5 * 1024 * 1024;
+const MIN_LIVE_DEMO_WIDTH = 960;
+const MIN_LIVE_DEMO_HEIGHT = 540;
+const MIN_LIVE_DEMO_FRAMES = 20;
 
 const MODES = {
   light: {
@@ -1201,6 +1206,143 @@ async function probeWebp(filePath) {
   return { width: stream.width, height: stream.height, pixFmt: stream.pix_fmt, bytes: stat.size };
 }
 
+/**
+ * Pure read-only RIFF/WebP parser for animated WebP previews (ffprobe cannot decode
+ * `libwebp_anim` streams). Verifies the RIFF container length, VP8X canvas dimensions
+ * and animation flag, ANIM global header, and ANMF frame chunk boundaries.
+ */
+async function inspectAnimatedWebp(filePath) {
+  const buf = await fsp.readFile(filePath);
+  if (buf.length < 30 || buf.subarray(0, 4).toString('ascii') !== 'RIFF' || buf.subarray(8, 12).toString('ascii') !== 'WEBP') {
+    throw new Error(`invalid WebP container header: ${filePath}`);
+  }
+  const riffSize = buf.readUInt32LE(4);
+  if (riffSize + 8 !== buf.length) {
+    throw new Error(`truncated or mismatched WebP RIFF length (${riffSize + 8} != ${buf.length}): ${filePath}`);
+  }
+  let offset = 12;
+  let width = 0;
+  let height = 0;
+  let animated = false;
+  let hasAlpha = false;
+  let sawVp8x = false;
+  let sawAnim = false;
+  let frames = 0;
+  let durationMs = 0;
+
+  while (offset < buf.length) {
+    if (offset + 8 > buf.length) {
+      throw new Error(`truncated WebP chunk header at byte ${offset}: ${filePath}`);
+    }
+    const fourcc = buf.subarray(offset, offset + 4).toString('ascii');
+    const chunkSize = buf.readUInt32LE(offset + 4);
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + chunkSize;
+    const topPaddedEnd = dataEnd + (chunkSize % 2);
+    if (topPaddedEnd > buf.length) {
+      throw new Error(`truncated WebP ${fourcc} chunk at byte ${offset}: ${filePath}`);
+    }
+    if (chunkSize % 2 === 1 && buf[dataEnd] !== 0) {
+      throw new Error(`non-zero WebP ${fourcc} chunk padding byte at byte ${dataEnd}: ${filePath}`);
+    }
+    if (fourcc === 'VP8X') {
+      if (offset !== 12 || sawVp8x) {
+        throw new Error(`VP8X chunk must appear first and at most once: ${filePath}`);
+      }
+      if (chunkSize !== 10) {
+        throw new Error(`unexpected VP8X chunk length ${chunkSize}: ${filePath}`);
+      }
+      const flags = buf[dataStart];
+      animated = (flags & 0x02) !== 0;
+      hasAlpha = (flags & 0x10) !== 0;
+      width = 1 + buf.readUIntLE(dataStart + 4, 3);
+      height = 1 + buf.readUIntLE(dataStart + 7, 3);
+      sawVp8x = true;
+    } else if (fourcc === 'ANIM') {
+      if (!sawVp8x || sawAnim || frames > 0) {
+        throw new Error(`ANIM chunk must appear once after VP8X and before ANMF: ${filePath}`);
+      }
+      if (chunkSize !== 6) {
+        throw new Error(`invalid ANIM chunk length ${chunkSize}: ${filePath}`);
+      }
+      sawAnim = true;
+    } else if (fourcc === 'ANMF') {
+      if (!sawVp8x || !sawAnim) {
+        throw new Error(`ANMF chunk appeared before VP8X and ANIM headers: ${filePath}`);
+      }
+      if (chunkSize < 16) {
+        throw new Error(`invalid ANMF chunk length ${chunkSize}: ${filePath}`);
+      }
+      const frameX = buf.readUIntLE(dataStart, 3) * 2;
+      const frameY = buf.readUIntLE(dataStart + 3, 3) * 2;
+      const frameW = 1 + buf.readUIntLE(dataStart + 6, 3);
+      const frameH = 1 + buf.readUIntLE(dataStart + 9, 3);
+      if (frameX + frameW > width || frameY + frameH > height) {
+        throw new Error(`ANMF frame ${frames} bounds (${frameX},${frameY} ${frameW}x${frameH}) exceed canvas ${width}x${height}: ${filePath}`);
+      }
+      let subOffset = dataStart + 16;
+      let sawBitstream = false;
+      let sawAlph = false;
+      while (subOffset < dataEnd) {
+        if (subOffset + 8 > dataEnd) {
+          throw new Error(`truncated inner chunk header in ANMF frame ${frames} at byte ${subOffset}: ${filePath}`);
+        }
+        const subFourcc = buf.subarray(subOffset, subOffset + 4).toString('ascii');
+        const subSize = buf.readUInt32LE(subOffset + 4);
+        const subDataStart = subOffset + 8;
+        const subDataEnd = subDataStart + subSize;
+        if (subSize === 0 || subDataEnd > dataEnd) {
+          throw new Error(`corrupt inner ${subFourcc} chunk length (${subSize}) in ANMF frame ${frames}: ${filePath}`);
+        }
+        if (subFourcc === 'ALPH') {
+          if (sawAlph || sawBitstream) {
+            throw new Error(`unexpected ALPH chunk order in ANMF frame ${frames}: ${filePath}`);
+          }
+          sawAlph = true;
+        } else if (subFourcc === 'VP8 ' || subFourcc === 'VP8L') {
+          if (sawBitstream) {
+            throw new Error(`duplicate bitstream chunk ${subFourcc} in ANMF frame ${frames}: ${filePath}`);
+          }
+          if (sawAlph && subFourcc === 'VP8L') {
+            throw new Error(`invalid ALPH chunk paired with lossless VP8L bitstream in ANMF frame ${frames}: ${filePath}`);
+          }
+          if (subFourcc === 'VP8L' && buf[subDataStart] !== 0x2f) {
+            throw new Error(`invalid VP8L signature byte in ANMF frame ${frames}: ${filePath}`);
+          }
+          if (subFourcc === 'VP8 ' && (subSize < 10 || (buf[subDataStart] & 1) !== 0 || buf[subDataStart + 3] !== 0x9d || buf[subDataStart + 4] !== 0x01 || buf[subDataStart + 5] !== 0x2a)) {
+            throw new Error(`invalid VP8 keyframe/bitstream header in ANMF frame ${frames}: ${filePath}`);
+          }
+          sawBitstream = true;
+        } else {
+          throw new Error(`unexpected inner chunk ${subFourcc} in ANMF frame ${frames}: ${filePath}`);
+        }
+        const paddedEnd = subDataEnd + (subSize % 2);
+        if (paddedEnd > dataEnd) {
+          throw new Error(`inner ${subFourcc} chunk padding missing or overruns ANMF frame ${frames}: ${filePath}`);
+        }
+        if (subSize % 2 === 1 && buf[subDataEnd] !== 0) {
+          throw new Error(`non-zero inner ${subFourcc} chunk padding byte in ANMF frame ${frames}: ${filePath}`);
+        }
+        subOffset = paddedEnd;
+      }
+      if (!sawBitstream) {
+        throw new Error(`ANMF frame ${frames} missing VP8/VP8L bitstream chunk: ${filePath}`);
+      }
+      frames += 1;
+      durationMs += buf.readUIntLE(dataStart + 12, 3);
+    }
+    offset = topPaddedEnd;
+  }
+
+  if (!sawVp8x || !animated || !sawAnim || frames < MIN_LIVE_DEMO_FRAMES) {
+    throw new Error(`expected an animated WebP with >= ${MIN_LIVE_DEMO_FRAMES} frames (sawVp8x=${sawVp8x}, animated=${animated}, sawAnim=${sawAnim}, frames=${frames}): ${filePath}`);
+  }
+  if (width < MIN_LIVE_DEMO_WIDTH || height < MIN_LIVE_DEMO_HEIGHT) {
+    throw new Error(`unexpected animated WebP dimensions ${width}x${height} (minimum ${MIN_LIVE_DEMO_WIDTH}x${MIN_LIVE_DEMO_HEIGHT}): ${filePath}`);
+  }
+  return { width, height, frames, durationMs, hasAlpha, bytes: buf.length };
+}
+
 async function renderAsset(browser, asset, tempRoot) {
   const spec = asset.make();
   const forbiddenGlyph = `${spec.body}\n${spec.css}`.match(FORBIDDEN_TEMPLATE_GLYPH)?.[0];
@@ -1475,10 +1617,24 @@ async function validateReadme() {
 
   let assetBytes = 0;
   let alphaAssets = 0;
+  let liveDemo = null;
   if (await pathExists(OUT_DIR)) {
     for (const entry of (await fsp.readdir(OUT_DIR)).sort()) {
       if (!entry.endsWith('.webp')) continue;
-      const probed = await probeWebp(path.join(OUT_DIR, entry));
+      const fullPath = path.join(OUT_DIR, entry);
+      if (entry === LIVE_DEMO_WEBP_FILE) {
+        try {
+          const info = await inspectAnimatedWebp(fullPath);
+          if (info.bytes > MAX_LIVE_DEMO_WEBP_BYTES) {
+            errors.push(`animated WebP docs/assets/readme/${entry} is ${(info.bytes / 1024 / 1024).toFixed(2)} MiB, over the ${(MAX_LIVE_DEMO_WEBP_BYTES / 1024 / 1024).toFixed(1)} MiB budget`);
+          }
+          liveDemo = info;
+        } catch (error) {
+          errors.push(error.message);
+        }
+        continue;
+      }
+      const probed = await probeWebp(fullPath);
       assetBytes += probed.bytes;
       if (probed.pixFmt?.includes('a')) alphaAssets += 1;
       else errors.push(`missing alpha channel: docs/assets/readme/${entry} (${probed.pixFmt ?? 'unknown pixel format'})`);
@@ -1486,6 +1642,9 @@ async function validateReadme() {
   }
   if (assetBytes > MAX_README_ASSET_BYTES) {
     errors.push(`README WebP assets are ${(assetBytes / 1024 / 1024).toFixed(2)} MiB, over the 2.5 MB budget`);
+  }
+  if (!liveDemo) {
+    errors.push(`missing animated live demo asset: docs/assets/readme/${LIVE_DEMO_WEBP_FILE}`);
   }
 
   const socialPreviewPath = path.join(OUT_DIR, 'social-preview.png');
@@ -1508,7 +1667,7 @@ async function validateReadme() {
   }
 
   if (errors.length) throw new Error(`README validation failed:\n- ${errors.join('\n- ')}`);
-  return { images: imageTargets.size, links: extractMarkdownLinks(markdown).length, assetBytes, alphaAssets, socialPreview };
+  return { images: imageTargets.size, links: extractMarkdownLinks(markdown).length, assetBytes, alphaAssets, liveDemo, socialPreview };
 }
 
 async function main() {
@@ -1565,10 +1724,13 @@ async function main() {
 
   if (options.validate) {
     const validation = await validateReadme();
+    const liveDemoSummary = validation.liveDemo
+      ? `, live-demo.webp ${validation.liveDemo.width}x${validation.liveDemo.height} (${validation.liveDemo.frames} frames, ${(validation.liveDemo.durationMs / 1000).toFixed(1)}s, ${(validation.liveDemo.bytes / 1024 / 1024).toFixed(2)} MiB)`
+      : '';
     const socialSummary = validation.socialPreview
       ? `, social-preview.png ${validation.socialPreview.width}x${validation.socialPreview.height} (${(validation.socialPreview.bytes / 1024).toFixed(1)} KiB)`
       : '';
-    console.log(`README validation passed (${validation.images} images, ${validation.links} markdown links, ${validation.alphaAssets} alpha WebP assets, ${(validation.assetBytes / 1024).toFixed(1)} KiB${socialSummary}).`);
+    console.log(`README validation passed (${validation.images} images, ${validation.links} markdown links, ${validation.alphaAssets} alpha WebP assets, ${(validation.assetBytes / 1024).toFixed(1)} KiB${liveDemoSummary}${socialSummary}).`);
   }
 
   if (results.length) {

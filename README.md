@@ -50,7 +50,19 @@
 </p>
 
 <p align="center">
-  <sub><a href="#what-opensui-does">Features</a> · <a href="#capabilities">Capabilities</a> · <a href="#your-rules">Security</a> · <a href="#under-the-hood">Architecture</a> · <a href="#straight-answers">FAQ</a> · <a href="#get-opensui">Install</a></sub>
+  <sub><a href="#live-demo">Live Demo</a> · <a href="#what-opensui-does">Features</a> · <a href="#capabilities">Capabilities</a> · <a href="#your-rules">Security</a> · <a href="#under-the-hood">Architecture</a> · <a href="#straight-answers">FAQ</a> · <a href="#get-opensui">Install</a></sub>
+</p>
+
+<br />
+
+<a name="live-demo"></a>
+
+<p align="center">
+  <a href="#quick-start"><img src="docs/assets/readme/live-demo.webp" alt="Live walkthrough of OpenSUI recorded from the compiled binary and embedded Web UI: 3D Sui Droplet Studio, per-thread model switching, live streaming chat, Needs You 60-second PR review guide and approvals, 25 MCP apps, and Quota Guard with 20% human reserve" width="100%" /></a>
+</p>
+
+<p align="center">
+  <sub><strong>Watch OpenSUI live</strong> — recorded from the compiled <code>opensui</code> binary &amp; embedded Web UI: 3D Sui Droplet Studio, per-thread model &amp; effort switching, <code>Needs You</code> approval gates &amp; 60-second PR review guides, 25 MCP apps, and Quota Guard.</sub>
 </p>
 
 <br />
