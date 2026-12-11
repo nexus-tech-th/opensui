@@ -9,8 +9,8 @@ OpenSUI ships as a single self-contained `opensui` binary with the Web UI PWA em
 | macOS or Linux, automatic desktop/headless detection | `curl -fsSL https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.sh \| sh` |
 | Headless Linux server with systemd service | `curl -fsSL https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.sh \| sh -s -- --mode server --service` |
 | Windows PowerShell 5.1+ / pwsh 7+ (experimental; the test suite does not run on Windows yet) | `irm https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.ps1 \| iex` |
-| Homebrew (pre-tap) | Not published yet; see [Homebrew Packaging Template](#6-homebrew-packaging-template-pre-tap) |
-| Docker headless server | From a checkout, but **not verified for v0.2.1**; see [Docker headless installation](#4-docker-headless-installation) |
+| Homebrew (pre-tap) | Tap files rendered per release (`homebrew-tap` artifact); tap repo not published yet — see [Homebrew Packaging Template](#6-homebrew-packaging-template-pre-tap) |
+| Docker headless server | Pull `ghcr.io/nexus-tech-th/opensui:latest` (published on `v*.*.*` releases) or run `docker compose up -d`; see [Docker headless installation](#4-docker-headless-installation) |
 | From source | See [From source](#7-from-source) |
 
 The `@opensui/cli` npm package is not published for v0.2.1, so npm and npx installation are coming later rather than current install options.
@@ -291,11 +291,60 @@ Never expose `0.0.0.0:4310` directly on a public interface merely to make the po
 
 ## 4. Docker headless installation
 
-The repository contains a multi-stage [Dockerfile](../Dockerfile) and [docker-compose.yml](../docker-compose.yml) for a checkout-based headless deployment, but they are **not a verified install channel for v0.2.1**. A local build attempt fails in the Rust builder because the Dockerfile still uses Rust 1.85; the locked dependency graph already requires Rust 1.86–1.89, and the repository is only CI-tested with the pinned Rust 1.97.1 toolchain. No container reaches `/health`, so do not use `docker compose up -d` as a v0.2.1 installation command.
+OpenSUI's multi-stage [Dockerfile](../Dockerfile) and [docker-compose.yml](../docker-compose.yml) are verified end-to-end in CI by [scripts/ci/test-docker.sh](../scripts/ci/test-docker.sh). The container builds the embedded Web UI with Node.js 22 and the `opensui` binary with the pinned toolchain from `rust-toolchain.toml`, then runs as non-root `opensui` (`UID 10001`) on `debian:bookworm-slim` with `bubblewrap`, `git`, `ca-certificates`, `curl`, a `HEALTHCHECK` on `http://127.0.0.1:4310/health`, and durable state in `/data`.
 
-Use a release installer or the [from-source installation](#7-from-source) instead. Once the Docker toolchain is updated and a container health check is verified, this section can again document a supported compose command.
+### Pull the GHCR release image (`linux/amd64`)
 
-The existing compose design is worth preserving for that future verification pass: Linux host networking keeps the daemon loopback-only, the root filesystem is read-only, Linux capabilities are dropped, durable state is stored in the `opensui-data` volume at `/data`, and the container runs as non-root UID 10001.
+Every `v*.*.*` release tag verified by `scripts/ci/test-docker.sh` publishes container images for `linux/amd64` to GitHub Container Registry tagged `v<version>`, `<version>`, and `latest` (omitting `latest` on prereleases), along with a signed GitHub build-provenance attestation:
+
+```bash
+docker pull ghcr.io/nexus-tech-th/opensui:latest
+
+# Optional: verify the container image's GitHub build-provenance attestation
+gh attestation verify oci://ghcr.io/nexus-tech-th/opensui:latest --owner nexus-tech-th
+```
+
+Run the published image with the same hardened loopback-first configuration as [docker-compose.yml](../docker-compose.yml) (Linux host networking):
+
+```bash
+docker run -d \
+  --name opensui \
+  --restart unless-stopped \
+  --init \
+  --network host \
+  --read-only \
+  --cap-drop=ALL \
+  --security-opt=no-new-privileges:true \
+  --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=1g \
+  -e OPENSUI_DATA_DIR=/data \
+  -e HOME=/home/opensui \
+  -e TMPDIR=/tmp \
+  -v opensui-data:/data \
+  -v opensui-home:/home/opensui \
+  ghcr.io/nexus-tech-th/opensui:latest
+```
+
+### Build and run from a checkout with Docker Compose
+
+To build and run directly from a repository checkout instead:
+
+```bash
+git clone https://github.com/nexus-tech-th/opensui.git
+cd opensui
+docker compose up -d
+```
+
+Then check container health and mint a one-click browser sign-in link:
+
+```bash
+curl -fsS http://127.0.0.1:4310/health
+docker exec opensui opensui link
+```
+
+Hardening and networking notes:
+
+- **Default hardening:** `docker-compose.yml` uses `read_only: true`, `cap_drop: [ALL]`, `security_opt: [no-new-privileges:true]`, `init: true`, a `nosuid,nodev` `/tmp` `tmpfs`, and persistent named volumes `opensui-data` (`/data`, mode `0700`, `0600` `daemon.token`, SQLite WAL database) and `opensui-home` (`/home/opensui`).
+- **Reverse proxy, bridge network, or Docker Desktop (macOS/Windows):** `network_mode: host` is Linux-only. On non-Linux hosts or isolated bridge networks, follow the commented reverse-proxy example in [docker-compose.yml](../docker-compose.yml) to bind `--bind 0.0.0.0:4310 --allow-remote --allowed-host <exact-hostname>`, publish `127.0.0.1:4310:4310`, and place TLS termination and access control in front of OpenSUI.
 
 ## 5. npm / npx installation (coming later)
 
@@ -310,15 +359,33 @@ Use the release installer or the [from-source installation](#7-from-source) inst
 
 ## 6. Homebrew Packaging Template (Pre-Tap)
 
-The public `nexus-tech-th/tap` Homebrew tap is **not live yet**, so `brew install nexus-tech-th/tap/opensui` is not a published install command today.
+The public `nexus-tech-th/tap` Homebrew tap is **not live yet**, so `brew install nexus-tech-th/tap/opensui` is not a published install command today. See [packaging/homebrew/README.md](../packaging/homebrew/README.md) for the full Homebrew packaging and tap usage guide.
 
-The canonical formula template is maintained in [packaging/homebrew/opensui.rb](../packaging/homebrew/opensui.rb) for maintainers preparing that tap. Tap maintainers must copy the real lowercase SHA-256 values from the release `SHA256SUMS.txt`; the repository template uses zero-filled placeholders that intentionally fail verification if copied unchanged.
+The repository maintains both tap templates:
 
-Once the tap is published, the intended user flow will be:
+- [packaging/homebrew/opensui.rb](../packaging/homebrew/opensui.rb) — CLI Formula template (`Formula/opensui.rb` in the tap; macOS Apple Silicon, macOS Intel, Linux ARM64, and Linux x86_64).
+- [packaging/homebrew/Casks/opensui.rb](../packaging/homebrew/Casks/opensui.rb) — macOS Desktop App Cask template (`Casks/opensui.rb` in the tap; Apple Silicon and Intel DMGs, with full macOS `zap` cleanup paths).
+
+Both checked-in templates intentionally use zero-filled `sha256` placeholders that fail verification if copied unchanged. Do not edit checksums by hand; render real tap files deterministically from a release's verified `SHA256SUMS.txt` using [scripts/release/render_homebrew.py](../scripts/release/render_homebrew.py):
 
 ```bash
+python3 scripts/release/render_homebrew.py \
+  --version <version> \
+  --checksums path/to/SHA256SUMS.txt \
+  --out-dir dist/homebrew
+```
+
+Every `.github/workflows/release.yml` run (`render-homebrew` job) automatically runs `scripts/release/render_homebrew.py` against the verified `SHA256SUMS.txt` (`--include-cask` when desktop DMGs are built, `--no-include-cask` otherwise), verifies every generated `.rb` file with `ruby -c`, and uploads the `homebrew-tap` workflow artifact (30-day retention) containing `Formula/opensui.rb` and (when desktop builds are included) `Casks/opensui.rb`.
+
+Once `nexus-tech-th/tap` is published, the intended user flow will be:
+
+```bash
+# CLI Formula (macOS & Linux)
 brew install nexus-tech-th/tap/opensui
 brew services start opensui
+
+# Optional: macOS Desktop App Cask (unsigned alpha; connects to local daemon)
+brew install --cask nexus-tech-th/tap/opensui
 ```
 
 Or use OpenSUI's own service commands for the same loopback-first configuration:
