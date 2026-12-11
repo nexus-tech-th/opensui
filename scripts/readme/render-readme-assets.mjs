@@ -30,6 +30,11 @@ const FONT_FILES = {
 };
 const FORBIDDEN_TEMPLATE_GLYPH = /[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{25A0}-\u{25FF}\u{2318}\u{2022}]/u;
 const MAX_README_ASSET_BYTES = 2.5 * 1024 * 1024;
+const LIVE_DEMO_WEBP_FILE = 'live-demo.webp';
+const MAX_LIVE_DEMO_WEBP_BYTES = 5 * 1024 * 1024;
+const MIN_LIVE_DEMO_WIDTH = 960;
+const MIN_LIVE_DEMO_HEIGHT = 540;
+const MIN_LIVE_DEMO_FRAMES = 20;
 
 const MODES = {
   light: {
@@ -1201,6 +1206,75 @@ async function probeWebp(filePath) {
   return { width: stream.width, height: stream.height, pixFmt: stream.pix_fmt, bytes: stat.size };
 }
 
+/**
+ * Pure read-only RIFF/WebP parser for animated WebP previews (ffprobe cannot decode
+ * `libwebp_anim` streams). Verifies the RIFF container length, VP8X canvas dimensions
+ * and animation flag, ANIM global header, and ANMF frame chunk boundaries.
+ */
+async function inspectAnimatedWebp(filePath) {
+  const buf = await fsp.readFile(filePath);
+  if (buf.length < 30 || buf.subarray(0, 4).toString('ascii') !== 'RIFF' || buf.subarray(8, 12).toString('ascii') !== 'WEBP') {
+    throw new Error(`invalid WebP container header: ${filePath}`);
+  }
+  const riffSize = buf.readUInt32LE(4);
+  if (riffSize + 8 !== buf.length) {
+    throw new Error(`truncated or mismatched WebP RIFF length (${riffSize + 8} != ${buf.length}): ${filePath}`);
+  }
+  let offset = 12;
+  let width = 0;
+  let height = 0;
+  let animated = false;
+  let hasAlpha = false;
+  let sawVp8x = false;
+  let sawAnim = false;
+  let frames = 0;
+  let durationMs = 0;
+
+  while (offset < buf.length) {
+    if (offset + 8 > buf.length) {
+      throw new Error(`truncated WebP chunk header at byte ${offset}: ${filePath}`);
+    }
+    const fourcc = buf.subarray(offset, offset + 4).toString('ascii');
+    const chunkSize = buf.readUInt32LE(offset + 4);
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + chunkSize;
+    if (dataEnd > buf.length) {
+      throw new Error(`truncated WebP ${fourcc} chunk at byte ${offset}: ${filePath}`);
+    }
+    if (fourcc === 'VP8X') {
+      if (chunkSize !== 10) {
+        throw new Error(`unexpected VP8X chunk length ${chunkSize}: ${filePath}`);
+      }
+      const flags = buf[dataStart];
+      animated = (flags & 0x02) !== 0;
+      hasAlpha = (flags & 0x10) !== 0;
+      width = 1 + buf.readUIntLE(dataStart + 4, 3);
+      height = 1 + buf.readUIntLE(dataStart + 7, 3);
+      sawVp8x = true;
+    } else if (fourcc === 'ANIM') {
+      if (chunkSize < 6) {
+        throw new Error(`invalid ANIM chunk length ${chunkSize}: ${filePath}`);
+      }
+      sawAnim = true;
+    } else if (fourcc === 'ANMF') {
+      if (chunkSize < 16) {
+        throw new Error(`invalid ANMF chunk length ${chunkSize}: ${filePath}`);
+      }
+      frames += 1;
+      durationMs += buf.readUIntLE(dataStart + 12, 3);
+    }
+    offset = dataEnd + (chunkSize % 2);
+  }
+
+  if (!sawVp8x || !animated || !sawAnim || frames < MIN_LIVE_DEMO_FRAMES) {
+    throw new Error(`expected an animated WebP with >= ${MIN_LIVE_DEMO_FRAMES} frames (sawVp8x=${sawVp8x}, animated=${animated}, sawAnim=${sawAnim}, frames=${frames}): ${filePath}`);
+  }
+  if (width < MIN_LIVE_DEMO_WIDTH || height < MIN_LIVE_DEMO_HEIGHT) {
+    throw new Error(`unexpected animated WebP dimensions ${width}x${height} (minimum ${MIN_LIVE_DEMO_WIDTH}x${MIN_LIVE_DEMO_HEIGHT}): ${filePath}`);
+  }
+  return { width, height, frames, durationMs, hasAlpha, bytes: buf.length };
+}
+
 async function renderAsset(browser, asset, tempRoot) {
   const spec = asset.make();
   const forbiddenGlyph = `${spec.body}\n${spec.css}`.match(FORBIDDEN_TEMPLATE_GLYPH)?.[0];
@@ -1475,10 +1549,24 @@ async function validateReadme() {
 
   let assetBytes = 0;
   let alphaAssets = 0;
+  let liveDemo = null;
   if (await pathExists(OUT_DIR)) {
     for (const entry of (await fsp.readdir(OUT_DIR)).sort()) {
       if (!entry.endsWith('.webp')) continue;
-      const probed = await probeWebp(path.join(OUT_DIR, entry));
+      const fullPath = path.join(OUT_DIR, entry);
+      if (entry === LIVE_DEMO_WEBP_FILE) {
+        try {
+          const info = await inspectAnimatedWebp(fullPath);
+          if (info.bytes > MAX_LIVE_DEMO_WEBP_BYTES) {
+            errors.push(`animated WebP docs/assets/readme/${entry} is ${(info.bytes / 1024 / 1024).toFixed(2)} MiB, over the ${(MAX_LIVE_DEMO_WEBP_BYTES / 1024 / 1024).toFixed(1)} MiB budget`);
+          }
+          liveDemo = info;
+        } catch (error) {
+          errors.push(error.message);
+        }
+        continue;
+      }
+      const probed = await probeWebp(fullPath);
       assetBytes += probed.bytes;
       if (probed.pixFmt?.includes('a')) alphaAssets += 1;
       else errors.push(`missing alpha channel: docs/assets/readme/${entry} (${probed.pixFmt ?? 'unknown pixel format'})`);
@@ -1486,6 +1574,9 @@ async function validateReadme() {
   }
   if (assetBytes > MAX_README_ASSET_BYTES) {
     errors.push(`README WebP assets are ${(assetBytes / 1024 / 1024).toFixed(2)} MiB, over the 2.5 MB budget`);
+  }
+  if (!liveDemo) {
+    errors.push(`missing animated live demo asset: docs/assets/readme/${LIVE_DEMO_WEBP_FILE}`);
   }
 
   const socialPreviewPath = path.join(OUT_DIR, 'social-preview.png');
@@ -1508,7 +1599,7 @@ async function validateReadme() {
   }
 
   if (errors.length) throw new Error(`README validation failed:\n- ${errors.join('\n- ')}`);
-  return { images: imageTargets.size, links: extractMarkdownLinks(markdown).length, assetBytes, alphaAssets, socialPreview };
+  return { images: imageTargets.size, links: extractMarkdownLinks(markdown).length, assetBytes, alphaAssets, liveDemo, socialPreview };
 }
 
 async function main() {
@@ -1565,10 +1656,13 @@ async function main() {
 
   if (options.validate) {
     const validation = await validateReadme();
+    const liveDemoSummary = validation.liveDemo
+      ? `, live-demo.webp ${validation.liveDemo.width}x${validation.liveDemo.height} (${validation.liveDemo.frames} frames, ${(validation.liveDemo.durationMs / 1000).toFixed(1)}s, ${(validation.liveDemo.bytes / 1024 / 1024).toFixed(2)} MiB)`
+      : '';
     const socialSummary = validation.socialPreview
       ? `, social-preview.png ${validation.socialPreview.width}x${validation.socialPreview.height} (${(validation.socialPreview.bytes / 1024).toFixed(1)} KiB)`
       : '';
-    console.log(`README validation passed (${validation.images} images, ${validation.links} markdown links, ${validation.alphaAssets} alpha WebP assets, ${(validation.assetBytes / 1024).toFixed(1)} KiB${socialSummary}).`);
+    console.log(`README validation passed (${validation.images} images, ${validation.links} markdown links, ${validation.alphaAssets} alpha WebP assets, ${(validation.assetBytes / 1024).toFixed(1)} KiB${liveDemoSummary}${socialSummary}).`);
   }
 
   if (results.length) {
