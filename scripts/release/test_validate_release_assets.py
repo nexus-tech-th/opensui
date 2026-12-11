@@ -180,6 +180,10 @@ class ValidateReleaseAssetsTests(unittest.TestCase):
         _, errors = validate.validate(self.root, "0.2.0/../bad", False, True)
         self.assertEqual(errors, ["invalid bare semver version: '0.2.0/../bad'"])
 
+    def test_build_metadata_version_is_rejected_for_oci_compatibility(self) -> None:
+        _, errors = validate.validate(self.root, "1.2.3+build.1", False, True)
+        self.assertEqual(errors, ["invalid bare semver version: '1.2.3+build.1'"])
+
 
 if __name__ == "__main__":
     unittest.main()

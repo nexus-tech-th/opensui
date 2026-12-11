@@ -302,6 +302,9 @@ jobs:
       - name: Test release asset validator
         run: python3 -m unittest discover -s scripts/release -p 'test_*.py' -v
 
+      - name: Test @opensui/cli launcher
+        run: npm --prefix packages/cli test
+
       - name: ShellCheck scripts
         run: shellcheck scripts/*.sh scripts/ci/*.sh scripts/release/*.sh
 
