@@ -1079,21 +1079,58 @@ impl DaemonProcessSupervisor {
     }
 
     pub fn wait_until_ready(&self, poll_interval: Duration) -> DaemonLifecycleState {
+        const CONCURRENT_LAUNCH_ADOPT_ATTEMPTS: usize = 15;
         let poll_interval = poll_interval.max(Duration::from_millis(10));
         loop {
             let state = self.poll_once();
-            if state.is_ready()
-                || matches!(
-                    state,
-                    DaemonLifecycleState::Stopped
-                        | DaemonLifecycleState::Stopping { .. }
-                        | DaemonLifecycleState::Failed { .. }
-                )
-            {
+            if state.is_ready() {
+                return state;
+            }
+            if let DaemonLifecycleState::Failed { ref reason } = state {
+                if reason == "daemon child process exited unexpectedly"
+                    && self.lock_child().is_none()
+                {
+                    if let Some(recovered) = self.try_adopt_concurrent_winner(
+                        poll_interval,
+                        CONCURRENT_LAUNCH_ADOPT_ATTEMPTS,
+                    ) {
+                        return recovered;
+                    }
+                    // Restore original failure reason if no concurrent daemon became healthy.
+                    self.lock_model().mark_failed(reason.clone());
+                }
+                return self.lifecycle();
+            }
+            if matches!(
+                state,
+                DaemonLifecycleState::Stopped | DaemonLifecycleState::Stopping { .. }
+            ) {
                 return state;
             }
             thread::sleep(poll_interval);
         }
+    }
+
+    fn try_adopt_concurrent_winner(
+        &self,
+        poll_interval: Duration,
+        attempts: usize,
+    ) -> Option<DaemonLifecycleState> {
+        for attempt in 0..attempts {
+            match self.try_attach_existing() {
+                Ok(true) => return Some(self.lifecycle()),
+                Ok(false) => {
+                    if attempt + 1 < attempts {
+                        thread::sleep(poll_interval);
+                    }
+                }
+                Err(_) => {
+                    // Rogue/unrecognized process on the loopback port: fail closed immediately.
+                    return Some(self.lifecycle());
+                }
+            }
+        }
+        None
     }
 
     fn terminate_failed_startup_child(&self, failure_reason: &str) {

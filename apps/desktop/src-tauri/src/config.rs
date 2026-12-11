@@ -78,6 +78,14 @@ impl DaemonEndpoint {
         self.0.host().is_some_and(|host| is_loopback_host(&host))
     }
 
+    pub fn is_plain_http(&self) -> bool {
+        self.0.scheme() == "http"
+    }
+
+    pub fn supports_local_supervision(&self) -> bool {
+        self.is_loopback() && self.is_plain_http()
+    }
+
     pub fn origin(&self) -> String {
         self.0.as_str().trim_end_matches('/').to_owned()
     }
@@ -480,8 +488,8 @@ impl DesktopConfig {
             .daemon_endpoint
             .validate(config.allow_remote_daemon)
             .map_err(DesktopConfigError::InvalidDaemonEndpointPolicy)?;
-        config.autostart_daemon =
-            autostart_override.unwrap_or_else(|| config.daemon_endpoint.is_loopback());
+        config.autostart_daemon = autostart_override
+            .unwrap_or_else(|| config.daemon_endpoint.supports_local_supervision());
         Ok(config)
     }
 

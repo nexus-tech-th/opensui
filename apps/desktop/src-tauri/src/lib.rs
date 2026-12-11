@@ -48,6 +48,7 @@ pub struct DesktopStatus {
 #[derive(Debug)]
 struct DesktopCore {
     config: DesktopConfig,
+    config_error: Option<String>,
     daemon_binary: Option<String>,
     daemon_binary_source: Option<DaemonBinarySource>,
     daemon_lifecycle: DaemonLifecycleState,
@@ -65,6 +66,7 @@ impl DesktopState {
         Self {
             inner: Mutex::new(DesktopCore {
                 config,
+                config_error: None,
                 daemon_binary: None,
                 daemon_binary_source: None,
                 daemon_lifecycle: DaemonLifecycleState::Stopped,
@@ -74,12 +76,42 @@ impl DesktopState {
         }
     }
 
+    pub fn from_env_iter<I, K, V>(vars: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        match DesktopConfig::from_env_iter(vars) {
+            Ok(config) => Self::new(config),
+            Err(error) => {
+                let message = format!("OpenSUI desktop configuration error: {error}");
+                eprintln!("{message}; local daemon attach and autostart are disabled");
+                let config = DesktopConfig {
+                    autostart_daemon: false,
+                    ..DesktopConfig::default()
+                };
+                Self {
+                    inner: Mutex::new(DesktopCore {
+                        config,
+                        config_error: Some(message.clone()),
+                        daemon_binary: None,
+                        daemon_binary_source: None,
+                        daemon_lifecycle: DaemonLifecycleState::Failed { reason: message },
+                        agents_paused: false,
+                    }),
+                    ssh_tunnels: Arc::new(SshTunnelSupervisor::new()),
+                }
+            }
+        }
+    }
+
     pub fn from_environment() -> Self {
-        let config = DesktopConfig::from_env().unwrap_or_else(|error| {
-            eprintln!("OpenSUI desktop configuration error; using safe loopback defaults: {error}");
-            DesktopConfig::default()
-        });
-        Self::new(config)
+        Self::from_env_iter(std::env::vars())
+    }
+
+    pub fn config_error(&self) -> Option<String> {
+        self.lock().config_error.clone()
     }
 
     fn lock(&self) -> MutexGuard<'_, DesktopCore> {
@@ -131,7 +163,12 @@ impl DesktopState {
     }
 
     pub fn daemon_connection(&self) -> Result<DaemonConnectionInfo, String> {
-        let config = self.lock().config.clone();
+        let core = self.lock();
+        if let Some(error) = &core.config_error {
+            return Err(error.clone());
+        }
+        let config = core.config.clone();
+        drop(core);
         config
             .daemon_connection()
             .map_err(|error| format!("failed to read daemon token: {error}"))
@@ -149,8 +186,16 @@ impl DesktopState {
         R: FnOnce() -> Result<DaemonBinaryResolution, daemon::DaemonBinaryResolutionError>,
     {
         let mut core = self.lock();
+        if let Some(error) = &core.config_error {
+            return Err(error.clone());
+        }
         if !core.config.autostart_daemon || !core.config.daemon_endpoint.is_loopback() {
             return Ok(None);
+        }
+        if !core.config.daemon_endpoint.is_plain_http() {
+            return Err(
+                "local daemon supervision only supports plain http loopback endpoints".to_owned(),
+            );
         }
         let resolution = resolve_binary()
             .map_err(|error| format!("failed to resolve OpenSUI CLI binary: {error}"))?;
@@ -197,6 +242,11 @@ fn daemon_launch_plan_for_config(
 ) -> Result<Option<DaemonLaunchPlan>, String> {
     if !config.autostart_daemon || !config.daemon_endpoint.is_loopback() {
         return Ok(None);
+    }
+    if !config.daemon_endpoint.is_plain_http() {
+        return Err(
+            "local daemon supervision only supports plain http loopback endpoints".to_owned(),
+        );
     }
     let socket_addr = config
         .daemon_endpoint
@@ -512,11 +562,31 @@ where
     R: FnOnce() -> Result<DaemonBinaryResolution, daemon::DaemonBinaryResolutionError>,
     F: FnMut(DaemonLifecycleState) + Send + 'static,
 {
+    if let Some(error) = state.config_error() {
+        state.set_daemon_lifecycle(DaemonLifecycleState::Failed {
+            reason: error.clone(),
+        });
+        eprintln!("OpenSUI daemon initialization skipped due to configuration error: {error}");
+        return None;
+    }
+
     let config = state.config_snapshot();
     if !config.daemon_endpoint.is_loopback() {
         if config.autostart_daemon {
             eprintln!(
                 "OpenSUI daemon autostart is disabled for non-loopback endpoint; not spawning a local daemon"
+            );
+        }
+        return None;
+    }
+
+    if !config.daemon_endpoint.is_plain_http() {
+        if config.autostart_daemon {
+            state.set_daemon_lifecycle(DaemonLifecycleState::Failed {
+                reason: "local daemon supervision only supports plain http loopback endpoints; refusing to spawn a plain HTTP daemon for an https endpoint".to_owned(),
+            });
+            eprintln!(
+                "OpenSUI daemon autostart refused: cannot spawn a plain HTTP daemon for an https loopback endpoint"
             );
         }
         return None;
@@ -1184,6 +1254,156 @@ mod tests {
                 .expect("mock daemon server handle");
             stop.store(true, Ordering::SeqCst);
             server_handle.join().expect("mock daemon server exits");
+            let _ = std::fs::remove_dir_all(data_dir);
+        }
+
+        #[test]
+        fn rejected_remote_endpoint_and_invalid_env_fail_closed_without_spawning() {
+            for env_vars in [
+                vec![("OPENSUI_DAEMON_URL", "http://10.0.0.5:4310")],
+                vec![("OPENSUI_AUTOSTART_DAEMON", "not-a-bool")],
+                vec![("OPENSUI_DAEMON_URL", "ftp://127.0.0.1:4310")],
+            ] {
+                let state = DesktopState::from_env_iter(env_vars);
+                assert!(state.config_error().is_some());
+                assert!(!state.autostart_daemon());
+                assert!(state.daemon_connection().is_err());
+                assert!(state.daemon_launch_plan().is_err());
+                assert!(matches!(
+                    state.status().daemon_lifecycle,
+                    DaemonLifecycleState::Failed { .. }
+                ));
+
+                let called = AtomicBool::new(false);
+                let result = initialize_daemon_supervisor(
+                    &state,
+                    || {
+                        called.store(true, Ordering::SeqCst);
+                        Ok(DaemonBinaryResolution {
+                            binary: "/should/not/be/called".to_owned(),
+                            source: DaemonBinarySource::Sibling,
+                        })
+                    },
+                    Duration::from_millis(10),
+                    Duration::from_millis(10),
+                    |_| {},
+                );
+                assert!(result.is_none());
+                assert!(
+                    !called.load(Ordering::SeqCst),
+                    "binary resolution must never run after a config error"
+                );
+            }
+        }
+
+        #[test]
+        fn loopback_https_disables_default_autostart_and_refuses_explicit_plain_http_spawn() {
+            let default_https =
+                DesktopConfig::from_env_iter([("OPENSUI_DAEMON_URL", "https://127.0.0.1:4310")])
+                    .expect("loopback https endpoint parses");
+            assert!(
+                !default_https.autostart_daemon,
+                "loopback https must not default to plain-HTTP autostart"
+            );
+
+            let explicit_https = DesktopConfig::from_env_iter([
+                ("OPENSUI_DAEMON_URL", "https://127.0.0.1:4310"),
+                ("OPENSUI_AUTOSTART_DAEMON", "true"),
+            ])
+            .expect("explicit autostart on loopback https parses");
+            let state = DesktopState::new(explicit_https);
+            let called = AtomicBool::new(false);
+            let result = initialize_daemon_supervisor(
+                &state,
+                || {
+                    called.store(true, Ordering::SeqCst);
+                    Ok(DaemonBinaryResolution {
+                        binary: "/should/not/be/called".to_owned(),
+                        source: DaemonBinarySource::Sibling,
+                    })
+                },
+                Duration::from_millis(10),
+                Duration::from_millis(10),
+                |_| {},
+            );
+            assert!(result.is_none());
+            assert!(!called.load(Ordering::SeqCst));
+            assert!(matches!(
+                state.status().daemon_lifecycle,
+                DaemonLifecycleState::Failed { ref reason }
+                    if reason.contains("plain http loopback")
+            ));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn concurrent_first_launch_adopts_winner_when_losing_child_exits_early() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let data_dir = temp_dir("concurrent-adopt");
+            config::write_test_daemon_token(
+                &config::daemon_token_path(&data_dir),
+                &format!("{TEST_TOKEN}\n"),
+            );
+
+            // Reserve a free port, release it, then spawn a fake losing child that exits immediately
+            // while a simulated concurrent winning daemon binds the port shortly after.
+            let port = reserve_closed_loopback_port();
+
+            let fake_loser = data_dir.join("opensui");
+            std::fs::write(&fake_loser, "#!/bin/sh\nexit 1\n").expect("write losing fake cli");
+            std::fs::set_permissions(&fake_loser, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod losing fake cli");
+
+            let (winner_tx, winner_rx) = std::sync::mpsc::channel();
+            let winner_thread = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(45));
+                let (_bound_port, stop, handle) = spawn_test_daemon_server(Some(port), TEST_TOKEN);
+                let _ = winner_tx.send((stop, handle));
+            });
+
+            let config = DesktopConfig::from_env_iter([
+                ("OPENSUI_DAEMON_URL", format!("http://127.0.0.1:{port}")),
+                ("OPENSUI_DATA_DIR", data_dir.to_string_lossy().into_owned()),
+            ])
+            .expect("loopback config");
+            let state = DesktopState::new(config);
+            let fake_loser_str = fake_loser.to_string_lossy().into_owned();
+            let (supervisor, monitor) = initialize_daemon_supervisor(
+                &state,
+                || {
+                    Ok(DaemonBinaryResolution {
+                        binary: fake_loser_str,
+                        source: DaemonBinarySource::Sibling,
+                    })
+                },
+                Duration::from_millis(20),
+                Duration::from_millis(20),
+                |_| {},
+            )
+            .expect("losing desktop adopts concurrent winner");
+
+            assert!(
+                matches!(
+                    state.status().daemon_lifecycle,
+                    DaemonLifecycleState::Adopted { healthy: true, .. }
+                ),
+                "expected Adopted lifecycle after concurrent launch race, got {:?}",
+                state.status().daemon_lifecycle
+            );
+
+            supervisor
+                .shutdown()
+                .expect("detaching from adopted winner succeeds");
+            if let Some(monitor) = monitor {
+                monitor.join().expect("monitor exits after detach");
+            }
+            winner_thread.join().expect("winner starter exits");
+            let (stop, server_handle) = winner_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("winner server handle");
+            stop.store(true, Ordering::SeqCst);
+            server_handle.join().expect("winner server exits");
             let _ = std::fs::remove_dir_all(data_dir);
         }
     }
