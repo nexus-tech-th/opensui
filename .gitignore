@@ -19,6 +19,7 @@ build/
 .vite/
 apps/web-ui/src/generated/ts-rs/
 crates/*/bindings/
+apps/desktop/src-tauri/binaries/
 
 # Secrets & Environment
 .env

@@ -180,7 +180,9 @@ jobs:
 
   build-desktop:
     name: Build Desktop (${{ matrix.target }})
-    needs: build-web-ui
+    needs:
+      - build-web-ui
+      - build-cli
     if: github.event_name == 'push' || inputs.build_desktop == true
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -211,6 +213,22 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Download CLI sidecar archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cli-${{ matrix.target }}
+          path: cli-artifact
+
+      - name: Stage OpenSUI CLI sidecar (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: scripts/release/stage-desktop-sidecar.sh "cli-artifact/opensui-v${RELEASE_VERSION}-${TARGET}.tar.gz" "$TARGET" apps/desktop/src-tauri/binaries
+
+      - name: Stage OpenSUI CLI sidecar (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: scripts/release/Stage-DesktopSidecar.ps1 -ArchivePath "cli-artifact\opensui-v${env:RELEASE_VERSION}-${env:TARGET}.zip" -Target "${env:TARGET}" -DestDir "apps\desktop\src-tauri\binaries"
 
       - name: Setup pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -262,7 +280,7 @@ jobs:
         shell: bash
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
-        run: pnpm --dir apps/desktop exec tauri build --bundles "$BUNDLES" --target "$TARGET"
+        run: pnpm --dir apps/desktop exec tauri build --bundles "$BUNDLES" --target "$TARGET" --config src-tauri/tauri.sidecar.conf.json
 
       - name: Package Unix desktop artifacts
         if: runner.os != 'Windows'
@@ -272,7 +290,7 @@ jobs:
       - name: Package Windows desktop artifact
         if: runner.os == 'Windows'
         shell: pwsh
-        run: scripts/release/Package-DesktopWindows.ps1 -BundleDir "apps\desktop\src-tauri\target\${env:TARGET}\release\bundle\nsis" -Target "${env:TARGET}" -Version "${env:RELEASE_VERSION}" -DistDir dist
+        run: scripts/release/Package-DesktopWindows.ps1 -BundleDir "apps\desktop\src-tauri\target\${env:TARGET}\release\bundle\nsis" -Target "${env:TARGET}" -Version "${env:RELEASE_VERSION}" -DistDir dist -SidecarPath "apps\desktop\src-tauri\binaries\opensui-${env:TARGET}.exe"
 
       - name: Upload desktop artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

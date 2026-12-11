@@ -5,7 +5,7 @@
 ## What it wraps
 
 - **Development:** `tauri dev` loads `http://127.0.0.1:5173`. The configured `beforeDevCommand` runs `pnpm --dir ../web-ui dev` from `apps/desktop`, starting the Vite UI and its proxy to the daemon.
-- **Production:** `tauri build` runs `pnpm --dir ../web-ui build` and embeds the configured `../../web-ui/dist` frontend.
+- **Production:** `tauri build` runs `pnpm --dir ../web-ui build` and embeds the configured `../../web-ui/dist` frontend. Release builds pass `--config src-tauri/tauri.sidecar.conf.json` after staging the `opensui` CLI binary into `src-tauri/binaries/`, bundling the self-contained `opensui` sidecar alongside the desktop executable without breaking fast CI `cargo check` when binaries are absent.
 - **Daemon:** the desktop control plane expects the local Rust daemon from `opensui serve` at `http://127.0.0.1:4310` by default. The health probe is `GET /health`; realtime traffic uses `/ws`. The Rust desktop state model refuses accidental non-loopback daemon binds unless remote access is explicitly enabled.
 
 Tauri resolves `build.frontendDist` relative to `src-tauri/tauri.conf.json`. The direct `../../web-ui/dist` path resolves to the real `apps/web-ui/dist` identically on Linux, macOS, and Windows; no Unix-only symlink or copied frontend is required.
@@ -35,21 +35,24 @@ pnpm dev
 pnpm build
 ```
 
-- `pnpm check` parses `tauri.conf.json` and `capabilities/default.json`, validates them against the pinned Tauri v2 JSON schema shipped by `@tauri-apps/cli`, checks the exact OpenSUI window contract, verifies least-privilege capability constraints, and validates the SVG/PNG icons plus the cross-platform `../../web-ui/dist` frontend path.
+- `pnpm check` parses `tauri.conf.json`, `tauri.sidecar.conf.json`, and `capabilities/default.json`, validates them (and the merged sidecar config) against the pinned Tauri v2 JSON schema shipped by `@tauri-apps/cli`, checks the exact OpenSUI window contract, verifies least-privilege capability constraints, and validates the SVG/PNG icons plus the cross-platform `../../web-ui/dist` frontend path.
 - `pnpm dev` runs the same check, starts the web UI dev server, and launches the native shell.
-- `pnpm build` runs the same check, builds the web UI, compiles the Rust host, and creates platform bundles.
+- `pnpm build` runs the same check, builds the web UI, compiles the Rust host, and creates platform bundles. For a sidecar-bundled build, stage `opensui-<target>[.exe]` first with `scripts/release/stage-desktop-sidecar.sh` (or `Stage-DesktopSidecar.ps1`) and pass `--config src-tauri/tauri.sidecar.conf.json` to `tauri build`.
 
-Daemon lifecycle is supervised by the desktop host when explicitly enabled:
+Daemon lifecycle uses **smart loopback attach-or-autostart** by default:
+
+- **Default on loopback (`OPENSUI_AUTOSTART_DAEMON` unset):** When the endpoint is loopback (`127.0.0.1`, `localhost`, or `::1`), the Tauri host first probes `GET /health` and verifies daemon ownership via `/api/auth/adoption-proof` using the local `daemon.token`.
+  - If a healthy OpenSUI daemon is already running, the desktop shell attaches to it (`Adopted`) without spawning a duplicate child process and leaves it running when the desktop app exits.
+  - If no daemon is listening on the loopback endpoint, the host resolves `opensui` in priority order — `OPENSUI_CLI_PATH`, bundled/sibling executable next to the desktop binary (`.app/Contents/MacOS/opensui` on macOS, sibling `opensui` on Linux, `opensui.exe` on Windows), source checkout `target/{debug,release}`, then `PATH` — spawns `opensui serve --bind <loopback-address>`, waits for `/health` readiness and `daemon.token` availability, and terminates then reaps that child on exit (falling back to a force kill after the grace period).
+- **Attach-only opt-out (`OPENSUI_AUTOSTART_DAEMON=false` / `0` / `no`):** Strictly disables local spawning while still attaching if a verified local daemon is already running. Start the daemon manually instead with:
 
 ```bash
-OPENSUI_AUTOSTART_DAEMON=true pnpm dev
-```
-
-In that mode the Tauri host spawns `opensui serve --bind 127.0.0.1:4310` (or the configured loopback `OPENSUI_DAEMON_URL` port), polls `GET /health` only over loopback, and terminates then reaps the child during application exit, falling back to a force kill after the grace period. The `opensui` binary must be on `PATH`. To run the daemon manually instead, leave autostart unset and use:
-
-```bash
+OPENSUI_AUTOSTART_DAEMON=false pnpm dev
+# in another terminal:
 cargo run -p opensui-cli -- serve --bind 127.0.0.1:4310
 ```
+
+- **Remote endpoint boundary:** Non-loopback endpoints are refused unless `OPENSUI_ALLOW_REMOTE_DAEMON=true` is explicitly set, and the desktop host **never** spawns a local daemon for remote endpoints (even if `OPENSUI_AUTOSTART_DAEMON=true`).
 
 The renderer obtains its connection through the audited `get_daemon_connection` IPC command, which returns `{ base_url, ws_url, token }`. The optional bearer token is read at invocation time from `<OPENSUI_DATA_DIR or ~/.opensui>/daemon.token`, trimmed, and never written to desktop logs or persistent Rust state. A missing or empty token file is represented as `null` so first-run development remains possible before the daemon creates its per-install token.
 
