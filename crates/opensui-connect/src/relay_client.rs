@@ -437,6 +437,198 @@ pub struct RelayHostConnection {
     config: RelayClientConfig,
 }
 
+async fn send_relay_frame_or_shutdown(
+    outbound: &mpsc::Sender<Message>,
+    frame: RelayFrame,
+    shutdown: &mut watch::Receiver<bool>,
+) -> ConnectResult<bool> {
+    let encoded = frame.encode()?;
+    tokio::select! {
+        biased;
+        _ = wait_for_relay_shutdown(shutdown) => Ok(false),
+        res = outbound.send(Message::Binary(encoded.into())) => {
+            res.map_err(|_| ConnectError::WebSocket("relay writer task closed".to_string()))?;
+            Ok(true)
+        }
+    }
+}
+
+async fn run_relay_host_frame_loop<S>(
+    mut stream: S,
+    outbound_tx: mpsc::Sender<Message>,
+    mailbox_id: String,
+    config: RelayClientConfig,
+    mut shutdown: watch::Receiver<bool>,
+) -> (ConnectResult<()>, bool)
+where
+    S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    let mut streams: HashMap<
+        u64,
+        (
+            mpsc::UnboundedSender<RelayFrame>,
+            tokio::task::JoinHandle<()>,
+        ),
+    > = HashMap::new();
+    let mut result = Ok(());
+    let mut shutting_down = false;
+    loop {
+        let next_message = tokio::select! {
+            biased;
+            _ = wait_for_relay_shutdown(&mut shutdown) => {
+                shutting_down = true;
+                // Non-blocking best-effort close enqueue: if the writer is stalled under
+                // backpressure with a full bounded channel, proceed directly to aborting
+                // streams and closing/aborting the writer within the bounded deadline.
+                let _ = outbound_tx.try_send(Message::Close(None));
+                break;
+            }
+            msg = stream.next() => msg,
+        };
+        let Some(message) = next_message else {
+            break;
+        };
+        streams.retain(|_, (_, task)| !task.is_finished());
+        match message {
+            Ok(Message::Binary(bytes)) => {
+                let frame = match RelayFrame::decode(&bytes) {
+                    Ok(frame) => frame,
+                    Err(err) => {
+                        result = Err(err);
+                        break;
+                    }
+                };
+                match frame {
+                    RelayFrame::Open {
+                        v,
+                        mailbox_id: open_mailbox_id,
+                        stream_id,
+                        client_instance_id,
+                        pairing_session_id,
+                        max_chunk_bytes,
+                    } => {
+                        if streams.len() >= config.max_streams {
+                            match send_relay_frame_or_shutdown(
+                                &outbound_tx,
+                                RelayFrame::OpenAck {
+                                    stream_id,
+                                    accepted: false,
+                                    error: Some(RelayErrorCode::RateLimited),
+                                },
+                                &mut shutdown,
+                            )
+                            .await
+                            {
+                                Ok(true) => continue,
+                                Ok(false) => {
+                                    shutting_down = true;
+                                    let _ = outbound_tx.try_send(Message::Close(None));
+                                    break;
+                                }
+                                Err(err) => {
+                                    result = Err(err);
+                                    break;
+                                }
+                            }
+                        }
+                        let (stream_tx, stream_rx) = mpsc::unbounded_channel();
+                        let open = OpenStreamMetadata {
+                            v,
+                            mailbox_id: open_mailbox_id,
+                            expected_mailbox_id: mailbox_id.clone(),
+                            stream_id,
+                            client_instance_id,
+                            pairing_session_id,
+                            max_chunk_bytes,
+                        };
+                        let task = tokio::spawn(host_stream_task(
+                            config.clone(),
+                            open,
+                            stream_rx,
+                            outbound_tx.clone(),
+                        ));
+                        streams.insert(stream_id, (stream_tx, task));
+                        match send_relay_frame_or_shutdown(
+                            &outbound_tx,
+                            RelayFrame::OpenAck {
+                                stream_id,
+                                accepted: true,
+                                error: None,
+                            },
+                            &mut shutdown,
+                        )
+                        .await
+                        {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                shutting_down = true;
+                                let _ = outbound_tx.try_send(Message::Close(None));
+                                break;
+                            }
+                            Err(err) => {
+                                result = Err(err);
+                                break;
+                            }
+                        }
+                    }
+                    RelayFrame::Data { stream_id, .. }
+                    | RelayFrame::Credit { stream_id, .. }
+                    | RelayFrame::Close { stream_id, .. } => {
+                        if let Some((tx, _)) = streams.get(&stream_id) {
+                            let _ = tx.send(frame);
+                        }
+                    }
+                    RelayFrame::Ping { nonce } => {
+                        match send_relay_frame_or_shutdown(
+                            &outbound_tx,
+                            RelayFrame::Pong { nonce },
+                            &mut shutdown,
+                        )
+                        .await
+                        {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                shutting_down = true;
+                                let _ = outbound_tx.try_send(Message::Close(None));
+                                break;
+                            }
+                            Err(err) => {
+                                result = Err(err);
+                                break;
+                            }
+                        }
+                    }
+                    RelayFrame::OpenAck { .. } | RelayFrame::Pong { .. } => {}
+                }
+            }
+            Ok(Message::Text(_)) => {
+                result = Err(ConnectError::RelayProtocol(
+                    "unexpected relay control message after registration".to_string(),
+                ));
+                break;
+            }
+            Ok(Message::Close(_)) => break,
+            Ok(Message::Ping(_) | Message::Pong(_)) => {}
+            Ok(Message::Frame(_)) => {
+                result = Err(ConnectError::RelayProtocol(
+                    "unexpected raw websocket frame".to_string(),
+                ));
+                break;
+            }
+            Err(err) => {
+                result = Err(ConnectError::WebSocket(err.to_string()));
+                break;
+            }
+        }
+    }
+
+    for (_, (_, task)) in streams.drain() {
+        task.abort();
+    }
+    drop(outbound_tx);
+    (result, shutting_down)
+}
+
 impl RelayHostConnection {
     pub fn mailbox_id(&self) -> &str {
         &self.mailbox_id
@@ -451,11 +643,8 @@ impl RelayHostConnection {
         self.run_until_shutdown(rx).await
     }
 
-    pub async fn run_until_shutdown(
-        self,
-        mut shutdown: watch::Receiver<bool>,
-    ) -> ConnectResult<()> {
-        let (sink, mut stream) = self.ws.split();
+    pub async fn run_until_shutdown(self, shutdown: watch::Receiver<bool>) -> ConnectResult<()> {
+        let (sink, stream) = self.ws.split();
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<Message>(256);
         let mut writer = tokio::spawn(async move {
             let mut sink = sink;
@@ -467,124 +656,10 @@ impl RelayHostConnection {
             let _ = sink.close().await;
         });
 
-        let mut streams: HashMap<
-            u64,
-            (
-                mpsc::UnboundedSender<RelayFrame>,
-                tokio::task::JoinHandle<()>,
-            ),
-        > = HashMap::new();
-        let mut result = Ok(());
-        let mut shutting_down = false;
-        loop {
-            let next_message = tokio::select! {
-                biased;
-                _ = wait_for_relay_shutdown(&mut shutdown) => {
-                    shutting_down = true;
-                    let _ = outbound_tx.send(Message::Close(None)).await;
-                    break;
-                }
-                msg = stream.next() => msg,
-            };
-            let Some(message) = next_message else {
-                break;
-            };
-            streams.retain(|_, (_, task)| !task.is_finished());
-            match message {
-                Ok(Message::Binary(bytes)) => {
-                    let frame = match RelayFrame::decode(&bytes) {
-                        Ok(frame) => frame,
-                        Err(err) => {
-                            result = Err(err);
-                            break;
-                        }
-                    };
-                    match frame {
-                        RelayFrame::Open {
-                            v,
-                            mailbox_id,
-                            stream_id,
-                            client_instance_id,
-                            pairing_session_id,
-                            max_chunk_bytes,
-                        } => {
-                            if streams.len() >= self.config.max_streams {
-                                send_relay_frame(
-                                    &outbound_tx,
-                                    RelayFrame::OpenAck {
-                                        stream_id,
-                                        accepted: false,
-                                        error: Some(RelayErrorCode::RateLimited),
-                                    },
-                                )
-                                .await?;
-                                continue;
-                            }
-                            let (stream_tx, stream_rx) = mpsc::unbounded_channel();
-                            let open = OpenStreamMetadata {
-                                v,
-                                mailbox_id,
-                                expected_mailbox_id: self.mailbox_id.clone(),
-                                stream_id,
-                                client_instance_id,
-                                pairing_session_id,
-                                max_chunk_bytes,
-                            };
-                            let task = tokio::spawn(host_stream_task(
-                                self.config.clone(),
-                                open,
-                                stream_rx,
-                                outbound_tx.clone(),
-                            ));
-                            streams.insert(stream_id, (stream_tx, task));
-                            send_relay_frame(
-                                &outbound_tx,
-                                RelayFrame::OpenAck {
-                                    stream_id,
-                                    accepted: true,
-                                    error: None,
-                                },
-                            )
-                            .await?;
-                        }
-                        RelayFrame::Data { stream_id, .. }
-                        | RelayFrame::Credit { stream_id, .. }
-                        | RelayFrame::Close { stream_id, .. } => {
-                            if let Some((tx, _)) = streams.get(&stream_id) {
-                                let _ = tx.send(frame);
-                            }
-                        }
-                        RelayFrame::Ping { nonce } => {
-                            send_relay_frame(&outbound_tx, RelayFrame::Pong { nonce }).await?;
-                        }
-                        RelayFrame::OpenAck { .. } | RelayFrame::Pong { .. } => {}
-                    }
-                }
-                Ok(Message::Text(_)) => {
-                    result = Err(ConnectError::RelayProtocol(
-                        "unexpected relay control message after registration".to_string(),
-                    ));
-                    break;
-                }
-                Ok(Message::Close(_)) => break,
-                Ok(Message::Ping(_) | Message::Pong(_)) => {}
-                Ok(Message::Frame(_)) => {
-                    result = Err(ConnectError::RelayProtocol(
-                        "unexpected raw websocket frame".to_string(),
-                    ));
-                    break;
-                }
-                Err(err) => {
-                    result = Err(ConnectError::WebSocket(err.to_string()));
-                    break;
-                }
-            }
-        }
+        let (result, shutting_down) =
+            run_relay_host_frame_loop(stream, outbound_tx, self.mailbox_id, self.config, shutdown)
+                .await;
 
-        for (_, (_, task)) in streams.drain() {
-            task.abort();
-        }
-        drop(outbound_tx);
         if shutting_down {
             if tokio::time::timeout(Duration::from_millis(250), &mut writer)
                 .await
@@ -1710,5 +1785,79 @@ mod tests {
             .unwrap();
         assert!(saw_close);
         server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_frame_loop_exits_promptly_on_shutdown_when_outbound_queue_is_full() {
+        let db = opensui_db::Database::connect_in_memory().await.unwrap();
+        let identity = IdentityKeypair::generate();
+        let config = RelayClientConfig {
+            relay_url: "ws://127.0.0.1:4320/ws".into(),
+            environment_id: "env-stalled".into(),
+            environment_label: "Stalled Host".into(),
+            identity,
+            pairing_engine: Arc::new(crate::PairingEngine::new()),
+            repository: crate::ConnectRepository::new(db),
+            parent_scopes: vec!["chat".into()],
+            rpc_handler: Arc::new(|_, _| Box::pin(async { Ok(Vec::new()) })),
+            pairing_approver: Arc::new(|_| {
+                Box::pin(async {
+                    Ok(crate::PairingApprovalDecision {
+                        approved: false,
+                        attempt_id: None,
+                    })
+                })
+            }),
+            pairing_enrollment_outcome: None,
+            initial_reconnect_delay: Duration::from_secs(1),
+            max_reconnect_delay: Duration::from_secs(5),
+            max_reconnect_attempts: None,
+            max_streams: 4,
+        };
+
+        // Create a bounded outbound channel with a completely stalled (undrained) receiver and
+        // fill it to capacity so any unbounded `.send().await` would hang forever.
+        let (outbound_tx, _stalled_rx) = mpsc::channel::<Message>(1);
+        outbound_tx
+            .try_send(Message::Binary(vec![0u8].into()))
+            .unwrap();
+
+        // Feed a Ping frame that attempts to enqueue a Pong onto the full outbound channel.
+        let ping_bytes = RelayFrame::Ping { nonce: 42 }.encode().unwrap();
+        let (inbound_tx, inbound_rx) =
+            mpsc::unbounded_channel::<Result<Message, tokio_tungstenite::tungstenite::Error>>();
+        inbound_tx
+            .send(Ok(Message::Binary(ping_bytes.into())))
+            .unwrap();
+        let inbound_stream = futures_util::stream::unfold(inbound_rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let loop_task = tokio::spawn(run_relay_host_frame_loop(
+            Box::pin(inbound_stream),
+            outbound_tx,
+            "mbox-stalled".into(),
+            config,
+            shutdown_rx,
+        ));
+
+        // Let the frame loop park inside `send_relay_frame_or_shutdown` on the full queue.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !loop_task.is_finished(),
+            "frame loop should be parked on full outbound queue before shutdown"
+        );
+
+        shutdown_tx.send_modify(|v| *v = true);
+
+        let (res, shutting_down) = tokio::time::timeout(Duration::from_secs(1), loop_task)
+            .await
+            .expect(
+                "frame loop must exit promptly on shutdown even with a full stalled outbound queue",
+            )
+            .unwrap();
+        assert!(res.is_ok(), "expected clean Ok(()), got {res:?}");
+        assert!(shutting_down);
     }
 }
