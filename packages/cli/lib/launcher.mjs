@@ -182,10 +182,30 @@ function releaseGuidance(error) {
     "unable to download and verify the OpenSUI release binary.",
     "The release may not be published yet, or the network/release host may be unreachable.",
     "Fallback options:",
-    "  1. Use the universal installer: sh scripts/install.sh --from-source",
-    "  2. From a repository checkout: cargo build --release --bin opensui",
+    "  1. Universal installer (Linux/macOS): curl -fsSL https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.sh | sh",
+    "     (or from a checkout: sh scripts/install.sh --from-source)",
+    "  2. Windows installer (experimental): irm https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.ps1 | iex",
+    "  3. From a repository checkout: just build-release (or cargo build --release --locked --bin opensui --features embed-web-ui)",
     `Original error: ${detail}`,
   ].join("\n");
+}
+
+function configuredReleaseVersion(optionsVersion, env) {
+  if (optionsVersion !== undefined) return optionsVersion;
+  const envVersion = env?.OPENSUI_VERSION;
+  if (typeof envVersion === "string" && envVersion.trim() !== "") return envVersion.trim();
+  return PACKAGE_VERSION;
+}
+
+async function downloadReleaseFile(url, destination, allowLoopbackHttp) {
+  try {
+    await downloadToFile(url, destination, { allowLoopbackHttp });
+  } catch (error) {
+    if (error instanceof OpenSUIInstallerError && error.code === "ERR_OPENSUI_UNSAFE_URL") {
+      throw error;
+    }
+    throw new OpenSUIInstallerError(releaseGuidance(error), "ERR_OPENSUI_RELEASE_UNAVAILABLE");
+  }
 }
 
 export async function downloadAndCacheBinary(options = {}) {
@@ -193,7 +213,7 @@ export async function downloadAndCacheBinary(options = {}) {
   const platform = options.platform ?? process.platform;
   const arch = options.arch ?? process.arch;
   const platformInfo = options.platformInfo ?? getPlatformInfo(platform, arch);
-  const version = normalizeReleaseVersion(options.version ?? env.OPENSUI_VERSION ?? PACKAGE_VERSION);
+  const version = normalizeReleaseVersion(configuredReleaseVersion(options.version, env));
   const releaseBase = resolveReleaseBaseUrl(env);
   const archiveName = archiveFileName(version, platformInfo);
   const cacheDir = binaryCacheDirectory(env, platform);
@@ -207,16 +227,7 @@ export async function downloadAndCacheBinary(options = {}) {
     const checksumUrl = releaseAssetUrl(releaseBase.baseUrl, version, CHECKSUM_MANIFEST);
     const archiveUrl = releaseAssetUrl(releaseBase.baseUrl, version, archiveName);
 
-    try {
-      await downloadToFile(checksumUrl, checksumPath, {
-        allowLoopbackHttp: releaseBase.allowLoopbackHttp,
-      });
-      await downloadToFile(archiveUrl, archivePath, {
-        allowLoopbackHttp: releaseBase.allowLoopbackHttp,
-      });
-    } catch (error) {
-      throw new OpenSUIInstallerError(releaseGuidance(error), "ERR_OPENSUI_RELEASE_UNAVAILABLE");
-    }
+    await downloadReleaseFile(checksumUrl, checksumPath, releaseBase.allowLoopbackHttp);
 
     const checksumText = await fsp.readFile(checksumPath, "utf8");
     const expectedHex = parseSha256Sums(checksumText, archiveName);
@@ -226,27 +237,28 @@ export async function downloadAndCacheBinary(options = {}) {
         "ERR_OPENSUI_BAD_CHECKSUM_MANIFEST",
       );
     }
+    if (/^0{64}$/.test(expectedHex)) {
+      throw new OpenSUIInstallerError(
+        `checksum manifest contains a zero-filled placeholder digest for ${archiveName}; refusing to install`,
+        "ERR_OPENSUI_BAD_CHECKSUM_MANIFEST",
+      );
+    }
+
+    await downloadReleaseFile(archiveUrl, archivePath, releaseBase.allowLoopbackHttp);
     await verifySha256(archivePath, expectedHex);
 
     const extractDir = path.join(tempDir, "extract");
     await extractArchive(archivePath, extractDir, platformInfo.archiveExtension);
     const extractedBinary = path.join(extractDir, platformInfo.binaryName);
     if (!(await isExecutableFile(extractedBinary, platform))) {
-      if (platform === "win32") {
-        if (!fs.existsSync(extractedBinary)) {
-          throw new OpenSUIInstallerError(
-            `archive does not contain the required top-level ${platformInfo.binaryName}`,
-            "ERR_OPENSUI_BAD_ARCHIVE",
-          );
-        }
-      } else {
-        const stat = await fsp.stat(extractedBinary).catch(() => null);
-        if (!stat?.isFile()) {
-          throw new OpenSUIInstallerError(
-            `archive does not contain the required top-level ${platformInfo.binaryName}`,
-            "ERR_OPENSUI_BAD_ARCHIVE",
-          );
-        }
+      const stat = await fsp.stat(extractedBinary).catch(() => null);
+      if (!stat?.isFile()) {
+        throw new OpenSUIInstallerError(
+          `archive does not contain the required top-level ${platformInfo.binaryName}`,
+          "ERR_OPENSUI_BAD_ARCHIVE",
+        );
+      }
+      if (platform !== "win32") {
         await fsp.chmod(extractedBinary, 0o755);
       }
     }
@@ -265,7 +277,7 @@ export async function resolveBinary(options = {}) {
   const platform = options.platform ?? process.platform;
   const arch = options.arch ?? process.arch;
   const platformInfo = options.platformInfo ?? getPlatformInfo(platform, arch);
-  const version = normalizeReleaseVersion(options.version ?? env.OPENSUI_VERSION ?? PACKAGE_VERSION);
+  const version = normalizeReleaseVersion(configuredReleaseVersion(options.version, env));
 
   const envBinary = await resolveEnvBinary(env, platform);
   if (envBinary) return envBinary;

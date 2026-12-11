@@ -27,7 +27,7 @@ export class OpenSUIInstallerError extends Error {
 export class UnsupportedPlatformError extends OpenSUIInstallerError {
   constructor(platform, arch) {
     super(
-      `unsupported platform ${platform}/${arch}; install manually with scripts/install.sh or build with --from-source`,
+      `unsupported platform ${platform}/${arch}; supported platforms are linux/x64, linux/arm64, darwin/arm64, darwin/x64, win32/x64 — install manually with scripts/install.sh (or scripts/install.ps1 on Windows) or build with --from-source`,
       "ERR_OPENSUI_UNSUPPORTED_PLATFORM",
     );
   }
@@ -133,17 +133,36 @@ export function archiveFileName(version, targetTripleOrInfo) {
   return `opensui-${normalizeReleaseVersion(version)}-${targetTriple}.${extension}`;
 }
 
-export function desktopArchiveFileName(version, targetTripleOrInfo) {
+const DESKTOP_ASSET_SUFFIXES = Object.freeze({
+  "aarch64-apple-darwin": Object.freeze([".dmg"]),
+  "x86_64-apple-darwin": Object.freeze([".dmg"]),
+  "x86_64-pc-windows-msvc": Object.freeze(["-setup.exe"]),
+  "x86_64-unknown-linux-gnu": Object.freeze([".deb", ".AppImage"]),
+});
+
+export function desktopArchiveFileNames(version, targetTripleOrInfo) {
   const targetTriple =
     typeof targetTripleOrInfo === "string" ? targetTripleOrInfo : targetTripleOrInfo?.targetTriple;
   const normalizedVersion = normalizeReleaseVersion(version);
-  if (targetTriple === "aarch64-apple-darwin" || targetTriple === "x86_64-apple-darwin") {
-    return `opensui-desktop-${normalizedVersion}-${targetTriple}.dmg`;
+  const suffixes = DESKTOP_ASSET_SUFFIXES[targetTriple] ?? [];
+  return suffixes.map((suffix) => `opensui-desktop-${normalizedVersion}-${targetTriple}${suffix}`);
+}
+
+export function desktopArchiveFileName(version, targetTripleOrInfo) {
+  const names = desktopArchiveFileNames(version, targetTripleOrInfo);
+  return names.length > 0 ? names[names.length - 1] : null;
+}
+
+export function canonicalReleaseAssets(version, options = {}) {
+  const { includeDesktop = false } = options;
+  const normalizedVersion = normalizeReleaseVersion(version);
+  const assets = Object.values(PLATFORM_MATRIX).map((info) => archiveFileName(normalizedVersion, info));
+  if (includeDesktop) {
+    for (const targetTriple of Object.keys(DESKTOP_ASSET_SUFFIXES)) {
+      assets.push(...desktopArchiveFileNames(normalizedVersion, targetTriple));
+    }
   }
-  if (targetTriple === "x86_64-unknown-linux-gnu") {
-    return `opensui-desktop-${normalizedVersion}-${targetTriple}.AppImage`;
-  }
-  return null;
+  return assets;
 }
 
 function nonEmptyString(value) {

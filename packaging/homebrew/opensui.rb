@@ -4,8 +4,10 @@ class Opensui < Formula
   version "0.2.1"
   license "MIT"
 
-  # Tap maintainers: replace every zero-filled placeholder below with the exact
-  # lowercase SHA-256 for the matching archive from the release's SHA256SUMS.txt.
+  # Repository template only (zero-filled placeholders intentionally fail verification).
+  # Render real-checksum Formula/opensui.rb and Casks/opensui.rb from SHA256SUMS.txt with:
+  #   python3 scripts/release/render_homebrew.py --version 0.2.1 --checksums path/to/SHA256SUMS.txt --out-dir dist/homebrew
+
   on_macos do
     on_arm do
       url "https://github.com/nexus-tech-th/opensui/releases/download/v#{version}/opensui-v#{version}-aarch64-apple-darwin.tar.gz"

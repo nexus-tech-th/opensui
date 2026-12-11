@@ -34,7 +34,7 @@ Unsupported archives, checksum mismatches, path traversal entries, links inside 
 ## Environment overrides
 
 - `OPENSUI_BIN` — use an existing native `opensui` binary.
-- `OPENSUI_VERSION` — select a release version such as `v0.1.0` instead of the package-pinned version.
+- `OPENSUI_VERSION` — select a release version such as `v0.2.1` instead of the package-pinned version.
 - `OPENSUI_INSTALL_BASE_URL` — release asset base URL for mirrors or local loopback tests.
 
 For servers without Node.js, use the universal installer instead:
