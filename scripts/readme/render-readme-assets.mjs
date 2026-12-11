@@ -814,7 +814,7 @@ function socialPreviewTemplate(iconSource, fonts) {
           <h2>Verify session rotation before merge</h2>
           <div class="proof-strip">
             <span class="vault-badge">${vaultIconSvg('#0284c7')}<span>Vault isolated</span></span>
-            <span class="pass-badge mono">18 checks passed</span>
+            <span class="pass-badge mono">Checks passed</span>
           </div>
           <div class="card-actions">
             <span class="btn-approve">Approve &amp; merge</span>
@@ -1101,17 +1101,91 @@ async function encodePng({ pngPath, outPath, width, height, transparent }) {
   });
 }
 
+const PNG_CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n += 1) {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    }
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function pngCrc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    c = PNG_CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
 async function inspectPng(filePath) {
   const buf = await fsp.readFile(filePath);
-  if (buf.length < 24 || !buf.subarray(0, 8).equals(PNG_SIGNATURE)) {
+  if (buf.length < 33 || !buf.subarray(0, 8).equals(PNG_SIGNATURE)) {
     throw new Error(`invalid PNG signature: ${filePath}`);
   }
-  if (buf.subarray(12, 16).toString('ascii') !== 'IHDR') {
-    throw new Error(`missing PNG IHDR chunk: ${filePath}`);
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  let sawIhdr = false;
+  let sawIdat = false;
+  let sawIend = false;
+
+  while (offset < buf.length) {
+    if (offset + 12 > buf.length) {
+      throw new Error(`truncated PNG chunk header at byte ${offset}: ${filePath}`);
+    }
+    const chunkLength = buf.readUInt32BE(offset);
+    const typeStart = offset + 4;
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + chunkLength;
+    const crcEnd = dataEnd + 4;
+    if (chunkLength > 0x7fffffff || crcEnd > buf.length) {
+      throw new Error(`truncated PNG chunk payload at byte ${offset}: ${filePath}`);
+    }
+    const chunkType = buf.subarray(typeStart, dataStart).toString('ascii');
+    const expectedCrc = buf.readUInt32BE(dataEnd);
+    const actualCrc = pngCrc32(buf.subarray(typeStart, dataEnd));
+    if (actualCrc !== expectedCrc) {
+      throw new Error(`PNG CRC mismatch in ${chunkType} chunk: ${filePath}`);
+    }
+    if (!sawIhdr) {
+      if (chunkType !== 'IHDR' || chunkLength !== 13) {
+        throw new Error(`first PNG chunk must be 13-byte IHDR, got ${chunkType} (${chunkLength}): ${filePath}`);
+      }
+      width = buf.readUInt32BE(dataStart);
+      height = buf.readUInt32BE(dataStart + 4);
+      if (width === 0 || height === 0) {
+        throw new Error(`invalid PNG dimensions ${width}x${height}: ${filePath}`);
+      }
+      sawIhdr = true;
+    } else if (chunkType === 'IHDR') {
+      throw new Error(`duplicate PNG IHDR chunk: ${filePath}`);
+    } else if (chunkType === 'IDAT') {
+      sawIdat = true;
+    } else if (chunkType === 'IEND') {
+      if (chunkLength !== 0) {
+        throw new Error(`PNG IEND chunk must be 0 bytes, got ${chunkLength}: ${filePath}`);
+      }
+      sawIend = true;
+      offset = crcEnd;
+      break;
+    }
+    offset = crcEnd;
   }
+
+  if (!sawIhdr || !sawIdat || !sawIend || offset !== buf.length) {
+    throw new Error(`incomplete or trailing data in PNG chunk stream: ${filePath}`);
+  }
+
+  const ffmpeg = await binaryPath('FFMPEG_PATH', '/usr/bin/ffmpeg', 'ffmpeg');
+  await execFileAsync(ffmpeg, ['-v', 'error', '-xerror', '-i', filePath, '-f', 'null', '-']);
+
   return {
-    width: buf.readUInt32BE(16),
-    height: buf.readUInt32BE(20),
+    width,
+    height,
     bytes: buf.length,
   };
 }

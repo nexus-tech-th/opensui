@@ -15,7 +15,7 @@ Before making architectural or UI changes, read:
 - **Rust** pinned in [rust-toolchain.toml](rust-toolchain.toml) (`1.97.1` with `rustfmt` and `clippy`; `rustup` selects it automatically)
 - **Git**
 - **Node.js 20+** and **`pnpm`** (for `apps/web-ui`, `apps/desktop`, and README asset tooling)
-- **Optional:** [`just`](justfile) for task shortcuts, `bubblewrap` + `prlimit` for Linux Sandbox Tier 1, `podman`/`docker` for Sandbox Tier 2, and Tauri Linux dependencies (`libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, etc.) if working on `apps/desktop`
+- **Optional:** [`just`](justfile) for task shortcuts, `ffmpeg` + `ffprobe` for README asset rendering/validation (`scripts/readme/render-readme-assets.mjs`), `bubblewrap` + `prlimit` for Linux Sandbox Tier 1, `podman`/`docker` for Sandbox Tier 2, and Tauri Linux dependencies (`libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, etc.) if working on `apps/desktop`
 
 ### Bootstrap the workspace
 
