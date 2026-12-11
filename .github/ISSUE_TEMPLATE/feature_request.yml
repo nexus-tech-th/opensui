@@ -1,0 +1,53 @@
+name: Feature Request
+description: Propose a new capability, workflow improvement, or integration
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Share what workflow you want to improve in OpenSUI. For open-ended brainstorming or Q&A, consider [GitHub Discussions](https://github.com/nexus-tech-th/opensui/discussions).
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Workflow
+      description: What problem are you trying to solve, or what engineering workflow feels slow or unsupported today?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposed_behavior
+    attributes:
+      label: Proposed Behavior
+      description: Describe how OpenSUI should behave from the user's or operator's perspective.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which area of OpenSUI does this proposal primarily affect?
+      options:
+        - Control Plane & Engine
+        - CLI & Daemon
+        - Web UI & 3D Sui Droplet
+        - Desktop App (Tauri)
+        - Git Worktrees & PR Lifecycle
+        - Vault, Sandbox & MCP Apps
+        - ACP Providers, Quota & Routing
+        - Missions & LINE OA
+        - Connect, Relay & Mobile PWA
+        - Installer & Packaging
+        - Documentation
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Alternatives & Additional Context
+      description: Any alternatives you considered, links to relevant sections of docs/SPEC.md, or examples.
+    validations:
+      required: false

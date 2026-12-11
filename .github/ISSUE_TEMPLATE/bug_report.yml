@@ -1,0 +1,107 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in OpenSUI
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue in OpenSUI!
+        **Security notice:** If you discovered a security vulnerability, **do not** file a public issue — report it privately via [GitHub Security Advisories](https://github.com/nexus-tech-th/opensui/security/advisories/new).
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: OS / Platform
+      description: Where is the OpenSUI daemon (or desktop/web client) running?
+      options:
+        - Linux (x86_64)
+        - Linux (arm64)
+        - Linux headless server (systemd)
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Windows (PowerShell / experimental)
+        - WSL (Windows Subsystem for Linux)
+        - Docker / Container
+        - Mobile PWA (iOS / Android browser)
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: OpenSUI Version
+      description: Output of `opensui --version` or commit SHA if running from source.
+      placeholder: "e.g. v0.2.1 or commit 9451ee1"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Which part of OpenSUI is affected?
+      options:
+        - CLI & Daemon (opensui-cli / opensui-server)
+        - Web UI (apps/web-ui)
+        - Desktop App (apps/desktop)
+        - Git Worktrees & Checkpoints
+        - Vault, Sandbox & MCP Apps
+        - ACP Providers & Quota Guard
+        - Missions & LINE OA
+        - Connect, Relay & Pairing
+        - Installer / OS Service (systemd / launchd)
+        - Documentation / Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal commands or UI actions needed to reproduce the issue.
+      placeholder: |
+        1. Run `opensui ...`
+        2. Open ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+      description: What did you expect to happen?
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual Behavior
+      description: What actually happened? Include error messages if any.
+    validations:
+      required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        > **WARNING — NEVER PASTE SECRETS:**
+        > Before submitting `opensui doctor` output or daemon logs, verify you have **NOT** included `~/.opensui/daemon.token`, `#signin=` browser sign-in URLs, `vault.key`, API keys, or personal tokens.
+
+  - type: textarea
+    id: doctor_output
+    attributes:
+      label: "`opensui doctor` Output & Logs"
+      description: Paste `opensui doctor` (or `cargo run -p opensui-cli -- doctor`) output and redacted logs if applicable.
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: redaction_check
+    attributes:
+      label: Secret Redaction Check
+      options:
+        - label: I verified this report does NOT contain `daemon.token`, `#signin=` URLs, `vault.key`, API keys, or other secrets.
+          required: true

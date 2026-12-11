@@ -16,7 +16,13 @@ const PREVIEW_BASE_HREF = pathToFileURL(`${ROOT}${path.sep}`).href;
 const BACKDROP_PATH = path.join(SCRIPT_DIR, 'assets', 'backdrop-mist-collage.webp');
 const WEB_UI_PACKAGE = path.join(ROOT, 'apps', 'web-ui', 'package.json');
 const requireFromWebUi = createRequire(WEB_UI_PACKAGE);
-const { chromium } = requireFromWebUi('playwright-core');
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const SOCIAL_PREVIEW_WIDTH = 1280;
+const SOCIAL_PREVIEW_HEIGHT = 640;
+
+function loadChromium() {
+  return requireFromWebUi('playwright-core').chromium;
+}
 
 const FONT_FILES = {
   plus: path.join(ROOT, 'apps', 'web-ui', 'node_modules', '@fontsource-variable', 'plus-jakarta-sans', 'files', 'plus-jakarta-sans-latin-wght-normal.woff2'),
@@ -731,6 +737,304 @@ function assetName(base, mode = null) {
   return mode ? `${base}-${mode}.webp` : `${base}.webp`;
 }
 
+function socialPillIconSvg(kind, color = 'currentColor') {
+  if (kind === 'worktree') {
+    return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="6.5" cy="5.5" r="2.2" stroke="${color}" stroke-width="1.9"/><circle cx="6.5" cy="18.5" r="2.2" stroke="${color}" stroke-width="1.9"/><circle cx="17.5" cy="8.5" r="2.2" stroke="${color}" stroke-width="1.9"/><path d="M6.5 7.7v8.6" stroke="${color}" stroke-width="1.9" stroke-linecap="round"/><path d="M17.5 10.7c0 3-2.5 4.6-6 4.6H8.8" stroke="${color}" stroke-width="1.9" stroke-linecap="round"/></svg>`;
+  }
+  if (kind === 'shield') {
+    return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3.2 19 6.2v5.4c0 4.5-2.9 8.2-7 9.5-4.1-1.3-7-5-7-9.5V6.2l7-3Z" stroke="${color}" stroke-width="1.9" stroke-linejoin="round"/><path d="m9.1 12.1 2 2 3.9-4" stroke="${color}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+  }
+  if (kind === 'binary') {
+    return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3.1 19.6 7.5v9L12 20.9 4.4 16.5v-9L12 3.1Z" stroke="${color}" stroke-width="1.9" stroke-linejoin="round"/><path d="M4.8 7.7 12 11.9l7.2-4.2M12 11.9v8.8" stroke="${color}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+  }
+  return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="8.6" stroke="${color}" stroke-width="1.9"/><path d="m8.8 12.2 2.2 2.2 4.3-4.5" stroke="${color}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+}
+
+function socialPreviewTemplate(iconSource, fonts) {
+  const width = SOCIAL_PREVIEW_WIDTH;
+  const height = SOCIAL_PREVIEW_HEIGHT;
+  const grid = dotMatrixSvg({
+    id: 'social-preview',
+    width,
+    height,
+    color: '#7dd3fc',
+    opacity: 0.2,
+    spacing: 24,
+    radius: 1.4,
+  });
+  const brandDroplet = dropletSvg(iconSource, 'social-brand', 'brand-droplet');
+  const cardDroplet = dropletSvg(iconSource, 'social-card', 'hero-droplet');
+  const pills = [
+    ['worktree', 'Isolated Git Worktrees'],
+    ['shield', 'Ask Before Acting'],
+    ['binary', 'Single Binary'],
+    ['license', 'MIT'],
+  ].map(([kind, label]) => `<span class="value-pill">${socialPillIconSvg(kind, '#38bdf8')}<span>${escapeHtml(label)}</span></span>`).join('');
+  const agents = ['Claude Code', 'Codex', 'Gemini CLI', 'OpenCode', 'Ollama']
+    .map((name, idx) => `${idx > 0 ? '<span class="agent-sep" aria-hidden="true">·</span>' : ''}<span class="agent-name">${escapeHtml(name)}</span>`)
+    .join('');
+
+  const body = `<main class="social-canvas">
+    <div class="bg-glow bg-glow-right"></div>
+    <div class="bg-glow bg-glow-left"></div>
+    <div class="bg-grid">${grid}</div>
+    <div class="orb orb-a"></div>
+    <div class="orb orb-b"></div>
+    <div class="safe-frame">
+      <section class="left-col">
+        <div class="eyebrow mono">
+          <span class="brand-chip">${brandDroplet}</span>
+          <span class="dot"></span>
+          <span>RUST CONTROL PLANE</span>
+        </div>
+        <div class="title-row">
+          <h1>OpenSUI</h1>
+          <span class="water-mark" aria-label="Sui">水</span>
+        </div>
+        <p class="subtitle">Open-source Rust control plane<br />for AI coding agents</p>
+        <div class="pill-grid">${pills}</div>
+        <div class="agents-bar">
+          <span class="agents-label mono">AGENTS</span>
+          <div class="agents-list">${agents}</div>
+        </div>
+      </section>
+      <aside class="contrast-card">
+        <div class="card-stage">
+          <div class="stage-grid"></div>
+          <div class="stage-bubble bubble-a"></div>
+          <div class="stage-bubble bubble-b"></div>
+          <div class="droplet-halo">${cardDroplet}</div>
+          <div class="stage-chip">Mizu · isolated worktree</div>
+        </div>
+        <div class="card-body">
+          <div class="card-top">
+            <span class="needs-pill">Needs You</span>
+            <span class="branch-pill mono">feat/auth-rotation</span>
+          </div>
+          <h2>Verify session rotation before merge</h2>
+          <div class="proof-strip">
+            <span class="vault-badge">${vaultIconSvg('#0284c7')}<span>Vault isolated</span></span>
+            <span class="pass-badge mono">Checks passed</span>
+          </div>
+          <div class="card-actions">
+            <span class="btn-approve">Approve &amp; merge</span>
+            <span class="btn-changes">Request changes</span>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </main>`;
+
+  const css = `${baseCss(fonts)}
+    .social-canvas {
+      position: relative;
+      width: ${width}px;
+      height: ${height}px;
+      overflow: hidden;
+      background: linear-gradient(135deg, #07111f 0%, #0b1b30 50%, #0a2a46 100%);
+      color: #f8fafc;
+    }
+    .bg-glow { position: absolute; border-radius: 999px; pointer-events: none; }
+    .bg-glow-right {
+      width: 680px; height: 680px; right: -80px; top: -60px;
+      background: radial-gradient(circle, rgba(56,189,248,0.28) 0%, rgba(14,165,233,0.12) 42%, transparent 72%);
+    }
+    .bg-glow-left {
+      width: 520px; height: 520px; left: -120px; bottom: -170px;
+      background: radial-gradient(circle, rgba(45,212,191,0.16) 0%, rgba(14,165,233,0.06) 46%, transparent 74%);
+    }
+    .bg-grid { position: absolute; inset: 0; opacity: 0.72; }
+    .orb {
+      position: absolute; border-radius: 999px; pointer-events: none;
+      background: radial-gradient(circle at 32% 28%, rgba(255,255,255,0.42), rgba(125,211,252,0.16) 40%, rgba(14,116,144,0.08));
+      border: 1px solid rgba(186,230,253,0.22);
+    }
+    .orb-a { width: 42px; height: 42px; left: 686px; top: 44px; opacity: 0.6; }
+    .orb-b { width: 26px; height: 26px; right: 38px; bottom: 42px; opacity: 0.55; }
+    .safe-frame {
+      position: relative; z-index: 2;
+      width: 100%; height: 100%;
+      padding: 56px 64px;
+      display: flex; align-items: center; justify-content: space-between; gap: 46px;
+    }
+    .left-col {
+      flex: 1; min-width: 0; height: 100%;
+      display: flex; flex-direction: column; justify-content: center;
+    }
+    .eyebrow {
+      display: inline-flex; align-items: center; gap: 12px;
+      font-size: 14px; font-weight: 750; letter-spacing: 0.16em; color: #bae6fd;
+    }
+    .brand-chip {
+      width: 34px; height: 34px; border-radius: 11px;
+      display: grid; place-items: center;
+      background: rgba(255,255,255,0.09); border: 1px solid rgba(186,230,253,0.24);
+    }
+    .brand-droplet { width: 24px; height: 24px; }
+    .eyebrow .dot {
+      width: 8px; height: 8px; border-radius: 999px;
+      background: #38bdf8; box-shadow: 0 0 0 4px rgba(56,189,248,0.18);
+    }
+    .title-row {
+      margin-top: 22px;
+      display: flex; align-items: center; gap: 18px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 80px; line-height: 0.96; font-weight: 800; letter-spacing: -0.04em;
+      color: #f8fafc;
+    }
+    .water-mark {
+      width: 58px; height: 58px; flex: 0 0 auto; border-radius: 19px;
+      display: grid; place-items: center;
+      font-family: 'IPAPGothic', 'WenQuanYi Zen Hei', sans-serif;
+      font-size: 36px; font-weight: 700; line-height: 1; color: #ffffff;
+      background: linear-gradient(145deg, #38bdf8, #0284c7);
+      border: 1px solid rgba(186,230,253,0.35);
+      box-shadow: inset 0 1px 0 rgba(255,255,255,0.42), 0 12px 28px rgba(14,165,233,0.34);
+    }
+    .subtitle {
+      margin: 22px 0 0;
+      font-size: 28px; line-height: 1.32; font-weight: 500; letter-spacing: -0.018em;
+      color: #cbd5e1;
+    }
+    .pill-grid {
+      margin-top: 28px;
+      display: flex; flex-wrap: wrap; gap: 11px;
+      max-width: 500px;
+    }
+    .value-pill {
+      display: inline-flex; align-items: center; gap: 9px;
+      padding: 10px 16px; border-radius: 999px;
+      background: rgba(15, 28, 48, 0.72);
+      border: 1px solid rgba(125, 211, 252, 0.28);
+      box-shadow: inset 0 1px 0 rgba(255,255,255,0.08);
+      font-size: 16.5px; line-height: 1; font-weight: 700; color: #e0f2fe;
+      white-space: nowrap;
+    }
+    .value-pill svg { width: 18px; height: 18px; flex: 0 0 auto; }
+    .agents-bar {
+      margin-top: 30px;
+      padding: 13px 18px;
+      border-radius: 16px;
+      background: rgba(8, 17, 32, 0.62);
+      border: 1px solid rgba(148, 163, 184, 0.2);
+      display: inline-flex; align-items: center; gap: 14px;
+      width: fit-content; max-width: 100%;
+    }
+    .agents-label {
+      font-size: 12.5px; font-weight: 750; letter-spacing: 0.14em;
+      color: #38bdf8; flex: 0 0 auto;
+    }
+    .agents-list {
+      display: flex; align-items: center; flex-wrap: wrap; gap: 9px;
+      font-size: 16px; font-weight: 650; color: #e2e8f0; white-space: nowrap;
+    }
+    .agent-sep { color: #38bdf8; font-weight: 800; }
+    .contrast-card {
+      width: 432px; flex: 0 0 432px;
+      border-radius: 26px;
+      padding: 16px;
+      background: #f8fbff;
+      border: 1px solid rgba(224, 242, 254, 0.75);
+      box-shadow: 0 28px 65px rgba(2, 8, 23, 0.55), 0 0 0 1px rgba(14,165,233,0.18), inset 0 1px 0 #ffffff;
+      color: #0f172a;
+    }
+    .card-stage {
+      position: relative;
+      height: 214px;
+      border-radius: 18px;
+      overflow: hidden;
+      background: linear-gradient(145deg, #dcf1fe 0%, #eff9ff 58%, #e4fbf6 100%);
+      border: 1px solid rgba(2, 132, 199, 0.12);
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
+    }
+    .stage-grid {
+      position: absolute; inset: 0;
+      background-image: linear-gradient(rgba(14,165,233,0.1) 1px, transparent 1px), linear-gradient(90deg, rgba(14,165,233,0.1) 1px, transparent 1px);
+      background-size: 24px 24px;
+    }
+    .stage-bubble {
+      position: absolute; border-radius: 999px;
+      background: radial-gradient(circle at 34% 27%, rgba(255,255,255,0.88), rgba(125,211,252,0.34) 40%, rgba(14,116,144,0.16));
+      border: 1px solid rgba(255,255,255,0.7);
+      box-shadow: 0 8px 18px rgba(14,116,144,0.12);
+    }
+    .bubble-a { width: 38px; height: 38px; left: 26px; top: 24px; }
+    .bubble-b { width: 24px; height: 24px; right: 34px; bottom: 26px; }
+    .droplet-halo {
+      position: relative; z-index: 2; flex: 0 0 auto;
+      width: 106px; height: 106px; border-radius: 30px;
+      display: grid; place-items: center;
+      background: rgba(255,255,255,0.88);
+      border: 1px solid rgba(2, 132, 199, 0.14);
+      box-shadow: 0 14px 28px rgba(14, 116, 180, 0.14), inset 0 1px 0 #ffffff;
+    }
+    .hero-droplet { width: 82px; height: 82px; filter: drop-shadow(0 8px 14px rgba(14,116,180,0.22)); }
+    .stage-chip {
+      position: relative; z-index: 2;
+      padding: 6px 13px; border-radius: 999px;
+      background: rgba(255,255,255,0.92);
+      border: 1px solid rgba(2,132,199,0.16);
+      font-size: 14px; font-weight: 700; color: #0369a1;
+    }
+    .card-body { padding: 18px 8px 6px; }
+    .card-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .needs-pill {
+      padding: 6px 12px; border-radius: 999px;
+      background: #e0f2fe; color: #0369a1;
+      font-size: 12.5px; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase;
+    }
+    .branch-pill {
+      font-size: 13.5px; font-weight: 650; color: #475569;
+      background: #eef2f7; padding: 5px 10px; border-radius: 999px;
+    }
+    .card-body h2 {
+      margin: 14px 0 0;
+      font-size: 21px; line-height: 1.24; font-weight: 800; letter-spacing: -0.022em; color: #0f172a;
+    }
+    .proof-strip {
+      margin-top: 14px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    }
+    .vault-badge {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 7px 11px; border-radius: 999px;
+      background: #f1f5f9; border: 1px solid rgba(15,23,42,0.08);
+      font-size: 13.5px; font-weight: 700; color: #334155;
+    }
+    .vault-badge svg { width: 15px; height: 15px; }
+    .pass-badge {
+      padding: 7px 11px; border-radius: 999px;
+      background: #d1fae5; color: #047857;
+      font-size: 13px; font-weight: 700;
+    }
+    .card-actions { margin-top: 16px; display: flex; gap: 10px; }
+    .btn-approve, .btn-changes {
+      height: 40px; padding: 0 16px; border-radius: 999px;
+      display: inline-flex; align-items: center; justify-content: center;
+      font-size: 14.5px; font-weight: 800; letter-spacing: -0.01em;
+    }
+    .btn-approve {
+      flex: 1; color: #ffffff;
+      background: linear-gradient(145deg, #0284c7, #0369a1);
+      box-shadow: 0 8px 18px rgba(2,132,199,0.22);
+    }
+    .btn-changes {
+      color: #334155; background: #eef2f7; border: 1px solid rgba(15,23,42,0.08);
+    }
+  `;
+  return {
+    width,
+    height,
+    css,
+    body,
+    outWidth: width,
+    outHeight: height,
+    transparent: false,
+    format: 'png',
+  };
+}
+
 function buildAssets(context) {
   const { iconSource, fonts, backdropData } = context;
   const assets = [];
@@ -764,16 +1068,126 @@ function buildAssets(context) {
     { key: 'showcase-easy-access', logical: 'showcase-easy-access', file: 'showcase-easy-access.webp', make: () => accessShowcase(iconSource, fonts, backdropData) },
     { key: 'showcase-apps-providers', logical: 'showcase-apps-providers', file: 'showcase-apps-providers.webp', make: () => appsShowcase(iconSource, fonts, backdropData) },
     { key: 'use-cases', logical: 'use-cases', file: 'use-cases.webp', make: () => useCasesTemplate(fonts) },
+    { key: 'social-preview', logical: 'social-preview', file: 'social-preview.png', format: 'png', make: () => socialPreviewTemplate(iconSource, fonts) },
   );
   return assets;
 }
 
-async function encodeWebp({ pngPath, outPath, width, height, quality }) {
+async function runFfmpegResize({ pngPath, outPath, width, height, codecArgs }) {
   const ffmpeg = await binaryPath('FFMPEG_PATH', '/usr/bin/ffmpeg', 'ffmpeg');
   const args = ['-hide_banner', '-loglevel', 'error', '-y', '-i', pngPath];
   if (width && height) args.push('-vf', `scale=${width}:${height}:flags=lanczos`);
-  args.push('-c:v', 'libwebp', '-quality', String(quality), '-compression_level', '6', '-method', '6', outPath);
+  args.push(...codecArgs, outPath);
   await execFileAsync(ffmpeg, args);
+}
+
+async function encodeWebp({ pngPath, outPath, width, height, quality }) {
+  await runFfmpegResize({
+    pngPath,
+    outPath,
+    width,
+    height,
+    codecArgs: ['-c:v', 'libwebp', '-quality', String(quality), '-compression_level', '6', '-method', '6'],
+  });
+}
+
+async function encodePng({ pngPath, outPath, width, height, transparent }) {
+  await runFfmpegResize({
+    pngPath,
+    outPath,
+    width,
+    height,
+    codecArgs: ['-map_metadata', '-1', '-pix_fmt', transparent ? 'rgba' : 'rgb24', '-c:v', 'png', '-compression_level', '9'],
+  });
+}
+
+const PNG_CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n += 1) {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    }
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function pngCrc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    c = PNG_CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+async function inspectPng(filePath) {
+  const buf = await fsp.readFile(filePath);
+  if (buf.length < 33 || !buf.subarray(0, 8).equals(PNG_SIGNATURE)) {
+    throw new Error(`invalid PNG signature: ${filePath}`);
+  }
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  let sawIhdr = false;
+  let sawIdat = false;
+  let sawIend = false;
+
+  while (offset < buf.length) {
+    if (offset + 12 > buf.length) {
+      throw new Error(`truncated PNG chunk header at byte ${offset}: ${filePath}`);
+    }
+    const chunkLength = buf.readUInt32BE(offset);
+    const typeStart = offset + 4;
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + chunkLength;
+    const crcEnd = dataEnd + 4;
+    if (chunkLength > 0x7fffffff || crcEnd > buf.length) {
+      throw new Error(`truncated PNG chunk payload at byte ${offset}: ${filePath}`);
+    }
+    const chunkType = buf.subarray(typeStart, dataStart).toString('ascii');
+    const expectedCrc = buf.readUInt32BE(dataEnd);
+    const actualCrc = pngCrc32(buf.subarray(typeStart, dataEnd));
+    if (actualCrc !== expectedCrc) {
+      throw new Error(`PNG CRC mismatch in ${chunkType} chunk: ${filePath}`);
+    }
+    if (!sawIhdr) {
+      if (chunkType !== 'IHDR' || chunkLength !== 13) {
+        throw new Error(`first PNG chunk must be 13-byte IHDR, got ${chunkType} (${chunkLength}): ${filePath}`);
+      }
+      width = buf.readUInt32BE(dataStart);
+      height = buf.readUInt32BE(dataStart + 4);
+      if (width === 0 || height === 0) {
+        throw new Error(`invalid PNG dimensions ${width}x${height}: ${filePath}`);
+      }
+      sawIhdr = true;
+    } else if (chunkType === 'IHDR') {
+      throw new Error(`duplicate PNG IHDR chunk: ${filePath}`);
+    } else if (chunkType === 'IDAT') {
+      sawIdat = true;
+    } else if (chunkType === 'IEND') {
+      if (chunkLength !== 0) {
+        throw new Error(`PNG IEND chunk must be 0 bytes, got ${chunkLength}: ${filePath}`);
+      }
+      sawIend = true;
+      offset = crcEnd;
+      break;
+    }
+    offset = crcEnd;
+  }
+
+  if (!sawIhdr || !sawIdat || !sawIend || offset !== buf.length) {
+    throw new Error(`incomplete or trailing data in PNG chunk stream: ${filePath}`);
+  }
+
+  const ffmpeg = await binaryPath('FFMPEG_PATH', '/usr/bin/ffmpeg', 'ffmpeg');
+  await execFileAsync(ffmpeg, ['-v', 'error', '-xerror', '-i', filePath, '-f', 'null', '-']);
+
+  return {
+    width,
+    height,
+    bytes: buf.length,
+  };
 }
 
 async function probeWebp(filePath) {
@@ -822,6 +1236,15 @@ async function renderAsset(browser, asset, tempRoot) {
   const outPath = path.join(OUT_DIR, asset.file);
   await page.screenshot({ path: pngPath, omitBackground: spec.transparent, animations: 'disabled' });
   await context.close();
+  const format = spec.format ?? asset.format ?? 'webp';
+  if (format === 'png') {
+    await encodePng({ pngPath, outPath, width: spec.outWidth, height: spec.outHeight, transparent: spec.transparent });
+    const pngInfo = await inspectPng(outPath);
+    if (pngInfo.width !== spec.outWidth || pngInfo.height !== spec.outHeight || pngInfo.bytes < 500) {
+      throw new Error(`invalid PNG output for ${asset.file}: ${JSON.stringify(pngInfo)}`);
+    }
+    return { file: asset.file, ...pngInfo };
+  }
   await encodeWebp({ pngPath, outPath, width: spec.outWidth, height: spec.outHeight, quality: spec.quality });
   const probed = await probeWebp(outPath);
   if (!probed.width || !probed.height || probed.bytes < 500) {
@@ -1065,38 +1488,59 @@ async function validateReadme() {
     errors.push(`README WebP assets are ${(assetBytes / 1024 / 1024).toFixed(2)} MiB, over the 2.5 MB budget`);
   }
 
+  const socialPreviewPath = path.join(OUT_DIR, 'social-preview.png');
+  let socialPreview = null;
+  if (!await pathExists(socialPreviewPath)) {
+    errors.push('missing social preview asset: docs/assets/readme/social-preview.png');
+  } else {
+    try {
+      const png = await inspectPng(socialPreviewPath);
+      if (png.bytes < 1024) {
+        errors.push(`empty or suspiciously small PNG: docs/assets/readme/social-preview.png (${png.bytes} bytes)`);
+      }
+      if (png.width !== SOCIAL_PREVIEW_WIDTH || png.height !== SOCIAL_PREVIEW_HEIGHT) {
+        errors.push(`unexpected PNG dimensions for docs/assets/readme/social-preview.png: expected ${SOCIAL_PREVIEW_WIDTH}x${SOCIAL_PREVIEW_HEIGHT}, got ${png.width}x${png.height}`);
+      }
+      socialPreview = png;
+    } catch (error) {
+      errors.push(error.message);
+    }
+  }
+
   if (errors.length) throw new Error(`README validation failed:\n- ${errors.join('\n- ')}`);
-  return { images: imageTargets.size, links: extractMarkdownLinks(markdown).length, assetBytes, alphaAssets };
+  return { images: imageTargets.size, links: extractMarkdownLinks(markdown).length, assetBytes, alphaAssets, socialPreview };
 }
 
 async function main() {
   const options = parseArgs(process.argv.slice(2));
   if (options.help) { usage(); return; }
 
-  for (const [key, file] of Object.entries(FONT_FILES)) {
-    if (!await pathExists(file)) throw new Error(`missing ${key} font at ${file}; run pnpm --dir apps/web-ui install --frozen-lockfile`);
-  }
-  if (!await pathExists(BACKDROP_PATH)) throw new Error('missing scripts/readme/assets/backdrop-mist-collage.webp');
-
-  const [plus, mono, backdropData, rawIcon] = await Promise.all([
-    readBase64(FONT_FILES.plus),
-    readBase64(FONT_FILES.mono),
-    readBase64(BACKDROP_PATH),
-    fsp.readFile(path.join(ROOT, 'apps', 'web-ui', 'public', 'icon.svg'), 'utf8'),
-  ]);
-  const contextData = { fonts: { plus, mono }, backdropData, iconSource: stripIconBackground(rawIcon) };
-  const assets = buildAssets(contextData);
+  const shouldRenderAssets = options.render || Boolean(options.only) || (!options.validate && !options.previewReadme);
 
   if (options.list) {
-    for (const asset of assets) console.log(`${asset.key}\t${asset.file}`);
+    for (const asset of buildAssets({})) console.log(`${asset.key}\t${asset.file}`);
     return;
   }
 
-  const shouldRenderAssets = options.render || Boolean(options.only) || (!options.validate && !options.previewReadme);
   const results = [];
   if (shouldRenderAssets || options.previewReadme) {
+    for (const [key, file] of Object.entries(FONT_FILES)) {
+      if (!await pathExists(file)) throw new Error(`missing ${key} font at ${file}; run pnpm --dir apps/web-ui install --frozen-lockfile`);
+    }
+    if (!await pathExists(BACKDROP_PATH)) throw new Error('missing scripts/readme/assets/backdrop-mist-collage.webp');
+
+    const [plus, mono, backdropData, rawIcon] = await Promise.all([
+      readBase64(FONT_FILES.plus),
+      readBase64(FONT_FILES.mono),
+      readBase64(BACKDROP_PATH),
+      fsp.readFile(path.join(ROOT, 'apps', 'web-ui', 'public', 'icon.svg'), 'utf8'),
+    ]);
+    const contextData = { fonts: { plus, mono }, backdropData, iconSource: stripIconBackground(rawIcon) };
+    const assets = buildAssets(contextData);
+
     if (shouldRenderAssets) await fsp.mkdir(OUT_DIR, { recursive: true });
     const chromiumPath = await discoverChromium();
+    const chromium = loadChromium();
     const browser = await chromium.launch({
       executablePath: chromiumPath,
       headless: true,
@@ -1121,7 +1565,10 @@ async function main() {
 
   if (options.validate) {
     const validation = await validateReadme();
-    console.log(`README validation passed (${validation.images} images, ${validation.links} markdown links, ${validation.alphaAssets} alpha WebP assets, ${(validation.assetBytes / 1024).toFixed(1)} KiB).`);
+    const socialSummary = validation.socialPreview
+      ? `, social-preview.png ${validation.socialPreview.width}x${validation.socialPreview.height} (${(validation.socialPreview.bytes / 1024).toFixed(1)} KiB)`
+      : '';
+    console.log(`README validation passed (${validation.images} images, ${validation.links} markdown links, ${validation.alphaAssets} alpha WebP assets, ${(validation.assetBytes / 1024).toFixed(1)} KiB${socialSummary}).`);
   }
 
   if (results.length) {
