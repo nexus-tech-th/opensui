@@ -90,6 +90,20 @@ async function binaryPath(envName, preferred, fallback) {
   return fallback;
 }
 
+function displayPath(target) {
+  if (!target) return String(target);
+  const rel = path.relative(ROOT, target);
+  if (rel === '') return '.';
+  if (!rel.startsWith('..') && !path.isAbsolute(rel)) {
+    return rel;
+  }
+  const home = os.homedir();
+  if (home && (target === home || target.startsWith(`${home}${path.sep}`))) {
+    return `~${target.slice(home.length)}`;
+  }
+  return target;
+}
+
 async function discoverChromium() {
   for (const envName of ['CHROMIUM_PATH', 'PLAYWRIGHT_CHROMIUM_PATH']) {
     const value = process.env[envName]?.trim();
@@ -107,7 +121,7 @@ async function discoverChromium() {
   try {
     entries = await fsp.readdir(base, { withFileTypes: true });
   } catch {
-    throw new Error(`Chromium not found under ${base}; install Playwright Chromium or set CHROMIUM_PATH`);
+    throw new Error(`Chromium not found under ${displayPath(base)}; install Playwright Chromium or set CHROMIUM_PATH`);
   }
   const dirs = entries
     .filter((entry) => entry.isDirectory() && /^chromium-\d+/.test(entry.name))
@@ -120,7 +134,7 @@ async function discoverChromium() {
       if (await pathExists(candidate)) return candidate;
     }
   }
-  throw new Error(`Chromium not found under ${base}; install Playwright Chromium or set CHROMIUM_PATH`);
+  throw new Error(`Chromium not found under ${displayPath(base)}; install Playwright Chromium or set CHROMIUM_PATH`);
 }
 
 function getFreePort() {
@@ -141,14 +155,17 @@ function getFreePort() {
 }
 
 function redactSecrets(text, secrets) {
-  return secrets.filter(Boolean).reduce((out, secret) => out.split(secret).join('[redacted]'), String(text));
+  let out = secrets.filter(Boolean).reduce((acc, secret) => acc.split(secret).join('[redacted]'), String(text));
+  const home = os.homedir();
+  if (home) out = out.split(home).join('~');
+  return out;
 }
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function createDemoGitRepo(scratchRoot) {
+async function createDemoGitRepo(scratchRoot, onOwnedParent) {
   // Prefer a clean neutral parent path under tmpdir (e.g. /tmp/acme-org/acme-api)
   // so the sidebar's 3-level folder tree displays `acme-org / acme-api` cleanly
   // without random temp directory hashes. Fall back inside scratchRoot if busy.
@@ -157,6 +174,7 @@ async function createDemoGitRepo(scratchRoot) {
   try {
     await fsp.mkdir(parentDir, { recursive: false });
     ownedParent = parentDir;
+    if (onOwnedParent) onOwnedParent(ownedParent);
   } catch {
     parentDir = path.join(scratchRoot, 'acme-org');
     await fsp.mkdir(parentDir, { recursive: true });
@@ -1023,29 +1041,57 @@ async function run() {
   }
 
   if (!await pathExists(options.binary)) {
-    throw new Error(`compiled opensui binary not found at ${options.binary}; build it with: pnpm --dir apps/web-ui build && cargo build --release --locked --bin opensui --features embed-web-ui`);
+    throw new Error(`compiled opensui binary not found at ${displayPath(options.binary)}; build it with: pnpm --dir apps/web-ui build && cargo build --release --locked --bin opensui --features embed-web-ui`);
   }
 
   const chromiumPath = await discoverChromium();
   const { chromium } = requireFromWebUi('playwright-core');
 
-  const scratchRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'opensui-demo-'));
-  const dataDir = path.join(scratchRoot, 'data');
-  const daemonHome = path.join(scratchRoot, 'home');
-  const framesRoot = path.join(scratchRoot, 'screencast');
-  await fsp.mkdir(dataDir, { recursive: true, mode: 0o700 });
-  await fsp.mkdir(daemonHome, { recursive: true, mode: 0o700 });
-
   const secrets = [];
+  let scratchRoot = null;
   let llmStub = null;
   let daemon = null;
   let browser = null;
   let ownedRepoParent = null;
+  let cleanupPromise = null;
+
+  const cleanupResources = () => {
+    if (cleanupPromise) return cleanupPromise;
+    cleanupPromise = (async () => {
+      if (browser) await browser.close().catch(() => undefined);
+      await stopChildProcess(daemon);
+      if (llmStub) await llmStub.close().catch(() => undefined);
+      if (ownedRepoParent) await fsp.rm(ownedRepoParent, { recursive: true, force: true }).catch(() => undefined);
+      if (scratchRoot) await fsp.rm(scratchRoot, { recursive: true, force: true }).catch(() => undefined);
+    })();
+    return cleanupPromise;
+  };
+
+  const onSignal = (signalName, exitCode) => {
+    console.error(`demo: received ${signalName}; cleaning up daemon and temporary files`);
+    cleanupResources()
+      .catch(() => undefined)
+      .finally(() => {
+        process.exit(exitCode);
+      });
+  };
+  const onSigInt = () => onSignal('SIGINT', 130);
+  const onSigTerm = () => onSignal('SIGTERM', 143);
+  process.once('SIGINT', onSigInt);
+  process.once('SIGTERM', onSigTerm);
 
   try {
-    const repoInfo = await createDemoGitRepo(scratchRoot);
+    scratchRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'opensui-demo-'));
+    const dataDir = path.join(scratchRoot, 'data');
+    const daemonHome = path.join(scratchRoot, 'home');
+    const framesRoot = path.join(scratchRoot, 'screencast');
+    await fsp.mkdir(dataDir, { recursive: true, mode: 0o700 });
+    await fsp.mkdir(daemonHome, { recursive: true, mode: 0o700 });
+
+    const repoInfo = await createDemoGitRepo(scratchRoot, (dir) => {
+      ownedRepoParent = dir;
+    });
     const demoRepoDir = repoInfo.repoDir;
-    ownedRepoParent = repoInfo.ownedParent;
     llmStub = await startLocalLlmStub();
     const port = await getFreePort();
     const baseUrl = `http://127.0.0.1:${port}`;
@@ -1342,20 +1388,20 @@ async function run() {
     const concatListPath = path.join(scratchRoot, 'frames.ffconcat');
     await buildConcatList(frames, endTimestamp, concatListPath);
 
-    console.log(`demo: encoding MP4 (${VIEWPORT_WIDTH}x${VIEWPORT_HEIGHT} @ ${MP4_FPS}fps) -> ${options.mp4Out}`);
+    console.log(`demo: encoding MP4 (${VIEWPORT_WIDTH}x${VIEWPORT_HEIGHT} @ ${MP4_FPS}fps) -> ${displayPath(options.mp4Out)}`);
     const mp4Info = await encodeMp4(concatListPath, options.mp4Out);
     console.log(`demo: MP4 ready — ${mp4Info.width}x${mp4Info.height}, ${mp4Info.durationSec.toFixed(2)}s, ${(mp4Info.bytes / 1024 / 1024).toFixed(2)} MiB`);
 
     let webpInfo = null;
     if (!options.skipWebp) {
-      console.log(`demo: encoding animated WebP -> ${options.webpOut}`);
+      console.log(`demo: encoding animated WebP -> ${displayPath(options.webpOut)}`);
       webpInfo = await encodeAnimatedWebp(options.mp4Out, options.webpOut);
       console.log(`demo: WebP ready — ${webpInfo.width}x${webpInfo.height} @ ${webpInfo.fps}fps (q=${webpInfo.quality}), ${(webpInfo.bytes / 1024 / 1024).toFixed(2)} MiB`);
     }
 
     if (options.framesDir) {
       const extracted = await extractInspectionFrames(options.mp4Out, mp4Info.durationSec, options.framesDir, marks);
-      console.log(`demo: extracted ${extracted.length} inspection frames into ${options.framesDir}`);
+      console.log(`demo: extracted ${extracted.length} inspection frames into ${displayPath(options.framesDir)}`);
       for (const item of extracted) {
         console.log(`  - ${item.name}.png @ ${item.ts}s`);
       }
@@ -1364,15 +1410,13 @@ async function run() {
     const message = error instanceof Error ? (error.stack || error.message) : String(error);
     throw new Error(redactSecrets(message, secrets));
   } finally {
-    if (browser) await browser.close().catch(() => undefined);
-    await stopChildProcess(daemon);
-    if (llmStub) await llmStub.close().catch(() => undefined);
-    if (ownedRepoParent) await fsp.rm(ownedRepoParent, { recursive: true, force: true }).catch(() => undefined);
-    await fsp.rm(scratchRoot, { recursive: true, force: true }).catch(() => undefined);
+    process.removeListener('SIGINT', onSigInt);
+    process.removeListener('SIGTERM', onSigTerm);
+    await cleanupResources();
   }
 }
 
 run().catch((error) => {
-  console.error(error instanceof Error ? error.message : String(error));
+  console.error(redactSecrets(error instanceof Error ? error.message : String(error), []));
   process.exitCode = 1;
 });

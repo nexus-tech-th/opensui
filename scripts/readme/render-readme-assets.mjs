@@ -1257,8 +1257,63 @@ async function inspectAnimatedWebp(filePath) {
       }
       sawAnim = true;
     } else if (fourcc === 'ANMF') {
+      if (!sawVp8x) {
+        throw new Error(`ANMF chunk appeared before VP8X header: ${filePath}`);
+      }
       if (chunkSize < 16) {
         throw new Error(`invalid ANMF chunk length ${chunkSize}: ${filePath}`);
+      }
+      const frameX = buf.readUIntLE(dataStart, 3) * 2;
+      const frameY = buf.readUIntLE(dataStart + 3, 3) * 2;
+      const frameW = 1 + buf.readUIntLE(dataStart + 6, 3);
+      const frameH = 1 + buf.readUIntLE(dataStart + 9, 3);
+      if (frameX + frameW > width || frameY + frameH > height) {
+        throw new Error(`ANMF frame ${frames} bounds (${frameX},${frameY} ${frameW}x${frameH}) exceed canvas ${width}x${height}: ${filePath}`);
+      }
+      let subOffset = dataStart + 16;
+      let sawBitstream = false;
+      let sawAlph = false;
+      while (subOffset < dataEnd) {
+        if (subOffset + 8 > dataEnd) {
+          throw new Error(`truncated inner chunk header in ANMF frame ${frames} at byte ${subOffset}: ${filePath}`);
+        }
+        const subFourcc = buf.subarray(subOffset, subOffset + 4).toString('ascii');
+        const subSize = buf.readUInt32LE(subOffset + 4);
+        const subDataStart = subOffset + 8;
+        const subDataEnd = subDataStart + subSize;
+        if (subSize === 0 || subDataEnd > dataEnd) {
+          throw new Error(`corrupt inner ${subFourcc} chunk length (${subSize}) in ANMF frame ${frames}: ${filePath}`);
+        }
+        if (subFourcc === 'ALPH') {
+          if (sawAlph || sawBitstream) {
+            throw new Error(`unexpected ALPH chunk order in ANMF frame ${frames}: ${filePath}`);
+          }
+          sawAlph = true;
+        } else if (subFourcc === 'VP8 ' || subFourcc === 'VP8L') {
+          if (sawBitstream) {
+            throw new Error(`duplicate bitstream chunk ${subFourcc} in ANMF frame ${frames}: ${filePath}`);
+          }
+          if (sawAlph && subFourcc === 'VP8L') {
+            throw new Error(`invalid ALPH chunk paired with lossless VP8L bitstream in ANMF frame ${frames}: ${filePath}`);
+          }
+          if (subFourcc === 'VP8L' && buf[subDataStart] !== 0x2f) {
+            throw new Error(`invalid VP8L signature byte in ANMF frame ${frames}: ${filePath}`);
+          }
+          if (subFourcc === 'VP8 ' && (subSize < 10 || (buf[subDataStart] & 1) !== 0 || buf[subDataStart + 3] !== 0x9d || buf[subDataStart + 4] !== 0x01 || buf[subDataStart + 5] !== 0x2a)) {
+            throw new Error(`invalid VP8 keyframe/bitstream header in ANMF frame ${frames}: ${filePath}`);
+          }
+          sawBitstream = true;
+        } else {
+          throw new Error(`unexpected inner chunk ${subFourcc} in ANMF frame ${frames}: ${filePath}`);
+        }
+        const paddedEnd = subDataEnd + (subSize % 2);
+        if (paddedEnd > dataEnd && !(subDataEnd === dataEnd && subSize % 2 === 1)) {
+          throw new Error(`inner ${subFourcc} chunk padding overruns ANMF frame ${frames}: ${filePath}`);
+        }
+        subOffset = Math.min(paddedEnd, dataEnd);
+      }
+      if (!sawBitstream) {
+        throw new Error(`ANMF frame ${frames} missing VP8/VP8L bitstream chunk: ${filePath}`);
       }
       frames += 1;
       durationMs += buf.readUIntLE(dataStart + 12, 3);
