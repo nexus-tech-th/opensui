@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import os
 import pathlib
 import re
 import sys
+import tempfile
 
 try:
     import validate_release_assets as release_assets
@@ -223,6 +225,10 @@ def render_cask(
             "  zap trash: [",
             '    "~/Library/Application Support/dev.opensui.desktop",',
             '    "~/Library/Caches/dev.opensui.desktop",',
+            '    "~/Library/HTTPStorages/dev.opensui.desktop",',
+            '    "~/Library/Preferences/dev.opensui.desktop.plist",',
+            '    "~/Library/Saved Application State/dev.opensui.desktop.savedState",',
+            '    "~/Library/WebKit/dev.opensui.desktop",',
             "  ]",
             "",
             "  caveats <<~EOS",
@@ -269,6 +275,26 @@ def render_homebrew_tap(
     if out_dir.exists() and not out_dir.is_dir():
         raise HomebrewRenderError(f"output path exists and is not a directory: {out_dir}")
 
+    formula_dir = out_dir / "Formula"
+    formula_path = formula_dir / "opensui.rb"
+    cask_dir = out_dir / "Casks"
+    cask_path = cask_dir / "opensui.rb"
+
+    # Preflight destination paths before creating or modifying any files so a bad
+    # target structure cannot leave a partially updated output directory.
+    if formula_dir.exists() and not formula_dir.is_dir():
+        raise HomebrewRenderError(f"Formula path exists and is not a directory: {formula_dir}")
+    if formula_path.exists() and formula_path.is_dir():
+        raise HomebrewRenderError(f"Formula target is a directory: {formula_path}")
+    if render_desktop_cask:
+        if cask_dir.exists() and not cask_dir.is_dir():
+            raise HomebrewRenderError(f"Casks path exists and is not a directory: {cask_dir}")
+        if cask_path.exists() and cask_path.is_dir():
+            raise HomebrewRenderError(f"Cask target is a directory: {cask_path}")
+    else:
+        if cask_path.exists() and cask_path.is_dir():
+            raise HomebrewRenderError(f"stale Cask target is a directory: {cask_path}")
+
     formula_text = render_formula(validated_version, validated_repo, formula_checksums)
     cask_text = (
         render_cask(validated_version, validated_repo, cask_arm_sha256, cask_intel_sha256)
@@ -276,21 +302,38 @@ def render_homebrew_tap(
         else None
     )
 
-    written: list[pathlib.Path] = []
-    formula_path = out_dir / "Formula" / "opensui.rb"
-    formula_path.parent.mkdir(parents=True, exist_ok=True)
-    with formula_path.open("w", encoding="utf-8", newline="\n") as handle:
-        handle.write(formula_text)
-    written.append(formula_path)
+    def write_staged(target_path: pathlib.Path, content: str) -> pathlib.Path:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{target_path.name}.",
+            suffix=".tmp",
+            dir=target_path.parent,
+        )
+        tmp_path = pathlib.Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(content)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        return tmp_path
 
-    if cask_text is not None:
-        cask_path = out_dir / "Casks" / "opensui.rb"
-        cask_path.parent.mkdir(parents=True, exist_ok=True)
-        with cask_path.open("w", encoding="utf-8", newline="\n") as handle:
-            handle.write(cask_text)
-        written.append(cask_path)
+    staged: list[tuple[pathlib.Path, pathlib.Path]] = []
+    try:
+        staged.append((write_staged(formula_path, formula_text), formula_path))
+        if cask_text is not None:
+            staged.append((write_staged(cask_path, cask_text), cask_path))
+        for tmp_path, dest_path in staged:
+            os.replace(tmp_path, dest_path)
+    except Exception:
+        for tmp_path, _ in staged:
+            tmp_path.unlink(missing_ok=True)
+        raise
 
-    return written
+    if cask_text is None and cask_path.exists():
+        cask_path.unlink()
+
+    return [dest_path for _, dest_path in staged]
 
 
 def build_parser() -> argparse.ArgumentParser:

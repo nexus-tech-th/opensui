@@ -329,6 +329,62 @@ class RenderHomebrewTests(unittest.TestCase):
         self.assertTrue(cask_template.is_file())
         self.assert_ruby_syntax(formula_template)
         self.assert_ruby_syntax(cask_template)
+        cask_template_text = cask_template.read_text(encoding="utf-8")
+        self.assertIn("~/Library/WebKit/dev.opensui.desktop", cask_template_text)
+        self.assertIn("~/Library/HTTPStorages/dev.opensui.desktop", cask_template_text)
+        self.assertIn("~/Library/Preferences/dev.opensui.desktop.plist", cask_template_text)
+        self.assertIn(
+            "~/Library/Saved Application State/dev.opensui.desktop.savedState",
+            cask_template_text,
+        )
+
+    def test_reusing_out_dir_removes_stale_cask_and_preflights_invalid_target(self) -> None:
+        self.checksums.write_text(build_manifest(CLI_ASSETS + DESKTOP_ASSETS), encoding="utf-8")
+        rh.render_homebrew_tap(
+            version=VERSION,
+            checksums_path=self.checksums,
+            out_dir=self.out_dir,
+        )
+        cask_path = self.out_dir / "Casks" / "opensui.rb"
+        formula_path = self.out_dir / "Formula" / "opensui.rb"
+        self.assertTrue(cask_path.is_file())
+        self.assertIn("~/Library/WebKit/dev.opensui.desktop", cask_path.read_text(encoding="utf-8"))
+
+        # Re-rendering CLI-only into the same out-dir must remove the stale Cask.
+        self.checksums.write_text(build_manifest(CLI_ASSETS), encoding="utf-8")
+        written = rh.render_homebrew_tap(
+            version=VERSION,
+            checksums_path=self.checksums,
+            out_dir=self.out_dir,
+        )
+        self.assertEqual(written, [formula_path])
+        self.assertFalse(cask_path.exists())
+
+        # If out-dir/Casks is a blocking regular file, rendering with desktop DMGs
+        # must fail before mutating Formula/opensui.rb.
+        sentinel = "# sentinel formula\n"
+        formula_path.write_text(sentinel, encoding="utf-8")
+        (self.out_dir / "Casks").rmdir()
+        (self.out_dir / "Casks").write_text("not a directory", encoding="utf-8")
+        self.checksums.write_text(build_manifest(CLI_ASSETS + DESKTOP_ASSETS), encoding="utf-8")
+        with self.assertRaises(rh.HomebrewRenderError):
+            rh.render_homebrew_tap(
+                version=VERSION,
+                checksums_path=self.checksums,
+                out_dir=self.out_dir,
+            )
+        self.assertEqual(formula_path.read_text(encoding="utf-8"), sentinel)
+
+    def test_rejects_traversal_and_hidden_manifest_filenames(self) -> None:
+        for bad_name in ("../../evil", "dir/file.tar.gz", "dir\\file.tar.gz", ".hidden"):
+            manifest = build_manifest(CLI_ASSETS) + f"{'a' * 64}  {bad_name}\n"
+            self.checksums.write_text(manifest, encoding="utf-8")
+            with self.assertRaises(rh.HomebrewRenderError):
+                rh.render_homebrew_tap(
+                    version=VERSION,
+                    checksums_path=self.checksums,
+                    out_dir=self.out_dir,
+                )
 
 
 if __name__ == "__main__":

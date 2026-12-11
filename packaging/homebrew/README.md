@@ -44,7 +44,7 @@ Notes for macOS Desktop users:
 
 - The desktop `.dmg` builds are **unsigned alpha releases**. On first launch, macOS Gatekeeper may require right-clicking **OpenSUI.app** and choosing **Open** (after confirming the release checksum / provenance attestation).
 - The desktop app embeds the Web UI and connects to `http://127.0.0.1:4310` by default; install and start the `opensui` CLI daemon first (`brew install nexus-tech-th/tap/opensui && brew services start opensui`).
-- To uninstall and zap desktop app state (`~/Library/Application Support/dev.opensui.desktop` and `~/Library/Caches/dev.opensui.desktop`):
+- To uninstall and zap desktop app state (`~/Library/Application Support/dev.opensui.desktop`, `~/Library/Caches/dev.opensui.desktop`, `~/Library/HTTPStorages/dev.opensui.desktop`, `~/Library/Preferences/dev.opensui.desktop.plist`, `~/Library/Saved Application State/dev.opensui.desktop.savedState`, and `~/Library/WebKit/dev.opensui.desktop`):
 
 ```sh
 brew uninstall --cask opensui

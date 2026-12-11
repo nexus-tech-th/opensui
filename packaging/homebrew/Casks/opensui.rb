@@ -19,6 +19,10 @@ cask "opensui" do
   zap trash: [
     "~/Library/Application Support/dev.opensui.desktop",
     "~/Library/Caches/dev.opensui.desktop",
+    "~/Library/HTTPStorages/dev.opensui.desktop",
+    "~/Library/Preferences/dev.opensui.desktop.plist",
+    "~/Library/Saved Application State/dev.opensui.desktop.savedState",
+    "~/Library/WebKit/dev.opensui.desktop",
   ]
 
   caveats <<~EOS
