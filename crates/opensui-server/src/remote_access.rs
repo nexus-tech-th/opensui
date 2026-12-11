@@ -319,6 +319,22 @@ pub struct TailscaleListenerManager {
     main_bind: SocketAddr,
     bound_ips: Mutex<HashMap<IpAddr, ()>>,
     ipv6_wildcard_covers_v4: AtomicBool,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    listener_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+async fn wait_for_shutdown_signal_rx(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            if *rx.borrow() {
+                return;
+            }
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 impl TailscaleListenerManager {
@@ -329,6 +345,18 @@ impl TailscaleListenerManager {
         allowed_hosts: AllowedHosts,
         main_bind: SocketAddr,
     ) -> Arc<Self> {
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        Self::new_with_shutdown(config, router, access, allowed_hosts, main_bind, rx)
+    }
+
+    pub fn new_with_shutdown(
+        config: TailscaleRuntimeConfig,
+        router: Router,
+        access: AccessHandle,
+        allowed_hosts: AllowedHosts,
+        main_bind: SocketAddr,
+        shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             config,
             router,
@@ -337,6 +365,8 @@ impl TailscaleListenerManager {
             main_bind,
             bound_ips: Mutex::new(HashMap::new()),
             ipv6_wildcard_covers_v4: AtomicBool::new(ipv6_wildcard_is_dual_stack()),
+            shutdown_rx,
+            listener_tasks: Mutex::new(Vec::new()),
         })
     }
 
@@ -362,19 +392,67 @@ impl TailscaleListenerManager {
     }
 
     pub async fn run(self: Arc<Self>) {
+        let mut shutdown = self.shutdown_rx.clone();
         loop {
-            tokio::time::sleep(self.config.reprobe_interval).await;
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = wait_for_shutdown_signal_rx(&mut shutdown) => break,
+                _ = tokio::time::sleep(self.config.reprobe_interval) => {}
+            }
+            if *shutdown.borrow() {
+                break;
+            }
             self.probe_once().await;
         }
     }
 
+    pub async fn drain_listeners(&self, timeout: Duration) -> Result<(), std::io::Error> {
+        let handles = self
+            .listener_tasks
+            .lock()
+            .expect("tailscale listener tasks lock")
+            .drain(..)
+            .collect::<Vec<_>>();
+        if handles.is_empty() {
+            return Ok(());
+        }
+        let abort_handles: Vec<_> = handles.iter().map(|h| h.abort_handle()).collect();
+        match tokio::time::timeout(timeout, async {
+            for handle in handles {
+                let _ = handle.await;
+            }
+        })
+        .await
+        {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                for abort in abort_handles {
+                    abort.abort();
+                }
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "Tailscale listeners did not finish draining before shutdown timeout",
+                ))
+            }
+        }
+    }
+
     async fn reconcile_running(self: &Arc<Self>, node: TailscaleNode) {
+        if *self.shutdown_rx.borrow() {
+            return;
+        }
         let port = self.main_bind.port();
         self.add_allowlist_entries(&node, port);
 
         let mut successful_ips = Vec::new();
         let mut errors = Vec::new();
         for ip in &node.ips {
+            if *self.shutdown_rx.borrow() {
+                break;
+            }
             if self.main_covers(*ip)
                 || self
                     .bound_ips
@@ -397,11 +475,20 @@ impl TailscaleListenerManager {
                         .clone()
                         .into_make_service_with_connect_info::<TailscalePeerAddr>();
                     let ip = *ip;
-                    tokio::spawn(async move {
-                        if let Err(err) = axum::serve(filtered, service).await {
+                    let mut listener_shutdown = self.shutdown_rx.clone();
+                    let handle = tokio::spawn(async move {
+                        let serve =
+                            axum::serve(filtered, service).with_graceful_shutdown(async move {
+                                wait_for_shutdown_signal_rx(&mut listener_shutdown).await;
+                            });
+                        if let Err(err) = serve.await {
                             tracing::warn!(%ip, error = %err, "Tailscale listener stopped");
                         }
                     });
+                    self.listener_tasks
+                        .lock()
+                        .expect("tailscale listener tasks lock")
+                        .push(handle);
                     self.bound_ips
                         .lock()
                         .expect("tailscale listener lock")

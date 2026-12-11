@@ -1,3 +1,4 @@
+use std::future::IntoFuture;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -524,12 +525,17 @@ pub async fn serve_with_web_dist_and_allowed_hosts(
     web_dist: Option<PathBuf>,
     allowed_hosts: AllowedHosts,
 ) -> Result<(), std::io::Error> {
-    let router = build_router_with_web_dist_and_allowed_hosts(engine, web_dist, allowed_hosts);
+    let router =
+        build_router_with_web_dist_and_allowed_hosts(Arc::clone(&engine), web_dist, allowed_hosts);
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!("OpenSUI (水) daemon listening on http://{bind}");
-    axum::serve(
+    serve_router_until_shutdown(
         listener,
-        router.into_make_service_with_connect_info::<SocketAddr>(),
+        router,
+        engine,
+        None,
+        None,
+        GRACEFUL_SHUTDOWN_DRAIN_TIMEOUT,
     )
     .await
 }
@@ -543,6 +549,12 @@ pub struct ServeOptions {
     pub allowed_hosts: AllowedHosts,
     pub tailscale_mode: remote_access::TailscaleMode,
     pub tailscale_config: remote_access::TailscaleRuntimeConfig,
+    /// Optional programmatic shutdown trigger (used by embedded hosts and tests).
+    /// When `None`, the server listens for OS `SIGINT` / Unix `SIGTERM`.
+    pub shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    /// Maximum time allowed to drain HTTP listeners, Tailscale listeners, WebSockets,
+    /// and engine background workers after shutdown is requested.
+    pub shutdown_drain_timeout: Duration,
 }
 
 impl ServeOptions {
@@ -554,6 +566,8 @@ impl ServeOptions {
             allowed_hosts: AllowedHosts::from_env().unwrap_or_default(),
             tailscale_mode: remote_access::TailscaleMode::Auto,
             tailscale_config: remote_access::TailscaleRuntimeConfig::default(),
+            shutdown_rx: None,
+            shutdown_drain_timeout: GRACEFUL_SHUTDOWN_DRAIN_TIMEOUT,
         }
     }
 }
@@ -593,19 +607,21 @@ where
         Some(local_url),
         remote_access::initial_tailscale_access(options.tailscale_mode),
     );
+    let engine = Arc::clone(&options.engine);
     let router = build_router_with_access(
-        options.engine,
+        Arc::clone(&engine),
         options.web_dist,
         options.allowed_hosts.clone(),
         access.clone(),
     );
-    if options.tailscale_mode == remote_access::TailscaleMode::Auto {
-        let manager = remote_access::TailscaleListenerManager::new(
+    let tailscale_supervisor = if options.tailscale_mode == remote_access::TailscaleMode::Auto {
+        let manager = remote_access::TailscaleListenerManager::new_with_shutdown(
             options.tailscale_config,
             router.clone(),
             access.clone(),
             options.allowed_hosts,
             local_addr,
+            engine.subscribe_shutdown(),
         );
         #[cfg(unix)]
         if let Some(v6only) = remote_access::ipv6_listener_is_v6only(&listener) {
@@ -628,15 +644,188 @@ where
                 detail: Some("initial Tailscale probe timed out".to_string()),
             });
         }
-        tokio::spawn(manager.run());
-    }
+        let run_handle = tokio::spawn(Arc::clone(&manager).run());
+        Some((manager, run_handle))
+    } else {
+        None
+    };
     tracing::info!("OpenSUI (水) daemon listening on http://{local_addr}");
     on_ready(ServeReady { local_addr, access });
-    axum::serve(
+    serve_router_until_shutdown(
+        listener,
+        router,
+        engine,
+        options.shutdown_rx,
+        tailscale_supervisor,
+        options.shutdown_drain_timeout,
+    )
+    .await
+}
+
+const GRACEFUL_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn wait_for_shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            tracing::warn!("failed to install Ctrl+C signal handler: {err}");
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut stream) => {
+                stream.recv().await;
+            }
+            Err(err) => {
+                tracing::warn!("failed to install SIGTERM signal handler: {err}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => tracing::info!("received SIGINT; shutting down OpenSUI (水) daemon"),
+        _ = terminate => tracing::info!("received SIGTERM; shutting down OpenSUI (水) daemon"),
+    }
+}
+
+async fn wait_for_watch_true(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            if *rx.borrow() {
+                return;
+            }
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+async fn wait_for_shutdown_trigger(
+    external_shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+    mut engine_shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let engine_wait = wait_for_watch_true(&mut engine_shutdown);
+
+    match external_shutdown {
+        Some(mut rx) => {
+            let external_wait = wait_for_watch_true(&mut rx);
+            tokio::select! {
+                _ = external_wait => {}
+                _ = engine_wait => {}
+            }
+        }
+        None => {
+            tokio::select! {
+                _ = wait_for_shutdown_signal() => {}
+                _ = engine_wait => {}
+            }
+        }
+    }
+}
+
+async fn drain_tailscale_and_workers(
+    engine: &Arc<OrchestratorEngine>,
+    tailscale_supervisor: Option<(
+        Arc<remote_access::TailscaleListenerManager>,
+        tokio::task::JoinHandle<()>,
+    )>,
+    deadline: tokio::time::Instant,
+) -> Result<(), std::io::Error> {
+    let mut first_error: Option<std::io::Error> = None;
+
+    if let Some((manager, run_handle)) = tailscale_supervisor {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let run_abort = run_handle.abort_handle();
+        if tokio::time::timeout(remaining, run_handle).await.is_err() {
+            run_abort.abort();
+            first_error.get_or_insert_with(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "Tailscale supervisor task did not stop before shutdown timeout",
+                )
+            });
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if let Err(err) = manager.drain_listeners(remaining).await {
+            first_error.get_or_insert(err);
+        }
+    }
+
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if let Err(err) = engine.shutdown_background_workers(remaining).await {
+        first_error.get_or_insert(err);
+    }
+
+    match first_error {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+async fn serve_router_until_shutdown(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    engine: Arc<OrchestratorEngine>,
+    external_shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+    tailscale_supervisor: Option<(
+        Arc<remote_access::TailscaleListenerManager>,
+        tokio::task::JoinHandle<()>,
+    )>,
+    drain_timeout: Duration,
+) -> Result<(), std::io::Error> {
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let server = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .await
+    .with_graceful_shutdown(async move {
+        let mut rx = shutdown_rx;
+        let _ = rx.wait_for(|shutting_down| *shutting_down).await;
+    })
+    .into_future();
+    tokio::pin!(server);
+
+    let engine_shutdown = engine.subscribe_shutdown();
+    tokio::select! {
+        res = &mut server => {
+            engine.request_shutdown();
+            let _ = shutdown_tx.send(true);
+            let deadline = tokio::time::Instant::now() + drain_timeout;
+            let drain_res = drain_tailscale_and_workers(&engine, tailscale_supervisor, deadline).await;
+            res?;
+            drain_res
+        }
+        _ = wait_for_shutdown_trigger(external_shutdown, engine_shutdown) => {
+            engine.request_shutdown();
+            let _ = shutdown_tx.send(true);
+            let deadline = tokio::time::Instant::now() + drain_timeout;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let server_res = match tokio::time::timeout(remaining, &mut server).await {
+                Ok(res) => res,
+                Err(_) => {
+                    tracing::warn!(
+                        timeout_secs = drain_timeout.as_secs_f64(),
+                        "graceful HTTP drain timed out"
+                    );
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "graceful HTTP drain timed out with active connections remaining",
+                    ))
+                }
+            };
+            let drain_res = drain_tailscale_and_workers(&engine, tailscale_supervisor, deadline).await;
+            server_res?;
+            drain_res
+        }
+    }
 }
 
 pub fn build_router(engine: Arc<OrchestratorEngine>) -> Router {
@@ -4808,9 +4997,11 @@ async fn ws_upgrade(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl
 async fn handle_ws(socket: WebSocket, state: AppState) {
     let (mut sender, mut receiver) = socket.split();
     let mut rx = state.engine.subscribe_ws();
+    let mut send_shutdown = state.engine.subscribe_shutdown();
+    let mut recv_shutdown = state.engine.subscribe_shutdown();
 
     let boot_id = state.boot_id.clone();
-    let send_task = tokio::spawn(async move {
+    let mut send_task = tokio::spawn(async move {
         // The hello is always the first frame: a reconnecting client learns which world it
         // has attached to before applying any broadcast ordering facts.
         let hello = opensui_protocol::ws::WsServerEvent::ServerHello { boot_id };
@@ -4820,29 +5011,55 @@ async fn handle_ws(socket: WebSocket, state: AppState) {
             }
         }
         loop {
-            match rx.recv().await {
-                Ok(ev) => {
-                    if let Ok(text) = serde_json::to_string(&ev) {
-                        if sender.send(Message::Text(text.into())).await.is_err() {
-                            break;
+            tokio::select! {
+                biased;
+                _ = wait_for_watch_true(&mut send_shutdown) => {
+                    let _ = sender.send(Message::Close(None)).await;
+                    break;
+                }
+                ev = rx.recv() => match ev {
+                    Ok(ev) => {
+                        if let Ok(text) = serde_json::to_string(&ev) {
+                            if sender.send(Message::Text(text.into())).await.is_err() {
+                                break;
+                            }
                         }
                     }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(skipped, "websocket consumer lagged; continuing live stream");
+                        continue;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                    tracing::warn!(skipped, "websocket consumer lagged; continuing live stream");
-                    continue;
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
     });
 
-    while let Some(Ok(msg)) = receiver.next().await {
-        if matches!(msg, Message::Close(_)) {
-            break;
+    let mut exited_due_to_shutdown = false;
+    loop {
+        tokio::select! {
+            biased;
+            _ = wait_for_watch_true(&mut recv_shutdown) => {
+                exited_due_to_shutdown = true;
+                break;
+            }
+            next = receiver.next() => match next {
+                Some(Ok(Message::Close(_))) | None => break,
+                Some(Ok(_)) => {}
+                Some(Err(_)) => break,
+            }
         }
     }
-    send_task.abort();
+    if exited_due_to_shutdown {
+        if tokio::time::timeout(Duration::from_millis(250), &mut send_task)
+            .await
+            .is_err()
+        {
+            send_task.abort();
+        }
+    } else {
+        send_task.abort();
+    }
 }
 
 #[cfg(test)]
@@ -5556,5 +5773,240 @@ mod boot_id_tests {
         let event: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(event["type"], serde_json::json!("server_hello"));
         assert_eq!(event["boot_id"], serde_json::json!(http_boot));
+    }
+
+    #[tokio::test]
+    async fn embedded_shutdown_stops_main_tailscale_ws_and_background_workers() {
+        let (_tmp, engine) = test_engine().await;
+        let token = engine.daemon_token().to_string();
+        engine.start_background_workers();
+
+        let secondary_loopback_available =
+            tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 2], 0)))
+                .await
+                .is_ok();
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let mut options =
+            ServeOptions::new(SocketAddr::from(([127, 0, 0, 1], 0)), Arc::clone(&engine));
+        options.web_dist = None;
+        if secondary_loopback_available {
+            options.tailscale_mode = remote_access::TailscaleMode::Auto;
+            options.tailscale_config = remote_access::TailscaleRuntimeConfig {
+                probe: Arc::new(|| {
+                    Box::pin(async {
+                        remote_access::TailscaleProbeResult::Running(remote_access::TailscaleNode {
+                            ipv4: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2))),
+                            ipv6: None,
+                            ips: vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2))],
+                            dns_name: None,
+                            short_name: None,
+                        })
+                    })
+                }),
+                peer_predicate: Arc::new(|_| true),
+                reprobe_interval: Duration::from_secs(60),
+            };
+        } else {
+            options.tailscale_mode = remote_access::TailscaleMode::Off;
+        }
+        options.shutdown_rx = Some(shutdown_rx);
+
+        let serve_task = tokio::spawn(async move {
+            serve_with_options_ready_callback(options, |ready| {
+                let _ = ready_tx.send(ready.local_addr);
+            })
+            .await
+        });
+
+        let main_addr = tokio::time::timeout(Duration::from_secs(5), ready_rx)
+            .await
+            .expect("server did not report ready")
+            .expect("ready channel dropped");
+        let ts_addr = SocketAddr::from(([127, 0, 0, 2], main_addr.port()));
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        assert!(client
+            .get(format!("http://{main_addr}/health"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success());
+        if secondary_loopback_available {
+            assert!(client
+                .get(format!("http://{ts_addr}/health"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success());
+        }
+
+        // Verify abrupt client WebSocket disconnects abort sender tasks and release subscribers.
+        let url = format!("ws://{main_addr}/ws?token={token}");
+        for _ in 0..4 {
+            let req =
+                tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
+                    &url,
+                )
+                .unwrap();
+            let (mut ws_probe, _resp) = tokio_tungstenite::connect_async(req).await.unwrap();
+            let _hello = ws_probe.next().await.expect("hello frame").unwrap();
+            drop(ws_probe);
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while engine.ws_receiver_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("abruptly closed WebSockets must abort their sender tasks and drop subscribers");
+
+        // Hold an active WebSocket connection open across shutdown to prove WS drains cleanly.
+        let req =
+            tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(&url)
+                .unwrap();
+        let (mut ws, _resp) = tokio_tungstenite::connect_async(req).await.unwrap();
+        let _hello = ws.next().await.expect("hello frame").unwrap();
+
+        shutdown_tx.send(true).unwrap();
+
+        let res = tokio::time::timeout(Duration::from_secs(5), serve_task)
+            .await
+            .expect("embedded server did not shut down within 5s")
+            .expect("serve task panicked");
+        assert!(res.is_ok(), "expected clean shutdown Ok(()), got {res:?}");
+        assert!(engine.is_shutting_down());
+        assert!(
+            tokio::net::TcpStream::connect(main_addr).await.is_err(),
+            "main listener must stop accepting connections after shutdown"
+        );
+        if secondary_loopback_available {
+            assert!(
+                tokio::net::TcpStream::connect(ts_addr).await.is_err(),
+                "Tailscale listener must stop accepting connections after shutdown"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn early_request_shutdown_latches_even_with_zero_subscribers() {
+        let (_tmp, engine) = test_engine().await;
+        engine.request_shutdown();
+        assert!(engine.is_shutting_down());
+        assert!(*engine.subscribe_shutdown().borrow());
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_waits_for_in_flight_request_and_errors_on_timeout() {
+        let (_tmp1, engine1) = test_engine().await;
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let started_tx = Arc::new(std::sync::Mutex::new(Some(started_tx)));
+        let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+        let slow_router = Router::new().route(
+            "/slow",
+            axum::routing::get({
+                let started_tx = Arc::clone(&started_tx);
+                let release_rx = Arc::clone(&release_rx);
+                move || {
+                    let started_tx = Arc::clone(&started_tx);
+                    let release_rx = Arc::clone(&release_rx);
+                    async move {
+                        if let Some(tx) = started_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = release_rx.lock().await.take() {
+                            let _ = rx.await;
+                        }
+                        "drained"
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let serve_task = tokio::spawn(serve_router_until_shutdown(
+            listener,
+            slow_router,
+            engine1,
+            Some(shutdown_rx),
+            None,
+            Duration::from_secs(3),
+        ));
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let req_task = tokio::spawn(async move {
+            client
+                .get(format!("http://{addr}/slow"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
+        });
+        started_rx.await.unwrap();
+        shutdown_tx.send(true).unwrap();
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        assert!(
+            !serve_task.is_finished(),
+            "server must wait for in-flight request before finishing shutdown"
+        );
+        release_tx.send(()).unwrap();
+        assert_eq!(req_task.await.unwrap(), "drained");
+        let res = tokio::time::timeout(Duration::from_secs(3), serve_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(res.is_ok(), "in-flight request drained cleanly: {res:?}");
+
+        // Second check: a request that exceeds the drain timeout must return TimedOut, not Ok(()).
+        let (_tmp2, engine2) = test_engine().await;
+        let (stuck_started_tx, stuck_started_rx) = tokio::sync::oneshot::channel();
+        let stuck_started_tx = Arc::new(std::sync::Mutex::new(Some(stuck_started_tx)));
+        let stuck_router = Router::new().route(
+            "/stuck",
+            axum::routing::get({
+                let stuck_started_tx = Arc::clone(&stuck_started_tx);
+                move || {
+                    let stuck_started_tx = Arc::clone(&stuck_started_tx);
+                    async move {
+                        if let Some(tx) = stuck_started_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        std::future::pending::<()>().await;
+                        "never"
+                    }
+                }
+            }),
+        );
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let (shutdown_tx2, shutdown_rx2) = tokio::sync::watch::channel(false);
+        let serve_task2 = tokio::spawn(serve_router_until_shutdown(
+            listener2,
+            stuck_router,
+            engine2,
+            Some(shutdown_rx2),
+            None,
+            Duration::from_millis(150),
+        ));
+        let client2 = reqwest::Client::builder().no_proxy().build().unwrap();
+        let _stuck_req = tokio::spawn(async move {
+            let _ = client2.get(format!("http://{addr2}/stuck")).send().await;
+        });
+        stuck_started_rx.await.unwrap();
+        shutdown_tx2.send(true).unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(3), serve_task2)
+            .await
+            .unwrap()
+            .unwrap()
+            .expect_err("drain timeout must surface an error instead of returning Ok(())");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     }
 }

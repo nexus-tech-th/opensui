@@ -322,3 +322,83 @@ async fn doctor_prints_version_binary_environment_web_ui_and_service_status() {
         "doctor must use the injected hermetic Tailscale stub: {stdout}"
     );
 }
+
+#[cfg(unix)]
+async fn assert_serve_exits_cleanly_on_unix_signal(signal: libc::c_int, label: &str) {
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_opensui"));
+    command
+        .env("OPENSUI_DATA_DIR", &data)
+        .env("HOME", temp.path())
+        .env("TOKIO_WORKER_THREADS", "2")
+        .args(["serve", "--bind", &address.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    add_hermetic_tailscale(&mut command, &data);
+
+    let mut child = command.spawn().unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(1))
+        .build()
+        .unwrap();
+    let health = format!("http://{address}/health");
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "daemon exited before becoming healthy"
+            );
+            if client
+                .get(&health)
+                .send()
+                .await
+                .is_ok_and(|response| response.status().is_success())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("daemon did not become ready");
+
+    let pid = child.id().expect("child pid") as libc::pid_t;
+    let rc = unsafe { libc::kill(pid, signal) };
+    assert_eq!(rc, 0, "failed to send {label} to opensui serve");
+
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .unwrap_or_else(|_| panic!("opensui serve did not shut down within 10s after {label}"))
+        .expect("wait on opensui serve");
+    assert!(
+        status.success(),
+        "expected clean exit 0 on {label}, got {status:?}"
+    );
+
+    let _lock = opensui_cli::bootstrap::lock_daemon_data_dir(&data).unwrap_or_else(|err| {
+        panic!("daemon lock must be released after graceful {label} exit: {err}")
+    });
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn serve_exits_cleanly_on_sigterm_and_releases_daemon_lock() {
+    assert_serve_exits_cleanly_on_unix_signal(libc::SIGTERM, "SIGTERM").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn serve_exits_cleanly_on_sigint_and_releases_daemon_lock() {
+    assert_serve_exits_cleanly_on_unix_signal(libc::SIGINT, "SIGINT").await;
+}

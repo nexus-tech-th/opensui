@@ -11,8 +11,17 @@ RUN pnpm --dir apps/web-ui install --frozen-lockfile
 COPY apps/web-ui ./apps/web-ui
 RUN pnpm --dir apps/web-ui build
 
-FROM rust:1.85-bookworm AS rust-builder
+FROM rust:1-bookworm AS rust-builder
 WORKDIR /app
+
+COPY rust-toolchain.toml ./
+RUN set -eu; \
+    channel=$(sed -n -E 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml); \
+    test -n "$channel"; \
+    rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy --no-self-update; \
+    rustup default "$channel"; \
+    rustc --version; \
+    cargo --version
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
@@ -21,6 +30,11 @@ COPY --from=web-builder /app/apps/web-ui/dist ./apps/web-ui/dist
 RUN cargo build --release --locked --bin opensui --features embed-web-ui
 
 FROM debian:bookworm-slim AS runtime
+
+LABEL org.opencontainers.image.title="OpenSUI" \
+      org.opencontainers.image.description="The open, secure control plane for persistent autonomous software organizations" \
+      org.opencontainers.image.source="https://github.com/nexus-tech-th/opensui" \
+      org.opencontainers.image.licenses="MIT"
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -36,10 +50,12 @@ RUN groupadd --gid 10001 opensui \
 COPY --from=rust-builder /app/target/release/opensui /usr/local/bin/opensui
 RUN chmod 0755 /usr/local/bin/opensui \
     && mkdir -p /data \
-    && chown opensui:opensui /data
+    && chown opensui:opensui /data \
+    && chmod 0700 /data
 
 ENV OPENSUI_DATA_DIR=/data \
-    HOME=/home/opensui
+    HOME=/home/opensui \
+    TMPDIR=/tmp
 
 EXPOSE 4310
 
