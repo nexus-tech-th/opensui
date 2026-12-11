@@ -111,4 +111,21 @@ describe('offline IndexedDB cache and action outbox', () => {
     expect(typeof hook.result.current.flushNow).toBe('function');
     online.mockRestore();
   });
+
+  it('uses navigator.locks with the flush lock name when Web Locks are available', async () => {
+    const descriptor = Object.getOwnPropertyDescriptor(navigator, 'locks');
+    const request = vi.fn(async (_name: string, callback: () => Promise<unknown>) => callback());
+    Object.defineProperty(navigator, 'locks', { configurable: true, value: { request } });
+    try {
+      const executor = vi.fn().mockResolvedValue({});
+      await enqueueOfflineAction({ method: 'POST', path: '/api/quota/probe', idempotencyKey: 'lock-key', body: {} });
+      const result = await flushOfflineOutbox(executor);
+      expect(request).toHaveBeenCalledTimes(1);
+      expect(request.mock.calls[0][0]).toBe('opensui-offline-outbox-flush');
+      expect(result).toEqual({ succeeded: 1, failed: [], remaining: 0 });
+    } finally {
+      if (descriptor) Object.defineProperty(navigator, 'locks', descriptor);
+      else Reflect.deleteProperty(navigator, 'locks');
+    }
+  });
 });

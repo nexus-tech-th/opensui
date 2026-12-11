@@ -211,11 +211,19 @@ describe('human takeover controls', () => {
       started_at: '2026-11-28T10:00:00.000Z',
       completed_at: null,
     };
-    daemon.on('GET /api/takeovers', () => json({ takeovers: [] }));
-    daemon.on('POST /api/threads/live_thread/takeovers', () => json({ takeover }, 201));
-    daemon.on('POST /api/takeovers/takeover_1/release', () => json({ takeover: { ...takeover, status: 'COMPLETED', completed_at: '2026-11-28T10:03:00.000Z' } }));
+    let activeTakeovers: (typeof takeover)[] = [];
+    daemon.on('GET /api/takeovers', () => json({ takeovers: activeTakeovers }));
+    daemon.on('POST /api/threads/live_thread/takeovers', () => {
+      activeTakeovers = [takeover];
+      return json({ takeover }, 201);
+    });
+    daemon.on('POST /api/takeovers/takeover_1/release', () => {
+      activeTakeovers = [];
+      return json({ takeover: { ...takeover, status: 'COMPLETED', completed_at: '2026-11-28T10:03:00.000Z' } });
+    });
 
     await renderLive(<ChatHeader />);
+    await waitFor(() => expect(daemon.callsTo('GET', '/api/takeovers').length).toBeGreaterThanOrEqual(1));
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Take control of Main Chat' }));
     });
