@@ -48,9 +48,10 @@ case $event_name in
         ;;
 esac
 
-semver_regex='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+# Require OCI/Docker-tag-safe semver (no '+' build metadata, since OCI tags allow only [A-Za-z0-9_.-]).
+semver_regex='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
 if [[ ! "$version" =~ $semver_regex ]]; then
-    fail "invalid release version '$version'; use semver such as 0.1.0 or 0.1.0-rc.1"
+    fail "invalid release version '$version'; use semver without '+' build metadata such as 0.1.0 or 0.1.0-rc.1"
 fi
 
 if [[ $event_name == push && $tag != "v$version" ]]; then

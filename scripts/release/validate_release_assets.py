@@ -22,7 +22,6 @@ CLI_TARGETS = [
 SEMVER_RE = re.compile(
     r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
     r"(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?"
-    r"(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?"
 )
 MANIFEST_NAME = "SHA256SUMS.txt"
 DMG_TRAILER_SIZE = 512

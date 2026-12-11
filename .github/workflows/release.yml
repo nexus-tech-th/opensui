@@ -778,11 +778,11 @@ jobs:
           fi
 
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          smoke_tag="opensui:release-smoke"
+          primary_tag="${image}:${RELEASE_TAG}"
           delimiter="EOF_$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')"
           {
             echo "image=${image}"
-            echo "smoke_tag=${smoke_tag}"
+            echo "primary_tag=${primary_tag}"
             echo "tags<<${delimiter}"
             echo "${image}:${RELEASE_TAG}"
             echo "${image}:${RELEASE_VERSION}"
@@ -800,26 +800,42 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Build OpenSUI Docker image for verification
+      - name: Build OpenSUI Docker image for verification and release
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64
           load: true
-          tags: ${{ steps.docker-meta.outputs.smoke_tag }}
+          push: false
+          provenance: false
+          sbom: false
+          tags: ${{ steps.docker-meta.outputs.tags }}
           labels: ${{ steps.docker-meta.outputs.labels }}
 
       - name: Run hardened Docker runtime smoke test
+        id: docker-smoke
         timeout-minutes: 10
-        env:
-          SMOKE_IMAGE: ${{ steps.docker-meta.outputs.smoke_tag }}
-        run: scripts/ci/test-docker.sh --image "$SMOKE_IMAGE"
-
-      - name: Remove temporary smoke image before registry push
         shell: bash
         env:
-          SMOKE_IMAGE: ${{ steps.docker-meta.outputs.smoke_tag }}
-        run: docker image rm -f "$SMOKE_IMAGE" >/dev/null 2>&1 || true
+          PRIMARY_TAG: ${{ steps.docker-meta.outputs.primary_tag }}
+          IMAGE_TAGS: ${{ steps.docker-meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          tested_image_id=$(docker image inspect --format '{{.Id}}' "$PRIMARY_TAG")
+          if [[ ! "$tested_image_id" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::unexpected local Docker image ID '$tested_image_id' for '$PRIMARY_TAG'"
+            exit 1
+          fi
+          while IFS= read -r tag; do
+            [[ -n "$tag" ]] || continue
+            tag_id=$(docker image inspect --format '{{.Id}}' "$tag")
+            if [[ "$tag_id" != "$tested_image_id" ]]; then
+              echo "::error::tag '$tag' resolved to $tag_id instead of built image $tested_image_id"
+              exit 1
+            fi
+          done <<< "$IMAGE_TAGS"
+          scripts/ci/test-docker.sh --image "$PRIMARY_TAG"
+          echo "tested_image_id=${tested_image_id}" >> "$GITHUB_OUTPUT"
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -828,16 +844,46 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
-      - name: Push OpenSUI Docker image to GHCR
+      - name: Push smoke-tested OpenSUI Docker image to GHCR
         id: push
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          platforms: linux/amd64
-          push: true
-          provenance: false
-          tags: ${{ steps.docker-meta.outputs.tags }}
-          labels: ${{ steps.docker-meta.outputs.labels }}
+        shell: bash
+        env:
+          IMAGE_NAME: ${{ steps.docker-meta.outputs.image }}
+          IMAGE_TAGS: ${{ steps.docker-meta.outputs.tags }}
+          TESTED_IMAGE_ID: ${{ steps.docker-smoke.outputs.tested_image_id }}
+        run: |
+          set -euo pipefail
+          push_log=$(mktemp)
+          trap 'rm -f "$push_log"' EXIT
+          pushed_digest=""
+          while IFS= read -r tag; do
+            [[ -n "$tag" ]] || continue
+            current_id=$(docker image inspect --format '{{.Id}}' "$tag")
+            if [[ "$current_id" != "$TESTED_IMAGE_ID" ]]; then
+              echo "::error::local image ID for '$tag' changed from $TESTED_IMAGE_ID to $current_id before push"
+              exit 1
+            fi
+            docker push "$tag" 2>&1 | tee "$push_log"
+            tag_digest=$(tr '\r' '\n' < "$push_log" | grep -E 'digest:[[:space:]]+sha256:[0-9a-f]{64}' | grep -oE 'sha256:[0-9a-f]{64}' | tail -n 1 || true)
+            if [[ -z "$tag_digest" ]]; then
+              tag_digest=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$tag" | awk -v prefix="${IMAGE_NAME}@" 'index($0, prefix) == 1 { print substr($0, length(prefix) + 1); exit }')
+            fi
+            if [[ ! "$tag_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::could not resolve pushed manifest digest for '$tag'"
+              exit 1
+            fi
+            if [[ -z "$pushed_digest" ]]; then
+              pushed_digest="$tag_digest"
+            elif [[ "$tag_digest" != "$pushed_digest" ]]; then
+              echo "::error::pushed digest mismatch for '$tag': got $tag_digest, expected $pushed_digest"
+              exit 1
+            fi
+          done <<< "$IMAGE_TAGS"
+          if [[ -z "$pushed_digest" ]]; then
+            echo "::error::no Docker image tags were pushed"
+            exit 1
+          fi
+          echo "digest=${pushed_digest}" >> "$GITHUB_OUTPUT"
 
       - name: Attest container image provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
