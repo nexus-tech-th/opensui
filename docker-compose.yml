@@ -29,6 +29,7 @@ services:
     environment:
       OPENSUI_DATA_DIR: /data
       HOME: /home/opensui
+      TMPDIR: /tmp
       # Exact-host allowlist alternative to --allowed-host when Tailscale Serve
       # or a reverse proxy preserves a non-loopback Host header, for example:
       # OPENSUI_ALLOWED_HOSTS: "machine.tailnet-name.ts.net,opensui.example.com"

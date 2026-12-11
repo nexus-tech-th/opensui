@@ -1,3 +1,4 @@
+use std::future::IntoFuture;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -527,11 +528,7 @@ pub async fn serve_with_web_dist_and_allowed_hosts(
     let router = build_router_with_web_dist_and_allowed_hosts(engine, web_dist, allowed_hosts);
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!("OpenSUI (水) daemon listening on http://{bind}");
-    axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await
+    serve_router_until_shutdown(listener, router).await
 }
 
 /// Options-only serving entry point used by the CLI. The legacy serve/build_router
@@ -632,11 +629,73 @@ where
     }
     tracing::info!("OpenSUI (水) daemon listening on http://{local_addr}");
     on_ready(ServeReady { local_addr, access });
-    axum::serve(
+    serve_router_until_shutdown(listener, router).await
+}
+
+const GRACEFUL_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn wait_for_shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            tracing::warn!("failed to install Ctrl+C signal handler: {err}");
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut stream) => {
+                stream.recv().await;
+            }
+            Err(err) => {
+                tracing::warn!("failed to install SIGTERM signal handler: {err}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => tracing::info!("received SIGINT; shutting down OpenSUI (水) daemon"),
+        _ = terminate => tracing::info!("received SIGTERM; shutting down OpenSUI (水) daemon"),
+    }
+}
+
+async fn serve_router_until_shutdown(
+    listener: tokio::net::TcpListener,
+    router: Router,
+) -> Result<(), std::io::Error> {
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let server = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .await
+    .with_graceful_shutdown(async move {
+        let mut rx = shutdown_rx;
+        let _ = rx.wait_for(|shutting_down| *shutting_down).await;
+    })
+    .into_future();
+    tokio::pin!(server);
+
+    tokio::select! {
+        res = &mut server => res,
+        _ = wait_for_shutdown_signal() => {
+            let _ = shutdown_tx.send(true);
+            match tokio::time::timeout(GRACEFUL_SHUTDOWN_DRAIN_TIMEOUT, &mut server).await {
+                Ok(res) => res,
+                Err(_) => {
+                    tracing::warn!(
+                        timeout_secs = GRACEFUL_SHUTDOWN_DRAIN_TIMEOUT.as_secs(),
+                        "graceful HTTP drain timed out; completing shutdown"
+                    );
+                    Ok(())
+                }
+            }
+        }
+    }
 }
 
 pub fn build_router(engine: Arc<OrchestratorEngine>) -> Router {

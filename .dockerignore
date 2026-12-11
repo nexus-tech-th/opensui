@@ -5,6 +5,8 @@ node_modules/
 **/node_modules/
 apps/web-ui/dist/
 apps/desktop/src-tauri/target/
+shots/
+**/shots/
 *.sqlite*
 **/*.sqlite*
 .env*
