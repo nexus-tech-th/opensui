@@ -15,6 +15,15 @@ use opensui_vault::RedactionRegistry;
 use serde_json::json;
 use sqlx::Row;
 
+fn file_contains_command(needle: &str, path: &str) -> String {
+    if cfg!(windows) {
+        let path = path.replace('/', "\\");
+        format!(r#"findstr /C:"{needle}" "{path}" >NUL"#)
+    } else {
+        format!("grep -q {needle} {path}")
+    }
+}
+
 fn init_repo(path: &Path) {
     std::fs::create_dir_all(path.join(".agents/skills/verify-first")).unwrap();
     std::fs::create_dir_all(path.join("src/auth")).unwrap();
@@ -284,14 +293,11 @@ async fn wave2_full_stack_flow_and_zero_secret_leakage_canary() {
             isolation: IsolationMode::Worktree,
             base_ref: Some("HEAD".into()),
             target_paths: vec![path.into()],
-            verify_command: Some(
-                if module.starts_with("auth") {
-                    "grep -q PASSING_AUTH src/auth/mod.txt"
-                } else {
-                    "grep -q PASSING_HOME src/home/mod.txt"
-                }
-                .into(),
-            ),
+            verify_command: Some(if module.starts_with("auth") {
+                file_contains_command("PASSING_AUTH", "src/auth/mod.txt")
+            } else {
+                file_contains_command("PASSING_HOME", "src/home/mod.txt")
+            }),
             max_retries: 1,
             requested_access_policy: None,
             output_schema: None,

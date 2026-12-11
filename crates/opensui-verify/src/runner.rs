@@ -549,8 +549,8 @@ mod tests {
         let mut request = CommandSuiteRequest::new(
             lease,
             vec![
-                "printf 'first-pass'".to_string(),
-                "printf 'second-pass'".to_string(),
+                "echo first-pass".to_string(),
+                "echo second-pass".to_string(),
             ],
         );
         request.environment_fingerprint = Some(fingerprint());
@@ -610,7 +610,12 @@ mod tests {
     #[tokio::test]
     async fn failed_commands_produce_failed_evidence_and_failure_fingerprint() {
         let (_tmp, runner, lease, _redaction) = fixture().await;
-        let mut request = CommandSuiteRequest::new(lease, vec!["echo nope; exit 7".to_string()]);
+        let failing_command = if cfg!(windows) {
+            "echo nope & exit 7"
+        } else {
+            "echo nope; exit 7"
+        };
+        let mut request = CommandSuiteRequest::new(lease, vec![failing_command.to_string()]);
         request.environment_fingerprint = Some(fingerprint());
 
         let evidence = runner.run_command_suite(request).await.unwrap();
@@ -662,7 +667,7 @@ mod tests {
     #[tokio::test]
     async fn untested_assertions_prevent_verified_pass_even_when_commands_pass() {
         let (_tmp, runner, lease, _redaction) = fixture().await;
-        let mut request = CommandSuiteRequest::new(lease, vec!["true".to_string()]);
+        let mut request = CommandSuiteRequest::new(lease, vec!["echo ok".to_string()]);
         request.environment_fingerprint = Some(fingerprint());
         request.assertions.push(AssertionExecutionInput::new(
             "visual-open",

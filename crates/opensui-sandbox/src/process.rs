@@ -46,6 +46,16 @@ pub(crate) fn safe_inherited_env() -> BTreeMap<String, String> {
         "TMPDIR",
         "SHELL",
         "XDG_RUNTIME_DIR",
+        "APPDATA",
+        "COMSPEC",
+        "LOCALAPPDATA",
+        "OS",
+        "PATHEXT",
+        "PROGRAMDATA",
+        "SystemRoot",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
     ];
 
     let mut env = BTreeMap::new();
@@ -54,11 +64,16 @@ pub(crate) fn safe_inherited_env() -> BTreeMap<String, String> {
             env.insert((*key).to_string(), value);
         }
     }
+    #[cfg(unix)]
     if !env.contains_key("PATH") {
         env.insert(
             "PATH".to_string(),
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
         );
+    }
+    #[cfg(windows)]
+    if !env.contains_key("SystemRoot") {
+        env.insert("SystemRoot".to_string(), r"C:\Windows".to_string());
     }
     env
 }
@@ -258,16 +273,23 @@ async fn join_capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::host_shell_invocation;
+
+    fn long_running_command() -> &'static str {
+        if cfg!(windows) {
+            "ping -n 6 127.0.0.1 >NUL"
+        } else {
+            "sleep 5"
+        }
+    }
 
     #[tokio::test]
     async fn captures_bounded_output_without_blocking_process() {
         let tmp = tempfile::tempdir().unwrap();
+        let (shell, args) = host_shell_invocation("echo abcdefghijklmnopqrstuvwxyz");
         let output = run_process(
-            Path::new("/bin/sh"),
-            [
-                OsStr::new("-c"),
-                OsStr::new("printf 'abcdefghijklmnopqrstuvwxyz'"),
-            ],
+            &shell,
+            args,
             tmp.path(),
             &BTreeMap::new(),
             Duration::from_secs(5),
@@ -284,9 +306,10 @@ mod tests {
     #[tokio::test]
     async fn timeout_kills_child_process() {
         let tmp = tempfile::tempdir().unwrap();
+        let (shell, args) = host_shell_invocation(long_running_command());
         let output = run_process(
-            Path::new("/bin/sh"),
-            [OsStr::new("-c"), OsStr::new("sleep 5")],
+            &shell,
+            args,
             tmp.path(),
             &BTreeMap::new(),
             Duration::from_millis(50),
@@ -350,9 +373,15 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen_clone = Arc::clone(&seen);
+        let script = if cfg!(windows) {
+            r#"findstr "^" & echo done"#
+        } else {
+            "cat; printf done"
+        };
+        let (shell, args) = host_shell_invocation(script);
         let output = run_process_streaming(
-            Path::new("/bin/sh"),
-            [OsStr::new("-c"), OsStr::new("cat; printf done")],
+            &shell,
+            args,
             tmp.path(),
             &BTreeMap::new(),
             Duration::from_secs(5),

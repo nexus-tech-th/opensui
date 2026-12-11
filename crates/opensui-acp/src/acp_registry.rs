@@ -396,6 +396,8 @@ impl RegistryFileLock {
                 return Err(std::io::Error::last_os_error().into());
             }
         }
+        #[cfg(windows)]
+        file.lock()?;
         Ok(Self { file })
     }
 }
@@ -409,6 +411,8 @@ impl Drop for RegistryFileLock {
                 libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
             }
         }
+        #[cfg(windows)]
+        let _ = self.file.unlock();
     }
 }
 
@@ -1402,7 +1406,24 @@ fn executable_in_path(program: &str) -> bool {
     };
     std::env::split_paths(&path).any(|dir| {
         let candidate = dir.join(program);
-        candidate.is_file() && is_executable(&candidate)
+        let exact_candidate_is_executable_name =
+            !cfg!(windows) || Path::new(program).extension().is_some();
+        if exact_candidate_is_executable_name && candidate.is_file() && is_executable(&candidate) {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            let path_exts =
+                std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+            for ext in path_exts.split(';').filter(|ext| !ext.trim().is_empty()) {
+                let ext = ext.trim_start_matches('.');
+                let candidate = dir.join(format!("{program}.{ext}"));
+                if candidate.is_file() && is_executable(&candidate) {
+                    return true;
+                }
+            }
+        }
+        false
     })
 }
 
@@ -2017,14 +2038,17 @@ fn validate_archive_command(cmd: &str) -> Result<PathBuf, String> {
     safe_archive_path(without_dots).map_err(|err| err.to_string())
 }
 
+#[cfg(unix)]
 fn mark_executable(path: &Path) -> AcpRegistryResult<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut permissions = std::fs::metadata(path)?.permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(path, permissions)?;
-    }
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = std::fs::metadata(path)?.permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(path, permissions)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn mark_executable(_path: &Path) -> AcpRegistryResult<()> {
     Ok(())
 }
 

@@ -398,22 +398,41 @@ fn binary_available(program: &str) -> bool {
         return false;
     };
     std::env::split_paths(&path).any(|dir| {
+        let executable_file = |candidate: &Path| {
+            if !candidate.is_file() {
+                return false;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                candidate
+                    .metadata()
+                    .map(|meta| meta.permissions().mode() & 0o111 != 0)
+                    .unwrap_or(false)
+            }
+            #[cfg(not(unix))]
+            {
+                true
+            }
+        };
         let candidate = dir.join(program);
-        if !candidate.is_file() {
-            return false;
+        let exact_candidate_is_executable_name =
+            !cfg!(windows) || Path::new(program).extension().is_some();
+        if exact_candidate_is_executable_name && executable_file(&candidate) {
+            return true;
         }
-        #[cfg(unix)]
+        #[cfg(windows)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            candidate
-                .metadata()
-                .map(|meta| meta.permissions().mode() & 0o111 != 0)
-                .unwrap_or(false)
+            let path_exts =
+                std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+            for ext in path_exts.split(';').filter(|ext| !ext.trim().is_empty()) {
+                let ext = ext.trim_start_matches('.');
+                if executable_file(&dir.join(format!("{program}.{ext}"))) {
+                    return true;
+                }
+            }
         }
-        #[cfg(not(unix))]
-        {
-            true
-        }
+        false
     })
 }
 
@@ -992,7 +1011,10 @@ impl OrchestratorEngine {
             instance.id,
             uuid::Uuid::new_v4().simple()
         ));
+        #[cfg(unix)]
         let mut builder = std::fs::DirBuilder::new();
+        #[cfg(not(unix))]
+        let builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;

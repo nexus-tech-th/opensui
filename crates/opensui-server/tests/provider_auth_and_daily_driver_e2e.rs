@@ -16,6 +16,7 @@ use opensui_vault::{RedactionRegistry, SecretBroker};
 use serde_json::{json, Value};
 use sqlx::Row;
 use tempfile::TempDir;
+#[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tower::ServiceExt;
 
@@ -750,6 +751,7 @@ async fn failover_strips_primary_instance_secret_and_injects_backup_instance_sec
     assert!(turns[3].env.is_empty());
 }
 
+#[cfg(unix)]
 async fn spawn_loopback_listener() -> (u16, tokio::sync::oneshot::Receiver<String>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -769,6 +771,7 @@ async fn spawn_loopback_listener() -> (u16, tokio::sync::oneshot::Receiver<Strin
 }
 
 /// Install test executables atomically so a parallel fork cannot exec a still-open writer (ETXTBSY).
+#[cfg(unix)]
 fn write_executable_file(path: &Path, contents: &str, mode: u32) -> std::io::Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -807,6 +810,7 @@ fn write_executable_file(path: &Path, contents: &str, mode: u32) -> std::io::Res
     result
 }
 
+#[cfg(unix)]
 fn write_fake_claude_cli(path: &Path, callback_port: u16, home_log: &Path) {
     let home_log = home_log.to_string_lossy();
     let script = format!(
@@ -845,6 +849,7 @@ exit 64
     write_executable_file(path, &script, 0o755).unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn interactive_fake_cli_login_uses_tunnel_manual_secret_probe_and_logout() {
     let fixture = fixture().await;
@@ -1010,6 +1015,7 @@ async fn interactive_fake_cli_login_uses_tunnel_manual_secret_probe_and_logout()
     assert!(!credential_root.exists());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn hosted_probe_finishes_before_logout_or_delete_removes_its_home() {
     use std::time::Duration;
@@ -1527,7 +1533,7 @@ async fn validate_dir_kills_a_hung_git_and_keeps_the_structural_answer() {
     // The killed git must not linger as a child of the daemon.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     loop {
-        let children = direct_child_processes();
+        let children = direct_child_processes(&fixture.tmp.path().to_string_lossy());
         if children.is_empty() {
             break;
         }
@@ -1540,7 +1546,14 @@ async fn validate_dir_kills_a_hung_git_and_keeps_the_structural_answer() {
 }
 
 #[cfg(unix)]
-fn direct_child_processes() -> Vec<String> {
+/// Direct children of this test process whose cmdline references `needle`.
+/// Tests in one integration binary run as threads of a single process, so an
+/// unfiltered /proc scan would count children spawned by concurrent sibling
+/// tests (such as the intentionally hung git or the probe CLI) and race with
+/// their reaping. validate-dir children always carry the repository path in
+/// their argv, so filtering by the test's own fixture directory preserves the
+/// leak-detection invariant exactly while excluding unrelated sibling noise.
+fn direct_child_processes(needle: &str) -> Vec<String> {
     let pid = std::process::id().to_string();
     let mut children = Vec::new();
     for entry in std::fs::read_dir("/proc").unwrap() {
@@ -1562,6 +1575,9 @@ fn direct_child_processes() -> Vec<String> {
             let cmdline = std::fs::read_to_string(entry.path().join("cmdline"))
                 .unwrap_or_default()
                 .replace('\0', " ");
+            if !needle.is_empty() && !cmdline.contains(needle) {
+                continue;
+            }
             children.push(format!("{proc_pid}:{}", cmdline.trim()));
         }
     }
@@ -1598,7 +1614,7 @@ async fn validate_dir_fifo_head_is_prompt_and_leaves_no_child_processes() {
         "FIFO validation took {elapsed:?}: {response}"
     );
     assert_eq!(
-        direct_child_processes(),
+        direct_child_processes(&fixture.tmp.path().to_string_lossy()),
         Vec::<String>::new(),
         "validate-dir left child processes behind"
     );

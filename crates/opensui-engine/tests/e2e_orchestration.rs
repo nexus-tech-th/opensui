@@ -15,6 +15,15 @@ use opensui_vault::{RedactionRegistry, SecretScope};
 use serde_json::json;
 use tokio::process::Command;
 
+fn file_contains_command(needle: &str, path: &str) -> String {
+    if cfg!(windows) {
+        let path = path.replace('/', "\\");
+        format!(r#"findstr /C:"{needle}" "{path}" >NUL"#)
+    } else {
+        format!("grep -q {needle} {path}")
+    }
+}
+
 async fn init_temp_git_repo(dir: &Path) {
     tokio::fs::create_dir_all(dir).await.unwrap();
     for args in [
@@ -381,7 +390,7 @@ async fn e2e_cross_provider_parallel_worktrees_self_heal_wakeup_and_failover() {
                 isolation: IsolationMode::Worktree,
                 base_ref: Some("HEAD".into()),
                 target_paths: vec!["src/auth/**".into()],
-                verify_command: Some("grep -q PASSING_AUTH src/auth/mod.txt".into()),
+                verify_command: Some(file_contains_command("PASSING_AUTH", "src/auth/mod.txt")),
                 max_retries: 3,
                 requested_access_policy: None,
                 output_schema: None,
@@ -427,7 +436,7 @@ async fn e2e_cross_provider_parallel_worktrees_self_heal_wakeup_and_failover() {
                         "isolation": "worktree",
                         "base_ref": "HEAD",
                         "target_paths": ["src/home/**"],
-                        "verify_command": "grep -q PASSING_HOME src/home/mod.txt",
+                        "verify_command": file_contains_command("PASSING_HOME", "src/home/mod.txt"),
                         "max_retries": 2,
                         "output_schema": home_schema,
                         "mode": "async"

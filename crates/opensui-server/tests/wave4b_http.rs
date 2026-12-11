@@ -24,6 +24,21 @@ struct Fixture {
     agent_id: String,
 }
 
+fn success_command() -> &'static str {
+    "echo ok"
+}
+
+fn secret_length_echo_command(var_name: &str, len: usize) -> String {
+    if cfg!(windows) {
+        format!(
+            "if defined {var_name} (if \"%{var_name}:~{len}%\"==\"\" (if not \"%{var_name}:~{}%\"==\"\" (echo seen=%{var_name}%) else (exit 1)) else (exit 1)) else (exit 1)",
+            len.saturating_sub(1)
+        )
+    } else {
+        format!("test -n \"${var_name}\" && test \"${{#var_name}}\" -eq {len} && echo \"seen=${var_name}\"")
+    }
+}
+
 fn init_repo(path: &Path) {
     std::fs::create_dir_all(path.join("src/core")).unwrap();
     std::fs::write(
@@ -1092,7 +1107,7 @@ async fn playbook_verify_redeems_opensui_secret_uri_into_redacted_env() {
                             "kind": {
                                 "type": "closed_loop_verify",
                                 "config": {
-                                    "commands": ["test -n \"$OPENSUI_SECRET_DEPLOY_TOKEN\" && test \"${#OPENSUI_SECRET_DEPLOY_TOKEN}\" -eq 33 && echo \"seen=$OPENSUI_SECRET_DEPLOY_TOKEN\""]
+                                    "commands": [secret_length_echo_command("OPENSUI_SECRET_DEPLOY_TOKEN", secret_val.len())]
                                 }
                             }
                         }
@@ -1280,7 +1295,7 @@ async fn terminal_playbook_run_resume_is_a_non_mutating_409() {
                 "nodes": {
                     "verify": {
                         "id": "verify",
-                        "kind": { "type": "closed_loop_verify", "config": { "commands": ["true"] } },
+                        "kind": { "type": "closed_loop_verify", "config": { "commands": [success_command()] } },
                         "output_ports": [{ "name": "evidence", "port_type": "report" }]
                     }
                 },
@@ -1468,7 +1483,7 @@ async fn short_secret_rejected_and_forged_system_thread_cannot_redeem_webhook_se
                         "id": "verify",
                         "kind": {
                             "type": "closed_loop_verify",
-                            "config": { "commands": ["true"] }
+                            "config": { "commands": [success_command()] }
                         }
                     }
                 },

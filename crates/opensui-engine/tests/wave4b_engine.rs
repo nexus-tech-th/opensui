@@ -12,6 +12,15 @@ use opensui_quota::{ProbeEvidence, QuotaSnapshot, QuotaUnit, QuotaWindow, QuotaW
 use opensui_vault::RedactionRegistry;
 use serde_json::json;
 
+fn file_contains_command(needle: &str, path: &str) -> String {
+    if cfg!(windows) {
+        let path = path.replace('/', "\\");
+        format!(r#"findstr /C:"{needle}" "{path}" >NUL"#)
+    } else {
+        format!("grep -q {needle} {path}")
+    }
+}
+
 fn init_repo(path: &Path) {
     std::fs::create_dir_all(path.join(".agents/skills/verify-first")).unwrap();
     std::fs::create_dir_all(path.join("src/core")).unwrap();
@@ -3208,7 +3217,7 @@ async fn quota_deferred_delegation_resumes_verification_and_parent_delivery_afte
                 isolation: IsolationMode::Shared,
                 base_ref: None,
                 target_paths: vec!["src/core".into()],
-                verify_command: Some("grep -q approved verification.txt".into()),
+                verify_command: Some(file_contains_command("approved", "verification.txt")),
                 max_retries: 1,
                 requested_access_policy: None,
                 output_schema: Some(opensui_missions::default_worker_output_schema()),
@@ -3773,6 +3782,12 @@ async fn managed_dispatch_reads_ephemeral_allowlisted_credential_snapshot() {
     std::fs::write(live_root.join("arbitrary-host-notes.txt"), "do-not-copy").unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink(
+        live_root.join("arbitrary-host-notes.txt"),
+        live_root.join(".codex/auth-link.json"),
+    )
+    .unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(
         live_root.join("arbitrary-host-notes.txt"),
         live_root.join(".codex/auth-link.json"),
     )
@@ -4342,11 +4357,11 @@ async fn upgrade_links_legacy_corrective_turns_with_or_without_a_committed_reply
         let db = Database::connect_file(&state).await.unwrap();
         let engine = boot(db.clone());
         let (_, parent) = agent_and_thread(&engine, repo.to_str().unwrap()).await;
-        let verifier = "grep -q approved verification.txt";
+        let verifier = file_contains_command("approved", "verification.txt");
         let task = interrupt_delegation_setup(
             &engine,
             &parent.id,
-            waiting_delegation("legacy", Some(verifier)),
+            waiting_delegation("legacy", Some(verifier.as_str())),
         )
         .await;
         db.record_work_step(

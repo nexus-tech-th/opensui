@@ -37,8 +37,13 @@ async fn public_tier0_backend_artifact_store_and_sqlite_work_end_to_end() {
         .write_file(&lease, std::path::Path::new("input.txt"), b"workspace-data")
         .await
         .unwrap();
+    let read_command = if cfg!(windows) {
+        "type input.txt"
+    } else {
+        "cat input.txt"
+    };
     let result = backend
-        .exec(&lease, ExecSpec::new("cat input.txt"))
+        .exec(&lease, ExecSpec::new(read_command))
         .await
         .unwrap();
     assert!(result.success);

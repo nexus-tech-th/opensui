@@ -145,7 +145,7 @@ fn codex_sessions_root(environment: &BTreeMap<String, String>) -> PathBuf {
             home.join("sessions")
         };
     }
-    if let Some(home) = util::env_value(environment, &["HOME"]) {
+    if let Some(home) = util::env_value(environment, &["HOME", "USERPROFILE"]) {
         return PathBuf::from(home).join(".codex").join("sessions");
     }
     PathBuf::from("~/.codex/sessions")

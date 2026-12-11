@@ -958,8 +958,27 @@ pub fn purge_data_dir(data_dir: &Path) -> Result<bool> {
             canonical.display()
         );
     }
-    if let Ok(home) = std::env::var("HOME") {
-        if let Ok(home_canonical) = std::fs::canonicalize(home) {
+    // Windows has no HOME in native sessions; the user's profile lives in
+    // USERPROFILE (with HOMEDRIVE+HOMEPATH as the legacy fallback). The purge
+    // guard must cover every spelling of the user's home on every platform.
+    let home_vars: Vec<std::ffi::OsString> = ["HOME", "USERPROFILE"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .collect();
+    let home_vars = if home_vars.is_empty() {
+        match (std::env::var_os("HOMEDRIVE"), std::env::var_os("HOMEPATH")) {
+            (Some(drive), Some(path)) => {
+                let mut combined = drive;
+                combined.push(path);
+                vec![combined]
+            }
+            _ => Vec::new(),
+        }
+    } else {
+        home_vars
+    };
+    for home in home_vars {
+        if let Ok(home_canonical) = std::fs::canonicalize(&home) {
             if canonical == home_canonical {
                 bail!("refusing to purge the user's home directory");
             }

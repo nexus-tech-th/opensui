@@ -16,6 +16,36 @@ use crate::error::{SandboxError, SandboxResult};
 use crate::process::{safe_inherited_env, RawProcessOutput};
 use crate::trust::RepoTrustState;
 
+/// Resolve the host shell used by the explicitly trusted Tier 0 backend. Unix keeps
+/// POSIX `/bin/sh -c` semantics unchanged; Windows uses the host `ComSpec` command
+/// processor with `/D /S /C` so Tier 0 remains functional without pretending that
+/// either shell is a security boundary.
+pub(crate) fn host_shell_invocation(command: &str) -> (PathBuf, Vec<OsString>) {
+    #[cfg(unix)]
+    {
+        (
+            PathBuf::from("/bin/sh"),
+            vec![OsString::from("-c"), OsString::from(command)],
+        )
+    }
+    #[cfg(windows)]
+    {
+        let program = std::env::var_os("ComSpec")
+            .or_else(|| std::env::var_os("COMSPEC"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+        (
+            program,
+            vec![
+                OsString::from("/D"),
+                OsString::from("/S"),
+                OsString::from("/C"),
+                OsString::from(command),
+            ],
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SandboxBackendKind {
@@ -239,8 +269,22 @@ fn locate_binary(program: &str, path_override: Option<&OsStr>) -> Option<PathBuf
         .or_else(|| std::env::var_os("PATH"))?;
     for dir in std::env::split_paths(&path_value) {
         let candidate = dir.join(program);
-        if candidate.is_file() {
+        let exact_candidate_is_executable_name =
+            !cfg!(windows) || Path::new(program).extension().is_some();
+        if exact_candidate_is_executable_name && candidate.is_file() {
             return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            let path_exts =
+                std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+            for ext in path_exts.split(';').filter(|ext| !ext.trim().is_empty()) {
+                let ext = ext.trim_start_matches('.');
+                let candidate = dir.join(format!("{program}.{ext}"));
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
         }
     }
     None
@@ -395,6 +439,11 @@ pub struct ExecSpec {
     pub timeout: Duration,
     pub max_output_bytes: Option<usize>,
     pub approval_id: Option<String>,
+    /// Optional structured argv form of `command`. Tier 0 Windows uses this to avoid
+    /// lossy cmd.exe quoting for provider CLI arguments; Unix shell behavior is unchanged.
+    /// The shell-command string remains the policy classification and evidence representation.
+    #[serde(default)]
+    pub direct_argv: Option<Vec<String>>,
     /// Optional stdin bytes supplied to the child process. Keeping prompts here
     /// avoids shell-expanding attacker-controlled prompt text as part of `command`.
     pub stdin_text: Option<String>,
@@ -409,6 +458,7 @@ impl ExecSpec {
             timeout: Duration::from_secs(10 * 60),
             max_output_bytes: None,
             approval_id: None,
+            direct_argv: None,
             stdin_text: None,
         }
     }
@@ -821,8 +871,17 @@ mod tests {
     }
 
     fn fake_binary(dir: &Path, name: &str, output: &str) {
-        let path = dir.join(name);
-        write_executable_file(&path, &format!("#!/bin/sh\necho '{output}'\n"), 0o755).unwrap();
+        #[cfg(unix)]
+        {
+            let path = dir.join(name);
+            write_executable_file(&path, &format!("#!/bin/sh\necho '{output}'\n"), 0o755).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let path = dir.join(format!("{name}.cmd"));
+            write_executable_file(&path, &format!("@echo off\r\necho {output}\r\n"), 0o755)
+                .unwrap();
+        }
     }
 
     #[tokio::test]
@@ -878,7 +937,10 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let outside = tmp.path().join("secret.txt");
         fs::write(&outside, "secret").unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, root.join("link.txt")).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&outside, root.join("link.txt")).unwrap();
 
         let err = resolve_workspace_path(&root, Path::new("link.txt"), false).unwrap_err();
         assert!(err.to_string().contains("escapes workspace"));

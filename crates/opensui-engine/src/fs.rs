@@ -1284,6 +1284,42 @@ mod tests {
         BrowseDirRequest { path, show_hidden }
     }
 
+    fn filesystem_root_path() -> PathBuf {
+        #[cfg(windows)]
+        {
+            let current = std::env::current_dir().unwrap();
+            let mut root = PathBuf::new();
+            for component in current.components() {
+                root.push(component.as_os_str());
+                if matches!(component, std::path::Component::RootDir) {
+                    break;
+                }
+            }
+            assert!(root.is_absolute());
+            root
+        }
+        #[cfg(not(windows))]
+        {
+            PathBuf::from("/")
+        }
+    }
+
+    fn missing_absolute_path(relative: &str) -> String {
+        filesystem_root_path()
+            .join(relative)
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Canonicalize exactly the way production paths are reported: on Windows
+    /// `std::fs::canonicalize` returns verbatim `\\?\`-prefixed paths while
+    /// engine responses go through `strip_verbatim_prefix`.
+    fn canonical_text(path: &Path) -> String {
+        strip_verbatim_prefix(fs::canonicalize(path).unwrap())
+            .to_string_lossy()
+            .into_owned()
+    }
+
     #[test]
     fn browse_expands_home_and_lists_directories_only_sorted() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1296,10 +1332,7 @@ mod tests {
 
         let response =
             browse_dir_with_home(browse_request(Some("~".into()), false), Some(&home)).unwrap();
-        assert_eq!(
-            response.path,
-            fs::canonicalize(&home).unwrap().to_string_lossy()
-        );
+        assert_eq!(response.path, canonical_text(&home));
         assert_eq!(response.display_path, "~");
         assert_eq!(
             response
@@ -1310,6 +1343,15 @@ mod tests {
             vec!["Alpha", "middle", "zulu"]
         );
         assert!(!response.truncated);
+        #[cfg(windows)]
+        assert!(
+            !response.roots.is_empty()
+                && response
+                    .roots
+                    .iter()
+                    .all(|root| root.ends_with(":\\") || root.starts_with("\\\\"))
+        );
+        #[cfg(not(windows))]
         assert_eq!(response.roots, vec!["/".to_string()]);
     }
 
@@ -1327,7 +1369,10 @@ mod tests {
             assert_eq!(coded_code(&err), "invalid_path", "{path}");
         }
         let err = browse_dir_with_home(
-            browse_request(Some("/definitely/missing/opensui".into()), false),
+            browse_request(
+                Some(missing_absolute_path("definitely/missing/opensui")),
+                false,
+            ),
             Some(&home),
         )
         .unwrap_err();
@@ -1489,12 +1534,7 @@ mod tests {
         let response =
             make_dir_with_home(mkdir_request(&parent, "  child  "), Some(&home), None).unwrap();
         assert!(parent.join("child").is_dir());
-        assert_eq!(
-            response.path,
-            fs::canonicalize(parent.join("child"))
-                .unwrap()
-                .to_string_lossy()
-        );
+        assert_eq!(response.path, canonical_text(&parent.join("child")));
         let err =
             make_dir_with_home(mkdir_request(&parent, "child"), Some(&home), None).unwrap_err();
         assert_eq!(coded_code(&err), "already_exists");
@@ -1542,7 +1582,7 @@ mod tests {
         assert_eq!(coded_code(&err), "invalid_path");
 
         let err = make_dir_with_home(
-            mkdir_request(Path::new("/"), "opensui-root-test"),
+            mkdir_request(&filesystem_root_path(), "opensui-root-test"),
             Some(&home),
             None,
         )
@@ -1578,19 +1618,13 @@ mod tests {
             .map(|candidate| candidate.path.clone())
             .collect::<Vec<_>>();
         for expected in [&depth1, &depth2, &depth3, &depth4] {
-            let canonical = fs::canonicalize(expected)
-                .unwrap()
-                .to_string_lossy()
-                .to_string();
+            let canonical = canonical_text(expected);
             assert!(
                 paths.contains(&canonical),
                 "missing {canonical} in {paths:?}"
             );
         }
-        let depth5 = fs::canonicalize(depth5)
-            .unwrap()
-            .to_string_lossy()
-            .to_string();
+        let depth5 = canonical_text(&depth5);
         assert!(!paths.contains(&depth5));
         assert!(!response.truncated);
         assert_eq!(response.roots_scanned, vec!["~".to_string()]);
@@ -1627,10 +1661,7 @@ mod tests {
             .map(|candidate| candidate.path.clone())
             .collect::<Vec<_>>();
         assert_eq!(paths.len(), 1, "{paths:?}");
-        assert_eq!(
-            paths[0],
-            fs::canonicalize(&outer).unwrap().to_string_lossy()
-        );
+        assert_eq!(paths[0], canonical_text(&outer));
     }
 
     #[test]
@@ -1650,10 +1681,7 @@ mod tests {
         fs::write(newer.join(".git/index"), "new").unwrap();
         fs::remove_file(no_activity.join(".git/HEAD")).unwrap();
 
-        let newer_canonical = fs::canonicalize(&newer)
-            .unwrap()
-            .to_string_lossy()
-            .to_string();
+        let newer_canonical = canonical_text(&newer);
         let response = discover_projects_in_home(
             Some(&home),
             None,
@@ -1735,9 +1763,7 @@ mod tests {
         assert!(exact_space.join("created-in-exact-space").is_dir());
         assert_eq!(
             response.path,
-            fs::canonicalize(exact_space.join("created-in-exact-space"))
-                .unwrap()
-                .to_string_lossy()
+            canonical_text(&exact_space.join("created-in-exact-space"))
         );
     }
 

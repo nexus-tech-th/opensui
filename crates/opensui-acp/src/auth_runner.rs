@@ -1338,14 +1338,17 @@ async fn monitor_login_child(
     let _ = done_tx.send(true);
 }
 
+#[cfg(unix)]
 fn kill_process_group(pid: u32) {
-    #[cfg(unix)]
     if pid > 0 && pid <= i32::MAX as u32 {
         unsafe {
             libc::kill(-(pid as i32), libc::SIGKILL);
         }
     }
 }
+
+#[cfg(not(unix))]
+fn kill_process_group(_pid: u32) {}
 
 fn canonical_provider_key(provider_id: &str) -> &str {
     if provider_id == "acp:devin" {
@@ -1697,6 +1700,7 @@ mod tests {
         assert_eq!(guard.public.output_tail, vec!["short line".to_string()]);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn terminal_completion_zeroes_stdin_secrets_and_clears_reused_pid_token() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1743,6 +1747,7 @@ mod tests {
         assert_eq!(guard.redaction.redact_text(secret), secret);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn concurrent_login_starts_never_exceed_active_session_cap() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1822,6 +1827,7 @@ mod tests {
         manager.sweep_expired_sessions().await;
         assert_eq!(manager.inner.sessions.lock().unwrap().len(), 0);
     }
+    #[cfg(unix)]
     #[tokio::test]
     async fn managed_login_probe_and_logout_use_scrubbed_instance_home_environment() {
         let tmp = tempfile::tempdir().unwrap();

@@ -103,6 +103,49 @@ fn project_json(project: &Value) -> &Value {
     project.get("project").unwrap_or(project)
 }
 
+fn filesystem_root_path() -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        let current = std::env::current_dir().unwrap();
+        let mut root = std::path::PathBuf::new();
+        for component in current.components() {
+            root.push(component.as_os_str());
+            if matches!(component, std::path::Component::RootDir) {
+                break;
+            }
+        }
+        assert!(root.is_absolute());
+        root
+    }
+    #[cfg(not(windows))]
+    {
+        std::path::PathBuf::from("/")
+    }
+}
+
+fn missing_absolute_path(relative: &str) -> String {
+    filesystem_root_path()
+        .join(relative)
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Canonicalize the way engine-reported paths are produced: on Windows
+/// `std::fs::canonicalize` returns verbatim `\\?\`-prefixed paths while the
+/// engine strips that prefix for drive-letter paths.
+fn canonical_text(path: &std::path::Path) -> String {
+    let canonical = std::fs::canonicalize(path).unwrap();
+    let text = canonical.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    if let Some(rest) = text.strip_prefix("\\\\?\\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return rest.to_string();
+        }
+    }
+    text
+}
+
 #[tokio::test]
 async fn fs_routes_and_project_path_contract_are_enforced() {
     let fixture = fixture().await;
@@ -147,13 +190,7 @@ async fn fs_routes_and_project_path_contract_are_enforced() {
     .await;
     assert_eq!(status, StatusCode::OK, "{browse}");
     assert_eq!(browse["display_path"], "~");
-    assert_eq!(
-        browse["path"],
-        std::fs::canonicalize(&home)
-            .unwrap()
-            .to_string_lossy()
-            .to_string()
-    );
+    assert_eq!(browse["path"], canonical_text(&home));
     assert_eq!(browse["truncated"], false);
     assert!(browse.get("roots").unwrap().is_array());
     assert!(browse.get("host_label").unwrap().is_string());
@@ -193,7 +230,7 @@ async fn fs_routes_and_project_path_contract_are_enforced() {
         Method::POST,
         "/api/fs/browse",
         bearer(),
-        Some(json!({"path":"/definitely/missing/opensui"})),
+        Some(json!({"path":missing_absolute_path("definitely/missing/opensui")})),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -212,10 +249,7 @@ async fn fs_routes_and_project_path_contract_are_enforced() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
-    let expected_new = std::fs::canonicalize(home.join("new-folder"))
-        .unwrap()
-        .to_string_lossy()
-        .to_string();
+    let expected_new = canonical_text(&home.join("new-folder"));
     assert_eq!(body, json!({"path":expected_new}));
     let (status, body) = request(
         &fixture.router,
@@ -244,10 +278,7 @@ async fn fs_routes_and_project_path_contract_are_enforced() {
         json!({"error":"invalid_name","message":"Enter a folder name without path separators or special characters."})
     );
 
-    let repo_path = std::fs::canonicalize(&repo)
-        .unwrap()
-        .to_string_lossy()
-        .to_string();
+    let repo_path = canonical_text(&repo);
     let (status, created) = request(
         &fixture.router,
         Method::POST,
@@ -298,7 +329,7 @@ async fn fs_routes_and_project_path_contract_are_enforced() {
         json!({"error":"project_path_taken","message":"Project “Repo One” already uses this folder.","project_id":first_id})
     );
 
-    let missing = json!({"slug":"missing","name":"Missing","repo_path":"/definitely/missing/opensui-project"});
+    let missing = json!({"slug":"missing","name":"Missing","repo_path":missing_absolute_path("definitely/missing/opensui-project")});
     let (status, body) = request(
         &fixture.router,
         Method::POST,

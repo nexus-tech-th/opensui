@@ -2,33 +2,30 @@ use std::path::Path;
 
 use tokio::process::Command;
 
+#[cfg(unix)]
 fn hermetic_tailscale_bin(data_dir: &Path) -> std::path::PathBuf {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let bin_dir = data_dir.join(".test-tailscale-bin");
-        std::fs::create_dir_all(&bin_dir).unwrap();
-        let stub = bin_dir.join("tailscale-stub");
-        std::fs::write(
-            &stub,
-            "#!/bin/sh\nprintf '%s\n' '{\"BackendState\":\"NeedsLogin\"}'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(stub.is_absolute());
-        stub
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = data_dir;
-        let current = std::path::PathBuf::from(env!("CARGO_BIN_EXE_opensui"));
-        assert!(current.is_absolute());
-        current
-    }
+    use std::os::unix::fs::PermissionsExt;
+    let bin_dir = data_dir.join(".test-tailscale-bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let stub = bin_dir.join("tailscale-stub");
+    std::fs::write(
+        &stub,
+        "#!/bin/sh\nprintf '%s\n' '{\"BackendState\":\"NeedsLogin\"}'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(stub.is_absolute());
+    stub
 }
 
 fn add_hermetic_tailscale(command: &mut Command, data_dir: &Path) {
+    #[cfg(unix)]
     command.env("OPENSUI_TAILSCALE_BIN", hermetic_tailscale_bin(data_dir));
+    #[cfg(not(unix))]
+    {
+        let _ = data_dir;
+        command.env("OPENSUI_TAILSCALE", "off");
+    }
 }
 
 async fn run_cli(data_dir: &Path, args: &[&str]) -> std::process::Output {
@@ -152,12 +149,17 @@ async fn two_daemons_on_different_ports_cannot_write_the_same_vault() {
 }
 
 #[tokio::test]
-async fn version_and_service_print_unit_expose_installer_contract() {
+async fn version_prints_package_version() {
     let temp = tempfile::tempdir().unwrap();
     let version = run_cli(temp.path(), &["--version"]).await;
     let stdout = stdout_success(&version);
     assert!(stdout.starts_with(concat!("opensui ", env!("CARGO_PKG_VERSION"))));
+}
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn service_print_unit_exposes_systemd_installer_contract() {
+    let temp = tempfile::tempdir().unwrap();
     let unit = run_cli(
         temp.path(),
         &[

@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
-use std::ffi::{CString, OsStr, OsString};
+#[cfg(unix)]
+use std::ffi::CString;
+use std::ffi::{OsStr, OsString};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 #[cfg(unix)]
@@ -32,6 +34,7 @@ use crate::providers::{provider_home_env, EphemeralSandboxHome};
 const DEFAULT_PROTOCOL_TIMEOUT_SECS: u64 = 600;
 const MAX_STDERR_CHARS: usize = 64 * 1024;
 const MAX_FILE_WRITE_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(unix)]
 const MAX_FILE_READ_BYTES: usize = 4 * 1024 * 1024;
 const MAX_FILE_RESPONSE_BYTES: usize = 1024 * 1024;
 const DEFAULT_TERMINAL_OUTPUT_LIMIT: usize = 64 * 1024;
@@ -158,11 +161,9 @@ impl AcpProtocolClient {
             let root = managed_home
                 .as_deref()
                 .or_else(|| isolated_home.as_ref().map(EphemeralSandboxHome::path));
-            home_env = root.map(provider_home_env).unwrap_or_else(|| {
-                let mut env = provider_home_env(Path::new("/tmp"));
-                env.insert("TMPDIR".into(), "/tmp".into());
-                env
-            });
+            home_env = root
+                .map(provider_home_env)
+                .unwrap_or_else(|| provider_home_env(&std::env::temp_dir()));
             command.env.extend(home_env.clone());
         }
         let context = SandboxExecutionContext {
@@ -718,8 +719,8 @@ fn parse_prompt_usage(result: &Value) -> TokenUsage {
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn kill_child_process_group(child: &Child) {
-    #[cfg(unix)]
     if let Some(pid) = child.id() {
         if pid > 0 && pid <= i32::MAX as u32 {
             let pgid = -(pid as i32);
@@ -729,6 +730,9 @@ pub(crate) fn kill_child_process_group(child: &Child) {
         }
     }
 }
+
+#[cfg(not(unix))]
+pub(crate) fn kill_child_process_group(_child: &Child) {}
 
 async fn remove_named_container(cleanup: Option<ContainerCleanup>) {
     let Some(cleanup) = cleanup else {
@@ -1548,6 +1552,16 @@ fn safe_inherited_env() -> BTreeMap<String, String> {
         "XDG_RUNTIME_DIR",
         "DOCKER_HOST",
         "CONTAINER_HOST",
+        "APPDATA",
+        "COMSPEC",
+        "LOCALAPPDATA",
+        "OS",
+        "PATHEXT",
+        "PROGRAMDATA",
+        "SystemRoot",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
     ];
     let mut env = BTreeMap::new();
     for key in SAFE_KEYS {
@@ -1555,11 +1569,16 @@ fn safe_inherited_env() -> BTreeMap<String, String> {
             env.insert((*key).to_string(), value);
         }
     }
+    #[cfg(unix)]
     if !env.contains_key("PATH") {
         env.insert(
             "PATH".into(),
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
         );
+    }
+    #[cfg(windows)]
+    if !env.contains_key("SystemRoot") {
+        env.insert("SystemRoot".into(), r"C:\Windows".into());
     }
     env
 }
@@ -3482,7 +3501,14 @@ for line in sys.stdin:
         sys.exit(0)
 "#;
         crate::test_support::write_executable_file(&script_path, script, 0o755).unwrap();
+        #[cfg(unix)]
         let spec = AcpCommandSpec::new(script_path.to_string_lossy().to_string());
+        #[cfg(windows)]
+        let spec = {
+            let mut spec = AcpCommandSpec::new("python");
+            spec.args.push(script_path.to_string_lossy().to_string());
+            spec
+        };
         let req = ProviderTurnRequest {
             thread_id: "thr".into(),
             agent_id: "agt".into(),
@@ -3546,8 +3572,13 @@ for line in sys.stdin:
 
     #[test]
     fn fetch_locations_require_absolute_paths_or_valid_http_urls() {
+        let absolute_path = if cfg!(windows) {
+            r"C:\source.txt"
+        } else {
+            "/tmp/source.txt"
+        };
         assert!(valid_fetch_location("https://example.com/repository"));
-        assert!(valid_fetch_location("/tmp/source.txt"));
+        assert!(valid_fetch_location(absolute_path));
         assert!(!valid_fetch_location(""));
         assert!(!valid_fetch_location("relative/source.txt"));
         assert!(!valid_fetch_location("javascript:alert(1)"));
@@ -3618,7 +3649,6 @@ for line in sys.stdin:
         assert!(result.is_err());
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn terminal_creation_cap_is_atomic_under_concurrency() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3630,7 +3660,16 @@ for line in sys.stdin:
             None,
             RedactionRegistry::new(),
         ));
-        let params = json!({"command": "/bin/sleep", "args": ["30"]});
+        // Long-running innocuous non-shell processes keep their permits held while
+        // all twelve creations resolve. `ping -n 30` is the standard Windows stand-in
+        // for `sleep`; shells cannot be used here because the semantic risk policy
+        // correctly refuses bare shell invocation.
+        let (command, args) = if cfg!(windows) {
+            ("ping", vec!["-n", "30", "127.0.0.1"])
+        } else {
+            ("/bin/sleep", vec!["30"])
+        };
+        let params = json!({"command": command, "args": args});
         let mut tasks = Vec::new();
         for _ in 0..12 {
             let handler = Arc::clone(&handler);
@@ -3729,6 +3768,7 @@ for line in sys.stdin:
         .is_err());
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn tier1_spawn_plan_never_places_secret_env_values_in_bwrap_argv() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3760,6 +3800,7 @@ for line in sys.stdin:
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn tier1_spawn_plan_honors_workspace_read_only_and_isolates_cache_root() {
         let tmp = tempfile::tempdir().unwrap();

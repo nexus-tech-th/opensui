@@ -3907,10 +3907,10 @@ mod tests {
     #[tokio::test]
     async fn create_project_canonicalizes_symlinked_repo_path_and_accepts_blank_path() {
         let fixture = engine_fixture().await;
-        let repo = std::path::PathBuf::from(&fixture.repo_path);
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
+            let repo = std::path::PathBuf::from(&fixture.repo_path);
             let alias = repo.parent().unwrap().join("repo-alias");
             symlink(&repo, &alias).unwrap();
             let created = fixture
@@ -3985,12 +3985,36 @@ mod tests {
         std::fs::write(&file_repo, "not a directory").unwrap();
         let file_repo_text = file_repo.to_string_lossy().to_string();
         let data_root_text = data_root.to_string_lossy().to_string();
+        let filesystem_root = {
+            #[cfg(windows)]
+            {
+                let current = std::env::current_dir().unwrap();
+                let mut root = std::path::PathBuf::new();
+                for component in current.components() {
+                    root.push(component.as_os_str());
+                    if matches!(component, std::path::Component::RootDir) {
+                        break;
+                    }
+                }
+                assert!(root.is_absolute());
+                root
+            }
+            #[cfg(not(windows))]
+            {
+                std::path::PathBuf::from("/")
+            }
+        };
+        let missing_project = filesystem_root
+            .join("definitely/missing/opensui-project")
+            .to_string_lossy()
+            .into_owned();
+        let filesystem_root_text = filesystem_root.to_string_lossy().into_owned();
         let cases = [
-            ("relative/path", "invalid_path"),
-            ("/definitely/missing/opensui-project", "folder_not_found"),
-            (file_repo_text.as_str(), "not_a_directory"),
-            ("/", "protected_path"),
-            (data_root_text.as_str(), "protected_path"),
+            ("relative/path".to_string(), "invalid_path"),
+            (missing_project, "folder_not_found"),
+            (file_repo_text.clone(), "not_a_directory"),
+            (filesystem_root_text, "protected_path"),
+            (data_root_text, "protected_path"),
         ];
         for (index, (path, expected)) in cases.iter().enumerate() {
             let err = fixture

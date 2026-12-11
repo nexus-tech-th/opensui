@@ -11,6 +11,51 @@ use opensui_protocol::{
 use opensui_vault::RedactionRegistry;
 use serde_json::{json, Value};
 
+fn cwd_equals_command(path: &str) -> String {
+    if cfg!(windows) {
+        let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+        format!(r#"if /I "%CD%"=="{path}" (exit 0) else (exit 1)"#)
+    } else {
+        format!("test \"$PWD\" = '{path}'")
+    }
+}
+
+fn success_command() -> &'static str {
+    "echo ok"
+}
+
+fn failure_command() -> &'static str {
+    "exit 1"
+}
+
+fn sleep_command(seconds: u32) -> String {
+    if cfg!(windows) {
+        format!("ping -n {} 127.0.0.1 >NUL", seconds + 1)
+    } else {
+        format!("sleep {seconds}")
+    }
+}
+
+fn retry_flip_command(marker: &str) -> String {
+    if cfg!(windows) {
+        format!("if exist {marker} (exit 0) else (echo.>{marker} & exit 1)")
+    } else {
+        format!("test -f {marker} || (touch {marker} && exit 1)")
+    }
+}
+
+fn touch_command(path: &std::path::Path) -> String {
+    if cfg!(windows) {
+        format!(r#"type NUL >> "{}""#, path.display())
+    } else {
+        format!(r#"touch "{}""#, path.display())
+    }
+}
+
+fn append_probe_command(path: &str) -> String {
+    format!("echo x>>{path}")
+}
+
 async fn engine_fixture(tmp: &tempfile::TempDir) -> (Arc<OrchestratorEngine>, Database) {
     let providers = ProviderRegistry::new();
     providers.register(Arc::new(MockProviderAdapter::echo("mock")));
@@ -364,7 +409,7 @@ async fn legacy_empty_verify_run_fails_closed_and_stops() {
         .contains("verification not configured"));
     let now = chrono::Utc::now();
     let valid_ir: PlaybookIr =
-        serde_json::from_value(verify_ir(&playbook.id, json!(["true"]))).unwrap();
+        serde_json::from_value(verify_ir(&playbook.id, json!([success_command()]))).unwrap();
     let (mut legacy_run, _) = PlaybookRun::start(valid_ir, Default::default(), now).unwrap();
     if let Some(node) = legacy_run.ir.nodes.get_mut("verify") {
         if let PlaybookNodeKind::ClosedLoopVerify(config) = &mut node.kind {
@@ -433,7 +478,7 @@ async fn interrupted_ready_or_running_verify_fails_without_reexecution() {
         let now = chrono::Utc::now();
         let ir: PlaybookIr = serde_json::from_value(verify_ir(
             &playbook.id,
-            json!(["printf x >> probe-append.txt"]),
+            json!([append_probe_command("probe-append.txt")]),
         ))
         .unwrap();
         let (mut interrupted_run, initial_steps) =
@@ -506,11 +551,11 @@ async fn parallel_uncertain_nodes_are_all_failed_before_resume_returns() {
         "nodes": {
             "alegacy": {
                 "id": "alegacy",
-                "kind": { "type": "closed_loop_verify", "config": { "commands": ["true"] } }
+                "kind": { "type": "closed_loop_verify", "config": { "commands": [success_command()] } }
             },
             "zside": {
                 "id": "zside",
-                "kind": { "type": "closed_loop_verify", "config": { "commands": ["printf x >> parallel-probe.txt"] } }
+                "kind": { "type": "closed_loop_verify", "config": { "commands": [append_probe_command("parallel-probe.txt")] } }
             }
         },
         "edges": []
@@ -707,12 +752,12 @@ async fn pending_nodes_run_normally_on_resume() {
         "nodes": {
             "upstream": {
                 "id": "upstream",
-                "kind": { "type": "closed_loop_verify", "config": { "commands": ["true"] } },
+                "kind": { "type": "closed_loop_verify", "config": { "commands": [success_command()] } },
                 "output_ports": [{ "name": "evidence", "port_type": "report" }]
             },
             "downstream": {
                 "id": "downstream",
-                "kind": { "type": "closed_loop_verify", "config": { "commands": ["true"] } },
+                "kind": { "type": "closed_loop_verify", "config": { "commands": [success_command()] } },
                 "input_ports": [{ "name": "evidence_in", "port_type": "report" }],
                 "output_ports": [{ "name": "evidence", "port_type": "report" }]
             }
@@ -1212,7 +1257,8 @@ async fn playbook_gate_late_resolution_never_resurrects_cancelled_run() {
     assert_eq!(status, "CANCELLED");
 }
 
-fn gate_then_verify_ir(id: &str, command: &str) -> Value {
+fn gate_then_verify_ir(id: &str, command: impl Into<String>) -> Value {
+    let command = command.into();
     json!({
         "id": id,
         "version": "1",
@@ -1236,10 +1282,11 @@ fn gate_then_verify_ir(id: &str, command: &str) -> Value {
 
 fn gate_then_verify_ir_with_retry(
     id: &str,
-    command: &str,
+    command: impl Into<String>,
     max_attempts: u32,
     backoff_seconds: u64,
 ) -> Value {
+    let command = command.into();
     json!({
         "id": id,
         "version": "1",
@@ -1294,7 +1341,7 @@ async fn playbook_gate_restart_continuation_verifies_in_original_repo_cwd() {
         .create_playbook("gate-verify-context", "Gate Verify Context", "# gate\n")
         .await
         .unwrap();
-    let command = format!("test \"$PWD\" = '{repo_path}'");
+    let command = cwd_equals_command(&repo_path);
     let run = engine
         .run_playbook(
             &playbook.id,
@@ -1410,7 +1457,7 @@ fn parallel_gate_race_ir(id: &str) -> Value {
             },
             "verify": {
                 "id": "verify",
-                "kind": { "type": "closed_loop_verify", "config": { "commands": ["sleep 1"] } },
+                "kind": { "type": "closed_loop_verify", "config": { "commands": [sleep_command(1)] } },
                 "input_ports": [{ "name": "decision", "port_type": "json" }],
                 "output_ports": [{ "name": "evidence", "port_type": "report" }]
             }
@@ -1912,7 +1959,7 @@ async fn converged_gate_continuations_claim_verification_exactly_once() {
             },
             "verify": {
                 "id": "verify",
-                "kind": { "type": "closed_loop_verify", "config": { "commands": ["sleep 1"] } },
+                "kind": { "type": "closed_loop_verify", "config": { "commands": [sleep_command(1)] } },
                 "input_ports": [
                     { "name": "decision_a", "port_type": "json" },
                     { "name": "decision_b", "port_type": "json" }
@@ -2045,7 +2092,7 @@ async fn post_claim_verification_setup_error_is_committed_as_terminal_failure() 
         .run_playbook(
             &playbook.id,
             &json!({
-                "ir": gate_then_verify_ir(&playbook.id, "true"),
+                "ir": gate_then_verify_ir(&playbook.id, success_command()),
                 "agent_id": agent_id,
                 "repo_path": not_a_directory,
             }),
@@ -2081,7 +2128,7 @@ async fn continuation_redelivery_fails_claimed_running_node_closed() {
         .run_playbook(
             &playbook.id,
             &json!({
-                "ir": gate_then_verify_ir(&playbook.id, "sleep 1"),
+                "ir": gate_then_verify_ir(&playbook.id, sleep_command(1)),
                 "agent_id": agent_id,
                 "repo_path": tmp.path(),
             }),
@@ -2157,7 +2204,7 @@ async fn verification_invocation_rejects_blank_repo_path() {
         .run_playbook(
             &playbook.id,
             &json!({
-                "ir": verify_ir(&playbook.id, json!(["true"])),
+                "ir": verify_ir(&playbook.id, json!([success_command()])),
                 "repo_path": "   ",
             }),
         )
@@ -2185,7 +2232,7 @@ async fn explicit_repo_path_equal_to_daemon_cwd_is_honored() {
         .run_playbook(
             &playbook.id,
             &json!({
-                "ir": gate_then_verify_ir(&playbook.id, "true"),
+                "ir": gate_then_verify_ir(&playbook.id, success_command()),
                 "agent_id": agent_id,
                 "repo_path": cwd,
             }),
@@ -2207,7 +2254,7 @@ async fn start_gate_verify_run(
     engine: &Arc<OrchestratorEngine>,
     tmp: &tempfile::TempDir,
     slug: &str,
-    command: &str,
+    command: impl Into<String>,
     max_attempts: u32,
 ) -> String {
     start_gate_verify_run_with_backoff(engine, tmp, slug, command, max_attempts, 0).await
@@ -2217,10 +2264,11 @@ async fn start_gate_verify_run_with_backoff(
     engine: &Arc<OrchestratorEngine>,
     tmp: &tempfile::TempDir,
     slug: &str,
-    command: &str,
+    command: impl Into<String>,
     max_attempts: u32,
     backoff_seconds: u64,
 ) -> String {
+    let command = command.into();
     let agent_id = create_gate_operator(engine, tmp, &format!("{slug}-operator")).await;
     let playbook = engine
         .create_playbook(slug, slug, "# gate\n")
@@ -2241,7 +2289,8 @@ async fn start_gate_verify_run_with_backoff(
 async fn redelivery_before_any_claim_executes_unstarted_ready_work() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, db) = engine_file_fixture(&tmp).await;
-    let run_id = start_gate_verify_run(&engine, &tmp, "redeliver-unclaimed", "true", 1).await;
+    let run_id =
+        start_gate_verify_run(&engine, &tmp, "redeliver-unclaimed", success_command(), 1).await;
     let attention_id: String = sqlx::query_scalar(
         "SELECT attention_item_id FROM playbook_gate_instances WHERE run_id = ?",
     )
@@ -2330,7 +2379,7 @@ async fn fast_forward_retry_not_before(db: &Database, run_id: &str, node_id: &st
 async fn verification_failure_retries_once_then_success_completes() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, db) = engine_file_fixture(&tmp).await;
-    let command = "test -f retry_flip_marker || (touch retry_flip_marker && exit 1)";
+    let command = retry_flip_command("retry_flip_marker");
     let run_id =
         start_gate_verify_run_with_backoff(&engine, &tmp, "verify-retry-success", command, 2, 3600)
             .await;
@@ -2426,7 +2475,7 @@ async fn retry_redelivery_after_completion_commit_continues_downstream_work() {
             },
             "verify": {
                 "id": "verify",
-                "kind": { "type": "closed_loop_verify", "config": { "commands": ["test -f downstream_flip || (touch downstream_flip && exit 1)"] } },
+                "kind": { "type": "closed_loop_verify", "config": { "commands": [retry_flip_command("downstream_flip")] } },
                 "retry": { "max_attempts": 2, "backoff_seconds": 0 },
                 "input_ports": [{ "name": "decision", "port_type": "json" }],
                 "output_ports": [{ "name": "evidence", "port_type": "report" }]
@@ -2472,7 +2521,8 @@ async fn retry_redelivery_after_completion_commit_continues_downstream_work() {
 async fn verification_failures_exhausted_fail_run_honestly() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, db) = engine_file_fixture(&tmp).await;
-    let run_id = start_gate_verify_run(&engine, &tmp, "verify-retry-exhaust", "false", 2).await;
+    let run_id =
+        start_gate_verify_run(&engine, &tmp, "verify-retry-exhaust", failure_command(), 2).await;
     let claim = approve_and_get_continuation(&engine, &db, &run_id).await;
     engine.run_claimed_outbox_effect(&claim).await.unwrap();
     // backoff 0 makes the retry due immediately, so the single delivery exhausts both
@@ -2488,7 +2538,7 @@ async fn verification_failures_exhausted_fail_run_honestly() {
     assert_eq!(status, "FAILED");
     let error = error.unwrap();
     assert!(
-        error.contains("false"),
+        error.contains(failure_command()),
         "honest failure reason expected, got: {error}"
     );
     let pending_drivers: i64 = sqlx::query_scalar(
@@ -2577,7 +2627,7 @@ async fn legacy_repair_warning_covers_resolved_legacy_cards() {
 async fn same_boot_running_claim_is_never_failed_closed_by_redelivery() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, db) = engine_file_fixture(&tmp).await;
-    let run_id = start_gate_verify_run(&engine, &tmp, "same-boot-live", "sleep 30", 1).await;
+    let run_id = start_gate_verify_run(&engine, &tmp, "same-boot-live", sleep_command(30), 1).await;
     let attention_id: String = sqlx::query_scalar(
         "SELECT attention_item_id FROM playbook_gate_instances WHERE run_id = ?",
     )
@@ -2637,7 +2687,8 @@ async fn same_boot_running_claim_is_never_failed_closed_by_redelivery() {
 async fn startup_reconciliation_fails_dead_boot_claims_and_alerts_owner() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, db) = engine_file_fixture(&tmp).await;
-    let run_id = start_gate_verify_run(&engine, &tmp, "dead-boot-recovery", "sleep 30", 1).await;
+    let run_id =
+        start_gate_verify_run(&engine, &tmp, "dead-boot-recovery", sleep_command(30), 1).await;
     let attention_id: String = sqlx::query_scalar(
         "SELECT attention_item_id FROM playbook_gate_instances WHERE run_id = ?",
     )
@@ -2691,7 +2742,8 @@ async fn startup_reconciliation_resumes_crash_interrupted_runnable_work() {
     let (engine, db) = engine_file_fixture(&tmp).await;
     // A run whose driver died before any delivery: READY unstarted work and no active
     // driver row. Startup reconciliation must enqueue the advance automatically.
-    let run_id = start_gate_verify_run(&engine, &tmp, "crash-resume-work", "true", 1).await;
+    let run_id =
+        start_gate_verify_run(&engine, &tmp, "crash-resume-work", success_command(), 1).await;
     let attention_id: String = sqlx::query_scalar(
         "SELECT attention_item_id FROM playbook_gate_instances WHERE run_id = ?",
     )
@@ -2734,7 +2786,7 @@ async fn startup_reconciliation_resumes_crash_interrupted_runnable_work() {
 async fn same_boot_dead_owner_is_failed_closed_with_alert_not_stranded() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, db) = engine_file_fixture(&tmp).await;
-    let run_id = start_gate_verify_run(&engine, &tmp, "same-boot-dead", "sleep 30", 1).await;
+    let run_id = start_gate_verify_run(&engine, &tmp, "same-boot-dead", sleep_command(30), 1).await;
     let attention_id: String = sqlx::query_scalar(
         "SELECT attention_item_id FROM playbook_gate_instances WHERE run_id = ?",
     )
@@ -2810,7 +2862,7 @@ async fn same_boot_dead_owner_is_failed_closed_with_alert_not_stranded() {
 async fn periodic_crash_reconciler_never_pulls_retry_backoff_earlier() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, db) = engine_file_fixture(&tmp).await;
-    let command = "false";
+    let command = failure_command();
     let run_id =
         start_gate_verify_run_with_backoff(&engine, &tmp, "reconciler-backoff", command, 2, 3600)
             .await;
@@ -2882,13 +2934,13 @@ async fn redelivery_never_executes_parallel_work_while_first_owner_live() {
             },
             "a_slow": {
                 "id": "a_slow",
-                "kind": { "type": "closed_loop_verify", "config": { "commands": ["sleep 2"] } },
+                "kind": { "type": "closed_loop_verify", "config": { "commands": [sleep_command(2)] } },
                 "input_ports": [{ "name": "decision", "port_type": "json" }],
                 "output_ports": [{ "name": "evidence", "port_type": "report" }]
             },
             "b_fast": {
                 "id": "b_fast",
-                "kind": { "type": "closed_loop_verify", "config": { "commands": ["true"] } },
+                "kind": { "type": "closed_loop_verify", "config": { "commands": [success_command()] } },
                 "input_ports": [{ "name": "decision", "port_type": "json" }],
                 "output_ports": [{ "name": "evidence", "port_type": "report" }]
             }
@@ -2995,7 +3047,7 @@ async fn unscoped_dead_claim_alert_anchors_on_oldest_visible_agent_without_corru
         "nodes": {
             "verify": {
                 "id": "verify",
-                "kind": { "type": "closed_loop_verify", "config": { "commands": ["true"] } },
+                "kind": { "type": "closed_loop_verify", "config": { "commands": [success_command()] } },
                 "output_ports": [{ "name": "evidence", "port_type": "report" }]
             }
         },
@@ -3125,7 +3177,7 @@ async fn zero_agent_dead_claim_fails_closed_without_alert_or_agents_row() {
         "nodes": {
             "verify": {
                 "id": "verify",
-                "kind": { "type": "closed_loop_verify", "config": { "commands": ["true"] } },
+                "kind": { "type": "closed_loop_verify", "config": { "commands": [success_command()] } },
                 "output_ports": [{ "name": "evidence", "port_type": "report" }]
             }
         },
@@ -3205,7 +3257,7 @@ async fn deleted_invocation_agent_does_not_block_fail_closed_and_alert_falls_thr
         "nodes": {
             "verify": {
                 "id": "verify",
-                "kind": { "type": "closed_loop_verify", "config": { "commands": ["true"] } },
+                "kind": { "type": "closed_loop_verify", "config": { "commands": [success_command()] } },
                 "output_ports": [{ "name": "evidence", "port_type": "report" }]
             }
         },
@@ -3281,7 +3333,7 @@ async fn archiving_alert_anchor_agent_keeps_the_open_owner_alert() {
         "nodes": {
             "verify": {
                 "id": "verify",
-                "kind": { "type": "closed_loop_verify", "config": { "commands": ["true"] } },
+                "kind": { "type": "closed_loop_verify", "config": { "commands": [success_command()] } },
                 "output_ports": [{ "name": "evidence", "port_type": "report" }]
             }
         },
@@ -3343,7 +3395,7 @@ async fn malformed_invocation_context_converges_to_fail_closed_with_one_alert() 
         "nodes": {
             "verify": {
                 "id": "verify",
-                "kind": { "type": "closed_loop_verify", "config": { "commands": ["true"] } },
+                "kind": { "type": "closed_loop_verify", "config": { "commands": [success_command()] } },
                 "output_ports": [{ "name": "evidence", "port_type": "report" }]
             }
         },
@@ -3418,7 +3470,7 @@ async fn only_archived_agents_remain_still_raise_owner_alert() {
         "nodes": {
             "verify": {
                 "id": "verify",
-                "kind": { "type": "closed_loop_verify", "config": { "commands": ["true"] } },
+                "kind": { "type": "closed_loop_verify", "config": { "commands": [success_command()] } },
                 "output_ports": [{ "name": "evidence", "port_type": "report" }]
             }
         },
@@ -3495,7 +3547,7 @@ async fn malformed_context_ready_work_converges_failed_one_alert_zero_replacemen
         "nodes": {
             "verify": {
                 "id": "verify",
-                "kind": { "type": "closed_loop_verify", "config": { "commands": ["true"] } },
+                "kind": { "type": "closed_loop_verify", "config": { "commands": [success_command()] } },
                 "output_ports": [{ "name": "evidence", "port_type": "report" }]
             }
         },
@@ -3593,7 +3645,7 @@ async fn exhaustion_real_path_atomic_fenced_and_never_replaces_driver() {
         "nodes": {
             "verify": {
                 "id": "verify",
-                "kind": { "type": "closed_loop_verify", "config": { "commands": ["true"] } },
+                "kind": { "type": "closed_loop_verify", "config": { "commands": [success_command()] } },
                 "output_ports": [{ "name": "evidence", "port_type": "report" }]
             }
         },
@@ -3697,7 +3749,7 @@ async fn dangling_context_thread_does_not_block_owner_alert() {
         "nodes": {
             "verify": {
                 "id": "verify",
-                "kind": { "type": "closed_loop_verify", "config": { "commands": ["true"] } },
+                "kind": { "type": "closed_loop_verify", "config": { "commands": [success_command()] } },
                 "output_ports": [{ "name": "evidence", "port_type": "report" }]
             }
         },
@@ -3784,7 +3836,7 @@ async fn archived_context_agent_with_dangling_thread_still_gets_alert() {
         "nodes": {
             "verify": {
                 "id": "verify",
-                "kind": { "type": "closed_loop_verify", "config": { "commands": ["true"] } },
+                "kind": { "type": "closed_loop_verify", "config": { "commands": [success_command()] } },
                 "output_ports": [{ "name": "evidence", "port_type": "report" }]
             }
         },
@@ -3856,7 +3908,7 @@ async fn archived_context_agent_with_dangling_thread_still_gets_alert() {
 async fn stale_reclaimed_driver_cannot_mutate_run_in_normal_settlement() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, db) = engine_file_fixture(&tmp).await;
-    let run_id = start_gate_verify_run(&engine, &tmp, "stale-fence", "sleep 30", 1).await;
+    let run_id = start_gate_verify_run(&engine, &tmp, "stale-fence", sleep_command(30), 1).await;
     let attention_id: String = sqlx::query_scalar(
         "SELECT attention_item_id FROM playbook_gate_instances WHERE run_id = ?",
     )
@@ -3997,7 +4049,7 @@ async fn minimal_escalation_addresses_context_agent_and_sets_finished_at() {
         "nodes": {
             "verify": {
                 "id": "verify",
-                "kind": { "type": "closed_loop_verify", "config": { "commands": ["true"] } },
+                "kind": { "type": "closed_loop_verify", "config": { "commands": [success_command()] } },
                 "output_ports": [{ "name": "evidence", "port_type": "report" }]
             }
         },
@@ -4167,7 +4219,7 @@ async fn node_status(db: &Database, run_id: &str, node: &str) -> String {
 async fn visibility_redelivery_live_owner_converges_without_error() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, db) = engine_file_fixture(&tmp).await;
-    let run_id = start_gate_verify_run(&engine, &tmp, "vis-redeliver", "sleep 1", 1).await;
+    let run_id = start_gate_verify_run(&engine, &tmp, "vis-redeliver", sleep_command(1), 1).await;
     let (effect_id, first_claim) = approve_gate_and_claim(&engine, &db, &run_id).await;
     let first_engine = engine.clone();
     let first =
@@ -4265,13 +4317,13 @@ fn gate_then_parallel_verify_ir(id: &str) -> Value {
             },
             "a_slow": {
                 "id": "a_slow",
-                "kind": { "type": "closed_loop_verify", "config": { "commands": ["sleep 1"] } },
+                "kind": { "type": "closed_loop_verify", "config": { "commands": [sleep_command(1)] } },
                 "input_ports": [{ "name": "decision", "port_type": "json" }],
                 "output_ports": [{ "name": "evidence", "port_type": "report" }]
             },
             "b_fast": {
                 "id": "b_fast",
-                "kind": { "type": "closed_loop_verify", "config": { "commands": ["true"] } },
+                "kind": { "type": "closed_loop_verify", "config": { "commands": [success_command()] } },
                 "input_ports": [{ "name": "decision", "port_type": "json" }],
                 "output_ports": [{ "name": "evidence", "port_type": "report" }]
             }
@@ -4420,7 +4472,8 @@ async fn passive_successful_effect_claim_loss_is_benign_without_warning() {
     // A genuinely successful no-op execution: reconciling a real pending unexpired gate
     // returns Ok with nothing to apply. The row is reaped before settlement, so the
     // exact-claim write matches zero rows — a designed benign outcome, not an error.
-    let gate_run = start_gate_verify_run(&engine, &tmp, "passive-claim-loss", "true", 1).await;
+    let gate_run =
+        start_gate_verify_run(&engine, &tmp, "passive-claim-loss", success_command(), 1).await;
     let gate_id: String =
         sqlx::query_scalar("SELECT id FROM playbook_gate_instances WHERE run_id = ?")
             .bind(&gate_run)
@@ -4483,7 +4536,7 @@ async fn lease_loss_before_command_commits_no_step_outcome() {
             },
             "verify": {
                 "id": "verify",
-                "kind": { "type": "closed_loop_verify", "config": { "commands": ["sleep 1", format!("touch {}", marker.display())] } },
+                "kind": { "type": "closed_loop_verify", "config": { "commands": [sleep_command(1), touch_command(&marker)] } },
                 "input_ports": [{ "name": "decision", "port_type": "json" }],
                 "output_ports": [{ "name": "evidence", "port_type": "report" }]
             }
@@ -4560,7 +4613,7 @@ async fn lease_loss_before_command_commits_no_step_outcome() {
 async fn command_finishing_after_claim_loss_is_never_committed() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, db) = engine_file_fixture(&tmp).await;
-    let run_id = start_gate_verify_run(&engine, &tmp, "late-finish", "sleep 1", 1).await;
+    let run_id = start_gate_verify_run(&engine, &tmp, "late-finish", sleep_command(1), 1).await;
     let (effect_id, first_claim) = approve_gate_and_claim(&engine, &db, &run_id).await;
     let first_engine = engine.clone();
     let first =
@@ -5184,7 +5237,8 @@ async fn verification_evidence_never_committed_after_exact_lease_loss() {
     // reaped must commit neither its node result nor any verification evidence.
     let tmp = tempfile::tempdir().unwrap();
     let (engine, db) = engine_file_fixture(&tmp).await;
-    let run_id = start_gate_verify_run(&engine, &tmp, "r17-evidence-fence", "sleep 1", 1).await;
+    let run_id =
+        start_gate_verify_run(&engine, &tmp, "r17-evidence-fence", sleep_command(1), 1).await;
     let attention: String =
         sqlx::query_scalar("SELECT attention_item_id FROM playbook_gate_instances WHERE run_id=?")
             .bind(&run_id)

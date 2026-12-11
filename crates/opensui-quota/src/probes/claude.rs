@@ -159,7 +159,7 @@ fn claude_projects_root(environment: &BTreeMap<String, String>) -> PathBuf {
             config.join("projects")
         };
     }
-    if let Some(home) = util::env_value(environment, &["HOME"]) {
+    if let Some(home) = util::env_value(environment, &["HOME", "USERPROFILE"]) {
         return PathBuf::from(home).join(".claude").join("projects");
     }
     PathBuf::from("~/.claude/projects")
