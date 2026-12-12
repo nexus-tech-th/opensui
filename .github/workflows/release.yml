@@ -55,6 +55,12 @@ jobs:
           # used only for the read-only fetch and are not persisted in the checkout.
           fetch-depth: 0
 
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
       - name: Resolve release metadata
         id: release-meta
         shell: bash
@@ -86,12 +92,6 @@ jobs:
         with:
           version: 10.13.1
           run_install: false
-
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22
-          package-manager-cache: false
 
       - name: Install Web UI dependencies
         run: pnpm --dir apps/web-ui install --frozen-lockfile
