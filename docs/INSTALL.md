@@ -16,7 +16,7 @@ The latest release, [v0.3.0](https://github.com/nexus-tech-th/opensui/releases/t
 | Docker on Linux | Run `docker compose up -d --build --wait` from a [v0.3.0 checkout](#4-docker-headless-installation) |
 | From source | See [From source](#7-from-source) |
 
-After installing the CLI, check the binary and the host environment.
+After installing the CLI, open a new terminal or PowerShell window so it picks up any changes to `PATH`. Then check the binary and the host environment.
 
 ```bash
 opensui --version
