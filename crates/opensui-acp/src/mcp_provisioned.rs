@@ -313,7 +313,7 @@ pub fn stdio_availability_with_host(
     let (status, detail) = if !cfg!(target_os = "linux") {
         (
             ApplicationStdioAvailabilityStatus::UnsupportedPlatform,
-            "Local stdio MCP apps run only on a Linux OpenSUI daemon host; run provisioning and probes there, not on this client device.".to_string(),
+            "These provisioned npm servers require a Linux OpenSUI daemon host. macOS Seatbelt supports standalone custom stdio servers only.".to_string(),
         )
     } else if !executable_present {
         (

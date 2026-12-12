@@ -497,6 +497,27 @@ jobs:
             cargo check --workspace --locked
           fi
 
+      - name: Test MCP stdio sandbox on macOS
+        if: matrix.os == 'macos-15'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The unrelated fake CLI fixtures use GNU stat. Keep this run focused on MCP.
+          cargo test -p opensui-acp --locked --lib -- mcp_ | tee "$RUNNER_TEMP/mcp-unit.log"
+          cargo test -p opensui-acp --locked --test mcp_app_client | tee "$RUNNER_TEMP/mcp-client.log"
+
+          # Cargo succeeds with zero matches. Require sandbox units and a stdio integration
+          # test beyond the pre-spawn validation and unsupported-platform checks.
+          grep -Eq '^test mcp_stdio_sandbox.* \.\.\. ok$' "$RUNNER_TEMP/mcp-unit.log" || {
+            echo "::error::No MCP stdio sandbox unit tests passed on macOS"
+            exit 1
+          }
+          grep -E '^test .*stdio.* \.\.\. ok$' "$RUNNER_TEMP/mcp-client.log" |
+            grep -Ev '^test (denied_stdio_env_keys_|stdio_without_a_supported_sandbox_)' >/dev/null || {
+              echo "::error::No MCP stdio sandbox integration tests passed on macOS"
+              exit 1
+            }
+
       - name: Configure git identity for worktree tests
         if: matrix.os == 'windows-2022'
         shell: bash

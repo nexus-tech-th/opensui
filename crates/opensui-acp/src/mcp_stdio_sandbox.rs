@@ -1,15 +1,20 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::Path;
 use std::path::PathBuf;
 
 #[cfg(target_os = "linux")]
 use opensui_sandbox::{detect_os_roots, validate_extra_mount, ExtraBindMount};
 
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+pub(crate) mod macos;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::build_stdio_sandbox_plan;
+
 #[cfg(target_os = "linux")]
 pub(crate) const STDIO_RLIMIT_NPROC: u64 = 64;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) const STDIO_RLIMIT_NOFILE: u64 = 256;
 
 #[derive(Debug, Clone)]
@@ -19,13 +24,13 @@ pub(crate) struct StdioSandboxPlan {
     pub(crate) env: BTreeMap<String, String>,
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn build_stdio_sandbox_plan(
     _command: &str,
     _args: &[String],
     _allow_network: bool,
 ) -> Result<StdioSandboxPlan, String> {
-    Err("stdio MCP applications require the Linux Bubblewrap sandbox; no protective sandbox is available on this platform, so execution is refused".into())
+    Err("stdio MCP applications require Linux Bubblewrap or macOS Seatbelt. No supported sandbox is available on this platform. Execution refused.".into())
 }
 
 #[cfg(target_os = "linux")]
@@ -413,7 +418,7 @@ fn covered_by_os_runtime(path: &Path) -> bool {
         .any(|root| path.starts_with(root))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn cache_like_path(path: &Path) -> bool {
     path.components().any(|component| {
         matches!(
