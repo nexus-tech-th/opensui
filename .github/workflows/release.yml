@@ -720,24 +720,29 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: npm publish --provenance --access public ./packages/cli
 
-  publish-docker:
-    name: Publish GHCR container image
-    needs:
-      - build-web-ui
-      - publish-release
-    if: >-
-      ${{ !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
-          needs.build-web-ui.result == 'success' && needs.publish-release.result == 'success' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
+  build-docker:
+    name: Build and smoke-test linux/${{ matrix.arch }}
+    needs: build-web-ui
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     permissions:
       contents: read
-      packages: write # push release image and OCI provenance attestation to GHCR
-      id-token: write # mint GitHub OIDC token for Sigstore attestation signing
-      attestations: write # publish container build provenance attestation
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            os: ubuntu-24.04
+          - arch: arm64
+            os: ubuntu-24.04-arm
+    # Distinct matrix keys keep the tested digests separate from the downloaded files.
+    outputs:
+      amd64: ${{ steps.smoke.outputs.amd64 }}
+      arm64: ${{ steps.smoke.outputs.arm64 }}
     env:
+      ARCH: ${{ matrix.arch }}
+      TEST_TAG: opensui:release-test-${{ matrix.arch }}
       RELEASE_VERSION: ${{ needs.build-web-ui.outputs.version }}
-      RELEASE_TAG: ${{ needs.build-web-ui.outputs.tag }}
       RELEASE_COMMIT: ${{ needs.build-web-ui.outputs.commit }}
     steps:
       - name: Free disk space
@@ -753,89 +758,148 @@ jobs:
             /usr/local/share/codeql
           df -h /
 
-      - name: Checkout
+      - name: Checkout released commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           ref: ${{ needs.build-web-ui.outputs.commit }}
 
-      - name: Validate Docker Compose configuration
-        run: docker compose config --quiet
-
-      - name: Prepare container metadata
-        id: docker-meta
+      - name: Check build inputs
         shell: bash
         run: |
           set -euo pipefail
-          actual_commit=$(git rev-parse 'HEAD^{commit}')
-          if [[ "$actual_commit" != "$RELEASE_COMMIT" ]]; then
-            echo "::error::checked out commit $actual_commit does not match released commit $RELEASE_COMMIT"
-            exit 1
-          fi
-          if [[ "$RELEASE_VERSION" == *+* ]]; then
-            echo "::error::Docker tags cannot contain '+' build metadata in '$RELEASE_VERSION'"
-            exit 1
-          fi
-
-          image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          primary_tag="${image}:${RELEASE_TAG}"
-          delimiter="EOF_$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')"
-          {
-            echo "image=${image}"
-            echo "primary_tag=${primary_tag}"
-            echo "tags<<${delimiter}"
-            echo "${image}:${RELEASE_TAG}"
-            echo "${image}:${RELEASE_VERSION}"
-            # Avoid overwriting :latest when publishing a prerelease (e.g. v0.3.0-rc.1).
-            if [[ "$RELEASE_VERSION" != *-* ]]; then
-              echo "${image}:latest"
-            fi
-            echo "${delimiter}"
-            echo "labels<<${delimiter}"
-            echo "org.opencontainers.image.version=${RELEASE_VERSION}"
-            echo "org.opencontainers.image.revision=${RELEASE_COMMIT}"
-            echo "${delimiter}"
-          } >> "$GITHUB_OUTPUT"
+          test "$(git rev-parse 'HEAD^{commit}')" = "$RELEASE_COMMIT"
+          docker compose config --quiet
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Build OpenSUI Docker image for verification and release
+      # One archive carries both the loadable Docker manifest and the exact OCI
+      # blobs for the index. No registry credentials or staging pushes here.
+      - name: Build native image once
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          platforms: linux/amd64
-          load: true
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=docker,oci-mediatypes=true,dest=${{ runner.temp }}/image.tar
           push: false
           provenance: false
           sbom: false
-          tags: ${{ steps.docker-meta.outputs.tags }}
-          labels: ${{ steps.docker-meta.outputs.labels }}
+          tags: ${{ env.TEST_TAG }}
+          labels: |
+            org.opencontainers.image.version=${{ env.RELEASE_VERSION }}
+            org.opencontainers.image.revision=${{ env.RELEASE_COMMIT }}
 
-      - name: Run hardened Docker runtime smoke test
-        id: docker-smoke
+      - name: Verify image identity and run hardened Docker and Compose checks
+        id: smoke
         timeout-minutes: 10
         shell: bash
         env:
-          PRIMARY_TAG: ${{ steps.docker-meta.outputs.primary_tag }}
-          IMAGE_TAGS: ${{ steps.docker-meta.outputs.tags }}
+          DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           set -euo pipefail
-          tested_image_id=$(docker image inspect --format '{{.Id}}' "$PRIMARY_TAG")
-          if [[ ! "$tested_image_id" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "::error::unexpected local Docker image ID '$tested_image_id' for '$PRIMARY_TAG'"
-            exit 1
+          layout="$RUNNER_TEMP/docker-image"
+          mkdir "$layout"
+          tar -xf "$RUNNER_TEMP/image.tar" -C "$layout"
+          docker load --input "$RUNNER_TEMP/image.tar"
+          python3 scripts/release/docker_release.py native "$layout" "$ARCH" "$DIGEST" "$TEST_TAG"
+          scripts/ci/test-docker.sh --image "$TEST_TAG"
+          python3 scripts/release/docker_release.py native "$layout" "$ARCH" "$DIGEST" "$TEST_TAG"
+          echo "$ARCH=$DIGEST" >> "$GITHUB_OUTPUT"
+
+      - name: Upload smoke-tested image
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docker-image-${{ matrix.arch }}
+          path: ${{ runner.temp }}/docker-image/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  dry-run-docker:
+    name: Verify multi-platform image without registry access
+    needs: [build-web-ui, build-docker]
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      RELEASE_VERSION: ${{ needs.build-web-ui.outputs.version }}
+      RELEASE_COMMIT: ${{ needs.build-web-ui.outputs.commit }}
+      AMD64_DIGEST: ${{ needs.build-docker.outputs.amd64 }}
+      ARM64_DIGEST: ${{ needs.build-docker.outputs.arm64 }}
+    steps:
+      - name: Checkout released commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.build-web-ui.outputs.commit }}
+
+      - name: Download tested images
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: docker-image-*
+          path: ${{ runner.temp }}/images
+
+      - name: Verify both tested digests and assemble the OCI index
+        run: python3 scripts/release/docker_release.py assemble "$RUNNER_TEMP/images" "$RUNNER_TEMP/release"
+
+  publish-docker:
+    name: Publish verified multi-platform GHCR image
+    needs:
+      - build-web-ui
+      - build-docker
+      - publish-release
+    if: >-
+      ${{ !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+          needs.build-web-ui.result == 'success' && needs.build-docker.result == 'success' &&
+          needs.publish-release.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write # push release image and OCI provenance attestation to GHCR
+      id-token: write # mint GitHub OIDC token for Sigstore attestation signing
+      attestations: write # publish container build provenance attestation
+    env:
+      RELEASE_VERSION: ${{ needs.build-web-ui.outputs.version }}
+      RELEASE_TAG: ${{ needs.build-web-ui.outputs.tag }}
+      RELEASE_COMMIT: ${{ needs.build-web-ui.outputs.commit }}
+      AMD64_DIGEST: ${{ needs.build-docker.outputs.amd64 }}
+      ARM64_DIGEST: ${{ needs.build-docker.outputs.arm64 }}
+    steps:
+      - name: Checkout released commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.build-web-ui.outputs.commit }}
+          fetch-depth: 0
+
+      - name: Download tested images
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: docker-image-*
+          path: ${{ runner.temp }}/images
+
+      - name: Verify both tested digests and assemble the OCI index before login
+        id: index
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse 'HEAD^{commit}')" = "$RELEASE_COMMIT"
+          if ! command -v skopeo >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends skopeo
           fi
-          while IFS= read -r tag; do
-            [[ -n "$tag" ]] || continue
-            tag_id=$(docker image inspect --format '{{.Id}}' "$tag")
-            if [[ "$tag_id" != "$tested_image_id" ]]; then
-              echo "::error::tag '$tag' resolved to $tag_id instead of built image $tested_image_id"
-              exit 1
-            fi
-          done <<< "$IMAGE_TAGS"
-          scripts/ci/test-docker.sh --image "$PRIMARY_TAG"
-          echo "tested_image_id=${tested_image_id}" >> "$GITHUB_OUTPUT"
+          digest=$(python3 scripts/release/docker_release.py assemble "$RUNNER_TEMP/images" "$RUNNER_TEMP/release")
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Recheck tag target and main ancestry
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/release/verify-release-target.sh
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -844,50 +908,15 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
-      - name: Push smoke-tested OpenSUI Docker image to GHCR
+      - name: Publish the exact index and verify GHCR digests
         id: push
-        shell: bash
         env:
-          IMAGE_NAME: ${{ steps.docker-meta.outputs.image }}
-          IMAGE_TAGS: ${{ steps.docker-meta.outputs.tags }}
-          TESTED_IMAGE_ID: ${{ steps.docker-smoke.outputs.tested_image_id }}
-        run: |
-          set -euo pipefail
-          push_log=$(mktemp)
-          trap 'rm -f "$push_log"' EXIT
-          pushed_digest=""
-          while IFS= read -r tag; do
-            [[ -n "$tag" ]] || continue
-            current_id=$(docker image inspect --format '{{.Id}}' "$tag")
-            if [[ "$current_id" != "$TESTED_IMAGE_ID" ]]; then
-              echo "::error::local image ID for '$tag' changed from $TESTED_IMAGE_ID to $current_id before push"
-              exit 1
-            fi
-            docker push "$tag" 2>&1 | tee "$push_log"
-            tag_digest=$(tr '\r' '\n' < "$push_log" | grep -E 'digest:[[:space:]]+sha256:[0-9a-f]{64}' | grep -oE 'sha256:[0-9a-f]{64}' | tail -n 1 || true)
-            if [[ -z "$tag_digest" ]]; then
-              tag_digest=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$tag" | awk -v prefix="${IMAGE_NAME}@" 'index($0, prefix) == 1 { print substr($0, length(prefix) + 1); exit }')
-            fi
-            if [[ ! "$tag_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-              echo "::error::could not resolve pushed manifest digest for '$tag'"
-              exit 1
-            fi
-            if [[ -z "$pushed_digest" ]]; then
-              pushed_digest="$tag_digest"
-            elif [[ "$tag_digest" != "$pushed_digest" ]]; then
-              echo "::error::pushed digest mismatch for '$tag': got $tag_digest, expected $pushed_digest"
-              exit 1
-            fi
-          done <<< "$IMAGE_TAGS"
-          if [[ -z "$pushed_digest" ]]; then
-            echo "::error::no Docker image tags were pushed"
-            exit 1
-          fi
-          echo "digest=${pushed_digest}" >> "$GITHUB_OUTPUT"
+          INDEX_DIGEST: ${{ steps.index.outputs.digest }}
+        run: scripts/release/publish-docker.sh "$RUNNER_TEMP/release"
 
-      - name: Attest container image provenance
+      - name: Attest multi-platform index provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-name: ${{ steps.docker-meta.outputs.image }}
-          subject-digest: ${{ steps.push.outputs.digest }}
+          subject-name: ${{ steps.push.outputs.image }}
+          subject-digest: ${{ steps.index.outputs.digest }}
           push-to-registry: true

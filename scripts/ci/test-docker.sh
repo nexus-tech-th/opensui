@@ -6,6 +6,7 @@
 #
 # When --image (or OPENSUI_DOCKER_IMAGE) is omitted, this script builds the image
 # from the repository root into a temporary tag and removes that tag on exit.
+# Requires jq and Docker Compose with !reset and up --wait support.
 set -euo pipefail
 
 ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
@@ -18,6 +19,8 @@ CONTAINER_NAME=""
 BRIDGE_CONTAINER_NAME=""
 DATA_VOL=""
 HOME_VOL=""
+COMPOSE_PROJECT=""
+COMPOSE_STARTED=0
 
 usage() {
     cat <<'EOF'
@@ -47,9 +50,20 @@ dump_container_logs() {
     fi
 }
 
+# Explicit inputs keep local .env, compose overrides and COMPOSE_PROJECT_NAME
+# out of the smoke project, including on the error/interrupt cleanup path.
+smoke_compose() {
+    OPENSUI_SMOKE_IMAGE="$IMAGE_TAG" docker compose --env-file /dev/null \
+        --project-name "${COMPOSE_PROJECT:?}" \
+        -f "$ROOT_DIR/docker-compose.yml" -f "$ROOT_DIR/scripts/ci/docker-compose.smoke.yml" "$@"
+}
+
 cleanup() {
     local status=$?
     set +e
+    if ((COMPOSE_STARTED)); then
+        smoke_compose down --volumes --timeout 15 || status=1
+    fi
     if [[ -n "$CONTAINER_NAME" ]]; then
         docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
     fi
@@ -95,14 +109,17 @@ done
 need_command docker
 need_command curl
 need_command grep
+need_command jq
 need_command timeout
 
 docker info >/dev/null 2>&1 || fail "docker daemon is not reachable (check docker service/permissions)"
 
-docker compose config --quiet || fail "docker compose config validation failed"
+docker compose --env-file /dev/null -f "$ROOT_DIR/docker-compose.yml" config --quiet ||
+    fail "docker compose config validation failed"
 printf 'docker-smoke: docker compose config validated\n'
 
-SUFFIX="$$-$(date +%s)"
+SUFFIX=$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')
+[[ "$SUFFIX" =~ ^[a-f0-9]{24}$ ]] || fail "failed to create an isolated smoke project name"
 if [[ -z "$IMAGE_TAG" ]]; then
     IMAGE_TAG="opensui:ci-smoke-$SUFFIX"
     BUILT_IMAGE="$IMAGE_TAG"
@@ -114,6 +131,7 @@ else
         fail "docker image '$IMAGE_TAG' does not exist locally"
     printf 'docker-smoke: using existing image %s\n' "$IMAGE_TAG"
 fi
+image_id=$(docker image inspect -f '{{.Id}}' "$IMAGE_TAG")
 
 # Verify image metadata (non-root user, OCI labels, and healthcheck).
 image_meta=$(docker image inspect "$IMAGE_TAG" --format '{{.Config.User}}|{{index .Config.Labels "org.opencontainers.image.source"}}|{{index .Config.Labels "org.opencontainers.image.licenses"}}|{{if .Config.Healthcheck}}{{join .Config.Healthcheck.Test " "}}{{end}}') ||
@@ -136,7 +154,7 @@ docker volume create "$DATA_VOL" >/dev/null
 docker volume create "$HOME_VOL" >/dev/null
 
 # Phase 1: Default loopback CMD under exact docker-compose.yml hardening flags.
-docker run -d \
+docker run -d --pull never \
     --name "$CONTAINER_NAME" \
     --init \
     --read-only \
@@ -148,7 +166,7 @@ docker run -d \
     -e TMPDIR=/tmp \
     -v "$DATA_VOL:/data" \
     -v "$HOME_VOL:/home/opensui" \
-    "$IMAGE_TAG" >/dev/null
+    "$image_id" >/dev/null
 
 health_json=""
 for ((attempt = 0; attempt < 150; attempt++)); do
@@ -226,7 +244,7 @@ printf 'docker-smoke: graceful shutdown with --init passed (exit 0)\n'
 # reusing the persisted /data volume from Phase 1. Let Docker assign an ephemeral
 # loopback port to avoid a TOCTOU port race on the host.
 BRIDGE_CONTAINER_NAME="opensui-smoke-bridge-$SUFFIX"
-docker run -d \
+docker run -d --pull never \
     --name "$BRIDGE_CONTAINER_NAME" \
     --read-only \
     --cap-drop=ALL \
@@ -238,36 +256,38 @@ docker run -d \
     -p "127.0.0.1::4310" \
     -v "$DATA_VOL:/data" \
     -v "$HOME_VOL:/home/opensui" \
-    "$IMAGE_TAG" \
+    "$image_id" \
     serve --bind 0.0.0.0:4310 --allow-remote >/dev/null
 
-port_mapping=$(docker port "$BRIDGE_CONTAINER_NAME" 4310/tcp | head -n 1) ||
-    fail "failed to query Docker-assigned host port for bridge container"
-HOST_PORT=${port_mapping##*:}
-[[ "$HOST_PORT" =~ ^[0-9]+$ ]] || fail "unexpected docker port mapping: '$port_mapping'"
-
-host_health=""
-for ((attempt = 0; attempt < 150; attempt++)); do
-    running=$(docker inspect -f '{{.State.Running}}' "$BRIDGE_CONTAINER_NAME" 2>/dev/null || echo false)
-    if [[ "$running" != "true" ]]; then
-        dump_container_logs "$BRIDGE_CONTAINER_NAME"
-        fail "bridge container exited before /health became ready"
+check_host_endpoints() {
+    local container=$1 mapping url attempt running health="" html
+    mapping=$(docker port "$container" 4310/tcp) || fail "failed to query Docker-assigned host port"
+    [[ "$mapping" =~ ^127\.0\.0\.1:[0-9]+$ && "$mapping" != 127.0.0.1:5434 ]] ||
+        fail "unexpected docker port mapping: '$mapping'"
+    url="http://$mapping"
+    for ((attempt = 0; attempt < 150; attempt++)); do
+        running=$(docker inspect -f '{{.State.Running}}' "$container" 2>/dev/null || echo false)
+        if [[ "$running" != "true" ]]; then
+            dump_container_logs "$container"
+            fail "container exited before $url/health became ready"
+        fi
+        if health=$(curl --noproxy '*' -fsS --connect-timeout 1 --max-time 2 "$url/health" 2>/dev/null); then
+            break
+        fi
+        sleep 0.2
+    done
+    if ((attempt == 150)); then
+        dump_container_logs "$container"
+        fail "timed out waiting for $url/health"
     fi
-    if host_health=$(curl -fsS --connect-timeout 1 --max-time 2 "http://127.0.0.1:${HOST_PORT}/health" 2>/dev/null); then
-        break
-    fi
-    sleep 0.2
-done
-[[ -n "$host_health" ]] || {
-    dump_container_logs "$BRIDGE_CONTAINER_NAME"
-    fail "timed out waiting for host-published /health on 127.0.0.1:${HOST_PORT}"
+    grep -q '"status":"ok"' <<<"$health" || fail "unexpected host /health status"
+    grep -q '"service":"opensui-server"' <<<"$health" || fail "unexpected host /health service"
+    html=$(curl --noproxy '*' -fsS --connect-timeout 2 --max-time 5 "$url/") ||
+        fail "host GET $url/ failed"
+    grep -qi '<html' <<<"$html" || fail "host GET / did not return HTML"
+    grep -qE 'id="?root"?' <<<"$html" || fail "host GET / did not contain embedded Web UI root mount"
 }
-grep -q '"status":"ok"' <<<"$host_health" || fail "unexpected host /health payload: $host_health"
-
-host_root_html=$(curl -fsS --connect-timeout 2 --max-time 5 "http://127.0.0.1:${HOST_PORT}/") ||
-    fail "host GET http://127.0.0.1:${HOST_PORT}/ failed"
-grep -qi '<html' <<<"$host_root_html" || fail "host GET / did not return HTML"
-grep -qE 'id="?root"?' <<<"$host_root_html" || fail "host GET / did not contain embedded Web UI root mount"
+check_host_endpoints "$BRIDGE_CONTAINER_NAME"
 
 docker stop --time 10 "$BRIDGE_CONTAINER_NAME" >/dev/null ||
     fail "docker stop timed out on PID 1 bridge container without --init"
@@ -279,5 +299,39 @@ bridge_exit_code=$(docker inspect -f '{{.State.ExitCode}}' "$BRIDGE_CONTAINER_NA
 docker rm "$BRIDGE_CONTAINER_NAME" >/dev/null
 BRIDGE_CONTAINER_NAME=""
 printf 'docker-smoke: bridge mode, host Web UI reachability, and PID 1 SIGTERM shutdown passed\n'
+
+# Phase 3: Exercise the actual Compose service and its healthcheck. Never build,
+# pull, start the default project, or reuse its /data and /home/opensui volumes.
+COMPOSE_PROJECT="opensui-smoke-$SUFFIX"
+# Fail before creating (or removing) anything if a future change to the base
+# file or an older Compose version would reuse a host resource.
+smoke_compose config --format json | jq -e --arg project "$COMPOSE_PROJECT" --arg image "$IMAGE_TAG" '
+    .name == $project and
+    (.volumes | keys == ["opensui-data", "opensui-home"]) and
+    all(.volumes[]; (.name | startswith($project + "_")) and (.external | not)) and
+    (.networks | keys == ["default"]) and .networks.default.name == ($project + "_default") and
+    (.services.opensui |
+        .image == $image and .container_name == null and .network_mode == null and
+        ([.volumes[] | [.type, .source, .target]] | sort) ==
+            [["volume","opensui-data","/data"], ["volume","opensui-home","/home/opensui"]] and
+        (.ports | length == 1) and .ports[0].host_ip == "127.0.0.1" and
+        .ports[0].target == 4310 and (.ports[0].published // "") == "")
+' >/dev/null || fail "Compose override is not isolated"
+COMPOSE_STARTED=1
+smoke_compose up -d --no-build --no-deps --pull never --wait --wait-timeout 90 opensui
+compose_id=$(smoke_compose ps -q opensui)
+[[ -n "$compose_id" ]] || fail "Compose did not start opensui"
+docker inspect "$compose_id" | jq -e --arg id "$image_id" '
+    .[0] | .Image == $id and .State.Health.Status == "healthy" and
+    .HostConfig.Init and .HostConfig.ReadonlyRootfs and .HostConfig.CapDrop == ["ALL"]
+' >/dev/null || fail "unexpected Compose image, health or hardening"
+docker exec "$compose_id" grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/1/status ||
+    fail "Compose did not enforce no-new-privileges"
+[[ "$(docker exec "$compose_id" id -u)" == 10001 ]] || fail "unexpected Compose UID"
+docker exec "$compose_id" test -s /data/state.sqlite || fail "missing Compose database"
+check_host_endpoints "$compose_id"
+smoke_compose down --volumes --timeout 15
+COMPOSE_STARTED=0
+printf 'docker-smoke: isolated Compose startup, hardening, /health, Web UI and teardown passed\n'
 
 printf 'docker-smoke: all hardened container checks passed\n'
