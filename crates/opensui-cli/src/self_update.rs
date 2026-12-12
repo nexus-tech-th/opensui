@@ -792,8 +792,11 @@ pub fn binary_inside_cargo_target(path: &Path) -> bool {
         .any(|component| component.as_os_str() == "target")
 }
 
-pub fn remove_installed_binary(target: &Path, force: bool) -> Result<bool> {
-    if !target.exists() {
+#[cfg(windows)]
+mod windows_removal;
+
+fn check_binary_removal(target: &Path, force: bool) -> Result<bool> {
+    if !target.try_exists()? {
         return Ok(false);
     }
     if binary_inside_cargo_target(target) && !force {
@@ -811,12 +814,32 @@ pub fn remove_installed_binary(target: &Path, force: bool) -> Result<bool> {
             parent.display()
         );
     }
+    Ok(true)
+}
+
+/// Prepare before changing the service. Dropping the plan never removes the
+/// executable, even if the scheduler rejects the registration during cleanup.
+pub fn prepare_binary_removal(
+    target: &Path,
+    force: bool,
+) -> Result<impl FnOnce() -> Result<bool> + '_> {
+    let exists = check_binary_removal(target, force)?;
     #[cfg(windows)]
-    {
-        remove_binary_with_windows_delete_helper(target)
-    }
+    let target = exists
+        .then(|| windows_removal::Removal::prepare(target))
+        .transpose()?;
     #[cfg(not(windows))]
-    {
+    let target = exists.then_some(target);
+    Ok(move || {
+        let Some(target) = target else {
+            return Ok(false);
+        };
+        #[cfg(windows)]
+        {
+            target.remove()?;
+            Ok(true)
+        }
+        #[cfg(not(windows))]
         match std::fs::remove_file(target) {
             Ok(()) => Ok(true),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -827,90 +850,11 @@ pub fn remove_installed_binary(target: &Path, force: bool) -> Result<bool> {
                 )
             }),
         }
-    }
+    })
 }
 
-#[cfg(any(windows, test))]
-fn windows_delete_temp_path(target: &Path) -> Result<PathBuf> {
-    let parent = target
-        .parent()
-        .ok_or_else(|| anyhow!("binary path has no parent directory"))?;
-    let file_name = target
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| anyhow!("binary filename is invalid UTF-8"))?;
-    let random: u64 = rand::thread_rng().gen();
-    let candidate = parent.join(format!(
-        ".{file_name}.opensui-delete-{}-{random:016x}.old",
-        std::process::id()
-    ));
-    validate_windows_delete_helper_path(&candidate)?;
-    Ok(candidate)
-}
-
-#[cfg(any(windows, test))]
-fn validate_windows_delete_helper_path(path: &Path) -> Result<()> {
-    let value = path
-        .to_str()
-        .ok_or_else(|| anyhow!("Windows delete-helper path must be valid UTF-8"))?;
-    if value.is_empty()
-        || value.chars().any(|ch| {
-            ch.is_control() || matches!(ch, '"' | '&' | '<' | '>' | '|' | '%' | '!' | '^')
-        })
-    {
-        bail!("Windows delete-helper path must not contain quotes or cmd.exe metacharacters");
-    }
-    Ok(())
-}
-
-#[cfg(any(windows, test))]
-fn windows_delete_helper_command(renamed: &Path) -> Result<String> {
-    validate_windows_delete_helper_path(renamed)?;
-    let path = renamed
-        .to_str()
-        .ok_or_else(|| anyhow!("Windows delete-helper path must be valid UTF-8"))?;
-    Ok(format!("ping 127.0.0.1 -n 2 >NUL & del /F /Q \"{path}\""))
-}
-
-#[cfg(any(windows, test))]
-fn format_windows_delete_helper_raw_arg(helper_command: &str) -> Result<String> {
-    if helper_command.contains(['\0', '\r', '\n']) {
-        bail!("Windows delete-helper command must not contain NUL, CR, or LF characters");
-    }
-    Ok(format!("\"{helper_command}\""))
-}
-
-#[cfg(windows)]
-fn remove_binary_with_windows_delete_helper(target: &Path) -> Result<bool> {
-    let renamed = windows_delete_temp_path(target)?;
-    let helper_command = windows_delete_helper_command(&renamed)?;
-    let raw_helper_arg = format_windows_delete_helper_raw_arg(&helper_command)?;
-    std::fs::rename(target, &renamed).with_context(|| {
-        format!(
-            "rename running Windows executable {} aside to {}",
-            target.display(),
-            renamed.display()
-        )
-    })?;
-    let spawn_result = {
-        use std::os::windows::process::CommandExt;
-        std::process::Command::new("cmd.exe")
-            .arg("/D")
-            .arg("/S")
-            .arg("/C")
-            .raw_arg(raw_helper_arg)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .creation_flags(0x00000008 | 0x08000000)
-            .spawn()
-    };
-    if let Err(err) = spawn_result {
-        let _ = std::fs::rename(&renamed, target);
-        return Err(err)
-            .with_context(|| format!("spawn delayed delete helper for {}", renamed.display()));
-    }
-    Ok(true)
+pub fn remove_installed_binary(target: &Path, force: bool) -> Result<bool> {
+    prepare_binary_removal(target, force)?()
 }
 
 fn parent_writable(parent: &Path) -> Result<bool> {
@@ -938,9 +882,9 @@ fn parent_writable(parent: &Path) -> Result<bool> {
     }
 }
 
-pub fn purge_data_dir(data_dir: &Path) -> Result<bool> {
-    if !data_dir.exists() {
-        return Ok(false);
+pub fn validate_data_purge(data_dir: &Path) -> Result<Option<PathBuf>> {
+    if !data_dir.try_exists()? {
+        return Ok(None);
     }
     let metadata = std::fs::symlink_metadata(data_dir)
         .with_context(|| format!("inspect data directory {}", data_dir.display()))?;
@@ -1010,6 +954,14 @@ pub fn purge_data_dir(data_dir: &Path) -> Result<bool> {
             canonical.display()
         );
     }
+    Ok(Some(canonical))
+}
+
+pub fn purge_data_dir(data_dir: &Path) -> Result<bool> {
+    // Recheck the path and ownership markers immediately before deletion.
+    let Some(canonical) = validate_data_purge(data_dir)? else {
+        return Ok(false);
+    };
     std::fs::remove_dir_all(&canonical)
         .with_context(|| format!("purge OpenSUI data directory {}", canonical.display()))?;
     Ok(true)
@@ -1169,26 +1121,14 @@ mod tests {
     }
 
     #[test]
-    fn windows_delete_helper_is_delayed_minimal_and_rejects_cmd_metacharacters() {
-        let command = windows_delete_helper_command(Path::new("C:\\OpenSUI\\opensui.old")).unwrap();
-        assert_eq!(
-            command,
-            "ping 127.0.0.1 -n 2 >NUL & del /F /Q \"C:\\OpenSUI\\opensui.old\""
-        );
+    fn removal_preflight_preserves_development_and_unconfirmed_binaries() {
         let temp = tempfile::tempdir().unwrap();
-        let renamed = windows_delete_temp_path(&temp.path().join("opensui.exe")).unwrap();
-        assert!(renamed
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .starts_with(".opensui.exe.opensui-delete-"));
-        assert!(windows_delete_helper_command(&renamed).is_ok());
-        assert!(windows_delete_helper_command(Path::new("C:\\evil%path%\\opensui.old")).is_err());
-        assert!(windows_delete_helper_command(Path::new("C:\\evil&del\\opensui.old")).is_err());
-        let raw = format_windows_delete_helper_raw_arg(&command).unwrap();
-        assert!(raw.starts_with('"') && raw.ends_with('"'));
-        assert!(format_windows_delete_helper_raw_arg("ping\necho evil").is_err());
-        assert!(format_windows_delete_helper_raw_arg("ping\recho evil").is_err());
-        assert!(format_windows_delete_helper_raw_arg("ping\0evil").is_err());
+        let dev = temp.path().join("target");
+        std::fs::create_dir(&dev).unwrap();
+        let exe = dev.join("opensui.exe");
+        std::fs::write(&exe, b"test").unwrap();
+        assert!(prepare_binary_removal(&exe, false).is_err());
+        drop(prepare_binary_removal(&exe, true).unwrap());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"test");
     }
 }
