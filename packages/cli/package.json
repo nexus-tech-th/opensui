@@ -1,6 +1,6 @@
 {
   "name": "@opensui/cli",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "OpenSUI (水) native CLI launcher with verified release-binary download",
   "license": "MIT",
   "type": "module",
@@ -16,11 +16,11 @@
     "README.md"
   ],
   "optionalDependencies": {
-    "@opensui/cli-linux-x64": "0.2.1",
-    "@opensui/cli-linux-arm64": "0.2.1",
-    "@opensui/cli-darwin-arm64": "0.2.1",
-    "@opensui/cli-darwin-x64": "0.2.1",
-    "@opensui/cli-win32-x64": "0.2.1"
+    "@opensui/cli-linux-x64": "0.3.0",
+    "@opensui/cli-linux-arm64": "0.3.0",
+    "@opensui/cli-darwin-arm64": "0.3.0",
+    "@opensui/cli-darwin-x64": "0.3.0",
+    "@opensui/cli-win32-x64": "0.3.0"
   },
   "scripts": {
     "test": "node --test test/*.test.mjs"
