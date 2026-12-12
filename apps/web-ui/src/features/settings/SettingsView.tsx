@@ -11,6 +11,7 @@ import { hashForRoute, parseHashRoute, type SettingsCategory } from '../../lib/r
 import { cx } from '../../lib/utils';
 import { accessPolicyLabel, normalizeSandboxTier } from '../../lib/wire';
 import { useWorkspace } from '../../state/workspace';
+import { DesktopUpdatesCard } from './DesktopUpdatesCard';
 import { KnowledgeContextCard } from './KnowledgeContextCard';
 import { ProvidersHubCard } from './ProvidersHubCard';
 import { LineChannelsCard } from './LineChannelsCard';
@@ -147,6 +148,7 @@ function SettingsCategoryPanel({ category }: { category: SettingsCategory }) {
       <div className="grid grid-cols-[minmax(0,1fr)] items-start gap-3 lg:grid-cols-2">
         <ConnectionCard />
         <AppearanceCard />
+        <DesktopUpdatesCard />
       </div>
     );
   }

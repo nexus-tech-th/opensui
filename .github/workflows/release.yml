@@ -46,6 +46,8 @@ jobs:
       version: ${{ steps.release-meta.outputs.version }}
       tag: ${{ steps.release-meta.outputs.tag }}
       commit: ${{ steps.release-commit.outputs.commit }}
+      include_updater: ${{ steps.updater.outputs.enabled == 'true' }}
+      updater_public_key: ${{ steps.updater.outputs.public_key }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -86,6 +88,16 @@ jobs:
         run: |
           scripts/release/fetch-main.sh
           scripts/release/verify-tag-in-main.sh "$RELEASE_COMMIT" refs/remotes/origin/main
+
+      # Freeze the public verification key once, after the tag-in-main gate.
+      # Manual builds never enable the updater or need signing credentials.
+      - name: Resolve signed updater settings
+        id: updater
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          ENABLE_DESKTOP_UPDATER: ${{ vars.ENABLE_DESKTOP_UPDATER }}
+          OPENSUI_UPDATER_PUBLIC_KEY: ${{ vars.OPENSUI_UPDATER_PUBLIC_KEY }}
+        run: python3 scripts/release/desktop_updater.py configure
 
       - name: Setup pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -207,6 +219,7 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       BUNDLES: ${{ matrix.bundles }}
+      OPENSUI_UPDATER_PUBLIC_KEY: ${{ needs.build-web-ui.outputs.updater_public_key }}
       RELEASE_VERSION: ${{ needs.build-web-ui.outputs.version }}
     steps:
       - name: Checkout
@@ -274,23 +287,139 @@ jobs:
 
       - name: Validate desktop configuration
         shell: bash
-        run: pnpm --dir apps/desktop check
+        env:
+          INCLUDE_UPDATER: ${{ needs.build-web-ui.outputs.include_updater }}
+        run: |
+          if [[ "$INCLUDE_UPDATER" == true ]]; then
+            : "${OPENSUI_UPDATER_PUBLIC_KEY:?Missing desktop updater public key}"
+          fi
+          pnpm --dir apps/desktop check
 
+      - name: Select native desktop signing for a release tag
+        id: os-signing
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && runner.os != 'Linux'
+        shell: bash
+        env:
+          ENABLE_MACOS_SIGNING: ${{ vars.ENABLE_MACOS_SIGNING }}
+          ENABLE_WINDOWS_SIGNING: ${{ vars.ENABLE_WINDOWS_SIGNING }}
+        run: |
+          case "$RUNNER_OS" in
+            macOS) enabled=$ENABLE_MACOS_SIGNING ;;
+            Windows) enabled=$ENABLE_WINDOWS_SIGNING ;;
+            *) exit 1 ;;
+          esac
+          case "$enabled" in
+            true) echo 'enabled=true' >> "$GITHUB_OUTPUT" ;;
+            false|'') echo 'enabled=false' >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::Expected a signing switch of true, false or unset"; exit 1 ;;
+          esac
+
+      # Keep credentials out of beforeBuildCommand, pnpm install and Rust build scripts.
+      - name: Compile desktop before importing signing credentials
+        if: steps.os-signing.outputs.enabled == 'true'
+        shell: bash
+        run: pnpm --dir apps/desktop exec tauri build --no-bundle --target "$TARGET" --config src-tauri/tauri.sidecar.conf.json
+
+      - name: Prepare temporary Developer ID keychain and notarization key
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && runner.os == 'macOS' && steps.os-signing.outputs.enabled == 'true'
+        shell: bash
+        env:
+          MACOS_CERTIFICATE_SHA1: ${{ vars.MACOS_CERTIFICATE_SHA1 }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_API_KEY: ${{ vars.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ vars.APPLE_API_ISSUER }}
+        run: python3 scripts/release/sign_macos.py prepare
+
+      - name: Sign Windows sidecar and bundle NSIS with a temporary Authenticode key
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && runner.os == 'Windows' && steps.os-signing.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE_SHA1: ${{ vars.WINDOWS_CERTIFICATE_SHA1 }}
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: scripts/release/Sign-DesktopWindows.ps1 -Phase Prepare
+
+      # The compile and bundle commands inherit the same public key. Only
+      # stage-release signs updater artifacts, after native packaging and checks.
       - name: Build Tauri desktop bundles
+        # Signed Windows bundling runs above during the temporary user key's lifetime.
+        if: runner.os != 'Windows' || steps.os-signing.outputs.enabled != 'true'
         shell: bash
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
-        run: pnpm --dir apps/desktop exec tauri build --bundles "$BUNDLES" --target "$TARGET" --config src-tauri/tauri.sidecar.conf.json
+          OS_SIGNING: ${{ steps.os-signing.outputs.enabled }}
+          MACOS_KEY_ID: ${{ runner.os == 'macOS' && steps.os-signing.outputs.enabled == 'true' && vars.APPLE_API_KEY || '' }}
+          MACOS_ISSUER: ${{ runner.os == 'macOS' && steps.os-signing.outputs.enabled == 'true' && vars.APPLE_API_ISSUER || '' }}
+        run: |
+          command=build
+          config=(--config src-tauri/tauri.sidecar.conf.json)
+          if [[ "$OS_SIGNING" == true ]]; then
+            command=bundle
+            config+=(--config "$RUNNER_TEMP/opensui-signing/tauri.signing.json")
+            if [[ "$RUNNER_OS" == macOS ]]; then
+              export APPLE_API_KEY="$MACOS_KEY_ID" APPLE_API_ISSUER="$MACOS_ISSUER"
+              export APPLE_API_KEY_PATH="$RUNNER_TEMP/opensui-signing/AuthKey.p8"
+            fi
+          fi
+          pnpm --dir apps/desktop exec tauri "$command" --bundles "$BUNDLES" --target "$TARGET" "${config[@]}"
+
+      - name: Ensure temporary Authenticode identity and intermediates are removed
+        if: always() && runner.os == 'Windows' && steps.os-signing.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE_SHA1: ${{ vars.WINDOWS_CERTIFICATE_SHA1 }}
+        run: scripts/release/Sign-DesktopWindows.ps1 -Phase Cleanup
+
+      - name: Verify Authenticode on NSIS installer and embedded host and sidecar
+        if: runner.os == 'Windows' && steps.os-signing.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE_SHA1: ${{ vars.WINDOWS_CERTIFICATE_SHA1 }}
+        run: scripts/release/Sign-DesktopWindows.ps1 -Phase Verify
+
+      - name: Verify notarized macOS app and nested executables
+        if: runner.os == 'macOS' && steps.os-signing.outputs.enabled == 'true'
+        shell: bash
+        env:
+          MACOS_CERTIFICATE_SHA1: ${{ vars.MACOS_CERTIFICATE_SHA1 }}
+        run: python3 scripts/release/sign_macos.py verify-app
 
       - name: Package Unix desktop artifacts
         if: runner.os != 'Windows'
         shell: bash
         run: scripts/release/package-desktop-unix.sh "apps/desktop/src-tauri/target/${TARGET}/release/bundle" "$TARGET" "$RELEASE_VERSION" dist
 
+      # The project's DMG is built separately from the updater's .app.tar.gz.
+      - name: Sign, notarize, staple and verify the macOS DMG
+        if: runner.os == 'macOS' && steps.os-signing.outputs.enabled == 'true'
+        shell: bash
+        env:
+          MACOS_CERTIFICATE_SHA1: ${{ vars.MACOS_CERTIFICATE_SHA1 }}
+          APPLE_API_KEY: ${{ vars.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ vars.APPLE_API_ISSUER }}
+        run: python3 scripts/release/sign_macos.py sign-dmg
+
+      - name: Remove temporary Developer ID keychain and notarization key
+        if: always() && runner.os == 'macOS' && steps.os-signing.outputs.enabled == 'true'
+        shell: bash
+        run: python3 scripts/release/sign_macos.py cleanup
+
       - name: Package Windows desktop artifact
         if: runner.os == 'Windows'
         shell: pwsh
         run: scripts/release/Package-DesktopWindows.ps1 -BundleDir "apps\desktop\src-tauri\target\${env:TARGET}\release\bundle\nsis" -Target "${env:TARGET}" -Version "${env:RELEASE_VERSION}" -DistDir dist -SidecarPath "apps\desktop\src-tauri\binaries\opensui-${env:TARGET}.exe"
+
+      - name: Archive final verified app for the signed updater
+        if: runner.os == 'macOS' && needs.build-web-ui.outputs.include_updater == 'true'
+        run: python3 scripts/release/desktop_updater.py archive-app --assets-dir dist
+
+      - name: Verify the archived app and stapled ticket before updater signing
+        if: runner.os == 'macOS' && steps.os-signing.outputs.enabled == 'true' && needs.build-web-ui.outputs.include_updater == 'true'
+        env:
+          MACOS_CERTIFICATE_SHA1: ${{ vars.MACOS_CERTIFICATE_SHA1 }}
+        run: python3 scripts/release/sign_macos.py verify-archive
 
       - name: Upload desktop artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -322,6 +451,8 @@ jobs:
       RELEASE_VERSION: ${{ needs.build-web-ui.outputs.version }}
       RELEASE_TAG: ${{ needs.build-web-ui.outputs.tag }}
       INCLUDE_DESKTOP: ${{ needs.build-desktop.result == 'success' }}
+      INCLUDE_UPDATER: ${{ needs.build-web-ui.outputs.include_updater }}
+      OPENSUI_UPDATER_PUBLIC_KEY: ${{ needs.build-web-ui.outputs.updater_public_key }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -353,6 +484,33 @@ jobs:
             echo "include_desktop=$INCLUDE_DESKTOP"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Set up pnpm for the pinned Tauri signer
+        if: env.INCLUDE_UPDATER == 'true'
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10.13.1
+          run_install: false
+
+      - name: Set up Node for the pinned Tauri signer
+        if: env.INCLUDE_UPDATER == 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Install pinned Tauri signer
+        if: env.INCLUDE_UPDATER == 'true'
+        run: pnpm --dir apps/desktop install --frozen-lockfile --ignore-scripts
+
+      # Only sign the final packaged bytes. No private updater key in Tauri
+      # builds, package installation, pull requests, dry runs or publishing.
+      - name: Sign desktop update packages and generate latest.json
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && env.INCLUDE_UPDATER == 'true'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: python3 scripts/release/desktop_updater.py sign
+
       - name: Validate artifacts and generate SHA256SUMS.txt
         shell: bash
         run: |
@@ -364,6 +522,9 @@ jobs:
           )
           if [[ "$INCLUDE_DESKTOP" == true ]]; then
             validation_args+=(--include-desktop)
+          fi
+          if [[ "$INCLUDE_UPDATER" == true ]]; then
+            validation_args+=(--include-updater)
           fi
           python3 scripts/release/validate_release_assets.py "${validation_args[@]}"
           (cd release-assets && sha256sum --check SHA256SUMS.txt)
@@ -628,6 +789,8 @@ jobs:
       RELEASE_TAG: ${{ needs.stage-release.outputs.tag }}
       INCLUDE_DESKTOP: ${{ needs.stage-release.outputs.include_desktop }}
       RELEASE_COMMIT: ${{ needs.build-web-ui.outputs.commit }}
+      INCLUDE_UPDATER: ${{ needs.build-web-ui.outputs.include_updater }}
+      OPENSUI_UPDATER_PUBLIC_KEY: ${{ needs.build-web-ui.outputs.updater_public_key }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -641,6 +804,13 @@ jobs:
         with:
           name: canonical-release-assets
           path: release-assets
+
+      - name: Set up Node for updater signature verification
+        if: env.INCLUDE_UPDATER == 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
 
       - name: Create draft, upload exact assets, verify, then publish
         shell: bash
@@ -709,7 +879,7 @@ jobs:
 
   publish-npm:
     name: Publish npm packages
-    needs: [build-web-ui, publish-release, post-publish-verify]
+    needs: [build-web-ui, render-homebrew, publish-release, post-publish-verify]
     if: >-
       ${{ success() && github.repository == 'nexus-tech-th/opensui' &&
           github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
@@ -722,6 +892,7 @@ jobs:
     with:
       tag: ${{ needs.build-web-ui.outputs.tag }}
       commit: ${{ needs.build-web-ui.outputs.commit }}
+      manifest_digest: ${{ needs.render-homebrew.outputs.manifest_digest }}
       publish: true
 
   build-docker:

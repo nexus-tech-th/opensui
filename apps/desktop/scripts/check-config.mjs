@@ -158,6 +158,10 @@ function validateDesktopContract() {
     for (const required of ['http://127.0.0.1:4310', 'ws://127.0.0.1:4310', 'http://127.0.0.1:5173', 'ws://127.0.0.1:5173', 'ipc:', 'http://ipc.localhost']) {
       if (!csp.includes(required)) fail(`app.security.csp does not allow required daemon/IPC source ${required}`);
     }
+    const connect = csp.split(';').find((rule) => rule.trim().startsWith('connect-src '));
+    if (!connect || /https:|github\.com|githubusercontent\.com|\*/i.test(connect)) {
+      fail('keep release traffic in Rust and connect-src limited to local daemon and IPC sources');
+    }
   }
 
   if (config.bundle?.externalBin !== undefined && config.bundle?.externalBin !== null) {
@@ -184,8 +188,12 @@ function validateCapabilityContract() {
   if (!Array.isArray(capability.permissions)) {
     fail('capability.permissions must be an array');
   } else {
-    for (const permission of capability.permissions) {
+    for (const entry of capability.permissions) {
+      const permission = typeof entry === 'string' ? entry : entry?.identifier;
       if (typeof permission !== 'string') continue;
+      if (permission.startsWith('updater:') || permission === 'process:allow-restart') {
+        fail(`desktop_update must remain the only way to update and restart from the UI, found ${permission}`);
+      }
       if (permission === 'core:default' || permission.endsWith(':default') || permission.includes('*')) {
         fail(`over-broad capability permission ${permission}`);
       }

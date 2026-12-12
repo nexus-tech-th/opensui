@@ -299,6 +299,15 @@ jobs:
       - name: Test MCP stdio provisioning script
         run: scripts/test-provision-mcp-stdio.sh
 
+      - name: Set up pnpm for disposable updater signature tests
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10.13.1
+          run_install: false
+
+      - name: Install the pinned Tauri CLI for release tests
+        run: pnpm --dir apps/desktop install --frozen-lockfile --ignore-scripts
+
       - name: Test release asset validator
         run: python3 -m unittest discover -s scripts/release -p 'test_*.py' -v
 
@@ -471,6 +480,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Test Authenticode chain handling in disposable memory stores
+        if: matrix.os == 'windows-2022'
+        shell: pwsh
+        run: scripts/release/Test-DesktopWindowsSigning.ps1
 
       - name: Install pinned Rust toolchain
         shell: bash

@@ -9,6 +9,9 @@ on:
       commit:
         type: string
         required: true
+      manifest_digest:
+        type: string
+        required: true
       publish:
         type: boolean
         required: true
@@ -57,11 +60,13 @@ jobs:
           node-version: 24
           package-manager-cache: false
 
-      - name: Verify tag, published checksums and CLI build attestations
+      - name: Verify tag, published checksums, updater signatures and CLI build attestations
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
           EXPECTED_COMMIT: ${{ inputs.commit }}
+          MANIFEST_DIGEST: ${{ inputs.manifest_digest }}
+          OPENSUI_UPDATER_PUBLIC_KEY: ${{ vars.OPENSUI_UPDATER_PUBLIC_KEY }}
         run: python3 scripts/release/distribution_assets.py npm
 
       - name: Generate and pack five native packages and the exact tagged launcher

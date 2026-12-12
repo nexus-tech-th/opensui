@@ -13,14 +13,15 @@ manifest again. Neither check rewrites it.
 
 ## Homebrew
 
-1. Initialize the public `nexus-tech-th/homebrew-tap` repository with a `main`
-   branch. A README is enough. Allow the publishing identity to commit to
-   `main` under the tap's branch rules.
+1. Confirm that the publishing identity can commit to `main` under the branch
+   rules of the [public Homebrew tap](https://github.com/nexus-tech-th/homebrew-tap).
 2. In the OpenSUI `homebrew` environment, restrict deployments to release
    tags and store `HOMEBREW_TAP_TOKEN`. Use an expiring fine-grained token for
    **only** `nexus-tech-th/homebrew-tap` with **Contents: read and write**.
 3. Set `ENABLE_HOMEBREW_PUBLISH=true`. A successful stable tag run compares
-   the latest public checksum manifest with the one used for rendering.
+   the latest public checksum manifest with the one used for rendering and
+   checks that its entries match the complete published asset list. Only the
+   manifest is downloaded from the release, including for signed updates.
    It checks both artifact files against a fresh render and commits only
    `Formula/opensui.rb` and `Casks/opensui.rb` together. Identical files need
    no change. A newer, unparseable or conflicting same-version file blocks
@@ -46,11 +47,21 @@ credentials. A failed OIDC exchange stops publication.
 
 Run **Publish npm from a GitHub Release** on `main` with the latest published
 stable tag, for example `v0.3.0`. Leave **publish** unchecked. The workflow
-checks main ancestry, all ten assets against the published manifest and
-each CLI archive's release-workflow attestation against the tag and commit.
+checks main ancestry, every asset against the published manifest and each
+CLI archive's release-workflow attestation against the tag and commit.
 It packages the tagged launcher without rebuilding binaries. The dry run
 saves six tarballs as a one-day `npm-packages-<attempt>` artifact without
 requesting OIDC or invoking `npm publish`.
+
+The published filenames must match one of two complete sets, each with
+`SHA256SUMS.txt`. Ordinary releases have five CLI archives and five desktop
+installers. [Signed updater releases](../DESKTOP_UPDATER.md) add two macOS
+app archives, five detached signatures and `latest.json`. For those releases,
+the pack job verifies the archives, feed, signatures and signed filenames and
+versions using only the repository variable `OPENSUI_UPDATER_PUBLIC_KEY`.
+Keep the matching public key available for retries. The current updater
+enable switch has no effect on repacking an existing release. Automatic tag
+runs also require the exact manifest digest recorded during Homebrew rendering.
 
 ### One-time setup
 
@@ -110,8 +121,12 @@ requesting OIDC or invoking `npm publish`.
 Set `ENABLE_NPM_PUBLISH=true` to enable future tag releases and permit manual
 publishing. For an existing release, repeat the manual run with **publish**
 checked. Review the verification results before approving the `npm` deployment.
-The job rechecks the tag and release asset IDs after approval and validates
-all six SHA-512 digests and public registry entries before publishing.
+
+The job rechecks the tag and every published filename and asset ID after
+approval. Removing the updater files, replacing an asset or swapping names
+blocks publication. The job validates all six SHA-512 digests and public
+registry entries before publishing.
+
 Native packages go first and the launcher goes last. Stable versions advance
 `latest` and tag prereleases advance `next`. For each pending package the
 version must outrank both the current dist-tag and earlier versions in that
@@ -124,4 +139,8 @@ before any publish. Inspect failures before retrying and never replace a
 release asset or move a tag to recover a package publication. Disable either
 channel by clearing its enable variable.
 
-Run the offline checks with `python3 -m unittest discover -s scripts/release -p 'test_distribution.py' -v`.
+With the locked desktop dependencies installed, run
+`python3 -m unittest discover -s scripts/release -p 'test_*.py' -v`.
+The integration tests use a disposable Tauri key, local installer fixtures
+and simulated publication commands. PowerShell 7.1 or later on PATH enables
+the Windows script checks.

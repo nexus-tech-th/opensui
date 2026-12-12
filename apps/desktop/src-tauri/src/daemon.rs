@@ -832,7 +832,7 @@ fn adoption_proof_mac(daemon_token: &str, nonce: &str) -> HmacSha256 {
 }
 
 #[cfg(test)]
-fn adoption_proof_hex(daemon_token: &str, nonce: &str) -> String {
+pub(crate) fn adoption_proof_hex(daemon_token: &str, nonce: &str) -> String {
     hex_encode(
         &adoption_proof_mac(daemon_token, nonce)
             .finalize()
