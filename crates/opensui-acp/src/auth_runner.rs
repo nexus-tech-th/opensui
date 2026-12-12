@@ -321,11 +321,15 @@ impl ProviderAuthManager {
         }
         #[cfg(unix)]
         command.process_group(0);
+        #[cfg(windows)]
+        let (mut child, windows_job) = opensui_sandbox::spawn_in_windows_job(&mut command)
+            .map_err(|err| {
+                ProviderAuthError::StartFailed(format!("failed to spawn {program}: {err}"))
+            })?;
+        #[cfg(not(windows))]
         let mut child = command.spawn().map_err(|err| {
             ProviderAuthError::StartFailed(format!("failed to spawn {program}: {err}"))
         })?;
-        #[cfg(windows)]
-        let windows_job = opensui_sandbox::WindowsJobGuard::attach_child(&child);
         let stdout = child.stdout.take().ok_or_else(|| {
             ProviderAuthError::StartFailed("provider login stdout was not piped".into())
         })?;
@@ -1103,11 +1107,13 @@ async fn run_bounded_command_with_home(
     }
     #[cfg(unix)]
     command.process_group(0);
+    #[cfg(windows)]
+    let (mut child, windows_job) = opensui_sandbox::spawn_in_windows_job(&mut command)
+        .map_err(|err| format!("spawn failed: {err}"))?;
+    #[cfg(not(windows))]
     let mut child = command
         .spawn()
         .map_err(|err| format!("spawn failed: {err}"))?;
-    #[cfg(windows)]
-    let windows_job = opensui_sandbox::WindowsJobGuard::attach_child(&child);
     let stdout = child
         .stdout
         .take()
@@ -1141,7 +1147,7 @@ async fn run_bounded_command_with_home(
             #[cfg(windows)]
             {
                 let _ =
-                    opensui_sandbox::terminate_windows_child_tree(windows_job.as_ref(), child.id());
+                    opensui_sandbox::terminate_windows_child_tree(Some(&windows_job), child.id());
             }
             #[cfg(not(windows))]
             {
@@ -1280,7 +1286,7 @@ async fn append_output_line(state: &Arc<AsyncMutex<AuthSessionState>>, line: &st
 async fn monitor_login_child(
     mut child: Child,
     child_pgid: u32,
-    #[cfg(windows)] windows_job: Option<opensui_sandbox::WindowsJobGuard>,
+    #[cfg(windows)] windows_job: opensui_sandbox::WindowsJobGuard,
     cancel_rx: oneshot::Receiver<ProviderAuthSessionStatus>,
     done_tx: watch::Sender<bool>,
     expires_at: DateTime<Utc>,
@@ -1311,7 +1317,7 @@ async fn monitor_login_child(
             #[cfg(windows)]
             {
                 let _ = opensui_sandbox::terminate_windows_child_tree(
-                    windows_job.as_ref(),
+                    Some(&windows_job),
                     child.id().or((child_pgid != 0).then_some(child_pgid)),
                 );
             }

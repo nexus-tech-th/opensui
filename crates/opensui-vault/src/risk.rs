@@ -955,6 +955,17 @@ fn is_catastrophic_target(arg: &str) -> bool {
         "%systemdrive%%homepath%",
         "%homepath%",
         "%allusersprofile%",
+        "!userprofile!",
+        "!systemdrive!",
+        "!systemroot!",
+        "!windir!",
+        "!programfiles!",
+        "!programdata!",
+        "!homedrive!",
+        "!homedrive!!homepath!",
+        "!systemdrive!!homepath!",
+        "!homepath!",
+        "!allusersprofile!",
         "$env:userprofile",
         "$env:systemdrive",
         "$env:systemroot",
@@ -1359,6 +1370,13 @@ fn inspect_nested_shells(words: &[ShellWord]) -> NestedShellInspection {
                         .push(("nested cmd shell payload", payload, false));
                     extracted = true;
                     break;
+                } else if flag == "/v:on" {
+                    out.gates.push((
+                        RiskLevel::RequireApproval,
+                        "cmd delayed expansion (/v:on) requires review",
+                    ));
+                    cursor += 1;
+                    continue;
                 } else if matches!(
                     flag,
                     "/d" | "/s"
@@ -1369,7 +1387,6 @@ fn inspect_nested_shells(words: &[ShellWord]) -> NestedShellInspection {
                         | "/e:off"
                         | "/f:on"
                         | "/f:off"
-                        | "/v:on"
                         | "/v:off"
                 ) || flag.starts_with("/t:")
                 {
@@ -1387,6 +1404,18 @@ fn inspect_nested_shells(words: &[ShellWord]) -> NestedShellInspection {
                 out.gates.push((
                     RiskLevel::RequireApproval,
                     "interactive cmd shell invocation requires review",
+                ));
+            }
+        }
+        if executable == "setlocal" {
+            let enables_delayed = words[index + 1..]
+                .iter()
+                .take_while(|candidate| candidate.segment == word.segment)
+                .any(|candidate| candidate.text == "enabledelayedexpansion");
+            if enables_delayed {
+                out.gates.push((
+                    RiskLevel::RequireApproval,
+                    "cmd delayed expansion (setlocal EnableDelayedExpansion) requires review",
                 ));
             }
         }
@@ -1514,12 +1543,26 @@ fn inspect_nested_shells(words: &[ShellWord]) -> NestedShellInspection {
 fn is_dynamic_command_word(word: &str) -> bool {
     // Shell parameter expansion cannot be resolved by a deterministic static
     // classifier. Treat positional/special parameters as dynamic too, not only
-    // alphabetic variable names, including Windows `%VAR%` expansion.
+    // alphabetic variable names, including Windows `%VAR%` and delayed `!VAR!` expansion.
     if word.contains('$') || word.contains('`') {
         return true;
     }
     if let Some((_, after_first)) = word.split_once('%') {
-        return after_first.contains('%');
+        if after_first.contains('%') {
+            return true;
+        }
+    }
+    if let Some((_, after_first)) = word.split_once('!') {
+        if let Some((var, _)) = after_first.split_once('!') {
+            if !var.is_empty()
+                && var.chars().all(|ch| {
+                    ch.is_ascii_alphanumeric()
+                        || matches!(ch, '_' | '(' | ')' | '~' | ':' | '=' | '-')
+                })
+            {
+                return true;
+            }
+        }
     }
     false
 }
@@ -1956,8 +1999,43 @@ mod tests {
         );
         assert_eq!(dynamic_var_rmdir.risk_level, RiskLevel::RequireApproval);
 
+        let delayed_catastrophic = CommandRiskClassifier::classify(
+            "cmd /v:on /c rmdir /s /q !USERPROFILE!",
+            SandboxTier::Tier0LocalTrusted,
+            &reg,
+        );
+        assert_eq!(delayed_catastrophic.risk_level, RiskLevel::Deny);
+
+        let delayed_registry_catastrophic = CommandRiskClassifier::classify(
+            "cmd /c rmdir /s /q !USERPROFILE!",
+            SandboxTier::Tier0LocalTrusted,
+            &reg,
+        );
+        assert_eq!(delayed_registry_catastrophic.risk_level, RiskLevel::Deny);
+
+        let delayed_dynamic = CommandRiskClassifier::classify(
+            "cmd /v:on /c rmdir /s /q !CUSTOM_TARGET!",
+            SandboxTier::Tier0LocalTrusted,
+            &reg,
+        );
+        assert_eq!(delayed_dynamic.risk_level, RiskLevel::RequireApproval);
+
+        let setlocal_delayed = CommandRiskClassifier::classify(
+            "cmd /c setlocal EnableDelayedExpansion && rmdir /s /q !CUSTOM_TARGET!",
+            SandboxTier::Tier0LocalTrusted,
+            &reg,
+        );
+        assert_eq!(setlocal_delayed.risk_level, RiskLevel::RequireApproval);
+
         let benign_cmd =
             CommandRiskClassifier::classify("cmd /c echo ok", SandboxTier::Tier0LocalTrusted, &reg);
         assert_eq!(benign_cmd.risk_level, RiskLevel::AllowWithAudit);
+
+        let benign_bangs = CommandRiskClassifier::classify(
+            "cmd /c echo hello!!",
+            SandboxTier::Tier0LocalTrusted,
+            &reg,
+        );
+        assert_eq!(benign_bangs.risk_level, RiskLevel::AllowWithAudit);
     }
 }

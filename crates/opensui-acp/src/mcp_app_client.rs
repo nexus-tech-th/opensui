@@ -1645,10 +1645,10 @@ impl StdioMcpSession {
             process.pre_exec(apply_stdio_process_limits);
         }
         deadline.remaining()?;
-        let spawned = process.spawn();
+        let spawned = ProcessGroupSupervisor::spawn(&mut process);
         #[cfg(target_os = "linux")]
         drop(credential_fd);
-        let child = spawned.map_err(|err| {
+        let mut process_group = spawned.map_err(|err| {
             transport_error(
                 redaction,
                 format!(
@@ -1656,7 +1656,6 @@ impl StdioMcpSession {
                 ),
             )
         })?;
-        let mut process_group = ProcessGroupSupervisor::new(child);
         let stdin =
             process_group.child_mut().stdin.take().ok_or_else(|| {
                 transport_error(redaction, "stdio child stdin pipe was unavailable")
@@ -2221,8 +2220,7 @@ while :; do sleep 1; done
             .kill_on_drop(true);
         #[cfg(unix)]
         command.process_group(0);
-        let child = command.spawn().unwrap();
-        let mut supervisor = ProcessGroupSupervisor::new(child);
+        let mut supervisor = ProcessGroupSupervisor::spawn(&mut command).unwrap();
         for _ in 0..20 {
             if pid_path.exists() {
                 break;

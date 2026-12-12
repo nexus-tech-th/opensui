@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use tokio::process::Child;
+use tokio::process::{Child, Command};
 
 /// Owns a child process and the process group it created. The leader is never
 /// reaped before group termination; after a successful reap no signal is ever
@@ -8,20 +8,22 @@ use tokio::process::Child;
 pub(crate) struct ProcessGroupSupervisor {
     child: Option<Child>,
     #[cfg(windows)]
-    windows_job: Option<opensui_sandbox::WindowsJobGuard>,
+    windows_job: opensui_sandbox::WindowsJobGuard,
     reaped: bool,
 }
 
 impl ProcessGroupSupervisor {
-    pub(crate) fn new(child: Child) -> Self {
+    pub(crate) fn spawn(command: &mut Command) -> std::io::Result<Self> {
         #[cfg(windows)]
-        let windows_job = opensui_sandbox::WindowsJobGuard::attach_child(&child);
-        Self {
+        let (child, windows_job) = opensui_sandbox::spawn_in_windows_job(command)?;
+        #[cfg(not(windows))]
+        let child = command.spawn()?;
+        Ok(Self {
             child: Some(child),
             #[cfg(windows)]
             windows_job,
             reaped: false,
-        }
+        })
     }
 
     pub(crate) fn child_mut(&mut self) -> &mut Child {
@@ -68,7 +70,7 @@ impl ProcessGroupSupervisor {
         #[cfg(windows)]
         {
             let _ = opensui_sandbox::terminate_windows_child_tree(
-                self.windows_job.as_ref(),
+                Some(&self.windows_job),
                 self.child.as_ref().and_then(Child::id),
             );
         }

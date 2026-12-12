@@ -5533,11 +5533,17 @@ async fn delegated_node_crash_midflight_is_crash_consistent() {
         driver.abort();
         let _ = driver.await;
 
+        // Inspect all crash-consistency tables from a single BEGIN IMMEDIATE transaction.
+        // Aborting a tokio task mid-commit can leave sqlx's background SqliteWorker thread
+        // finishing an already-submitted COMMIT or ROLLBACK; BEGIN IMMEDIATE waits for that
+        // in-flight transaction to quiesce and guarantees every SELECT observes one atomic
+        // SQLite snapshot rather than straddling a commit boundary across two pool queries.
+        let mut verify_tx = db.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
         let node_status: String = sqlx::query_scalar(
             "SELECT json_extract(checkpoint_json,'$.node_states.work.status') FROM playbook_runs WHERE id=?",
         )
         .bind(&run_id)
-        .fetch_one(db.pool())
+        .fetch_one(&mut *verify_tx)
         .await
         .unwrap();
         let step_key = format!("{run_id}:work:1");
@@ -5546,7 +5552,7 @@ async fn delegated_node_crash_midflight_is_crash_consistent() {
         )
         .bind(&parent.id)
         .bind(&step_key)
-        .fetch_all(db.pool())
+        .fetch_all(&mut *verify_tx)
         .await
         .unwrap();
         if tasks.is_empty() {
@@ -5563,14 +5569,14 @@ async fn delegated_node_crash_midflight_is_crash_consistent() {
                 let thread_exists: i64 =
                     sqlx::query_scalar("SELECT COUNT(*) FROM threads WHERE id=?")
                         .bind(child_thread_id)
-                        .fetch_one(db.pool())
+                        .fetch_one(&mut *verify_tx)
                         .await
                         .unwrap();
                 let intent_exists: i64 = sqlx::query_scalar(
                     "SELECT COUNT(*) FROM outbox_effects WHERE kind='START_TURN' AND json_extract(payload_json,'$.delegated_task_id')=?",
                 )
                 .bind(task_id)
-                .fetch_one(db.pool())
+                .fetch_one(&mut *verify_tx)
                 .await
                 .unwrap();
                 assert_eq!(
@@ -5583,6 +5589,7 @@ async fn delegated_node_crash_midflight_is_crash_consistent() {
                 );
             }
         }
+        verify_tx.rollback().await.unwrap();
     }
 }
 

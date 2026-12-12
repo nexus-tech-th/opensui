@@ -740,11 +740,11 @@ pub(crate) fn kill_child_process_group(_child: &Child) {}
 
 fn terminate_child_process_tree(
     child: &Child,
-    #[cfg(windows)] windows_job: Option<&opensui_sandbox::WindowsJobGuard>,
+    #[cfg(windows)] windows_job: &opensui_sandbox::WindowsJobGuard,
 ) -> bool {
     #[cfg(windows)]
     {
-        opensui_sandbox::terminate_windows_child_tree(windows_job, child.id())
+        opensui_sandbox::terminate_windows_child_tree(Some(windows_job), child.id())
     }
     #[cfg(not(windows))]
     {
@@ -781,7 +781,7 @@ enum AcpWriterMessage {
 struct AcpConnection {
     child: Child,
     #[cfg(windows)]
-    windows_job: Option<opensui_sandbox::WindowsJobGuard>,
+    windows_job: opensui_sandbox::WindowsJobGuard,
     _env_file: Option<EnvFileGuard>,
     container_cleanup: Option<ContainerCleanup>,
     handler: Arc<ClientRequestHandler>,
@@ -798,7 +798,7 @@ struct AcpConnection {
 impl AcpConnection {
     fn spawn(
         mut child: Child,
-        #[cfg(windows)] windows_job: Option<opensui_sandbox::WindowsJobGuard>,
+        #[cfg(windows)] windows_job: opensui_sandbox::WindowsJobGuard,
         handler: Arc<ClientRequestHandler>,
         env_file: Option<EnvFileGuard>,
         container_cleanup: Option<ContainerCleanup>,
@@ -940,7 +940,7 @@ impl AcpConnection {
             terminate_child_process_tree(
                 &self.child,
                 #[cfg(windows)]
-                self.windows_job.as_ref(),
+                &self.windows_job,
             );
             let _ = self.child.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
@@ -1191,7 +1191,7 @@ fn split_windows_cmd_raw_args(
 struct SpawnedProcess {
     child: Child,
     #[cfg(windows)]
-    windows_job: Option<opensui_sandbox::WindowsJobGuard>,
+    windows_job: opensui_sandbox::WindowsJobGuard,
     env_file: Option<EnvFileGuard>,
     container_cleanup: Option<ContainerCleanup>,
 }
@@ -1235,14 +1235,21 @@ async fn spawn_sandboxed_command(
         .kill_on_drop(true);
     #[cfg(unix)]
     process.process_group(0);
+    #[cfg(windows)]
+    let (child, windows_job) =
+        opensui_sandbox::spawn_in_windows_job(&mut process).map_err(|err| {
+            format!(
+                "failed to spawn sandboxed ACP command '{}': {err}",
+                command.program
+            )
+        })?;
+    #[cfg(not(windows))]
     let child = process.spawn().map_err(|err| {
         format!(
             "failed to spawn sandboxed ACP command '{}': {err}",
             command.program
         )
     })?;
-    #[cfg(windows)]
-    let windows_job = opensui_sandbox::WindowsJobGuard::attach_child(&child);
     Ok(SpawnedProcess {
         child,
         #[cfg(windows)]
@@ -1851,7 +1858,6 @@ fn shell_payload(command: &str, args: &[String]) -> Result<Option<ShellPayload>,
                     | "/e:off"
                     | "/f:on"
                     | "/f:off"
-                    | "/v:on"
                     | "/v:off"
             ) || lower.starts_with("/t:")
             {
@@ -2032,6 +2038,9 @@ fn shell_script_commands(
     }
     if is_windows_shell && script.contains('%') {
         return Err("Windows shell payload contains environment expansion".into());
+    }
+    if is_cmd && script.contains('!') {
+        return Err("cmd delayed expansion (!) is not machine-checkable".into());
     }
     if script.contains('<') || script.contains('>') {
         return Err("shell payload contains redirection".into());
@@ -2269,6 +2278,7 @@ fn validate_shell_command_segment(words: &[String]) -> Result<(), String> {
             | "readonly"
             | "local"
             | "call"
+            | "setlocal"
             | "iex"
             | "invoke-expression"
             | "invoke-command"
@@ -2296,6 +2306,7 @@ fn semantic_invocations(
             | "."
             | "xargs"
             | "call"
+            | "setlocal"
             | "iex"
             | "invoke-expression"
             | "invoke-command"
@@ -3638,7 +3649,7 @@ impl TerminalManager {
         let tree_killed = terminate_child_process_tree(
             &process.child,
             #[cfg(windows)]
-            process.windows_job.as_ref(),
+            &process.windows_job,
         );
         if let Err(err) = process.child.start_kill() {
             if !tree_killed && process.child.try_wait().ok().flatten().is_none() {
@@ -3663,7 +3674,7 @@ impl TerminalManager {
                 terminate_child_process_tree(
                     &process.child,
                     #[cfg(windows)]
-                    process.windows_job.as_ref(),
+                    &process.windows_job,
                 );
                 let _ = process.child.start_kill();
                 let _ =
@@ -3687,7 +3698,7 @@ impl TerminalManager {
                 terminate_child_process_tree(
                     &process.child,
                     #[cfg(windows)]
-                    process.windows_job.as_ref(),
+                    &process.windows_job,
                 );
                 let _ = process.child.start_kill();
                 let _ =
@@ -3780,7 +3791,7 @@ fn parse_env_variables(value: Option<&Value>) -> Result<BTreeMap<String, String>
 struct TerminalProcess {
     child: Child,
     #[cfg(windows)]
-    windows_job: Option<opensui_sandbox::WindowsJobGuard>,
+    windows_job: opensui_sandbox::WindowsJobGuard,
     _env_file: Option<EnvFileGuard>,
     container_cleanup: Option<ContainerCleanup>,
     _permit: OwnedSemaphorePermit,
@@ -4330,6 +4341,12 @@ for line in sys.stdin:
             ("powershell", vec!["-Command", "rm -Recurse -Force C:\\"]),
             ("cmd.exe", vec!["/c", "r^m^d^i^r /s /q C:\\"]),
             ("cmd.exe", vec!["/c", "rmdir /s /q %HOMEDRIVE%%HOMEPATH%"]),
+            ("cmd.exe", vec!["/v:on", "/c", "rmdir /s /q !USERPROFILE!"]),
+            ("cmd.exe", vec!["/c", "rmdir /s /q !USERPROFILE!"]),
+            (
+                "cmd.exe",
+                vec!["/c", "setlocal EnableDelayedExpansion && echo ok"],
+            ),
         ] {
             let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
             assert!(

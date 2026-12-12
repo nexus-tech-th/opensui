@@ -24,7 +24,22 @@ mod windows_job {
 
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const CREATE_SUSPENDED: u32 = 0x0000_0004;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+    const THREAD_SUSPEND_RESUME: u32 = 0x0002;
+    const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+
+    #[repr(C)]
+    struct ThreadEntry32 {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_thread_id: u32,
+        th32_owner_process_id: u32,
+        tp_base_pri: i32,
+        tp_delta_pri: i32,
+        dw_flags: u32,
+    }
 
     #[allow(dead_code)]
     #[repr(C)]
@@ -76,6 +91,15 @@ mod windows_job {
         ) -> i32;
         fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
         fn TerminateJobObject(h_job: *mut c_void, exit_code: u32) -> i32;
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut c_void;
+        fn Thread32First(h_snapshot: *mut c_void, lpte: *mut ThreadEntry32) -> i32;
+        fn Thread32Next(h_snapshot: *mut c_void, lpte: *mut ThreadEntry32) -> i32;
+        fn OpenThread(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_thread_id: u32,
+        ) -> *mut c_void;
+        fn ResumeThread(h_thread: *mut c_void) -> u32;
     }
 
     /// Windows Job Object guard configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
@@ -86,18 +110,6 @@ mod windows_job {
     }
 
     impl WindowsJobGuard {
-        /// Create a kill-on-close Job Object and assign `child` to it. Returns `Some(guard)`
-        /// only when both job setup and `AssignProcessToJobObject` succeed so callers can
-        /// never mistake an empty/unassigned job for authoritative tree ownership.
-        pub fn attach_child(child: &tokio::process::Child) -> Option<Self> {
-            let job = Self::create_kill_on_close()?;
-            if job.assign_child(child) {
-                Some(job)
-            } else {
-                None
-            }
-        }
-
         fn create_kill_on_close() -> Option<Self> {
             // SAFETY: null security attributes and null name create a private, unnamed Job Object.
             let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
@@ -143,6 +155,91 @@ mod windows_job {
         }
     }
 
+    fn resume_suspended_process_threads(pid: u32) -> std::io::Result<()> {
+        // SAFETY: TH32CS_SNAPTHREAD snapshots system thread entries; valid handle is owned.
+        let raw_snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if raw_snapshot.is_null() || raw_snapshot == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `raw_snapshot` is a valid handle returned by `CreateToolhelp32Snapshot`.
+        let snapshot = unsafe { OwnedHandle::from_raw_handle(raw_snapshot) };
+
+        let entry_size = u32::try_from(std::mem::size_of::<ThreadEntry32>())
+            .map_err(|_| std::io::Error::other("THREADENTRY32 size overflow"))?;
+        let mut entry = ThreadEntry32 {
+            dw_size: entry_size,
+            cnt_usage: 0,
+            th32_thread_id: 0,
+            th32_owner_process_id: 0,
+            tp_base_pri: 0,
+            tp_delta_pri: 0,
+            dw_flags: 0,
+        };
+        let mut resumed_count = 0usize;
+        // SAFETY: `snapshot` is valid and `entry.dw_size` is initialized to `size_of::<ThreadEntry32>()`.
+        let mut has_entry = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) != 0 };
+        while has_entry {
+            if entry.th32_owner_process_id == pid {
+                // SAFETY: opens a thread belonging to our freshly spawned suspended child.
+                let raw_thread =
+                    unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32_thread_id) };
+                if raw_thread.is_null() {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // SAFETY: `raw_thread` is a valid non-null thread handle.
+                let thread = unsafe { OwnedHandle::from_raw_handle(raw_thread) };
+                // SAFETY: `thread` was opened with `THREAD_SUSPEND_RESUME`.
+                let prev_suspend_count = unsafe { ResumeThread(thread.as_raw_handle()) };
+                if prev_suspend_count == u32::MAX {
+                    return Err(std::io::Error::last_os_error());
+                }
+                resumed_count += 1;
+            }
+            entry.dw_size = entry_size;
+            // SAFETY: `snapshot` is valid and `entry.dw_size` is initialized.
+            has_entry = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) != 0 };
+        }
+        if resumed_count == 0 {
+            return Err(std::io::Error::other(format!(
+                "no suspended primary thread found for Windows child pid {pid}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Spawn a Windows child process suspended, assign it to a private kill-on-close Job Object
+    /// BEFORE any child instruction executes, and only then resume its primary thread.
+    /// Fails closed (killing the still-suspended child) if job creation, assignment, or resume
+    /// fails so no descendant can ever escape containment in a spawn->assign race window.
+    pub fn spawn_in_windows_job(
+        command: &mut tokio::process::Command,
+    ) -> std::io::Result<(tokio::process::Child, WindowsJobGuard)> {
+        let job = WindowsJobGuard::create_kill_on_close().ok_or_else(|| {
+            std::io::Error::other("failed to create Windows kill-on-close Job Object")
+        })?;
+        command.creation_flags(CREATE_SUSPENDED);
+        let mut child = command.spawn()?;
+        if !job.assign_child(&child) {
+            let err = std::io::Error::last_os_error();
+            let _ = child.start_kill();
+            return Err(std::io::Error::new(
+                err.kind(),
+                format!("failed to assign suspended Windows child to Job Object: {err}"),
+            ));
+        }
+        let pid = child.id().ok_or_else(|| {
+            let _ = job.terminate(1);
+            let _ = child.start_kill();
+            std::io::Error::other("suspended Windows child missing process ID")
+        })?;
+        if let Err(err) = resume_suspended_process_threads(pid) {
+            let _ = job.terminate(1);
+            let _ = child.start_kill();
+            return Err(err);
+        }
+        Ok((child, job))
+    }
+
     /// Terminate a Windows process tree using `taskkill /PID <pid> /T /F` from
     /// `%SystemRoot%\System32` without flashing a console window.
     pub fn terminate_windows_process_tree(pid: u32) -> bool {
@@ -169,20 +266,23 @@ mod windows_job {
             .unwrap_or(false)
     }
 
-    /// Authoritatively terminate a Windows child process tree. Runs `taskkill /PID <pid> /T /F`
-    /// first while the direct child may still be alive (catching any descendant spawned before
-    /// `AssignProcessToJobObject` completed), then terminates the Job Object (catching every
-    /// member including orphans whose intermediate parent already exited).
+    /// Authoritatively terminate a Windows child process tree. Because every managed Windows
+    /// child is assigned to its Job Object while `CREATE_SUSPENDED`, `job.terminate(1)` kills
+    /// the direct child and every descendant (including orphaned grandchildren whose parent
+    /// already exited) atomically in kernel mode. Falls back to `taskkill` only if no job
+    /// handle was provided or job termination fails.
     pub fn terminate_windows_child_tree(job: Option<&WindowsJobGuard>, pid: Option<u32>) -> bool {
-        let tree_killed = pid.is_some_and(terminate_windows_process_tree);
-        let job_killed = job.is_some_and(|guard| guard.terminate(1));
-        tree_killed || job_killed
+        if job.is_some_and(|guard| guard.terminate(1)) {
+            return true;
+        }
+        pid.is_some_and(terminate_windows_process_tree)
     }
 }
 
 #[cfg(windows)]
 pub use windows_job::{
-    terminate_windows_child_tree, terminate_windows_process_tree, WindowsJobGuard,
+    spawn_in_windows_job, terminate_windows_child_tree, terminate_windows_process_tree,
+    WindowsJobGuard,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -414,11 +514,12 @@ where
     #[cfg(unix)]
     command.process_group(0);
 
+    #[cfg(windows)]
+    let (mut child, windows_job) = spawn_in_windows_job(&mut command)?;
+    #[cfg(not(windows))]
     let mut child = command.spawn()?;
     let child_pid = child.id();
     let deadline = Instant::now() + timeout_duration;
-    #[cfg(windows)]
-    let windows_job = WindowsJobGuard::attach_child(&child);
 
     let stdout = child.stdout.take().ok_or_else(|| {
         io::Error::new(io::ErrorKind::BrokenPipe, "child stdout pipe unavailable")
@@ -462,7 +563,7 @@ where
             let needs_direct_kill = !kill_spawned_tree(
                 child_pid,
                 #[cfg(windows)]
-                windows_job.as_ref(),
+                Some(&windows_job),
             );
             if needs_direct_kill {
                 child.start_kill().ok();
@@ -497,7 +598,7 @@ where
                 let _ = kill_spawned_tree(
                     child_pid,
                     #[cfg(windows)]
-                    windows_job.as_ref(),
+                    Some(&windows_job),
                 );
                 let stdout =
                     join_capture(stdout_task, stdout_captured, Some(POST_KILL_DRAIN_TIMEOUT))
@@ -796,7 +897,12 @@ mod tests {
     #[tokio::test]
     async fn background_grandchild_holding_stdout_cannot_exceed_timeout() {
         let tmp = tempfile::tempdir().unwrap();
-        let invocation = host_shell_invocation("sleep 30 & echo shell-exited").unwrap();
+        let pid_file = tmp.path().join("grandchild.pid");
+        let cmd = format!(
+            "sleep 30 & echo $! > '{}'; echo shell-exited",
+            pid_file.display()
+        );
+        let invocation = host_shell_invocation(&cmd).unwrap();
         let output = run_process_invocation(
             &invocation,
             tmp.path(),
@@ -813,6 +919,58 @@ mod tests {
             output.duration_ms
         );
         assert!(String::from_utf8_lossy(&output.stdout.bytes).contains("shell-exited"));
+
+        // Prove the background grandchild process was actually killed, not merely abandoned
+        // after aborting the stdout reader tasks.
+        let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .expect("grandchild pid file written")
+            .trim()
+            .parse()
+            .expect("numeric grandchild pid");
+        let mut dead = false;
+        for _ in 0..40 {
+            let rc = unsafe { libc::kill(pid, 0) };
+            if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            dead,
+            "background grandchild pid {pid} survived natural-exit timeout termination"
+        );
+    }
+
+    #[cfg(windows)]
+    fn windows_process_is_alive(pid: u32) -> bool {
+        use std::ffi::c_void;
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(
+                dw_desired_access: u32,
+                b_inherit_handle: i32,
+                dw_process_id: u32,
+            ) -> *mut c_void;
+            fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
+        }
+
+        // SAFETY: querying process liveness by PID; valid handle is immediately owned.
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if raw.is_null() {
+            return false;
+        }
+        // SAFETY: `raw` is a valid non-null process handle.
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let mut exit_code: u32 = 0;
+        // SAFETY: `handle` is valid and `exit_code` is a writable u32.
+        let ok = unsafe { GetExitCodeProcess(handle.as_raw_handle(), &mut exit_code) != 0 };
+        ok && exit_code == STILL_ACTIVE
     }
 
     #[cfg(windows)]
@@ -825,7 +983,7 @@ mod tests {
             &invocation,
             tmp.path(),
             &safe_inherited_env(),
-            Duration::from_millis(100),
+            Duration::from_millis(150),
             1024,
         )
         .await
@@ -835,6 +993,49 @@ mod tests {
             output.duration_ms < 2_000,
             "Windows grandchild tree delayed timeout return to {}ms",
             output.duration_ms
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_job_kills_orphaned_grandchild_after_parent_exits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_file = tmp.path().join("orphan-grandchild.pid");
+        let ps_path = pid_file.display().to_string().replace('\'', "''");
+        let cmd = format!(
+            "powershell -NoProfile -NonInteractive -Command \"$p = Start-Process -FilePath ping.exe -ArgumentList '-n','30','127.0.0.1' -PassThru -WindowStyle Hidden; Set-Content -Path '{ps_path}' -Value $p.Id -Encoding Ascii; Write-Output 'parent-exited'\""
+        );
+        let invocation = host_shell_invocation(&cmd).unwrap();
+        let output = run_process_invocation(
+            &invocation,
+            tmp.path(),
+            &safe_inherited_env(),
+            Duration::from_secs(15),
+            4096,
+        )
+        .await
+        .unwrap();
+        assert!(
+            String::from_utf8_lossy(&output.stdout.bytes).contains("parent-exited"),
+            "unexpected stdout: {}",
+            String::from_utf8_lossy(&output.stdout.bytes)
+        );
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("orphan grandchild pid file written")
+            .trim()
+            .parse()
+            .expect("numeric grandchild pid");
+        let mut dead = false;
+        for _ in 0..40 {
+            if !windows_process_is_alive(pid) {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            dead,
+            "orphaned Windows grandchild pid {pid} survived Job Object close after parent exited"
         );
     }
 }
