@@ -1245,17 +1245,49 @@ async fn denied_stdio_env_keys_are_rejected_before_spawning() {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn macos_seatbelt_denies_host_access_and_fork_and_requires_tcp_consent() {
+    let dir = tempfile::tempdir().unwrap();
+    check_seatbelt_server(dir.path(), r#"server") (allow default) ;"#).await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_seatbelt_runs_user_home_server_and_denies_adjacent_files() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let home = std::env::home_dir().expect("need a user home for the Seatbelt test");
+    assert!(home.is_absolute());
+    let home = home.canonicalize().unwrap();
+    if std::env::var_os("GITHUB_ACTIONS").is_some() {
+        assert!(home.starts_with("/Users"), "expected a macOS runner home");
+    }
+    // Keep all compiler output and synthetic host files inside our own new tree.
+    let dir = tempfile::Builder::new()
+        .prefix(".opensui-seatbelt-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(home)
+        .unwrap();
+    let meta = dir.path().symlink_metadata().unwrap();
+    assert!(meta.is_dir());
+    assert_eq!(meta.uid(), unsafe { libc::geteuid() });
+    assert_eq!(meta.mode() & 0o777, 0o700);
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    check_seatbelt_server(&bin, "fixture-mcp").await;
+    dir.close().unwrap();
+}
+
+#[cfg(target_os = "macos")]
+async fn check_seatbelt_server(dir: &std::path::Path, name: &str) {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::fs::{symlink, PermissionsExt};
 
-    let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("fixture.c");
-    let server = dir.path().join(r#"server") (allow default) ;"#);
+    let source = dir.join("fixture.c");
+    let server = dir.join(name);
     std::fs::write(&source, include_str!("fixtures/seatbelt_mcp.c")).unwrap();
     let status = std::process::Command::new("/usr/bin/cc")
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
-        .env("TMPDIR", dir.path())
+        .env("TMPDIR", dir)
         .arg(&source)
         .arg("-o")
         .arg(&server)
@@ -1264,9 +1296,9 @@ async fn macos_seatbelt_denies_host_access_and_fork_and_requires_tcp_consent() {
     assert!(status.success());
     std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-    let sentinel = dir.path().join("host-data");
-    let link = dir.path().join("indirect");
-    let output = dir.path().join("outside");
+    let sentinel = dir.join("host-data");
+    let link = dir.join("indirect");
+    let output = dir.join("outside");
     std::fs::write(&sentinel, "synthetic host data").unwrap();
     symlink(&sentinel, &link).unwrap();
     let file = std::fs::File::open(&sentinel).unwrap();
@@ -1294,7 +1326,7 @@ async fn macos_seatbelt_denies_host_access_and_fork_and_requires_tcp_consent() {
         assert_eq!(
             probe.tools[0].description.as_deref().unwrap(),
             format!(
-                "env=1 files=1 limits=1 closed=1 nofork=1 tcp={}",
+                "env=1 self=1 files=1 limits=1 closed=1 nofork=1 nospawn=1 tcp={}",
                 u8::from(allow)
             )
         );

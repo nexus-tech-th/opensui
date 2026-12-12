@@ -31,6 +31,8 @@ When a source build has no embedded UI and no valid `OPENSUI_WEB_DIST` override,
 2. `<current executable directory>/../share/opensui/web-ui`
 3. `<OPENSUI_DATA_DIR>/web-ui`
 
+**Local stdio MCP in v0.3.0 requires a Linux daemon.** The [provisioned catalog](#32-provision-built-in-local-stdio-mcp-apps-optional) remains Linux-only. For a custom standalone server on macOS, [build the daemon from `main`](#7-from-source) and check the [Seatbelt compatibility guide](MACOS_STDIO_MCP.md) before configuring the app.
+
 ## Desktop app installers
 
 Download an unsigned installer from [v0.3.0](https://github.com/nexus-tech-th/opensui/releases/tag/v0.3.0) or install the Mac app through [Homebrew](#6-homebrew).
@@ -194,7 +196,7 @@ The generated systemd unit is hardened with `NoNewPrivileges=yes`, `PrivateTmp=y
 
 ### 3.2 Provision built-in local stdio MCP apps (optional)
 
-The Playwright, PostgreSQL, Discord, and Brave Search directory entries are local stdio servers. They run on this daemon host, not in the browser or phone used to open OpenSUI. From an OpenSUI source checkout on the Linux daemon host, install their pinned runtimes once:
+The Playwright, PostgreSQL, Discord and Brave Search directory entries require a Linux daemon, even when you open OpenSUI from a Mac or phone. Install their pinned runtimes once from an OpenSUI source checkout on the Linux daemon host.
 
 ```bash
 sudo sh scripts/provision-mcp-stdio.sh
@@ -382,7 +384,7 @@ The [Homebrew packaging guide](../packaging/homebrew/README.md) explains service
 
 Use this path when developing OpenSUI itself or when you prefer to build rather than download a release archive. You need Rust **1.97 or newer**, Git, Node.js **20 or newer**, and pnpm. With rustup, the checkout's `rust-toolchain.toml` automatically selects the pinned Rust 1.97.1 toolchain.
 
-To build the release, clone the tag as shown below. For development, omit `--branch v0.3.0`.
+To build the release, clone the tag as shown below. For development or [custom stdio MCP on macOS](MACOS_STDIO_MCP.md), use `--branch main` and run the resulting `opensui` binary as your daemon.
 
 ```bash
 git clone --branch v0.3.0 https://github.com/nexus-tech-th/opensui.git
