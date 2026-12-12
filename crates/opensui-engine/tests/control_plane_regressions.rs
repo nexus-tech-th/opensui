@@ -5533,12 +5533,13 @@ async fn delegated_node_crash_midflight_is_crash_consistent() {
         driver.abort();
         let _ = driver.await;
 
-        // Inspect all crash-consistency tables from a single BEGIN IMMEDIATE transaction.
+        // Inspect all crash-consistency tables from a single deferred WAL read transaction.
         // Aborting a tokio task mid-commit can leave sqlx's background SqliteWorker thread
-        // finishing an already-submitted COMMIT or ROLLBACK; BEGIN IMMEDIATE waits for that
-        // in-flight transaction to quiesce and guarantees every SELECT observes one atomic
-        // SQLite snapshot rather than straddling a commit boundary across two pool queries.
-        let mut verify_tx = db.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
+        // finishing an already-submitted COMMIT or ROLLBACK; a deferred read transaction
+        // takes no write lock (avoiding SQLITE_BUSY against the aborted task's rollback)
+        // while guaranteeing every SELECT observes one atomic SQLite WAL snapshot rather
+        // than straddling a commit boundary across two pool queries.
+        let mut verify_tx = db.pool().begin().await.unwrap();
         let node_status: String = sqlx::query_scalar(
             "SELECT json_extract(checkpoint_json,'$.node_states.work.status') FROM playbook_runs WHERE id=?",
         )

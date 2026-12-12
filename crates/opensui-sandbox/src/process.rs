@@ -1044,17 +1044,24 @@ mod tests {
             "OPENSUI_TEST_SPAWN_ORPHAN_PID_FILE".to_string(),
             pid_file.display().to_string(),
         );
-        let output =
-            run_process_invocation(&invocation, tmp.path(), &env, Duration::from_secs(15), 4096)
-                .await
-                .unwrap();
+        let output = run_process_invocation(
+            &invocation,
+            tmp.path(),
+            &env,
+            Duration::from_millis(1500),
+            4096,
+        )
+        .await
+        .unwrap();
         assert!(
-            !output.timed_out
+            output.timed_out
                 && output.exit_code == Some(0)
+                && output.duration_ms < 6_000
                 && String::from_utf8_lossy(&output.stdout.bytes).contains("parent-exited"),
-            "unexpected result: timed_out={}, exit_code={:?}, stdout={:?}, stderr={:?}",
+            "unexpected result: timed_out={}, exit_code={:?}, duration_ms={}, stdout={:?}, stderr={:?}",
             output.timed_out,
             output.exit_code,
+            output.duration_ms,
             String::from_utf8_lossy(&output.stdout.bytes),
             String::from_utf8_lossy(&output.stderr.bytes)
         );
