@@ -3,6 +3,7 @@ import { shouldReplaceCachedGuide } from '../lib/pr-guide-head';
 import { isoNow } from '../lib/utils';
 import { normalizeMissionSummary } from '../lib/wire';
 import { parseDevicePairingContext } from '../lib/pairing';
+import { AGENT_STATUSES } from '../types/protocol';
 import type {
   AcpRegistryCatalogDto,
   Agent,
@@ -52,6 +53,27 @@ export const THEME_PREF_KEY = 'opensui.theme';
 export const BACKDROP_PREF_KEY = 'opensui.backdrop';
 export const PINNED_PREF_KEY = 'opensui.pinnedAgents';
 const MAX_NOTICES = 4;
+// Only unlisted IDs need a buffer. Bound both the entry count and key size even
+// if a list request hangs while the socket keeps sending arbitrary IDs.
+const MAX_PENDING_AGENT_STATUSES = 256;
+const MAX_PENDING_AGENT_ID_LENGTH = 256;
+
+interface AgentStatusChange {
+  revision: number;
+  status: AgentStatus;
+}
+
+function emptyAgentReads(lastAgentReadRevision = 0) {
+  return {
+    lastAgentReadRevision,
+    agentStatusRevisions: new Map<string, number>(),
+    pendingAgentStatuses: new Map<string, AgentStatusChange>(),
+  };
+}
+
+function canBufferAgentId(id: string) {
+  return typeof id === 'string' && id.length > 0 && id.length <= MAX_PENDING_AGENT_ID_LENGTH;
+}
 
 export interface Notice {
   id: number;
@@ -137,8 +159,11 @@ export interface WorkspaceState {
   lastRefreshAt: string | null;
   providers: WorkspaceSnapshot['providers'];
   agents: Agent[];
+  /** Start of the newest successful list read in the current group of overlapping reads. */
+  lastAgentReadRevision: number;
   /** Last live status event per listed agent, independent of the daemon's metadata. */
   agentStatusRevisions: ReadonlyMap<string, number>;
+  pendingAgentStatuses: ReadonlyMap<string, AgentStatusChange>;
   threads: Thread[];
   messagesByThread: Record<string, ThreadMessage[]>;
   delegationsByThread: Record<string, DelegatedTask[]>;
@@ -212,6 +237,7 @@ export type Action =
   | { type: 'panel-retrying'; panel: PanelKey; retrying: boolean }
   | { type: 'panel-loaded'; panel: PanelKey; data: Partial<WorkspaceSnapshot>; mutationEpoch?: number; agentStatusRevision?: number }
   | { type: 'panel-failed'; panel: PanelKey; error: string }
+  | { type: 'agent-reads-settled' }
   | { type: 'thread-loading'; threadId: string }
   | { type: 'thread-loaded'; threadId: string; messages: ThreadMessage[]; delegations: DelegatedTask[] | null }
   | { type: 'thread-failed'; threadId: string; error: string }
@@ -297,7 +323,7 @@ export function createInitialWorkspaceState(): WorkspaceState {
     lastRefreshAt: null,
     providers: [],
     agents: [],
-    agentStatusRevisions: new Map(),
+    ...emptyAgentReads(),
     threads: [],
     messagesByThread: {},
     delegationsByThread: {},
@@ -459,28 +485,45 @@ function removeAttention(state: WorkspaceState, attentionId: string): WorkspaceS
 }
 
 function mergeAgentRead(state: WorkspaceState, incoming: Agent[], revisionAtStart?: number) {
-  const agentStatusRevisions = new Map<string, number>();
-  if (revisionAtStart === undefined || !state.agentStatusRevisions.size) {
-    return { agents: incoming, agentStatusRevisions };
+  if (revisionAtStart === undefined) return { agents: incoming, ...emptyAgentReads() };
+  // A later successful read also establishes absence. An older response must
+  // never bring back deleted rows, obsolete metadata or an earlier selection.
+  if (revisionAtStart < state.lastAgentReadRevision) return { agents: state.agents };
+  const next = emptyAgentReads(revisionAtStart);
+  if (!state.agentStatusRevisions.size && !state.pendingAgentStatuses.size) return { agents: incoming, ...next };
+
+  const changes = new Map(state.pendingAgentStatuses);
+  for (const { id, status } of state.agents) {
+    const revision = state.agentStatusRevisions.get(id);
+    if (revision !== undefined) changes.set(id, { revision, status });
   }
-  // The list and all metadata belong to the response. Keep only statuses updated
-  // during this read, using the current value so a later refresh can supersede it.
-  const current = new Map(state.agents.map(({ id, status }) => [id, status]));
   const agents = incoming.map((agent) => {
-    const revision = state.agentStatusRevisions.get(agent.id);
-    if (revision === undefined) return agent;
-    agentStatusRevisions.set(agent.id, revision);
-    const status = current.get(agent.id);
-    return revision > revisionAtStart && status !== undefined ? { ...agent, status } : agent;
+    const change = changes.get(agent.id);
+    if (!change || change.revision <= revisionAtStart) return agent;
+    changes.delete(agent.id);
+    next.agentStatusRevisions.set(agent.id, change.revision);
+    return { ...agent, status: change.status };
   });
-  return { agents, agentStatusRevisions };
+  // Only the response supplies rows. An older list can omit an ID that another
+  // overlapping read will supply, even if we have already seen its metadata.
+  next.pendingAgentStatuses = new Map([...changes]
+    .filter(([id, change]) => change.revision > revisionAtStart && canBufferAgentId(id))
+    .sort(([, a], [, b]) => a.revision - b.revision)
+    .slice(-MAX_PENDING_AGENT_STATUSES));
+  return { agents, ...next };
 }
 
 function hydrate(state: WorkspaceState, action: Extract<Action, { type: 'hydrate' }>): WorkspaceState {
   const { result, resetGuides, agentStatusRevision } = action;
   const { snapshot: fetchedSnapshot, mode } = result;
   const sameWorld = state.connectionMode === mode;
-  const snapshot = { ...fetchedSnapshot };
+  const sameLiveWorld = sameWorld && mode === 'live' && !resetGuides && agentStatusRevision !== undefined;
+  // A failed agents endpoint contributes a fallback captured at read start,
+  // which cannot supersede intervening live events or a successful retry.
+  const agentRead = sameLiveWorld && result.panelErrors.agents !== undefined
+    ? { agents: state.agents }
+    : mergeAgentRead(state, fetchedSnapshot.agents, sameLiveWorld ? agentStatusRevision : undefined);
+  const snapshot = { ...fetchedSnapshot, ...agentRead };
   const canReconcileMutations = sameWorld || state.connectionMode === 'connecting';
   if (
     canReconcileMutations
@@ -508,7 +551,6 @@ function hydrate(state: WorkspaceState, action: Extract<Action, { type: 'hydrate
   return {
     ...state,
     ...snapshot,
-    ...mergeAgentRead(state, snapshot.agents, sameWorld && mode === 'live' ? agentStatusRevision : undefined),
     messagesByThread,
     // Demo artefacts must not survive a switch to the live daemon, and vice versa. A
     // reconnect or silently replaced auth session is equally a guide-cache boundary even
@@ -582,6 +624,8 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
       return state.liveSocket === action.status ? state : { ...state, liveSocket: action.status };
     case 'panel-retrying':
       return { ...state, retryingPanels: { ...state.retryingPanels, [action.panel]: action.retrying } };
+    case 'agent-reads-settled':
+      return { ...state, ...emptyAgentReads() };
     case 'panel-loaded': {
       if (state.connectionMode === 'locked') return state;
       if (
@@ -891,7 +935,7 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
       // A provable world change (server boot id) or explicit auth transition: evidence and
       // in-flight markers from the dead world are void the moment the boundary is known —
       // never deferred to the next hydration.
-      return { ...state, agentStatusRevisions: new Map(), prGuidesById: {}, prGuideLoadsInFlightById: {} };
+      return { ...state, ...emptyAgentReads(), prGuidesById: {}, prGuideLoadsInFlightById: {} };
     case 'pr-guide-load-started':
       return { ...state, prGuideLoadsInFlightById: { ...state.prGuideLoadsInFlightById, [action.prId]: action.epoch } };
     case 'pr-guide-load-finished': {
@@ -1133,7 +1177,19 @@ function reduceRecoveredPairingOutcome(state: WorkspaceState, outcome: ConnectPa
 function reduceWsEvent(state: WorkspaceState, event: WsServerEvent, agentStatusRevision?: number): WorkspaceState {
   switch (event.type) {
     case 'agent_status_changed': {
-      if (!state.agents.some((agent) => agent.id === event.agent_id)) return state;
+      if (state.connectionMode !== 'live' || !AGENT_STATUSES.includes(event.status)) return state;
+      if (!state.agents.some((agent) => agent.id === event.agent_id)) {
+        const id = event.agent_id;
+        if (agentStatusRevision === undefined || !canBufferAgentId(id)) return state;
+        const pendingAgentStatuses = new Map(state.pendingAgentStatuses);
+        // Refresh insertion order on repeat events so the least recent ID goes first.
+        pendingAgentStatuses.delete(id);
+        pendingAgentStatuses.set(id, { revision: agentStatusRevision, status: event.status });
+        if (pendingAgentStatuses.size > MAX_PENDING_AGENT_STATUSES) {
+          pendingAgentStatuses.delete(pendingAgentStatuses.keys().next().value!);
+        }
+        return { ...state, pendingAgentStatuses };
+      }
       const next = workspaceReducer(state, { type: 'update-agent-status', agentId: event.agent_id, status: event.status });
       if (agentStatusRevision === undefined) return next;
       return { ...next, agentStatusRevisions: new Map(state.agentStatusRevisions).set(event.agent_id, agentStatusRevision) };

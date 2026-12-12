@@ -189,8 +189,7 @@ describe('live agent status during list reads', () => {
     return { harness, socket };
   }
 
-  it('keeps live status when an older agents response finishes reconnect hydration', async () => {
-    const { harness, socket: first } = await openWorkspace();
+  async function reconnect(first: FakeSocket) {
     vi.useFakeTimers();
     try {
       await act(async () => {
@@ -202,6 +201,23 @@ describe('live agent status during list reads', () => {
     }
     const replacement = FakeSocket.latest();
     expect(replacement).not.toBe(first);
+    return replacement;
+  }
+
+  async function holdRetry(harness: ReturnType<typeof renderWithWorkspace>, agents: FakeDaemon['data']['agents']) {
+    const read = holdAgentsResponse(agents);
+    let retry!: Promise<boolean>;
+    act(() => { retry = harness.value().retryPanel('agents'); });
+    await read.started();
+    return () => act(async () => {
+      read.release();
+      expect(await retry).toBe(true);
+    });
+  }
+
+  it('keeps live status when an older agents response finishes reconnect hydration', async () => {
+    const { harness, socket: first } = await openWorkspace();
+    const replacement = await reconnect(first);
 
     daemon.data.missions = [mission({ title: 'Missed during disconnect' })];
     const read = holdAgentsResponse([agent({ name: 'Renamed', status: 'IDLE' })]);
@@ -216,6 +232,87 @@ describe('live agent status during list reads', () => {
     expect(harness.value().state.missions[0].title).toBe('Missed during disconnect');
     expect(harness.value().state.agents[0].name).toBe('Renamed');
     expect(harness.value().state.agents[0].status).toBe('CODING');
+  });
+
+  it('waits for reconnect metadata before showing a new agent with its live status', async () => {
+    const { harness, socket: first } = await openWorkspace();
+    const socket = await reconnect(first);
+    const newcomer = agent({ id: 'newcomer', name: 'Newcomer', status: 'IDLE' });
+    const read = holdAgentsResponse([newcomer, agent()]);
+    act(() => socket.open());
+    await read.started();
+    act(() => socket.emit({ ...change, agent_id: newcomer.id, status: 'CODING' }));
+    expect(harness.value().state.agents.map(({ id }) => id)).toEqual(['live_agent']);
+
+    await act(async () => read.release());
+    await waitFor(() => expect(harness.value().state.refreshing).toBe(false));
+    expect(harness.value().state.agents).toEqual([{ ...newcomer, status: 'CODING' }, agent()]);
+  });
+
+  it('keeps the latest first-seen status through overlapping agents retries and accepts a fresh read', async () => {
+    const { harness, socket } = await openWorkspace();
+    const newcomer = agent({ id: 'newcomer', status: 'IDLE' });
+    const renamed = { ...newcomer, name: 'New name', role_title: 'Reviewer' };
+    const finishFirst = await holdRetry(harness, [newcomer]);
+    act(() => {
+      socket.emit({ ...change, agent_id: newcomer.id, status: 'PLANNING' });
+      socket.emit({ ...change, agent_id: newcomer.id, status: 'CODING' });
+    });
+    const finishSecond = await holdRetry(harness, [agent(), renamed]);
+    act(() => socket.emit({ ...change, agent_id: newcomer.id, status: 'CODING' }));
+    expect(harness.value().state.agents.map(({ id }) => id)).toEqual(['live_agent']);
+    await finishFirst();
+    expect(harness.value().state.agents).toEqual([{ ...newcomer, status: 'CODING' }]);
+    await finishSecond();
+    expect(harness.value().state.agents).toEqual([agent(), { ...renamed, status: 'CODING' }]);
+
+    daemon.data.agents = [{ ...renamed, status: 'PAUSED' }];
+    await act(async () => harness.value().refreshWorkspace());
+    expect(harness.value().state.agents).toEqual(daemon.data.agents);
+  });
+
+  it('retains a pending status across an older omission and a failed newer agents load', async () => {
+    const { harness, socket } = await openWorkspace();
+    const newcomer = agent({ id: 'newcomer' });
+    const finishInitial = await holdRetry(harness, [newcomer]);
+    const finishEmpty = await holdRetry(harness, []);
+    const finishWithMetadata = await holdRetry(harness, [newcomer]);
+    act(() => socket.emit({ ...change, agent_id: newcomer.id, status: 'CODING' }));
+    await finishInitial();
+    expect(harness.value().state.agents[0].status).toBe('CODING');
+    await finishEmpty();
+    expect(harness.value().state.agents).toEqual([]);
+    daemon.on('GET /api/agents', () => text('unavailable', 500));
+    await act(async () => harness.value().refreshWorkspace());
+    expect(harness.value().state.panelErrors.agents).toBe('unavailable');
+    await finishWithMetadata();
+    expect(harness.value().state.agents).toEqual([{ ...newcomer, status: 'CODING' }]);
+  });
+
+  it('bounds first-seen statuses to the 256 most recent IDs during a read and releases them afterwards', async () => {
+    const { harness, socket } = await openWorkspace();
+    const emit = (agent_id: string) => socket.emit({ ...change, agent_id, status: 'CODING' });
+    act(() => emit('outside-a-read'));
+    expect(harness.value().state.pendingAgentStatuses.size).toBe(0);
+    const roster = [agent(), agent({ id: 'unknown-0' }), agent({ id: 'unknown-1' }), agent({ id: '__proto__' })];
+    const finish = await holdRetry(harness, roster);
+    act(() => {
+      emit('live_agent');
+      for (let i = 0; i < 256; i++) emit(`unknown-${i}`);
+      emit('unknown-0');
+      emit('__proto__');
+      emit('x'.repeat(257));
+      socket.emit({ ...change, agent_id: 'invalid', status: 'unrecognized' });
+    });
+    const pending = harness.value().state.pendingAgentStatuses;
+    expect(pending.size).toBe(256);
+    expect(pending.has('unknown-1')).toBe(false);
+    expect(pending.has('unknown-2')).toBe(true);
+    expect(harness.value().state.agents).toHaveLength(1);
+    await finish();
+    expect(harness.value().state.agents.map(({ status }) => status)).toEqual(['CODING', 'CODING', 'IDLE', 'CODING']);
+    expect(harness.value().state.pendingAgentStatuses.size).toBe(0);
+    expect(daemon.callsTo('GET', '/api/agents')).toHaveLength(2);
   });
 
   it('merges only overlapping live statuses into an agents retry and accepts a later refresh', async () => {
@@ -273,24 +370,57 @@ describe('live agent status during list reads', () => {
     expect(harness.value().state.agents[0].status).toBe('PAUSED');
   });
 
-  it.each(['sign-out', 'daemon restart'])('does not replay live status across %s', async (boundary) => {
+  it('keeps the newer roster and selection when an older hydration finishes last', async () => {
     const { harness, socket } = await openWorkspace();
-    const read = holdAgentsResponse([agent()]);
+    const newcomer = agent({ id: 'newcomer' });
+    const read = holdAgentsResponse([agent(), newcomer, agent({ id: 'absent' })]);
     let refresh!: Promise<void>;
     act(() => { refresh = harness.value().refreshWorkspace(); });
     await read.started();
-    act(() => socket.emit({ ...change, status: 'CODING' }));
+    act(() => {
+      socket.emit({ ...change, status: 'CODING' });
+      socket.emit({ ...change, agent_id: 'absent', status: 'CODING' });
+      socket.emit({ ...change, agent_id: newcomer.id, status: 'CODING' });
+    });
+    const roster = [agent({ id: newcomer.id, name: 'Authoritative', status: 'PAUSED' })];
+    const finishRetry = await holdRetry(harness, roster);
+    await finishRetry();
+    expect(harness.value().state.agents).toEqual(roster);
+    await act(async () => {
+      read.release();
+      await refresh;
+    });
+    expect(harness.value().state.agents).toEqual(roster);
+    expect(harness.value().state.selectedAgentId).toBe(newcomer.id);
+    expect(harness.value().state.selectedThreadId).toBeNull();
+    daemon.data.agents = [agent(), agent({ id: 'absent' })];
+    await act(async () => harness.value().refreshWorkspace());
+    expect(harness.value().state.agents).toEqual(daemon.data.agents);
+  });
+
+  it.each(['sign-out', 'daemon restart'])('does not replay live status across %s', async (boundary) => {
+    const { harness, socket } = await openWorkspace();
+    const read = holdAgentsResponse([agent(), agent({ id: 'newcomer' })]);
+    let refresh!: Promise<void>;
+    act(() => { refresh = harness.value().refreshWorkspace(); });
+    await read.started();
+    act(() => {
+      socket.emit({ ...change, status: 'CODING' });
+      socket.emit({ ...change, agent_id: 'newcomer', status: 'VERIFYING' });
+    });
     expect(harness.value().state.agents[0].status).toBe('CODING');
-    daemon.data.agents = [agent({ name: 'New session', status: 'PLANNING' })];
+    daemon.data.agents = [agent({ name: 'New session', status: 'PLANNING' }), agent({ id: 'newcomer' })];
     if (boundary === 'sign-out') {
       await act(async () => { expect(await harness.value().signOutEverywhere()).toBe(true); });
       expect(harness.value().state.agents).toEqual([]);
+      expect(harness.value().state.pendingAgentStatuses.size).toBe(0);
       await act(async () => { expect(await harness.value().unlockDaemon('fake-token', false)).toBe(true); });
     } else {
       daemon.rotateBootId('replacement');
       await act(async () => { await api.health(); });
     }
     await waitFor(() => expect(harness.value().state.agents).toEqual(daemon.data.agents));
+    expect(harness.value().state.pendingAgentStatuses.size).toBe(0);
     await act(async () => {
       read.release();
       await refresh;

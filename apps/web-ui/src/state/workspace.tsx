@@ -355,8 +355,23 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const mountedRef = useRef(true);
   const hydrateRunRef = useRef(0);
   const authEpochRef = useRef(0);
-  // Order reads against accepted socket events synchronously, even when React batches them.
-  const agentStatusRevisionRef = useRef(0);
+  // Order list starts and accepted events on the same clock, even in one React batch.
+  // A previous world's late completion cannot close the current world's read window.
+  const agentReadsRef = useRef({ epoch: 0, active: 0, revision: 0 });
+  const beginAgentRead = useCallback(() => {
+    if (agentReadsRef.current.epoch !== authEpochRef.current) {
+      agentReadsRef.current = { epoch: authEpochRef.current, active: 0, revision: 0 };
+    }
+    const reads = agentReadsRef.current;
+    reads.active += 1;
+    return {
+      revision: ++reads.revision,
+      finish() {
+        reads.active -= 1;
+        if (!reads.active && reads.epoch === authEpochRef.current) dispatch({ type: 'agent-reads-settled' });
+      },
+    };
+  }, []);
   const authTransitionQueueRef = useRef<Promise<void>>(Promise.resolve());
   const authTransitionEntriesRef = useRef(new Set<{ abandon: (error: Error) => void }>());
   const noticeIdRef = useRef(0);
@@ -555,21 +570,24 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     hydrationActiveRef.current += 1;
     const authEpoch = authEpochRef.current;
     activeHydrationEpochRef.current = authEpoch;
+    const current = () => mountedRef.current && run === hydrateRunRef.current && authEpoch === authEpochRef.current;
     dispatch({ type: 'set-refreshing', refreshing: true });
+    let agentRead: ReturnType<typeof beginAgentRead> | undefined;
     try {
     await ensureRuntimeConfig(true);
     // Cookie sessions survive reloads without persisting the bearer token. A Tauri/bootstrap token,
     // when present in memory, is exchanged before the control-plane snapshot is requested.
     await api.bootstrapAuthSession().catch(() => undefined);
+    if (!current()) return;
     const before = stateRef.current;
-    const agentStatusRevision = agentStatusRevisionRef.current;
+    agentRead = beginAgentRead();
     const result = await loadWorkspaceSnapshotWithFallback(api, {
       previous: before.connectionMode === 'live' ? snapshotFromState(before) : undefined,
       mutationEpochs: before.panelMutationEpochs,
       focusAgentId: before.selectedAgentId,
       focusThreadId: before.selectedThreadId,
     });
-    if (!mountedRef.current || run !== hydrateRunRef.current || authEpoch !== authEpochRef.current) return;
+    if (!current()) return;
     if (result.mode === 'demo' && stateRef.current.everLive) {
       dispatch({ type: 'daemon-unreachable' });
       return;
@@ -594,7 +612,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     }
     const signInLinkRedeemed = result.mode === 'live' && takeSignInLinkRedeemed();
     if (signInLinkRedeemed) setExplicitlyLocked(false);
-    dispatch({ type: 'hydrate', result, agentStatusRevision, resetGuides: result.mode !== before.connectionMode });
+    dispatch({ type: 'hydrate', result, agentStatusRevision: agentRead.revision, resetGuides: result.mode !== before.connectionMode });
     if (signInLinkRedeemed) notify("You're signed in.", 'success');
     const endedPairing = before.pairingEnd;
     if (result.mode === 'live' && endedPairing && endedPairing.reason !== 'paired') {
@@ -602,6 +620,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     }
     if (result.mode === 'live') void flushOfflineOutbox().catch(() => undefined);
     } finally {
+      agentRead?.finish();
       hydrationActiveRef.current -= 1;
       // At most one trailing boundary hydration: alternating-world evidence coalesces here
       // instead of stacking unboundedly, and each rerun re-reads the live state of the world.
@@ -610,7 +629,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         void hydrateWorkspace();
       }
     }
-  }, [reconcilePairingOutcome]);
+  }, [beginAgentRead, reconcilePairingOutcome]);
 
   useEffect(() => {
     void hydrateWorkspace();
@@ -753,8 +772,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         // Once a hello established this connection's world, later drift (a boot boundary proven
         // over HTTP, for instance) means these events belong to a foreign world: drop them.
         if (conn.helloBootId !== null && conn.helloBootId !== api.getAcceptedBootId()) return;
-        if (event.type === 'agent_status_changed') agentStatusRevisionRef.current += 1;
-        dispatch({ type: 'ws-event', event, agentStatusRevision: agentStatusRevisionRef.current });
+        const reads = agentReadsRef.current;
+        const agentStatusRevision = event.type === 'agent_status_changed' && reads.active && reads.epoch === conn.epoch
+          ? ++reads.revision : undefined;
+        dispatch({ type: 'ws-event', event, agentStatusRevision });
       };
       socket.onclose = () => {
         if (closed || conn.deliberateClose || activeConn !== conn) return;
@@ -1265,23 +1286,24 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const retryPanel = useCallback(
     async (panel: PanelKey, expectedMutationEpoch?: number) => {
       const authEpoch = authEpochRef.current;
-      const agentStatusRevision = agentStatusRevisionRef.current;
+      const agentRead = panel === 'agents' ? beginAgentRead() : undefined;
       const mutationEpoch = expectedMutationEpoch ?? stateRef.current.panelMutationEpochs[panel] ?? 0;
       const current = () => authEpoch === authEpochRef.current;
       dispatch({ type: 'panel-retrying', panel, retrying: true });
       try {
         const data = await PANEL_LOADERS[panel](api);
-        if (current()) dispatch({ type: 'panel-loaded', panel, data, mutationEpoch, agentStatusRevision });
+        if (current()) dispatch({ type: 'panel-loaded', panel, data, mutationEpoch, agentStatusRevision: agentRead?.revision });
         return current();
       } catch (error) {
         if (current()) dispatch({ type: 'panel-failed', panel, error: describeError(error) });
         if (isUnauthorizedError(error)) void hydrateWorkspace();
         return false;
       } finally {
+        agentRead?.finish();
         if (current()) dispatch({ type: 'panel-retrying', panel, retrying: false });
       }
     },
-    [hydrateWorkspace],
+    [beginAgentRead, hydrateWorkspace],
   );
 
   /** Quiet refresh after a mutation. The mutation already succeeded, so failures only mark the panel. */

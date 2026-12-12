@@ -1,6 +1,26 @@
 import { describe, expect, it } from 'vitest';
+import { createLockedHydrationResult } from './workspace-data';
 import { createInitialWorkspaceState, workspaceReducer, type WorkspaceState } from './workspace-reducer';
 import type { AttentionItem } from '../types/protocol';
+
+describe('live agent status boundaries', () => {
+  it.each(['locked', 'demo'] as const)('clears pending statuses and ignores late events in %s mode', (mode) => {
+    const change = {
+      type: 'ws-event',
+      event: { type: 'agent_status_changed', agent_id: 'newcomer', status: 'CODING', active_children: 0 },
+      agentStatusRevision: 2,
+    } as const;
+    const live = workspaceReducer({ ...createInitialWorkspaceState(), connectionMode: 'live' }, change);
+    expect(live.pendingAgentStatuses.size).toBe(1);
+    const next = workspaceReducer(live, {
+      type: 'hydrate',
+      result: { ...createLockedHydrationResult(), mode },
+      agentStatusRevision: 1,
+    });
+    expect(next.pendingAgentStatuses.size).toBe(0);
+    expect(workspaceReducer(next, change)).toBe(next);
+  });
+});
 
 const offer = {
   session_id: 'sess_pair',
