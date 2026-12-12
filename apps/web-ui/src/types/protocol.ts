@@ -927,8 +927,11 @@ export interface ConnectPairRequest {
   relay_url?: string;
 }
 
+export type PairingPostCommitStage = 'enrollment_committed' | 'device_acknowledged' | 'ready';
+
 export interface ConnectPairingSessionDto {
   session_id: string;
+  session_generation?: number | null;
   /** Contains the one-time pre-shared key. Encode into a QR matrix only — never render as text. */
   qr_uri: string;
   /** 12-character Crockford code, `XXXX-XXXX-XXXX`. */
@@ -951,6 +954,10 @@ export interface ConnectDeviceDto {
   enrolled_at?: string | null;
   /** Durable pairing-session correlation; NULL on legacy rows means unknown. */
   pairing_session_id?: string | null;
+  pairing_generation?: number | null;
+  pairing_stage?: PairingPostCommitStage | string | null;
+  acknowledged_at?: string | null;
+  ready_at?: string | null;
   /** Noise-transcript safety code, only when the daemon actually reports one. */
   sas_fingerprint?: string | null;
   last_seen_at?: string | null;
@@ -961,6 +968,7 @@ export interface ConnectDeviceDto {
 
 export interface ConnectPairingOutcomeDto {
   session_id: string;
+  session_generation?: number | null;
   status: 'pending' | 'approved' | 'enrolled' | 'rejected' | 'expired' | 'failed' | 'disconnected' | 'cancelled' | string;
   reason?: string | null;
   cause?: string | null;
@@ -970,14 +978,29 @@ export interface ConnectPairingOutcomeDto {
   created_at?: string | null;
   resolved_at?: string | null;
   expires_at?: string | null;
+  post_commit_stage?: PairingPostCommitStage | string | null;
+  enrollment_committed?: boolean | null;
+  device_acknowledged?: boolean | null;
+  ready?: boolean | null;
+  committed_at?: string | null;
+  acknowledged_at?: string | null;
+  ready_at?: string | null;
 }
 
 export interface ConnectPairingCancelDto {
   session_id: string;
+  session_generation?: number | null;
+  stale_generation?: boolean | null;
   cancelled: boolean;
   already_cancelled?: boolean | null;
-  status: 'cancelled' | 'expired' | 'enrolled' | string;
+  status: 'cancelled' | 'expired' | 'enrolled' | 'rejected' | 'failed' | 'disconnected' | 'stale_generation' | string;
   enrollment_committed?: boolean | null;
+  post_commit_stage?: PairingPostCommitStage | string | null;
+  device_acknowledged?: boolean | null;
+  ready?: boolean | null;
+  committed_at?: string | null;
+  acknowledged_at?: string | null;
+  ready_at?: string | null;
   preexisting_terminal?: boolean | null;
   device_id?: string | null;
   cancelled_at?: string | null;

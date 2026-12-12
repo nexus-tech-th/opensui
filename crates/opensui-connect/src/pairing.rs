@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -13,8 +13,8 @@ use uuid::Uuid;
 
 use crate::error::{ConnectError, ConnectResult};
 use crate::identity::{
-    blake2s256_digest, canonical_key_fingerprint, decode_b64u, encode_b64u, DeviceGrantV1,
-    DeviceIdentityV1, DevicePlatform, IdentityKeypair,
+    blake2s256_digest, canonical_key_fingerprint, decode_b64u, encode_b64u, verify_signed_message,
+    DeviceGrantV1, DeviceIdentityV1, DevicePlatform, IdentityKeypair,
 };
 use crate::noise::{sas_from_transcript_hash, PairingPsk};
 use crate::relay_url::validate_relay_url;
@@ -22,6 +22,7 @@ use crate::repo::NewConnectDevice;
 
 pub const PAIRING_TTL: Duration = Duration::from_secs(10 * 60);
 pub const MAX_PAIRING_ATTEMPTS: u32 = 5;
+pub const DEVICE_PAIRING_ACK_DOMAIN: &[u8] = b"opensui-device-pairing-ack-v1";
 const CODE_LEN: usize = 12;
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
@@ -155,6 +156,7 @@ impl PairingSessionConfig {
 #[derive(Clone)]
 pub struct PairingOffer {
     pub session_id: String,
+    pub session_generation: u64,
     pub environment_id: String,
     pub environment_noise_fingerprint: String,
     pub psk: PairingPsk,
@@ -169,6 +171,7 @@ impl fmt::Debug for PairingOffer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PairingOffer")
             .field("session_id", &self.session_id)
+            .field("session_generation", &self.session_generation)
             .field("environment_id", &self.environment_id)
             .field(
                 "environment_noise_fingerprint",
@@ -204,6 +207,224 @@ pub enum PairingSessionStatus {
     Cancelled,
     Expired,
     Exhausted,
+}
+
+/// Durable post-commit progression after atomic device enrollment on the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairingPostCommitStage {
+    EnrollmentCommitted,
+    DeviceAcknowledged,
+    Ready,
+}
+
+impl PairingPostCommitStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EnrollmentCommitted => "enrollment_committed",
+            Self::DeviceAcknowledged => "device_acknowledged",
+            Self::Ready => "ready",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "enrollment_committed" => Some(Self::EnrollmentCommitted),
+            "device_acknowledged" => Some(Self::DeviceAcknowledged),
+            "ready" => Some(Self::Ready),
+            _ => None,
+        }
+    }
+
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::EnrollmentCommitted => 1,
+            Self::DeviceAcknowledged => 2,
+            Self::Ready => 3,
+        }
+    }
+
+    pub fn is_acknowledged_or_ready(self) -> bool {
+        matches!(self, Self::DeviceAcknowledged | Self::Ready)
+    }
+}
+
+/// Build the canonical length-prefixed acknowledgement payload signed by the newly enrolled device's
+/// Ed25519 key. Length-prefixing eliminates delimiter-injection ambiguity across every field.
+pub fn device_pairing_ack_message(
+    device_id: &str,
+    device_signing_public_key: &str,
+    pairing_session_id: &str,
+    enrollment_generation: u64,
+    transcript_hash_b64: &str,
+) -> Vec<u8> {
+    fn push_field(buf: &mut Vec<u8>, bytes: &[u8]) {
+        let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.extend_from_slice(bytes);
+    }
+
+    let mut msg = Vec::with_capacity(
+        32 + device_id.len()
+            + device_signing_public_key.len()
+            + pairing_session_id.len()
+            + transcript_hash_b64.len(),
+    );
+    push_field(&mut msg, device_id.as_bytes());
+    push_field(&mut msg, device_signing_public_key.as_bytes());
+    push_field(&mut msg, pairing_session_id.as_bytes());
+    msg.extend_from_slice(&enrollment_generation.to_be_bytes());
+    push_field(&mut msg, transcript_hash_b64.as_bytes());
+    msg
+}
+
+/// Cryptographic proof signed by the newly enrolled device proving possession of its Ed25519
+/// identity key bound to the enrollment session, epoch generation, and Noise transcript hash.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevicePairingAckV1 {
+    pub device_id: String,
+    pub device_signing_public_key: String,
+    pub pairing_session_id: String,
+    pub enrollment_generation: u64,
+    #[serde(default)]
+    pub transcript_hash_b64: String,
+    pub signature: String,
+}
+
+impl DevicePairingAckV1 {
+    pub fn sign(
+        identity: &IdentityKeypair,
+        device_id: &str,
+        pairing_session_id: &str,
+        enrollment_generation: u64,
+        transcript_hash_b64: &str,
+    ) -> Self {
+        let device_signing_public_key = identity.signing_public_key_b64();
+        let message = device_pairing_ack_message(
+            device_id,
+            &device_signing_public_key,
+            pairing_session_id,
+            enrollment_generation,
+            transcript_hash_b64,
+        );
+        let signature = identity.sign_message(DEVICE_PAIRING_ACK_DOMAIN, &message);
+        Self {
+            device_id: device_id.to_string(),
+            device_signing_public_key,
+            pairing_session_id: pairing_session_id.to_string(),
+            enrollment_generation,
+            transcript_hash_b64: transcript_hash_b64.to_string(),
+            signature,
+        }
+    }
+
+    /// Strictly verify field bounds, session/device/generation/transcript bindings, and the
+    /// Ed25519 signature. Fails closed on any mismatch or malformed key/signature material.
+    pub fn verify_strict(
+        &self,
+        expected_device_id: &str,
+        expected_signing_public_key: &str,
+        expected_session_id: &str,
+        expected_generation: u64,
+        expected_transcript_hash_b64: Option<&str>,
+    ) -> ConnectResult<()> {
+        if self.device_id.trim().is_empty()
+            || self.device_id.len() > 128
+            || self.device_id.chars().any(char::is_control)
+            || self.device_signing_public_key.trim().is_empty()
+            || self.pairing_session_id.trim().is_empty()
+            || self.pairing_session_id.len() > 128
+            || self.signature.trim().is_empty()
+            || self.enrollment_generation == 0
+            || expected_generation == 0
+        {
+            return Err(ConnectError::DeviceAcknowledgementFailed(
+                "acknowledgement payload contains empty or malformed fields".to_string(),
+            ));
+        }
+        if self.device_id != expected_device_id {
+            return Err(ConnectError::DeviceAcknowledgementFailed(
+                "acknowledgement device_id mismatch".to_string(),
+            ));
+        }
+        if self.device_signing_public_key != expected_signing_public_key {
+            return Err(ConnectError::DeviceAcknowledgementFailed(
+                "acknowledgement signing key does not match enrolled device".to_string(),
+            ));
+        }
+        if self.pairing_session_id != expected_session_id {
+            return Err(ConnectError::DeviceAcknowledgementFailed(
+                "acknowledgement pairing_session_id mismatch".to_string(),
+            ));
+        }
+        if self.enrollment_generation != expected_generation {
+            return Err(ConnectError::DeviceAcknowledgementFailed(format!(
+                "acknowledgement generation {} does not match committed generation {}",
+                self.enrollment_generation, expected_generation
+            )));
+        }
+        if let Some(expected_tx) = expected_transcript_hash_b64 {
+            if self.transcript_hash_b64 != expected_tx {
+                return Err(ConnectError::DeviceAcknowledgementFailed(
+                    "acknowledgement transcript hash mismatch".to_string(),
+                ));
+            }
+        }
+        if !self.transcript_hash_b64.is_empty() {
+            let decoded = decode_b64u(&self.transcript_hash_b64).map_err(|_| {
+                ConnectError::DeviceAcknowledgementFailed(
+                    "acknowledgement transcript hash is not valid base64url".to_string(),
+                )
+            })?;
+            if decoded.len() != 32 {
+                return Err(ConnectError::DeviceAcknowledgementFailed(
+                    "acknowledgement transcript hash must decode to 32 bytes".to_string(),
+                ));
+            }
+        }
+        let message = device_pairing_ack_message(
+            &self.device_id,
+            &self.device_signing_public_key,
+            &self.pairing_session_id,
+            self.enrollment_generation,
+            &self.transcript_hash_b64,
+        );
+        verify_signed_message(
+            expected_signing_public_key,
+            DEVICE_PAIRING_ACK_DOMAIN,
+            &message,
+            &self.signature,
+        )
+        .map_err(|_| {
+            ConnectError::DeviceAcknowledgementFailed(
+                "acknowledgement Ed25519 signature verification failed".to_string(),
+            )
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GenerationCancelMemoryOutcome {
+    Cancelled { generation: u64 },
+    AlreadyTerminal { generation: u64 },
+    StaleGeneration { current_generation: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairingSessionSnapshot {
+    pub session_id: String,
+    pub environment_id: String,
+    pub session_generation: u64,
+    pub status: PairingSessionStatus,
+    pub expires_at: DateTime<Utc>,
+    pub requires_approval: bool,
+    pub host_approved: bool,
+    pub winning_attention_id: Option<String>,
+    pub winning_claim_generation: Option<u64>,
+    pub post_commit_stage: Option<PairingPostCommitStage>,
+    pub committed_generation: Option<u64>,
+    pub committed_device_id: Option<String>,
+    pub committed_transcript_hash_b64: Option<String>,
 }
 
 /// Verified inputs produced by a completed remote Noise_XXpsk3 pairing handshake.
@@ -272,13 +493,19 @@ struct PairingSessionRecord {
     expires_at: DateTime<Utc>,
     requires_approval: bool,
     host_approved: bool,
+    session_generation: u64,
     winning_attention_id: Option<String>,
     winning_claim_generation: Option<u64>,
     next_claim_generation: u64,
     remaining_uses: u32,
     attempt_count: u32,
+    in_flight_pre_auth_ids: HashSet<String>,
     consumed_at: Option<DateTime<Utc>>,
     cancelled_at: Option<DateTime<Utc>>,
+    post_commit_stage: Option<PairingPostCommitStage>,
+    committed_generation: Option<u64>,
+    committed_device_id: Option<String>,
+    committed_transcript_hash_b64: Option<String>,
 }
 
 impl fmt::Debug for PairingSessionRecord {
@@ -290,11 +517,15 @@ impl fmt::Debug for PairingSessionRecord {
             .field("expires_at", &self.expires_at)
             .field("requires_approval", &self.requires_approval)
             .field("host_approved", &self.host_approved)
+            .field("session_generation", &self.session_generation)
             .field("winning_attention_id", &self.winning_attention_id)
             .field("remaining_uses", &self.remaining_uses)
             .field("attempt_count", &self.attempt_count)
             .field("consumed_at", &self.consumed_at)
             .field("cancelled_at", &self.cancelled_at)
+            .field("post_commit_stage", &self.post_commit_stage)
+            .field("committed_generation", &self.committed_generation)
+            .field("committed_device_id", &self.committed_device_id)
             .finish()
     }
 }
@@ -384,13 +615,19 @@ impl PairingEngine {
             expires_at,
             requires_approval: config.requires_approval,
             host_approved: false,
+            session_generation: 1,
             winning_attention_id: None,
             winning_claim_generation: None,
             next_claim_generation: 0,
             remaining_uses: 1,
             attempt_count: 0,
+            in_flight_pre_auth_ids: HashSet::new(),
             consumed_at: None,
             cancelled_at: None,
+            post_commit_stage: None,
+            committed_generation: None,
+            committed_device_id: None,
+            committed_transcript_hash_b64: None,
         };
         self.sessions
             .lock()
@@ -399,6 +636,7 @@ impl PairingEngine {
 
         Ok(PairingOffer {
             session_id,
+            session_generation: 1,
             environment_id: config.environment_id,
             environment_noise_fingerprint: config.environment_noise_fingerprint,
             psk,
@@ -410,10 +648,105 @@ impl PairingEngine {
         })
     }
 
+    pub fn session_exists(&self, session_id: &str) -> bool {
+        self.sessions
+            .lock()
+            .expect("pairing sessions lock")
+            .contains_key(session_id)
+    }
+
     pub fn session_expires_at(&self, session_id: &str) -> ConnectResult<DateTime<Utc>> {
         let guard = self.sessions.lock().expect("pairing sessions lock");
         let session = guard.get(session_id).ok_or(ConnectError::PairingNotFound)?;
         Ok(session.expires_at)
+    }
+
+    pub fn session_generation(&self, session_id: &str) -> ConnectResult<u64> {
+        let guard = self.sessions.lock().expect("pairing sessions lock");
+        let session = guard.get(session_id).ok_or(ConnectError::PairingNotFound)?;
+        Ok(session.session_generation)
+    }
+
+    pub fn snapshot(&self, session_id: &str) -> ConnectResult<PairingSessionSnapshot> {
+        let guard = self.sessions.lock().expect("pairing sessions lock");
+        let session = guard.get(session_id).ok_or(ConnectError::PairingNotFound)?;
+        Ok(PairingSessionSnapshot {
+            session_id: session_id.to_string(),
+            environment_id: session.environment_id.clone(),
+            session_generation: session.session_generation,
+            status: session.status(Utc::now()),
+            expires_at: session.expires_at,
+            requires_approval: session.requires_approval,
+            host_approved: session.host_approved,
+            winning_attention_id: session.winning_attention_id.clone(),
+            winning_claim_generation: session.winning_claim_generation,
+            post_commit_stage: session.post_commit_stage,
+            committed_generation: session.committed_generation,
+            committed_device_id: session.committed_device_id.clone(),
+            committed_transcript_hash_b64: session.committed_transcript_hash_b64.clone(),
+        })
+    }
+
+    /// Advance the lifecycle generation epoch on retry/recovery when a live session has not yet
+    /// committed, cancelled, or expired. Clears any un-committed host approval and claim winner
+    /// from the prior epoch so stale callbacks cannot act on the new generation.
+    pub fn advance_session_generation(&self, session_id: &str) -> ConnectResult<u64> {
+        let mut guard = self.sessions.lock().expect("pairing sessions lock");
+        let session = guard
+            .get_mut(session_id)
+            .ok_or(ConnectError::PairingNotFound)?;
+        ensure_attempt_allowed(session, Utc::now())?;
+        if session.committed_generation.is_some() || session.post_commit_stage.is_some() {
+            return Err(ConnectError::PairingConsumed);
+        }
+        session.session_generation = session.session_generation.saturating_add(1);
+        session.host_approved = false;
+        session.winning_attention_id = None;
+        session.winning_claim_generation = None;
+        session.in_flight_pre_auth_ids.clear();
+        Ok(session.session_generation)
+    }
+
+    /// Monotonically synchronize an in-memory session up to a higher durable SQLite epoch.
+    pub fn sync_session_generation(&self, session_id: &str, generation: u64) -> bool {
+        let mut guard = self.sessions.lock().expect("pairing sessions lock");
+        let Some(session) = guard.get_mut(session_id) else {
+            return false;
+        };
+        if generation > session.session_generation && session.committed_generation.is_none() {
+            session.session_generation = generation;
+            session.host_approved = false;
+            session.winning_attention_id = None;
+            session.winning_claim_generation = None;
+            session.in_flight_pre_auth_ids.clear();
+            return true;
+        }
+        false
+    }
+
+    /// Ensure the in-memory session reflects at least `target_generation`, clearing stale
+    /// uncommitted approval claims from older epochs.
+    pub fn sync_or_advance_session_generation(
+        &self,
+        session_id: &str,
+        target_generation: u64,
+    ) -> ConnectResult<u64> {
+        let mut guard = self.sessions.lock().expect("pairing sessions lock");
+        let session = guard
+            .get_mut(session_id)
+            .ok_or(ConnectError::PairingNotFound)?;
+        ensure_attempt_allowed(session, Utc::now())?;
+        if session.committed_generation.is_some() || session.post_commit_stage.is_some() {
+            return Err(ConnectError::PairingConsumed);
+        }
+        if target_generation > session.session_generation {
+            session.session_generation = target_generation;
+            session.host_approved = false;
+            session.winning_attention_id = None;
+            session.winning_claim_generation = None;
+            session.in_flight_pre_auth_ids.clear();
+        }
+        Ok(session.session_generation)
     }
 
     /// Record the exact attention item that won the atomic pairing approval claim. The winner
@@ -423,6 +756,15 @@ impl PairingEngine {
     /// post-commit waiter confirmation, even a same-item overlapping claim validates usability
     /// again and receives a new generation so stale rollback recovery cannot clear it.
     pub fn claim_pairing_winner(&self, session_id: &str, attention_id: &str) -> ConnectResult<u64> {
+        self.claim_pairing_winner_for_generation(session_id, attention_id, None)
+    }
+
+    pub fn claim_pairing_winner_for_generation(
+        &self,
+        session_id: &str,
+        attention_id: &str,
+        expected_generation: Option<u64>,
+    ) -> ConnectResult<u64> {
         if attention_id.trim().is_empty() {
             return Err(ConnectError::InvalidInput(
                 "pairing winner attention id is empty".into(),
@@ -432,6 +774,14 @@ impl PairingEngine {
         let session = guard
             .get_mut(session_id)
             .ok_or(ConnectError::PairingNotFound)?;
+        if let Some(expected) = expected_generation {
+            if session.session_generation != expected {
+                return Err(ConnectError::PairingStaleGeneration {
+                    expected_generation: expected,
+                    current_generation: session.session_generation,
+                });
+            }
+        }
         if session
             .winning_attention_id
             .as_deref()
@@ -440,7 +790,7 @@ impl PairingEngine {
             return Err(ConnectError::PairingConsumed);
         }
         ensure_attempt_allowed(session, Utc::now())?;
-        if session.host_approved {
+        if session.host_approved || session.committed_generation.is_some() {
             return Err(ConnectError::PairingConsumed);
         }
         session.next_claim_generation += 1;
@@ -494,10 +844,27 @@ impl PairingEngine {
     /// the session after the winning claim has already been recorded. Returns whether this drop
     /// was causal and therefore invalidated the session.
     pub fn invalidate_session_for_waiter_drop(&self, session_id: &str, attention_id: &str) -> bool {
+        self.invalidate_session_for_waiter_drop_for_generation(session_id, attention_id, None)
+    }
+
+    pub fn invalidate_session_for_waiter_drop_for_generation(
+        &self,
+        session_id: &str,
+        attention_id: &str,
+        expected_generation: Option<u64>,
+    ) -> bool {
         let mut guard = self.sessions.lock().expect("pairing sessions lock");
         let Some(session) = guard.get_mut(session_id) else {
             return false;
         };
+        if let Some(expected) = expected_generation {
+            if session.session_generation != expected {
+                return false;
+            }
+        }
+        if session.committed_generation.is_some() || session.post_commit_stage.is_some() {
+            return false;
+        }
         let causal = match session.winning_attention_id.as_deref() {
             Some(winner) => winner == attention_id,
             None => true,
@@ -534,35 +901,109 @@ impl PairingEngine {
     /// Invalidate a one-time pairing session when its approval is rejected, expires, or its
     /// handshake waiter disappears. A copied PSK is therefore worthless after the first outcome.
     pub fn invalidate_session(&self, session_id: &str) {
-        if let Some(session) = self
-            .sessions
-            .lock()
-            .expect("pairing sessions lock")
-            .get_mut(session_id)
-        {
-            session.consumed_at.get_or_insert_with(Utc::now);
-            session.remaining_uses = 0;
+        self.invalidate_session_for_generation(session_id, None);
+    }
+
+    /// Generation-qualified in-memory invalidation. When `expected_generation` is provided,
+    /// stale generations can never invalidate a newer active epoch or a committed enrollment.
+    pub fn invalidate_session_for_generation(
+        &self,
+        session_id: &str,
+        expected_generation: Option<u64>,
+    ) -> bool {
+        let mut guard = self.sessions.lock().expect("pairing sessions lock");
+        let Some(session) = guard.get_mut(session_id) else {
+            return false;
+        };
+        if let Some(expected) = expected_generation {
+            if session.session_generation != expected {
+                return false;
+            }
         }
+        if session.committed_generation.is_some() || session.post_commit_stage.is_some() {
+            return false;
+        }
+        session.consumed_at.get_or_insert_with(Utc::now);
+        session.remaining_uses = 0;
+        true
     }
 
     /// Cancel a live session through the same mutex that serializes approval claims and
     /// consumption. The winner generation is deliberately left intact for commit compensation;
     /// cancellation only closes future use. Returns false when the session was already terminal.
     pub fn cancel_session(&self, session_id: &str) -> ConnectResult<bool> {
+        match self.cancel_session_for_generation(session_id, None)? {
+            GenerationCancelMemoryOutcome::Cancelled { .. } => Ok(true),
+            GenerationCancelMemoryOutcome::AlreadyTerminal { .. }
+            | GenerationCancelMemoryOutcome::StaleGeneration { .. } => Ok(false),
+        }
+    }
+
+    /// Generation-aware cancellation in memory. A cancellation carrying an older epoch
+    /// (`expected_generation < current_generation`) is a deterministic no-op and never closes
+    /// the newer epoch or overwrites a committed session.
+    pub fn cancel_session_for_generation(
+        &self,
+        session_id: &str,
+        expected_generation: Option<u64>,
+    ) -> ConnectResult<GenerationCancelMemoryOutcome> {
         let mut guard = self.sessions.lock().expect("pairing sessions lock");
         let session = guard
             .get_mut(session_id)
             .ok_or(ConnectError::PairingNotFound)?;
+        if let Some(expected) = expected_generation {
+            if expected < session.session_generation {
+                return Ok(GenerationCancelMemoryOutcome::StaleGeneration {
+                    current_generation: session.session_generation,
+                });
+            }
+            if expected > session.session_generation {
+                return Err(ConnectError::PairingStaleGeneration {
+                    expected_generation: expected,
+                    current_generation: session.session_generation,
+                });
+            }
+        }
         if session.cancelled_at.is_some()
             || session.consumed_at.is_some()
+            || session.committed_generation.is_some()
             || session.remaining_uses == 0
             || session.expired(Utc::now())
         {
-            return Ok(false);
+            return Ok(GenerationCancelMemoryOutcome::AlreadyTerminal {
+                generation: session.session_generation,
+            });
         }
         session.cancelled_at = Some(Utc::now());
         session.remaining_uses = 0;
-        Ok(true)
+        Ok(GenerationCancelMemoryOutcome::Cancelled {
+            generation: session.session_generation,
+        })
+    }
+
+    /// Monotonically advance the in-memory post-commit stage when the session record is still cached.
+    pub fn record_post_commit_stage(
+        &self,
+        session_id: &str,
+        generation: u64,
+        stage: PairingPostCommitStage,
+    ) -> bool {
+        let mut guard = self.sessions.lock().expect("pairing sessions lock");
+        let Some(session) = guard.get_mut(session_id) else {
+            return false;
+        };
+        if session.session_generation != generation {
+            return false;
+        }
+        if session
+            .post_commit_stage
+            .is_some_and(|existing| existing.rank() >= stage.rank())
+        {
+            return true;
+        }
+        session.committed_generation.get_or_insert(generation);
+        session.post_commit_stage = Some(stage);
+        true
     }
 
     pub fn status(&self, session_id: &str) -> ConnectResult<PairingSessionStatus> {
@@ -613,13 +1054,127 @@ impl PairingEngine {
     /// remote uses the QR/PSK path rather than typed-code lookup, preventing online
     /// guessing or session-burning abuse through the relay.
     pub fn record_remote_attempt(&self, session_id: &str) -> ConnectResult<u32> {
+        self.record_remote_attempt_with_generation(session_id)
+            .map(|(attempts, _)| attempts)
+    }
+
+    pub fn record_remote_attempt_with_generation(
+        &self,
+        session_id: &str,
+    ) -> ConnectResult<(u32, u64)> {
         let mut guard = self.sessions.lock().expect("pairing sessions lock");
         let session = guard
             .get_mut(session_id)
             .ok_or(ConnectError::PairingNotFound)?;
         ensure_attempt_allowed(session, Utc::now())?;
         session.attempt_count += 1;
-        Ok(session.attempt_count)
+        Ok((session.attempt_count, session.session_generation))
+    }
+
+    /// Reserve an in-flight pre-authentication handshake slot keyed by `correlation_id` while
+    /// verifying the session is live and under the bounded attempt cap, without burning an
+    /// attempt or consuming the epoch until pre-auth fails, aborts, or completes authentication.
+    pub fn begin_pre_auth_attempt(
+        &self,
+        session_id: &str,
+        correlation_id: &str,
+    ) -> ConnectResult<(PairingPsk, u64)> {
+        let mut guard = self.sessions.lock().expect("pairing sessions lock");
+        let session = guard
+            .get_mut(session_id)
+            .ok_or(ConnectError::PairingNotFound)?;
+        ensure_attempt_allowed(session, Utc::now())?;
+        if (session.attempt_count as usize).saturating_add(session.in_flight_pre_auth_ids.len())
+            >= MAX_PAIRING_ATTEMPTS as usize
+        {
+            return Err(ConnectError::PairingAttemptLimitExceeded);
+        }
+        session
+            .in_flight_pre_auth_ids
+            .insert(correlation_id.to_string());
+        Ok((session.psk.clone(), session.session_generation))
+    }
+
+    /// Release an in-flight pre-auth slot and record one failed scan attempt against the cap
+    /// exactly once per `correlation_id`. Returns `(attempt_count, session_generation, newly_counted)`.
+    pub fn finish_pre_auth_attempt_failed(
+        &self,
+        session_id: &str,
+        correlation_id: &str,
+    ) -> ConnectResult<(u32, u64, bool)> {
+        let mut guard = self.sessions.lock().expect("pairing sessions lock");
+        let session = guard
+            .get_mut(session_id)
+            .ok_or(ConnectError::PairingNotFound)?;
+        let newly_counted = session.in_flight_pre_auth_ids.remove(correlation_id);
+        if newly_counted && session.attempt_count < MAX_PAIRING_ATTEMPTS {
+            session.attempt_count += 1;
+        }
+        Ok((
+            session.attempt_count,
+            session.session_generation,
+            newly_counted,
+        ))
+    }
+
+    /// Synchronously settle an aborted/cancelled pre-auth attempt in memory so dropping or
+    /// aborting a stream task mid-handshake consumes one attempt exactly once and can never
+    /// reset the bounded five-attempt cap across host websocket reconnects.
+    pub fn abort_pre_auth_attempt(
+        &self,
+        session_id: &str,
+        expected_generation: Option<u64>,
+        correlation_id: &str,
+    ) -> Option<(u32, u64)> {
+        let mut guard = self.sessions.lock().expect("pairing sessions lock");
+        let session = guard.get_mut(session_id)?;
+        if let Some(expected) = expected_generation {
+            if session.session_generation != expected {
+                session.in_flight_pre_auth_ids.remove(correlation_id);
+                return None;
+            }
+        }
+        if !session.in_flight_pre_auth_ids.remove(correlation_id) {
+            return None;
+        }
+        if session.attempt_count < MAX_PAIRING_ATTEMPTS {
+            session.attempt_count += 1;
+        }
+        Some((session.attempt_count, session.session_generation))
+    }
+
+    /// Release an in-flight pre-auth slot once Noise PSK and client-hello identity authentication
+    /// succeed, verifying the session is still active at `expected_generation`.
+    pub fn complete_pre_auth_attempt_authenticated(
+        &self,
+        session_id: &str,
+        expected_generation: Option<u64>,
+        correlation_id: &str,
+    ) -> ConnectResult<u64> {
+        let mut guard = self.sessions.lock().expect("pairing sessions lock");
+        let session = guard
+            .get_mut(session_id)
+            .ok_or(ConnectError::PairingNotFound)?;
+        session.in_flight_pre_auth_ids.remove(correlation_id);
+        if let Some(expected) = expected_generation {
+            if session.session_generation != expected {
+                return Err(ConnectError::PairingStaleGeneration {
+                    expected_generation: expected,
+                    current_generation: session.session_generation,
+                });
+            }
+        }
+        ensure_attempt_allowed(session, Utc::now())?;
+        Ok(session.session_generation)
+    }
+
+    /// Internal slot release used only when a pre-auth reservation is rejected before use or
+    /// invalidated by an already-terminal/stale epoch check.
+    pub fn release_pre_auth_attempt(&self, session_id: &str, correlation_id: &str) {
+        let mut guard = self.sessions.lock().expect("pairing sessions lock");
+        if let Some(session) = guard.get_mut(session_id) {
+            session.in_flight_pre_auth_ids.remove(correlation_id);
+        }
     }
 
     /// Complete enrollment from a real, already-finished Noise_XXpsk3 handshake.
@@ -637,6 +1192,15 @@ impl PairingEngine {
         &self,
         issuer: &IdentityKeypair,
         input: LocalTofuEnrollmentInput,
+    ) -> ConnectResult<RemoteNoiseEnrollment> {
+        self.complete_local_tofu_enrollment_for_generation(issuer, input, None)
+    }
+
+    pub fn complete_local_tofu_enrollment_for_generation(
+        &self,
+        issuer: &IdentityKeypair,
+        input: LocalTofuEnrollmentInput,
+        expected_generation: Option<u64>,
     ) -> ConnectResult<RemoteNoiseEnrollment> {
         if input.pairing_session_id.trim().is_empty()
             || input.device.device_id.trim().is_empty()
@@ -683,8 +1247,12 @@ impl PairingEngine {
             &input.parent_scopes,
             Utc::now(),
         )?;
-        self.approve_on_host(&input.pairing_session_id)?;
-        self.consume(&input.pairing_session_id)?;
+        self.approve_and_consume_for_generation(
+            &input.pairing_session_id,
+            expected_generation,
+            &input.device.device_id,
+            "",
+        )?;
 
         Ok(RemoteNoiseEnrollment {
             new_device: NewConnectDevice {
@@ -711,6 +1279,15 @@ impl PairingEngine {
         &self,
         issuer: &IdentityKeypair,
         input: RemoteNoiseEnrollmentInput,
+    ) -> ConnectResult<RemoteNoiseEnrollment> {
+        self.complete_remote_noise_enrollment_for_generation(issuer, input, None)
+    }
+
+    pub fn complete_remote_noise_enrollment_for_generation(
+        &self,
+        issuer: &IdentityKeypair,
+        input: RemoteNoiseEnrollmentInput,
+        expected_generation: Option<u64>,
     ) -> ConnectResult<RemoteNoiseEnrollment> {
         let mut input = input;
         input.device.label = sanitize_pairing_display_label(&input.device.label, 120);
@@ -789,12 +1366,17 @@ impl PairingEngine {
             Utc::now(),
         )?;
 
+        let transcript_hash_b64 = encode_b64u(&input.transcript_hash);
         // `complete_remote_noise_enrollment` is itself the explicit host approval action:
         // it is called only after the local approval authority has matched the displayed
-        // SAS. Approval and single-use consumption remain separate state transitions so
-        // a scan/lookup can never self-approve.
-        self.approve_on_host(&input.pairing_session_id)?;
-        self.consume(&input.pairing_session_id)?;
+        // SAS. Approval, single-use consumption, and generation binding execute under the
+        // session lock so stale generations can never race a retry or commit twice.
+        self.approve_and_consume_for_generation(
+            &input.pairing_session_id,
+            expected_generation,
+            &input.device.device_id,
+            &transcript_hash_b64,
+        )?;
 
         Ok(RemoteNoiseEnrollment {
             new_device: NewConnectDevice {
@@ -813,8 +1395,43 @@ impl PairingEngine {
             },
             grant,
             sas: transcript_sas,
-            transcript_hash_b64: encode_b64u(&input.transcript_hash),
+            transcript_hash_b64,
         })
+    }
+
+    fn approve_and_consume_for_generation(
+        &self,
+        session_id: &str,
+        expected_generation: Option<u64>,
+        device_id: &str,
+        transcript_hash_b64: &str,
+    ) -> ConnectResult<u64> {
+        let mut guard = self.sessions.lock().expect("pairing sessions lock");
+        let session = guard
+            .get_mut(session_id)
+            .ok_or(ConnectError::PairingNotFound)?;
+        let now = Utc::now();
+        if let Some(expected) = expected_generation {
+            if session.session_generation != expected {
+                return Err(ConnectError::PairingStaleGeneration {
+                    expected_generation: expected,
+                    current_generation: session.session_generation,
+                });
+            }
+        }
+        ensure_attempt_allowed(session, now)?;
+        if session.remaining_uses == 0 {
+            return Err(ConnectError::PairingConsumed);
+        }
+        session.host_approved = true;
+        session.remaining_uses -= 1;
+        session.consumed_at = Some(now);
+        let committed_gen = session.session_generation;
+        session.committed_generation = Some(committed_gen);
+        session.committed_device_id = Some(device_id.to_string());
+        session.committed_transcript_hash_b64 = Some(transcript_hash_b64.to_string());
+        session.post_commit_stage = Some(PairingPostCommitStage::EnrollmentCommitted);
+        Ok(committed_gen)
     }
 
     /// Record explicit host approval after the UI displays device label, scopes,
@@ -1331,5 +1948,173 @@ mod tests {
         );
         engine.approve_on_host(&offer.session_id).unwrap();
         engine.consume(&offer.session_id).unwrap();
+    }
+
+    #[test]
+    fn device_pairing_ack_binds_all_fields_and_fails_closed_on_tampering() {
+        let device_key = IdentityKeypair::generate();
+        let other_key = IdentityKeypair::generate();
+        let tx_hash_b64 = encode_b64u(&[42u8; 32]);
+        let ack = DevicePairingAckV1::sign(&device_key, "dev_1", "sess_1", 2, &tx_hash_b64);
+
+        ack.verify_strict(
+            "dev_1",
+            &device_key.signing_public_key_b64(),
+            "sess_1",
+            2,
+            Some(&tx_hash_b64),
+        )
+        .unwrap();
+
+        // Tampered transcript hash, generation, session, device id, or wrong verifying key fails closed.
+        let wrong_tx = encode_b64u(&[99u8; 32]);
+        assert!(ack
+            .verify_strict(
+                "dev_1",
+                &device_key.signing_public_key_b64(),
+                "sess_1",
+                2,
+                Some(&wrong_tx),
+            )
+            .is_err());
+        assert!(ack
+            .verify_strict(
+                "dev_1",
+                &device_key.signing_public_key_b64(),
+                "sess_1",
+                1,
+                Some(&tx_hash_b64),
+            )
+            .is_err());
+        assert!(ack
+            .verify_strict(
+                "dev_1",
+                &device_key.signing_public_key_b64(),
+                "sess_other",
+                2,
+                Some(&tx_hash_b64),
+            )
+            .is_err());
+        assert!(ack
+            .verify_strict(
+                "dev_other",
+                &device_key.signing_public_key_b64(),
+                "sess_1",
+                2,
+                Some(&tx_hash_b64),
+            )
+            .is_err());
+        assert!(ack
+            .verify_strict(
+                "dev_1",
+                &other_key.signing_public_key_b64(),
+                "sess_1",
+                2,
+                Some(&tx_hash_b64),
+            )
+            .is_err());
+        let mut tampered_sig = ack.clone();
+        tampered_sig.transcript_hash_b64 = wrong_tx;
+        assert!(tampered_sig
+            .verify_strict(
+                "dev_1",
+                &device_key.signing_public_key_b64(),
+                "sess_1",
+                2,
+                None,
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn stale_generation_cancel_never_invalidates_newer_epoch() {
+        let engine = PairingEngine::new();
+        let offer = engine.create_session(config()).unwrap();
+        assert_eq!(offer.session_generation, 1);
+        let gen2 = engine
+            .advance_session_generation(&offer.session_id)
+            .unwrap();
+        assert_eq!(gen2, 2);
+
+        let stale = engine
+            .cancel_session_for_generation(&offer.session_id, Some(1))
+            .unwrap();
+        assert_eq!(
+            stale,
+            GenerationCancelMemoryOutcome::StaleGeneration {
+                current_generation: 2
+            }
+        );
+        assert_eq!(
+            engine.status(&offer.session_id).unwrap(),
+            PairingSessionStatus::Pending
+        );
+
+        let current = engine
+            .cancel_session_for_generation(&offer.session_id, Some(2))
+            .unwrap();
+        assert_eq!(
+            current,
+            GenerationCancelMemoryOutcome::Cancelled { generation: 2 }
+        );
+        assert_eq!(
+            engine.status(&offer.session_id).unwrap(),
+            PairingSessionStatus::Cancelled
+        );
+    }
+
+    #[test]
+    fn stale_generation_invalidation_cannot_consume_newer_epoch() {
+        let engine = PairingEngine::new();
+        let offer = engine.create_session(config()).unwrap();
+        let gen2 = engine
+            .advance_session_generation(&offer.session_id)
+            .unwrap();
+        assert_eq!(gen2, 2);
+        assert!(!engine.invalidate_session_for_generation(&offer.session_id, Some(1)));
+        assert_eq!(
+            engine.status(&offer.session_id).unwrap(),
+            PairingSessionStatus::Pending
+        );
+        assert!(engine.invalidate_session_for_generation(&offer.session_id, Some(2)));
+        assert_eq!(
+            engine.status(&offer.session_id).unwrap(),
+            PairingSessionStatus::Consumed
+        );
+    }
+
+    #[test]
+    fn aborted_pre_auth_attempt_consumes_cap_exact_once_without_double_counting() {
+        let engine = PairingEngine::new();
+        let offer = engine.create_session(config()).unwrap();
+
+        for idx in 1..=MAX_PAIRING_ATTEMPTS {
+            let corr = format!("corr-abort-{idx}");
+            let (_psk, gen) = engine
+                .begin_pre_auth_attempt(&offer.session_id, &corr)
+                .unwrap();
+            assert_eq!(gen, 1);
+
+            // First abort counts the attempt exactly once.
+            let settled = engine.abort_pre_auth_attempt(&offer.session_id, Some(gen), &corr);
+            assert_eq!(settled, Some((idx, 1)));
+
+            // Duplicate abort or late finish_pre_auth_attempt_failed for the same correlation_id
+            // must be a deterministic no-op without double-counting.
+            assert_eq!(
+                engine.abort_pre_auth_attempt(&offer.session_id, Some(gen), &corr),
+                None
+            );
+            let (count, mem_gen, newly_counted) = engine
+                .finish_pre_auth_attempt_failed(&offer.session_id, &corr)
+                .unwrap();
+            assert_eq!((count, mem_gen, newly_counted), (idx, 1, false));
+        }
+
+        // 6th pre-auth reservation must fail closed once the 5-attempt cap is exhausted.
+        let err = engine
+            .begin_pre_auth_attempt(&offer.session_id, "corr-abort-6")
+            .unwrap_err();
+        assert!(matches!(err, ConnectError::PairingAttemptLimitExceeded));
     }
 }

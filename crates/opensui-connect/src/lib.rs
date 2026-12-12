@@ -10,6 +10,19 @@ pub mod identity;
 pub mod noise;
 pub mod oauth_tunnel;
 pub mod pairing;
+pub mod pairing_actor;
+
+pub use pairing::{
+    device_pairing_ack_message, DevicePairingAckV1, GenerationCancelMemoryOutcome,
+    PairingPostCommitStage, PairingSessionSnapshot, DEVICE_PAIRING_ACK_DOMAIN,
+};
+pub use pairing_actor::{
+    new_pairing_correlation_id, PairingActorConfig, PairingActorEvent, PairingActorOutcome,
+    PairingActorRegistry, PairingActorStateSnapshot, PairingCommandHeader, PairingDisconnectResult,
+    PairingEventSink, PairingFailureResult, PairingScanAttemptResult, PersistedLocalTofuResult,
+    PersistedRemoteEnrollmentResult, PreAuthAttemptReservation, RaisePairingAttentionParams,
+    RegisterPairingActorSession,
+};
 pub mod presence;
 pub mod push;
 pub mod relay_client;
@@ -47,7 +60,7 @@ pub use relay_client::{
     PairingEnrollmentOutcome, PairingEnrollmentOutcomeHandler, ProvenPairingClientHelloV1,
     ReconnectClientHelloV1, RelayClient, RelayClientConfig, RelayHostConnection,
     RelayPairingExchange, RelayPeerClient, RelayPeerSession, RelayRpcExchange, RelayRpcHandler,
-    RemotePairingApprovalRequest, SecureClientHelloV1, SecureHostHelloV1,
+    RemotePairingApprovalRequest, SecureClientHelloV1, SecureHostAckConfirmV1, SecureHostHelloV1,
 };
 pub use relay_frames::{RelayCloseReason, RelayErrorCode, RelayFrame};
 pub use repo::{

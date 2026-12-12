@@ -68,6 +68,13 @@ function accessLevelLabel(accessLevel: string): string {
   return accessLevel.replace(/[-_]+/g, ' ');
 }
 
+function pairingStageChip(stage: ConnectDeviceDto['pairing_stage']): { label: string; tone: 'warn' | 'good' } | null {
+  if (stage === 'enrollment_committed') return { label: 'committed — awaiting phone', tone: 'warn' };
+  if (stage === 'device_acknowledged') return { label: 'acknowledged', tone: 'good' };
+  if (stage === 'ready') return { label: 'ready', tone: 'good' };
+  return null;
+}
+
 function pairingOriginLabel(device: ConnectDeviceDto): string {
   const via = device.paired_via?.trim().toLowerCase();
   if (via === 'remote-noise-xxpsk3') return 'via relay QR';
@@ -199,6 +206,11 @@ function DeviceCard({ device, highlighted = false }: { device: ConnectDeviceDto;
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
             <h3 className="min-w-0 break-words text-[13.5px] font-semibold text-ink">{device.name}</h3>
             <span className="chip" data-tone={device.revoked ? undefined : 'good'}>{device.revoked ? 'revoked' : 'paired'}</span>
+            {!device.revoked && pairingStageChip(device.pairing_stage) && (
+              <span className="chip" data-tone={pairingStageChip(device.pairing_stage)!.tone}>
+                {pairingStageChip(device.pairing_stage)!.label}
+              </span>
+            )}
             {showHighlight && <span className="chip" data-tone="accent">Just paired</span>}
           </div>
           <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] text-ink-3">
@@ -396,9 +408,13 @@ export function ConnectView() {
                     </div>
                     <div className="min-w-0">
                       <div className="eyebrow">Scan with the companion app</div>
-                      <div className="mt-2 flex items-start gap-1.5 rounded-lg bg-accent-soft px-2.5 py-1.5 text-xs leading-snug text-accent">
+                      <div className="mt-2 flex items-start gap-1.5 rounded-lg bg-accent-soft px-2.5 py-1.5 text-xs leading-snug text-accent" data-pairing-stage={pairingSession?.postCommitStage ?? 'pending'}>
                         <Hourglass className="mt-px size-3.5 shrink-0" />
-                        <span>Waiting for your phone to connect. This browser never completes pairing or supplies device evidence.</span>
+                        <span>
+                          {pairingSession?.postCommitStage === 'enrollment_committed'
+                            ? 'Enrollment committed on host — waiting for cryptographic confirmation from your phone…'
+                            : 'Waiting for your phone to connect. This browser never completes pairing or supplies device evidence.'}
+                        </span>
                       </div>
                       <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs text-ink-3 tabular-nums">
                         <Timer className="size-3.5" /> QR expires in {formatExpiry(secondsLeft)}
@@ -432,7 +448,11 @@ export function ConnectView() {
                           : state.pairingEnd?.reason === 'rejected'
                             ? 'Pairing rejected'
                             : state.pairingEnd?.reason === 'paired'
-                              ? 'Device paired'
+                              ? state.pairingEnd.postCommitStage === 'enrollment_committed'
+                                ? 'Enrollment committed'
+                                : state.pairingEnd.postCommitStage === 'device_acknowledged'
+                                  ? 'Device paired — acknowledged'
+                                  : 'Device paired'
                               : 'Ready to pair securely'}
                   </div>
                   <p className="hint mx-auto mt-1 max-w-sm">
@@ -447,7 +467,11 @@ export function ConnectView() {
                           : state.pairingEnd?.reason === 'failed'
                             ? 'Approved, but pairing could not be completed. Start a new pairing session.'
                             : state.pairingEnd?.reason === 'paired'
-                              ? `${justPairedDevice?.name ?? 'The approved device'} is listed under Paired devices.`
+                              ? state.pairingEnd.postCommitStage === 'enrollment_committed'
+                                ? `${justPairedDevice?.name ?? 'The approved device'} was saved as trusted on host, awaiting phone confirmation or first reconnect.`
+                                : state.pairingEnd.postCommitStage === 'device_acknowledged'
+                                  ? `${justPairedDevice?.name ?? 'The approved device'} confirmed key possession and appears under Paired devices.`
+                                  : `${justPairedDevice?.name ?? 'The approved device'} is listed under Paired devices.`
                               : state.pairingEnd?.reason === 'rejected'
                                 ? 'Pairing was rejected. Start a new pairing session to try again.'
                                 : 'Tap pair and the QR appears here. It is single-use, short-lived, and never shown as text.'}

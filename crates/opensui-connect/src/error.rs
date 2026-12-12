@@ -24,14 +24,23 @@ pub enum ConnectError {
     PairingExpired,
     #[error("pairing session was already consumed")]
     PairingConsumed,
+    #[error("pairing session generation mismatch (expected {expected_generation}, current {current_generation})")]
+    PairingStaleGeneration {
+        expected_generation: u64,
+        current_generation: u64,
+    },
     #[error("pairing attempt limit exceeded")]
     PairingAttemptLimitExceeded,
     #[error("pairing session requires explicit host approval")]
     PairingApprovalRequired,
     #[error("pairing session not found")]
     PairingNotFound,
+    #[error("active pairing actor limit exceeded")]
+    PairingActorCapacityExceeded,
     #[error("host-approved SAS does not match the Noise transcript SAS")]
     PairingSasMismatch,
+    #[error("device pairing acknowledgement failed: {0}")]
+    DeviceAcknowledgementFailed(String),
     #[error("remote device key material does not match the authenticated Noise identity")]
     DeviceKeyMismatch,
     #[error("remote device is unknown, revoked, expired, or otherwise rejected")]
