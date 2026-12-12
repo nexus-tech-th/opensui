@@ -1540,6 +1540,13 @@ fn inspect_nested_shells(words: &[ShellWord]) -> NestedShellInspection {
     out
 }
 
+fn has_windows_delayed_expansion(text: &str) -> bool {
+    let mut parts = text.split('!');
+    let _ = parts.next();
+    let _ = parts.next_back();
+    parts.any(|inner| !inner.is_empty())
+}
+
 fn is_dynamic_command_word(word: &str) -> bool {
     // Shell parameter expansion cannot be resolved by a deterministic static
     // classifier. Treat positional/special parameters as dynamic too, not only
@@ -1552,19 +1559,7 @@ fn is_dynamic_command_word(word: &str) -> bool {
             return true;
         }
     }
-    if let Some((_, after_first)) = word.split_once('!') {
-        if let Some((var, _)) = after_first.split_once('!') {
-            if !var.is_empty()
-                && var.chars().all(|ch| {
-                    ch.is_ascii_alphanumeric()
-                        || matches!(ch, '_' | '(' | ')' | '~' | ':' | '=' | '-')
-                })
-            {
-                return true;
-            }
-        }
-    }
-    false
+    has_windows_delayed_expansion(word)
 }
 
 fn command_token(words: &[ShellWord], needle: &str) -> bool {
@@ -2019,6 +2014,23 @@ mod tests {
             &reg,
         );
         assert_eq!(delayed_dynamic.risk_level, RiskLevel::RequireApproval);
+
+        let delayed_dotted_var = CommandRiskClassifier::classify(
+            "cmd /c rmdir /s /q !CUSTOM.TARGET!",
+            SandboxTier::Tier0LocalTrusted,
+            &reg,
+        );
+        assert_eq!(delayed_dotted_var.risk_level, RiskLevel::RequireApproval);
+
+        let delayed_double_bang_prefix = CommandRiskClassifier::classify(
+            "cmd /c rmdir /s /q !!USERPROFILE!",
+            SandboxTier::Tier0LocalTrusted,
+            &reg,
+        );
+        assert_eq!(
+            delayed_double_bang_prefix.risk_level,
+            RiskLevel::RequireApproval
+        );
 
         let setlocal_delayed = CommandRiskClassifier::classify(
             "cmd /c setlocal EnableDelayedExpansion && rmdir /s /q !CUSTOM_TARGET!",

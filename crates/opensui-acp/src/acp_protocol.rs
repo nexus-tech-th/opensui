@@ -2023,6 +2023,13 @@ fn finish_shell_word(
     }
 }
 
+fn has_windows_delayed_expansion(script: &str) -> bool {
+    let mut parts = script.split('!');
+    let _ = parts.next();
+    let _ = parts.next_back();
+    parts.any(|inner| !inner.is_empty())
+}
+
 fn shell_script_commands(
     script: &str,
     is_windows_shell: bool,
@@ -2039,8 +2046,8 @@ fn shell_script_commands(
     if is_windows_shell && script.contains('%') {
         return Err("Windows shell payload contains environment expansion".into());
     }
-    if is_cmd && script.contains('!') {
-        return Err("cmd delayed expansion (!) is not machine-checkable".into());
+    if is_cmd && has_windows_delayed_expansion(script) {
+        return Err("cmd delayed expansion (!VAR!) is not machine-checkable".into());
     }
     if script.contains('<') || script.contains('>') {
         return Err("shell payload contains redirection".into());
@@ -4343,6 +4350,8 @@ for line in sys.stdin:
             ("cmd.exe", vec!["/c", "rmdir /s /q %HOMEDRIVE%%HOMEPATH%"]),
             ("cmd.exe", vec!["/v:on", "/c", "rmdir /s /q !USERPROFILE!"]),
             ("cmd.exe", vec!["/c", "rmdir /s /q !USERPROFILE!"]),
+            ("cmd.exe", vec!["/c", "rmdir /s /q !CUSTOM.TARGET!"]),
+            ("cmd.exe", vec!["/c", "rmdir /s /q !!USERPROFILE!"]),
             (
                 "cmd.exe",
                 vec!["/c", "setlocal EnableDelayedExpansion && echo ok"],
@@ -4368,6 +4377,8 @@ for line in sys.stdin:
             ("bash", vec!["-lc", "echo ok"]),
             ("sh", vec!["-e", "-u", "-c", "echo ok"]),
             ("cmd", vec!["/c", "echo", "ok"]),
+            ("cmd", vec!["/c", "echo", "hello!!"]),
+            ("cmd", vec!["/c", "echo hello!!"]),
             ("powershell", vec!["-NoProfile", "-Command", "git status"]),
         ] {
             let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();

@@ -1003,7 +1003,7 @@ mod tests {
         let pid_file = tmp.path().join("orphan-grandchild.pid");
         let ps_path = pid_file.display().to_string().replace('\'', "''");
         let cmd = format!(
-            "powershell -NoProfile -NonInteractive -Command \"$p = Start-Process -FilePath ping.exe -ArgumentList '-n','30','127.0.0.1' -PassThru -WindowStyle Hidden; Set-Content -Path '{ps_path}' -Value $p.Id -Encoding Ascii; Write-Output 'parent-exited'\""
+            "powershell -NoProfile -NonInteractive -InputFormat None -Command \"$psi = New-Object System.Diagnostics.ProcessStartInfo 'ping.exe', '-n 30 127.0.0.1'; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $p = [System.Diagnostics.Process]::Start($psi); [System.IO.File]::WriteAllText('{ps_path}', $p.Id.ToString()); [Console]::Out.WriteLine('parent-exited')\" < NUL"
         );
         let invocation = host_shell_invocation(&cmd).unwrap();
         let output = run_process_invocation(
@@ -1016,9 +1016,13 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            String::from_utf8_lossy(&output.stdout.bytes).contains("parent-exited"),
-            "unexpected stdout: {}",
-            String::from_utf8_lossy(&output.stdout.bytes)
+            !output.timed_out
+                && String::from_utf8_lossy(&output.stdout.bytes).contains("parent-exited"),
+            "unexpected result: timed_out={}, exit_code={:?}, stdout={:?}, stderr={:?}",
+            output.timed_out,
+            output.exit_code,
+            String::from_utf8_lossy(&output.stdout.bytes),
+            String::from_utf8_lossy(&output.stderr.bytes)
         );
         let pid: u32 = std::fs::read_to_string(&pid_file)
             .expect("orphan grandchild pid file written")
