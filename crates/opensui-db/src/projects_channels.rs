@@ -1515,6 +1515,35 @@ impl Database {
         now: DateTime<Utc>,
         new_thread: Option<NewProjectBoundThreadTx>,
     ) -> DbResult<ResolvePendingChannelActionTxOutcome> {
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let (outcome, _) = self
+            .resolve_pending_channel_action_in_transaction(
+                &mut tx,
+                action_id,
+                new_status,
+                selected_project_id,
+                resolved_by,
+                now,
+                new_thread,
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(outcome)
+    }
+
+    /// Return the linked attention item only when this transaction closed it.
+    /// Replays must not unblock a later turn on the same thread.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resolve_pending_channel_action_in_transaction(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        action_id: &str,
+        new_status: PendingChannelActionStatus,
+        selected_project_id: Option<&str>,
+        resolved_by: &str,
+        now: DateTime<Utc>,
+        new_thread: Option<NewProjectBoundThreadTx>,
+    ) -> DbResult<(ResolvePendingChannelActionTxOutcome, Option<AttentionItem>)> {
         if new_status == PendingChannelActionStatus::Pending {
             return Err(DbError::InvalidInput(
                 "pending channel action cannot resolve back to PENDING".into(),
@@ -1527,7 +1556,6 @@ impl Database {
         }
         require_nonempty(resolved_by, "pending action resolver")?;
         let now_s = fmt_dt(now);
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
         let transitioned = sqlx::query(
             r#"
             UPDATE pending_channel_actions
@@ -1543,39 +1571,39 @@ impl Database {
         .bind(&now_s)
         .bind(action_id)
         .bind(&now_s)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?
         .rows_affected();
 
         if transitioned == 0 {
-            let current = fetch_pending_channel_action_in_conn(&mut tx, action_id).await?;
-            if current.status != PendingChannelActionStatus::Pending {
-                close_attention_for_channel_action_in_conn(&mut tx, &current, None, &now_s, true)
-                    .await?;
-            }
-            tx.commit().await?;
-            return Ok(ResolvePendingChannelActionTxOutcome::AlreadyResolved(
-                Box::new(current),
+            let (current, item) = self
+                .reconcile_resolved_channel_action_attention_in_transaction(tx, action_id)
+                .await?;
+            return Ok((
+                ResolvePendingChannelActionTxOutcome::AlreadyResolved(Box::new(current)),
+                item,
             ));
         }
 
-        let action = fetch_pending_channel_action_in_conn(&mut tx, action_id).await?;
+        let action = fetch_pending_channel_action_in_conn(tx, action_id).await?;
         let thread = match new_thread {
-            Some(input) => Some(insert_project_bound_thread_in_conn(&mut tx, &input).await?),
+            Some(input) => Some(insert_project_bound_thread_in_conn(tx, &input).await?),
             None => None,
         };
-        close_attention_for_channel_action_in_conn(
-            &mut tx,
+        let item = close_attention_for_channel_action_in_conn(
+            tx,
             &action,
             thread.as_ref().map(|thread| thread.id.as_str()),
             &now_s,
             false,
         )
         .await?;
-        tx.commit().await?;
-        Ok(ResolvePendingChannelActionTxOutcome::Resolved(Box::new(
-            ResolvedPendingChannelActionTx { action, thread },
-        )))
+        Ok((
+            ResolvePendingChannelActionTxOutcome::Resolved(Box::new(
+                ResolvedPendingChannelActionTx { action, thread },
+            )),
+            item,
+        ))
     }
 
     /// Reconcile legacy drift in which a channel action is already resolved but its linked
@@ -1585,15 +1613,27 @@ impl Database {
         &self,
         action_id: &str,
     ) -> DbResult<PendingChannelActionRecord> {
-        let now_s = fmt_dt(Utc::now());
         let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
-        let action = fetch_pending_channel_action_in_conn(&mut tx, action_id).await?;
-        if action.status != PendingChannelActionStatus::Pending {
-            close_attention_for_channel_action_in_conn(&mut tx, &action, None, &now_s, true)
-                .await?;
-        }
+        let (action, _) = self
+            .reconcile_resolved_channel_action_attention_in_transaction(&mut tx, action_id)
+            .await?;
         tx.commit().await?;
         Ok(action)
+    }
+
+    pub async fn reconcile_resolved_channel_action_attention_in_transaction(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        action_id: &str,
+    ) -> DbResult<(PendingChannelActionRecord, Option<AttentionItem>)> {
+        let action = fetch_pending_channel_action_in_conn(tx, action_id).await?;
+        let item = if action.status != PendingChannelActionStatus::Pending {
+            close_attention_for_channel_action_in_conn(tx, &action, None, &fmt_dt(Utc::now()), true)
+                .await?
+        } else {
+            None
+        };
+        Ok((action, item))
     }
 
     /// Atomically resolve a pending action exactly once. The single UPDATE winner gets
@@ -1913,9 +1953,9 @@ async fn close_attention_for_channel_action_in_conn(
     thread_id: Option<&str>,
     resolved_s: &str,
     reconciled: bool,
-) -> DbResult<()> {
+) -> DbResult<Option<AttentionItem>> {
     let Some(attention_id) = action.attention_item_id.as_deref() else {
-        return Ok(());
+        return Ok(None);
     };
     let resolved_by = if reconciled {
         None
@@ -1924,19 +1964,20 @@ async fn close_attention_for_channel_action_in_conn(
     };
     let payload = channel_action_resolution_payload(action, thread_id, resolved_by, reconciled);
     let payload_s = serde_json::to_string(&payload)?;
-    sqlx::query(
+    let row = sqlx::query(
         r#"
         UPDATE attention_items
         SET resolved_at = ?, resolution_payload = ?
         WHERE id = ? AND resolved_at IS NULL
+        RETURNING *
         "#,
     )
     .bind(resolved_s)
     .bind(&payload_s)
     .bind(attention_id)
-    .execute(&mut *conn)
+    .fetch_optional(&mut *conn)
     .await?;
-    Ok(())
+    row.map(crate::repos::attention_item_from_row).transpose()
 }
 
 async fn replace_external_group_agent_access_in_conn(

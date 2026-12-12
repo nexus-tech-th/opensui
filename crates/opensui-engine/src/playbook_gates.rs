@@ -770,7 +770,8 @@ impl OrchestratorEngine {
                 now,
             )
             .await?;
-        tx.commit().await?;
+        self.commit_operator_projection(tx, &applied.item.agent_id)
+            .await?;
         for item in &applied.created_attention_items {
             self.broadcast_ws(WsServerEvent::AttentionRaised { item: item.clone() });
             self.queue_attention_notifications(item).await;
@@ -828,12 +829,14 @@ impl OrchestratorEngine {
                 close_gate_in_tx(&mut tx, &gate.id, now).await?;
                 changed = true;
             }
-            tx.commit().await?;
             if changed {
+                self.commit_operator_projection(tx, &item.agent_id).await?;
                 self.broadcast_ws(WsServerEvent::AttentionResolved {
                     attention_id: item.id.clone(),
                     item: Some(item.clone()),
                 });
+            } else {
+                tx.commit().await?;
             }
             let decision = decision_from_db(gate.decision.as_deref());
             return Ok(PlaybookGateReconcileOutcome {
@@ -897,7 +900,8 @@ impl OrchestratorEngine {
                 now,
             )
             .await?;
-        tx.commit().await?;
+        self.commit_operator_projection(tx, &applied.item.agent_id)
+            .await?;
         self.broadcast_ws(WsServerEvent::AttentionResolved {
             attention_id: applied.item.id.clone(),
             item: Some(applied.item.clone()),

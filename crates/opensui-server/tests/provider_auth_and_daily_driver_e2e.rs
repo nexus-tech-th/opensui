@@ -759,6 +759,180 @@ async fn failover_strips_primary_instance_secret_and_injects_backup_instance_sec
     assert!(turns[3].env.is_empty());
 }
 
+#[tokio::test]
+async fn resolving_last_approval_over_http_restores_live_failover() {
+    use futures_util::FutureExt;
+    use std::panic::AssertUnwindSafe;
+    use std::time::Duration;
+    use tokio::{sync::Notify, time::timeout};
+    use AgentStatus::{FailoverSwitching, NeedsYou};
+
+    #[derive(Default)]
+    struct HeldBackup {
+        started: Notify,
+        release: Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl ProviderAdapter for HeldBackup {
+        fn provider_id(&self) -> &'static str {
+            "mock-backup"
+        }
+        fn capabilities(&self) -> ProviderCapabilities {
+            MockProviderAdapter::echo(self.provider_id()).capabilities()
+        }
+        async fn execute_turn(
+            &self,
+            req: ProviderTurnRequest,
+        ) -> Result<ProviderTurnResponse, ProviderError> {
+            self.started.notify_one();
+            self.release.notified().await;
+            MockProviderAdapter::echo(self.provider_id())
+                .execute_turn(req)
+                .await
+        }
+    }
+
+    let fixture = fixture().await;
+    let engine = &fixture.engine;
+    let router = &fixture.router;
+    let db = engine.db();
+    let backup = Arc::new(HeldBackup::default());
+    engine.providers().register(backup.clone());
+    let repo = fixture.repo_path_string();
+    let mut spec = agent_request(&repo);
+    spec.backup_models.push(ModelTarget {
+        provider: backup.provider_id().into(),
+        model: "mock-backup-mock-model".into(),
+        reasoning_effort: "medium".into(),
+    });
+    let agent = engine.create_agent(spec).await.unwrap();
+    let thread = async |title: &str| {
+        engine
+            .create_root_thread(&agent.id, title, Some(&repo))
+            .await
+            .unwrap()
+            .id
+    };
+    let failed = thread("failed sibling").await;
+    let live = thread("failover").await;
+    let failed_id = failed.clone();
+    let primary = MockProviderAdapter::new(
+        "claude-code",
+        "Mock primary",
+        vec![agent.primary_model.clone()],
+        Arc::new(move |req| {
+            if req.thread_id == failed_id {
+                return Err(ProviderError::ExecutionFailed {
+                    provider: req.provider,
+                    message: "sibling failed".into(),
+                });
+            }
+            Err(ProviderError::UsageLimitExceeded {
+                provider: req.provider,
+                resets_at: None,
+                message: "primary exhausted".into(),
+            })
+        }),
+    );
+    engine.providers().register(Arc::new(primary));
+
+    // Let the engine establish NeedsYou, then keep it protected by two open approvals.
+    let state = async |id: &str| db.get_thread(id).await.unwrap().work_state;
+    let agent_status = async || db.get_agent(&agent.id).await.unwrap().status;
+    engine
+        .execute_turn(&failed, "fail", CreatedBy::User, false)
+        .await
+        .unwrap_err();
+    assert_eq!(state(&failed).await, WorkState::Failed);
+    let approval = async |id: &str| {
+        db.create_attention_item(
+            &agent.id,
+            Some(id),
+            None,
+            AttentionKind::CommandApproval,
+            "Verify",
+            "Review command",
+            &["Approve".into(), "Cancel".into()],
+        )
+        .await
+        .unwrap()
+        .id
+    };
+    let first = approval(&failed).await;
+    let last = approval(&live).await;
+    let mut ws = engine.subscribe_ws();
+    let runner = engine.clone();
+    let live_id = live.clone();
+    let turn = tokio::spawn(async move {
+        runner
+            .execute_turn(&live_id, "try backup", CreatedBy::User, false)
+            .await
+    });
+
+    let check = async {
+        backup.started.notified().await;
+        assert_eq!(agent_status().await, NeedsYou);
+        for (id, expected, remaining) in [(first, NeedsYou, 1), (last, FailoverSwitching, 0)] {
+            let path = format!("/api/attention/{id}/resolve");
+            let decision = Some(json!({"choice": "Approve"}));
+            let result = api!(router, Method::POST, &path, decision, StatusCode::OK);
+            assert_eq!(result["attention_id"], id);
+            assert_eq!(result["resolved"], true);
+            let open = db.list_open_attention_items().await.unwrap();
+            assert_eq!(open.len(), remaining);
+            assert_eq!(state(&failed).await, WorkState::Idle);
+            assert_eq!(state(&live).await, WorkState::Working);
+            let agents = api!(router, Method::GET, "/api/agents", None, StatusCode::OK);
+            assert_eq!(agents[0]["id"], agent.id);
+            let mut resolved = false;
+            let mut statuses = Vec::new();
+            while !ws.is_empty() {
+                match ws.try_recv().unwrap() {
+                    WsServerEvent::AttentionResolved { attention_id, .. } => {
+                        resolved |= attention_id == id;
+                    }
+                    WsServerEvent::AgentStatusChanged {
+                        agent_id, status, ..
+                    } if agent_id == agent.id => statuses.push(status),
+                    WsServerEvent::ThreadStateChanged {
+                        thread_id,
+                        work_state,
+                        ..
+                    } if thread_id == live => assert_eq!(work_state, WorkState::Working),
+                    _ => {}
+                }
+            }
+            assert!(resolved, "missing AttentionResolved for {id}");
+            assert_eq!(
+                agent_status().await,
+                expected,
+                "GET /api/agents status {}, WS {statuses:?}",
+                agents[0]["status"]
+            );
+            assert_eq!(agents[0]["status"], expected.as_str());
+            assert!(
+                statuses.iter().all(|s| *s == expected),
+                "unexpected transition: {statuses:?}"
+            );
+            if expected == FailoverSwitching {
+                assert!(statuses.contains(&expected), "missing live failover event");
+            }
+        }
+    };
+
+    // Always release and settle the backup, including on a failed HTTP or event assertion.
+    let limit = Duration::from_secs(10);
+    let checked = timeout(limit, AssertUnwindSafe(check).catch_unwind()).await;
+    backup.release.notify_one();
+    timeout(limit, turn).await.unwrap().unwrap().unwrap();
+    assert_eq!(state(&live).await, WorkState::Idle);
+    assert_eq!(agent_status().await, AgentStatus::Idle);
+    if let Err(panic) = checked.expect("backup dispatch and approval resolution timed out") {
+        std::panic::resume_unwind(panic);
+    }
+}
+
 #[cfg(unix)]
 async fn spawn_loopback_listener() -> (u16, tokio::sync::oneshot::Receiver<String>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

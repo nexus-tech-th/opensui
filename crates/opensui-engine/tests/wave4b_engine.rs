@@ -1407,6 +1407,11 @@ async fn terminal_provider_error_during_takeover_is_recorded_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_expiry_during_takeover_does_not_dispatch_a_retry() {
+    finish_provider_poll_after_takeover(FinalPoll::Expired).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_blocked_provider_poll_releases_the_thread_after_takeover() {
     finish_provider_poll_after_takeover(FinalPoll::Stall).await;
 }
@@ -1415,13 +1420,16 @@ async fn a_blocked_provider_poll_releases_the_thread_after_takeover() {
 enum FinalPoll {
     Complete,
     Fail,
+    Expired,
     Stall,
 }
 
 async fn finish_provider_poll_after_takeover(final_poll: FinalPoll) {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
-    init_repo(&repo);
+    // Only the handoff needs Git. Keep repository indexing out of the
+    // dispatch watchdog on hosts with slow process startup.
+    std::fs::create_dir(&repo).unwrap();
     let repo_path = repo.to_string_lossy().to_string();
     let providers = ProviderRegistry::new();
     let (provider_started_tx, mut provider_started_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1433,7 +1441,12 @@ async fn finish_provider_poll_after_takeover(final_poll: FinalPoll) {
         "Mock",
         vec!["mock-model".into()],
         Arc::new(move |req| {
-            let _ = provider_started_tx.send(());
+            provider_started_tx
+                .send(req.mcp_session_token.clone().unwrap())
+                .unwrap();
+            if final_poll == FinalPoll::Expired && req.resume_session_id.is_none() {
+                return Ok(response(&req, "unexpected retry"));
+            }
             // Hold the adapter's final poll open until the operator owns the thread.
             release_rx
                 .lock()
@@ -1450,6 +1463,12 @@ async fn finish_provider_poll_after_takeover(final_poll: FinalPoll) {
                     message: "private fixture failure".into(),
                 });
             }
+            if final_poll == FinalPoll::Expired {
+                return Err(opensui_acp::ProviderError::SessionExpired {
+                    provider: "mock".into(),
+                    session_id: "expired-session".into(),
+                });
+            }
             Ok(response(&req, "slow completion"))
         }),
     )));
@@ -1463,49 +1482,93 @@ async fn finish_provider_poll_after_takeover(final_poll: FinalPoll) {
     );
     let (_agent, thread) = agent_and_thread(&engine, &repo_path).await;
 
-    let engine2 = Arc::clone(&engine);
-    let tid = thread.id.clone();
-    let turn = tokio::spawn(async move {
-        engine2
-            .execute_turn(&tid, "long running work", CreatedBy::User, false)
-            .await
-    });
-    // Wait until the adapter dispatch itself has actually started, then take over.
-    tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        provider_started_rx.recv(),
-    )
-    .await
-    .expect("provider dispatch did not start")
-    .expect("provider start signal closed");
-    engine
-        .create_thread_takeover(&thread.id, &json!({"user_note": "stop"}))
+    if final_poll == FinalPoll::Expired {
+        db.update_thread_session(
+            &thread.id,
+            "mock",
+            "mock-model",
+            Some("expired-session"),
+            false,
+            None,
+        )
         .await
         .unwrap();
+    }
+    let mut ws = engine.subscribe_ws();
+    // Drive the lease owner here. The engine still runs the adapter on a separate
+    // task, so its synchronous final poll can remain in flight across the handoff.
+    let mut turn =
+        Box::pin(engine.execute_turn(&thread.id, "long running work", CreatedBy::User, false));
+    let token = tokio::select! {
+        _ = &mut turn => panic!("turn ended before provider dispatch"),
+        started = tokio::time::timeout(std::time::Duration::from_secs(2), provider_started_rx.recv()) => {
+            started.expect("provider dispatch did not start").expect("provider start signal closed")
+        }
+    };
+    assert!(engine.mcp_sessions().resolve(&token).is_some());
+    init_repo(&repo);
+    let takeover = async {
+        let handoff = engine
+            .create_thread_takeover(&thread.id, &json!({"user_note": "stop"}))
+            .await
+            .unwrap();
+        assert_eq!(handoff["takeover"]["status"], "HUMAN_CONTROL");
+        assert!(handoff["takeover"]["before_checkpoint_ref"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("refs/opensui/checkpoints/{}/", thread.id)));
+    };
 
     let outcome = if final_poll == FinalPoll::Stall {
-        let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), turn)
-            .await
-            .expect("takeover held the thread while the provider was stuck")
-            .unwrap();
+        // Let cancellation race the actual checkpoint work. The turn must settle
+        // without any help from the blocked adapter.
+        let ((), outcome) = tokio::join!(
+            takeover,
+            tokio::time::timeout(std::time::Duration::from_secs(2), turn)
+        );
+        let outcome = outcome.expect("takeover held the thread while the provider was stuck");
         assert_eq!(
             db.get_thread(&thread.id).await.unwrap().work_state,
             WorkState::Idle
         );
+        assert!(engine.mcp_sessions().resolve(&token).is_none());
         release_tx.send(()).unwrap();
         outcome
     } else {
-        release_tx.send(()).unwrap();
-        turn.await.unwrap()
+        // Takeover signals cancellation *before* capturing its Git checkpoint.
+        // Finish the handoff before polling the turn again, so Git latency cannot
+        // consume the final-poll grace. Poll the cancellation branch first to
+        // revoke the token and abort the task, then immediately unblock the poll.
+        takeover.await;
+        let (outcome, ()) = tokio::join!(biased; turn, async {
+            assert!(engine.mcp_sessions().resolve(&token).is_none());
+            release_tx.send(()).unwrap();
+        });
+        outcome
     };
     tokio::time::timeout(std::time::Duration::from_secs(2), delta_rx.recv())
         .await
         .unwrap()
         .unwrap();
     assert!(
-        outcome.is_err(),
+        matches!(outcome, Err(EngineError::PermissionDenied(_))),
         "preempted turn must not succeed after takeover"
     );
+    assert!(
+        provider_started_rx.try_recv().is_err(),
+        "unexpected second dispatch"
+    );
+    assert!(db.list_checkpoints(&thread.id).await.unwrap().is_empty());
+    while !ws.is_empty() {
+        let event = ws.try_recv().unwrap();
+        assert!(!matches!(
+            event,
+            WsServerEvent::TokenDelta { .. } | WsServerEvent::CheckpointRecorded { .. }
+        ));
+        if let WsServerEvent::MessageAppended { message } = event {
+            assert_ne!(message.role, MessageRole::Assistant);
+        }
+    }
 
     let assistant_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM thread_messages WHERE thread_id = ? AND role = 'assistant'",
@@ -1519,7 +1582,7 @@ async fn finish_provider_poll_after_takeover(final_poll: FinalPoll) {
         "post-takeover assistant message committed"
     );
     let usage_rows = sqlx::query(
-        "SELECT usage_status, uncached_input_tokens, output_tokens, metadata_json FROM usage_ledger WHERE thread_id = ?",
+        "SELECT provider, turn_seq, usage_status, uncached_input_tokens, output_tokens, metadata_json FROM usage_ledger WHERE thread_id = ?",
     )
     .bind(&thread.id)
     .fetch_all(db.pool())
@@ -1531,19 +1594,34 @@ async fn finish_provider_poll_after_takeover(final_poll: FinalPoll) {
         "cancelled turn must have exactly one usage row"
     );
     let usage_row = &usage_rows[0];
+    assert_eq!(sqlx::Row::get::<String, _>(usage_row, "provider"), "mock");
+    assert_eq!(
+        sqlx::Row::get::<Option<i64>, _>(usage_row, "turn_seq"),
+        None
+    );
     let status = sqlx::Row::get::<String, _>(usage_row, "usage_status");
     let input = sqlx::Row::get::<i64, _>(usage_row, "uncached_input_tokens");
     let output = sqlx::Row::get::<i64, _>(usage_row, "output_tokens");
     let raw_metadata = sqlx::Row::get::<String, _>(usage_row, "metadata_json");
     let metadata: serde_json::Value = serde_json::from_str(&raw_metadata).unwrap();
-    if final_poll == FinalPoll::Fail {
+    if matches!(final_poll, FinalPoll::Fail | FinalPoll::Expired) {
         assert_eq!((status.as_str(), input, output), ("UNAVAILABLE", 0, 0));
         assert_eq!(metadata["terminal_provider_error"], true);
-        assert_eq!(metadata["failure_kind"], "execution_failed");
+        assert_eq!(metadata["actual_usage_unknown"], true);
+        assert_eq!(
+            metadata["failure_kind"],
+            if final_poll == FinalPoll::Expired {
+                "session_expired"
+            } else {
+                "execution_failed"
+            }
+        );
         assert!(!raw_metadata.contains("private fixture failure"));
+        assert!(!raw_metadata.contains("expired-session"));
     } else if final_poll == FinalPoll::Stall {
         assert_eq!((status.as_str(), input, output), ("UNAVAILABLE", 0, 0));
         assert_eq!(metadata["cancelled_before_completion"], true);
+        assert_eq!(metadata["actual_usage_unknown"], true);
     } else {
         assert_eq!((status.as_str(), input, output), ("COMPLETE", 128, 48));
         assert_eq!(metadata["discarded_by_takeover"], true);
@@ -2348,6 +2426,18 @@ async fn backup_chain_agent(
         .unwrap()
 }
 
+fn assert_no_switching(events: &mut tokio::sync::broadcast::Receiver<WsServerEvent>) {
+    while !events.is_empty() {
+        assert!(!matches!(
+            events.try_recv().unwrap(),
+            WsServerEvent::AgentStatusChanged {
+                status: AgentStatus::FailoverSwitching,
+                ..
+            }
+        ));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn metered_primary_and_backup_wait_for_their_own_current_quota() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2452,6 +2542,7 @@ async fn metered_primary_and_backup_wait_for_their_own_current_quota() {
         .execute(db.pool())
         .await
         .unwrap();
+    let mut events = engine.subscribe_ws();
     for scenario in [
         "no observations",
         "only a sibling observation",
@@ -2506,6 +2597,7 @@ async fn metered_primary_and_backup_wait_for_their_own_current_quota() {
             );
         }
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_no_switching(&mut events);
     }
     engine
         .execute_turn(&primary.id, "interactive", CreatedBy::User, false)
@@ -3560,6 +3652,7 @@ async fn backup_failover_uses_account_captured_at_backup_dispatch() {
         .await
         .unwrap();
 
+    let mut events = engine.subscribe_ws();
     let turn_engine = Arc::clone(&engine);
     let turn_thread = thread.id.clone();
     let turn = tokio::spawn(async move {
@@ -3571,6 +3664,19 @@ async fn backup_failover_uses_account_captured_at_backup_dispatch() {
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(
+        engine.list_agents_filtered(false).await.unwrap()[0].status,
+        AgentStatus::FailoverSwitching,
+    );
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+            event,
+            WsServerEvent::AgentStatusChanged {
+                status: AgentStatus::FailoverSwitching,
+                ..
+            }
+        ))
+    );
     let mut mutated = db.get_provider_instance("pinst-backup").await.unwrap();
     mutated.account_label = Some("other@example.com".into());
     db.update_provider_instance(&mutated).await.unwrap();
@@ -3578,6 +3684,11 @@ async fn backup_failover_uses_account_captured_at_backup_dispatch() {
     turn.await
         .unwrap()
         .expect("backup with reserve headroom completes");
+    assert_no_switching(&mut events);
+    assert_eq!(
+        db.get_agent(&agent.id).await.unwrap().status,
+        AgentStatus::Idle
+    );
 
     let (account, instance, confidence): (Option<String>, Option<String>, String) = sqlx::query_as(
         "SELECT provider_account_id, provider_instance_id, attribution_confidence FROM usage_ledger WHERE thread_id = ? AND provider = 'mock-backup' ORDER BY occurred_at DESC LIMIT 1",
@@ -3589,6 +3700,41 @@ async fn backup_failover_uses_account_captured_at_backup_dispatch() {
     assert_eq!(account.as_deref(), Some("acct-backup-correct"));
     assert_eq!(instance.as_deref(), Some("pinst-backup"));
     assert_eq!(confidence, "EXACT");
+
+    // A pin on the original provider rules out this cross-provider backup.
+    db.create_provider_instance(&signed_in_hosted_instance(
+        "primary-pin",
+        "mock",
+        "primary@example.test",
+        true,
+    ))
+    .await
+    .unwrap();
+    let pinned = engine
+        .create_thread_with_options(
+            &agent.id,
+            "pinned primary",
+            Some(&repo_path),
+            opensui_engine::provider_control::CreateThreadExecutionOptions {
+                provider_instance_id: Some(Some("primary-pin".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let error = engine
+        .execute_turn(&pinned.id, "keep pin", CreatedBy::User, false)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        EngineError::Provider(ProviderError::UsageLimitExceeded { .. })
+    ));
+    assert_no_switching(&mut events);
+    assert_eq!(
+        db.get_agent(&agent.id).await.unwrap().status,
+        AgentStatus::RateLimitWaiting
+    );
 }
 
 #[tokio::test]
@@ -3666,6 +3812,7 @@ async fn background_legacy_backup_with_exhausted_metered_accounts_is_never_execu
         .await
         .unwrap();
 
+    let mut events = engine.subscribe_ws();
     let err = engine
         .execute_turn(&thread.id, "background backup", CreatedBy::System, false)
         .await
@@ -3675,6 +3822,7 @@ async fn background_legacy_backup_with_exhausted_metered_accounts_is_never_execu
         "unexpected error: {err}"
     );
     assert_eq!(*backup_executions.lock().unwrap(), 0);
+    assert_no_switching(&mut events);
     let failed_rows: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM usage_ledger WHERE thread_id = ? AND provider = 'mock' AND usage_status = 'UNAVAILABLE'",
     )

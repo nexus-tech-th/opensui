@@ -2765,12 +2765,8 @@ impl OrchestratorEngine {
                 .connect_repo
                 .cancel_pairing_session_for_generation(session_id, expected_generation, &corr)
                 .await?;
-            for item in &outcome.attention_items {
-                self.broadcast_ws(opensui_protocol::WsServerEvent::AttentionResolved {
-                    attention_id: item.id.clone(),
-                    item: Some(item.clone()),
-                });
-            }
+            self.publish_pairing_resolutions(outcome.attention_items.iter().cloned())
+                .await;
             outcome
         } else {
             let header = PairingCommandHeader {

@@ -27,7 +27,7 @@ use opensui_protocol::{
     CreateLineChannelRequest, CreateProjectRequest, CreatedBy, DelegateTaskRequest, MakeDirRequest,
     ProjectAgentAssignmentInput, ProjectSummary, ProviderAuthMethod, QueueMode, UpdateAgentRequest,
     UpdateLineChannelRequest, UpdateProjectRequest, UpdateThreadExecutionRequest,
-    UpsertProjectAgentRequest, WorkState, WsServerEvent,
+    UpsertProjectAgentRequest, WsServerEvent,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -2583,8 +2583,7 @@ async fn resolve_attention(
             (
                 state
                     .engine
-                    .db()
-                    .resolve_attention_item(&attention_id, redacted.clone())
+                    .resolve_operator_attention(&attention_id, redacted.clone())
                     .await
                     .map_err(|e| api_err(&state, e))?,
                 Vec::new(),
@@ -2653,20 +2652,6 @@ async fn resolve_attention(
         .engine
         .attention_answered_elsewhere(&attention_id)
         .await;
-    if let Some(thread_id) = &item.thread_id {
-        if let Ok(thread) = state.engine.db().get_thread(thread_id).await {
-            if matches!(
-                thread.work_state,
-                WorkState::Paused | WorkState::WaitingForChildren | WorkState::Failed
-            ) {
-                let _ = state
-                    .engine
-                    .db()
-                    .update_thread_state(thread_id, WorkState::Idle)
-                    .await;
-            }
-        }
-    }
     let mut response = json!({ "resolved": true, "attention_id": attention_id, "item": item });
     if let (Some(object), Some(action_resolution)) = (response.as_object_mut(), action_resolution) {
         object.insert("channel_action".into(), action_resolution);

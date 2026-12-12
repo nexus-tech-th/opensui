@@ -496,9 +496,7 @@ fn pairing_attention_deadline_passed(item: &AttentionItem, now: DateTime<Utc>) -
 }
 
 async fn reconcile_pairing_waiter_drop(
-    db: Database,
-    ws_tx: broadcast::Sender<WsServerEvent>,
-    pairing_actors: Arc<opensui_connect::PairingActorRegistry>,
+    engine: Arc<OrchestratorEngine>,
     attention_id: String,
     pairing_session_id: String,
     session_generation: u64,
@@ -509,50 +507,37 @@ async fn reconcile_pairing_waiter_drop(
     } else {
         json!({"approved": false, "reason": "another request for this session was approved", "cause": "paired_elsewhere", "sibling": true, "session_generation": session_generation})
     };
-    let expired = db
+    let expired = engine
+        .db
         .resolve_attention_item(&attention_id, own_resolution)
         .await;
-    match expired {
+    let cause = match expired {
         Ok(item) => {
-            let _ = ws_tx.send(WsServerEvent::AttentionResolved {
-                attention_id: attention_id.clone(),
-                item: Some(item),
-            });
-            if causal_drop {
-                let outcome = pairing_actors
-                    .expire_session(
-                        &pairing_session_id,
-                        opensui_connect::PairingCommandHeader::new(
-                            session_generation,
-                            opensui_connect::new_pairing_correlation_id("waiter-drop-expire"),
-                        ),
-                    )
-                    .await;
-                if matches!(outcome, Err(opensui_connect::ConnectError::PairingNotFound)) {
-                    if let Ok(siblings) = db
-                        .resolve_open_device_pairing_siblings_for_generation(
-                            &pairing_session_id,
-                            Some(session_generation),
-                            Some(&attention_id),
-                            json!({"approved": false, "reason": "expired", "cause": "expired", "sibling": true, "session_generation": session_generation}),
-                        )
-                        .await
-                    {
-                        for sibling in siblings {
-                            let _ = ws_tx.send(WsServerEvent::AttentionResolved {
-                                attention_id: sibling.id.clone(),
-                                item: Some(sibling),
-                            });
-                        }
-                    }
-                }
+            engine.publish_pairing_resolutions([item]).await;
+            if !causal_drop {
+                return;
             }
+            let outcome = engine
+                .pairing_actors
+                .expire_session(
+                    &pairing_session_id,
+                    opensui_connect::PairingCommandHeader::new(
+                        session_generation,
+                        opensui_connect::new_pairing_correlation_id("waiter-drop-expire"),
+                    ),
+                )
+                .await;
+            if !matches!(outcome, Err(opensui_connect::ConnectError::PairingNotFound)) {
+                return;
+            }
+            "expired"
         }
         Err(_) => {
             if !causal_drop {
                 return;
             }
-            let outcome = pairing_actors
+            let outcome = engine
+                .pairing_actors
                 .record_disconnect(
                     &pairing_session_id,
                     opensui_connect::PairingCommandHeader::new(
@@ -563,34 +548,31 @@ async fn reconcile_pairing_waiter_drop(
                     Some("the phone disconnected before pairing finished"),
                 )
                 .await;
-            if matches!(outcome, Err(opensui_connect::ConnectError::PairingNotFound)) {
-                if let Ok(Some(item)) = db
-                    .mark_device_pairing_enrollment_disconnected(&attention_id)
-                    .await
-                {
-                    let _ = ws_tx.send(WsServerEvent::AttentionResolved {
-                        attention_id: attention_id.clone(),
-                        item: Some(item),
-                    });
-                    if let Ok(siblings) = db
-                        .resolve_open_device_pairing_siblings_for_generation(
-                            &pairing_session_id,
-                            Some(session_generation),
-                            Some(&attention_id),
-                            json!({"approved": false, "reason": "disconnected", "cause": "disconnected", "sibling": true, "session_generation": session_generation}),
-                        )
-                        .await
-                    {
-                        for sibling in siblings {
-                            let _ = ws_tx.send(WsServerEvent::AttentionResolved {
-                                attention_id: sibling.id.clone(),
-                                item: Some(sibling),
-                            });
-                        }
-                    }
-                }
+            if !matches!(outcome, Err(opensui_connect::ConnectError::PairingNotFound)) {
+                return;
             }
+            let Ok(Some(item)) = engine
+                .db
+                .mark_device_pairing_enrollment_disconnected(&attention_id)
+                .await
+            else {
+                return;
+            };
+            engine.publish_pairing_resolutions([item]).await;
+            "disconnected"
         }
+    };
+    // No live actor owns this generation. Close only the matching siblings.
+    if let Ok(siblings) = engine.db
+        .resolve_open_device_pairing_siblings_for_generation(
+            &pairing_session_id,
+            Some(session_generation),
+            Some(&attention_id),
+            json!({"approved": false, "reason": cause, "cause": cause, "sibling": true, "session_generation": session_generation}),
+        )
+        .await
+    {
+        engine.publish_pairing_resolutions(siblings).await;
     }
 }
 
@@ -633,11 +615,7 @@ impl Drop for PairingEnrollmentCompensationGuard {
 /// drops this guard; the causal winner invalidates its one-time session, while sibling or
 /// non-winner waiters settle only their own row and cannot burn the winning enrollment.
 struct PairingWaiterDropGuard {
-    db: Database,
-    ws_tx: broadcast::Sender<WsServerEvent>,
-    live_waiters: Arc<std::sync::Mutex<HashSet<String>>>,
-    pairing_engine: Arc<opensui_connect::PairingEngine>,
-    pairing_actors: Arc<opensui_connect::PairingActorRegistry>,
+    engine: Arc<OrchestratorEngine>,
     attention_id: String,
     pairing_session_id: String,
     session_generation: u64,
@@ -645,28 +623,44 @@ struct PairingWaiterDropGuard {
 }
 
 impl PairingWaiterDropGuard {
+    async fn start(
+        engine: &Arc<OrchestratorEngine>,
+        request: &opensui_connect::RemotePairingApprovalRequest,
+    ) -> opensui_connect::ConnectResult<Option<(AttentionItem, Self)>> {
+        // A client can answer AttentionRaised while the actor is still projecting
+        // the owner. Let concurrent scans proceed, but fence the no-waiter check
+        // until the guard is registered (or this stream is dropped).
+        let _registration = engine.pairing_waiter_registration.read().await;
+        let Some(item) = raise_pairing_attention(engine, request).await? else {
+            return Ok(None);
+        };
+        let guard = Self::new(
+            Arc::clone(engine),
+            &item,
+            request.pairing_session_id.clone(),
+        );
+        Ok(Some((item, guard)))
+    }
+
     fn new(
-        db: Database,
-        ws_tx: broadcast::Sender<WsServerEvent>,
-        live_waiters: Arc<std::sync::Mutex<HashSet<String>>>,
-        pairing_engine: Arc<opensui_connect::PairingEngine>,
-        pairing_actors: Arc<opensui_connect::PairingActorRegistry>,
-        attention_id: String,
+        engine: Arc<OrchestratorEngine>,
+        item: &AttentionItem,
         pairing_session_id: String,
     ) -> Self {
-        let session_generation = pairing_engine
-            .session_generation(&pairing_session_id)
+        let attention_id = item.id.clone();
+        let session_generation = item
+            .context
+            .as_ref()
+            .and_then(|c| c.get("session_generation"))
+            .and_then(|value| value.as_u64())
             .unwrap_or(1);
-        live_waiters
+        engine
+            .live_pairing_waiters
             .lock()
             .expect("pairing waiters lock")
             .insert(attention_id.clone());
         Self {
-            db,
-            ws_tx,
-            live_waiters,
-            pairing_engine,
-            pairing_actors,
+            engine,
             attention_id,
             pairing_session_id,
             session_generation,
@@ -675,7 +669,8 @@ impl PairingWaiterDropGuard {
     }
 
     fn disarm(&mut self) {
-        self.live_waiters
+        self.engine
+            .live_pairing_waiters
             .lock()
             .expect("pairing waiters lock")
             .remove(&self.attention_id);
@@ -688,30 +683,27 @@ impl Drop for PairingWaiterDropGuard {
         if !self.armed {
             return;
         }
-        self.live_waiters
+        self.engine
+            .live_pairing_waiters
             .lock()
             .expect("pairing waiters lock")
             .remove(&self.attention_id);
         // Session invalidation is synchronous only for the causal attempt and only if the
         // session is still in the generation captured by this waiter guard.
         let causal_drop = self
+            .engine
             .pairing_engine
             .invalidate_session_for_waiter_drop_for_generation(
                 &self.pairing_session_id,
                 &self.attention_id,
                 Some(self.session_generation),
             );
-        let db = self.db.clone();
-        let ws_tx = self.ws_tx.clone();
-        let pairing_actors = Arc::clone(&self.pairing_actors);
         let attention_id = self.attention_id.clone();
         let pairing_session_id = self.pairing_session_id.clone();
         let session_generation = self.session_generation;
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(reconcile_pairing_waiter_drop(
-                db,
-                ws_tx,
-                pairing_actors,
+                Arc::clone(&self.engine),
                 attention_id,
                 pairing_session_id,
                 session_generation,
@@ -827,6 +819,11 @@ pub(crate) struct TurnSlot {
     /// Monotonic turn generation counter used to fence async drop-cleanup tasks so a stale
     /// aborted turn can never overwrite a replacement turn's `WorkState`.
     pub active_turn_id: std::sync::atomic::AtomicU64,
+    /// The agent row is shared by siblings. Only the lease owner may set this
+    /// bit, so settlement can distinguish another live backup from ordinary work.
+    switching: AtomicBool,
+    #[cfg(test)]
+    after_settlement: std::sync::OnceLock<(tokio::sync::Notify, tokio::sync::Notify)>,
     /// Set before takeover metadata/checkpoint work begins so replacement turns cannot
     /// slip through the gap before the durable takeover row exists.
     pub takeover_intent: AtomicBool,
@@ -965,7 +962,8 @@ pub struct OrchestratorEngine {
     pub(crate) connect_repo: ConnectRepository,
     pub(crate) pairing_engine: Arc<PairingEngine>,
     pub(crate) pairing_actors: Arc<opensui_connect::PairingActorRegistry>,
-    pub(crate) live_pairing_waiters: Arc<std::sync::Mutex<HashSet<String>>>,
+    pairing_waiter_registration: tokio::sync::RwLock<()>,
+    live_pairing_waiters: std::sync::Mutex<HashSet<String>>,
     /// Serializes the final resolved-row recheck + AttentionRaised broadcast with cancellation's
     /// durable terminal write and AttentionResolved broadcasts. SQLite decides which terminal
     /// write wins insertion; this lock prevents cancellation from committing between the final
@@ -999,6 +997,10 @@ pub struct OrchestratorEngine {
     /// approvals are never blocked by a running command.
     pub(crate) driver_ownership:
         std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// SQLite serializes writers only through COMMIT. Extend that order through
+    /// the synchronous status broadcast. Acquire last, inside BEGIN IMMEDIATE,
+    /// and never start another transaction or acquire a turn gate while held.
+    status_publication: tokio::sync::Mutex<()>,
     pub(crate) turn_slots: std::sync::Mutex<HashMap<String, Arc<TurnSlot>>>,
     pub(crate) mission_tick_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) playbook_run_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -1119,12 +1121,14 @@ struct TurnStateGuard {
 
 impl TurnStateGuard {
     fn disarm(&mut self) {
+        self.slot.switching.store(false, Ordering::SeqCst);
         self.armed = false;
     }
 }
 
 impl Drop for TurnStateGuard {
     fn drop(&mut self) {
+        let switching = self.slot.switching.swap(false, Ordering::SeqCst);
         if !self.armed {
             return;
         }
@@ -1149,6 +1153,7 @@ impl Drop for TurnStateGuard {
                         &agent_id,
                         &thread_id,
                         &delegation_baseline,
+                        switching,
                     )
                     .await;
                 #[cfg(test)]
@@ -1276,35 +1281,21 @@ struct VisibleTurnCommit {
     assistant_msg: ThreadMessage,
     updated_thread: Thread,
     next_state: WorkState,
-    next_agent_status: AgentStatus,
-    active_children: u32,
     followup_wake: Option<(String, OutboxEffect)>,
 }
 
 enum CommittedTurnSuccess {
     Visible(Box<VisibleTurnCommit>),
-    DiscardedTerminal {
-        terminal_state: WorkState,
-        terminal_source: &'static str,
-        next_agent_status: AgentStatus,
-        active_children: u32,
-    },
+    DiscardedTerminal(TerminalTurnSettlement),
 }
 
 struct TerminalTurnSettlement {
     terminal_state: WorkState,
     terminal_source: &'static str,
-    next_agent_status: AgentStatus,
-    active_children: u32,
 }
 
 enum QuotaRetryOutcome {
     Deferred,
-    Terminal(TerminalTurnSettlement),
-}
-
-enum ProviderFailureOutcome {
-    Failed,
     Terminal(TerminalTurnSettlement),
 }
 
@@ -1569,25 +1560,23 @@ impl OrchestratorEngine {
         });
         let pairing_engine = Arc::new(PairingEngine::new());
         let pairing_ws_tx = ws_tx.clone();
-        let pairing_actors = Arc::new(
-            opensui_connect::PairingActorRegistry::new(
-                Arc::clone(&pairing_engine),
-                connect_repo.clone(),
-            )
-            .with_event_sink(Arc::new(move |event| match event {
-                opensui_connect::PairingActorEvent::AttentionUpserted(item) => {
-                    let _ = pairing_ws_tx.send(WsServerEvent::AttentionRaised { item });
-                }
-                opensui_connect::PairingActorEvent::AttentionResolved(item) => {
-                    let _ = pairing_ws_tx.send(WsServerEvent::AttentionResolved {
-                        attention_id: item.id.clone(),
-                        item: Some(item),
-                    });
-                }
-                opensui_connect::PairingActorEvent::PairingStageChanged { .. } => {}
-            })),
-        );
-        Arc::new(Self {
+        let pairing_actors = opensui_connect::PairingActorRegistry::new(
+            Arc::clone(&pairing_engine),
+            connect_repo.clone(),
+        )
+        .with_event_sink(Arc::new(move |event| match event {
+            opensui_connect::PairingActorEvent::AttentionUpserted(item) => {
+                let _ = pairing_ws_tx.send(WsServerEvent::AttentionRaised { item });
+            }
+            opensui_connect::PairingActorEvent::AttentionResolved(item) => {
+                let _ = pairing_ws_tx.send(WsServerEvent::AttentionResolved {
+                    attention_id: item.id.clone(),
+                    item: Some(item),
+                });
+            }
+            opensui_connect::PairingActorEvent::PairingStageChanged { .. } => {}
+        }));
+        Arc::new_cyclic(|engine: &std::sync::Weak<Self>| Self {
             #[cfg(test)]
             lose_next_turn_commit_ack: AtomicBool::new(false),
             #[cfg(test)]
@@ -1607,8 +1596,19 @@ impl OrchestratorEngine {
             index_repo: IndexRepository::new(db.clone()),
             connect_repo,
             pairing_engine,
-            pairing_actors,
-            live_pairing_waiters: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            pairing_actors: Arc::new(pairing_actors.with_attention_projection({
+                let engine = engine.clone();
+                Arc::new(move |owners| {
+                    let engine = engine.upgrade();
+                    Box::pin(async move {
+                        if let Some(engine) = engine {
+                            engine.refresh_pairing_agents(owners).await;
+                        }
+                    })
+                })
+            })),
+            pairing_waiter_registration: tokio::sync::RwLock::new(()),
+            live_pairing_waiters: std::sync::Mutex::new(HashSet::new()),
             pairing_attention_broadcast_lock: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
             pairing_scan_test_hooks: std::sync::Mutex::new(HashMap::new()),
@@ -1647,6 +1647,7 @@ impl OrchestratorEngine {
             mcp_sessions: McpSessionRegistry::new(),
             ws_tx,
             mcp_endpoint_url,
+            status_publication: tokio::sync::Mutex::new(()),
             turn_slots: std::sync::Mutex::new(HashMap::new()),
             mission_tick_locks: std::sync::Mutex::new(HashMap::new()),
             playbook_run_locks: std::sync::Mutex::new(HashMap::new()),
@@ -1831,6 +1832,9 @@ impl OrchestratorEngine {
                     delegated_driver: tokio::sync::Mutex::new(()),
                     cancel: std::sync::Mutex::new(None),
                     active_turn_id: std::sync::atomic::AtomicU64::new(0),
+                    switching: AtomicBool::new(false),
+                    #[cfg(test)]
+                    after_settlement: Default::default(),
                     takeover_intent: AtomicBool::new(false),
                     commit_gate: Arc::new(tokio::sync::Mutex::new(())),
                 })
@@ -1923,85 +1927,253 @@ impl OrchestratorEngine {
         ))
     }
 
-    /// Recompute the settle status for an agent after one of its threads finishes, but
-    /// never let that thread-local settlement erase visible concurrent work by a sibling.
-    /// Direct active children first select `WAITING_FOR_CHILDREN`; the idle write itself is
-    /// conditional on every other visible thread/delegation owned by this agent being inactive.
-    async fn reconcile_agent_status_after_thread_in_transaction(
+    /// The provider task waits for this acknowledgement before recording dispatch.
+    /// Only the lease holder writes status, on the same timeline as takeover and
+    /// delegated cancellation. Never hold either gate over the provider call.
+    async fn begin_backup_dispatch(
+        &self,
+        slot: &TurnSlot,
+        thread: &Thread,
+        baseline: &TurnDelegationBaseline,
+        cancel: &tokio::sync::watch::Receiver<bool>,
+    ) -> EngineResult<()> {
+        let _commit_guard = slot.commit_gate.lock().await;
+        let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let (state, terminal) = self
+            .terminal_transition_in_transaction(&mut tx, &thread.id, baseline)
+            .await?;
+        let takeover: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM human_takeovers WHERE thread_id = ?
+             AND status IN ('HANDOFF_PENDING','HUMAN_CONTROL','RESUME_RECONCILIATION'))",
+        )
+        .bind(&thread.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let interrupted = || slot.takeover_intent.load(Ordering::SeqCst) || *cancel.borrow();
+        let denied =
+            || EngineError::PermissionDenied("turn preempted before backup dispatch".into());
+        if terminal.is_some() || work_state_is_terminal(state) || takeover || interrupted() {
+            return Err(denied());
+        }
+        // Pre-send compaction leaves the thread in compacting even though its
+        // handoff is built. A live backup needs the normal working-state guard.
+        if state == WorkState::Compacting && thread.work_state == WorkState::Compacting {
+            self.db
+                .update_thread_state_in_transaction(&mut tx, &thread.id, WorkState::Working)
+                .await?;
+        }
+        let event = self
+            .project_agent_status(
+                &mut tx,
+                &thread.agent_id,
+                Some(&thread.id),
+                Some(AgentStatus::FailoverSwitching),
+            )
+            .await?;
+        let _publication = self.status_publication.lock().await;
+        if interrupted() {
+            return Err(denied());
+        }
+        slot.switching.store(true, Ordering::SeqCst);
+        tx.commit().await?;
+        if interrupted() {
+            return Err(denied());
+        }
+        if let Some(event) = event {
+            self.emit_ws(event);
+        }
+        Ok(())
+    }
+
+    /// Compute a single agent image from this transaction's thread outcomes.
+    /// Only a turn owner can request a live phase. Operator changes have no
+    /// owning turn to exclude, and only publish changes to the aggregate.
+    async fn project_agent_status(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         agent_id: &str,
-        thread_id: &str,
-    ) -> EngineResult<(AgentStatus, u32)> {
-        let active_children = self
-            .db
-            .count_active_child_delegations_in_transaction(tx, thread_id)
-            .await?;
-        if active_children > 0 {
-            self.db
-                .update_agent_status_in_transaction(tx, agent_id, AgentStatus::WaitingForChildren)
-                .await?;
-        } else {
-            let now = Utc::now().to_rfc3339();
-            sqlx::query(
-                r#"
-                UPDATE agents SET status = ?, updated_at = ?
-                WHERE id = ?
-                  AND status IN ('IDLE','CODING','WAITING_FOR_CHILDREN','VERIFYING','SELF_HEALING','FAILOVER_SWITCHING','RATE_LIMIT_WAITING','COMPACTING')
-                  AND NOT EXISTS (
-                      SELECT 1 FROM threads AS other
-                      WHERE other.agent_id = agents.id
-                        AND other.id <> ?
-                        AND (
-                            other.work_state IN ('working','compacting','rate_limit_waiting')
-                            OR (
-                                other.work_state = 'waiting_for_children'
-                                AND EXISTS (
-                                    SELECT 1 FROM delegated_tasks AS active_child
-                                    WHERE active_child.parent_thread_id = other.id
-                                      AND active_child.work_state IN ('working','waiting_for_children')
-                                )
-                            )
-                        )
-                  )
-                  AND NOT EXISTS (
-                      SELECT 1
-                      FROM delegated_tasks AS sibling_task
-                      JOIN threads AS sibling_thread ON sibling_thread.id = sibling_task.child_thread_id
-                      WHERE sibling_thread.agent_id = agents.id
-                        AND sibling_task.parent_thread_id <> ?
-                        AND sibling_task.child_thread_id <> ?
-                        AND sibling_task.work_state IN ('working','waiting_for_children')
-                  )
-                "#,
-            )
-            .bind(AgentStatus::Idle.as_str())
-            .bind(&now)
-            .bind(agent_id)
-            .bind(thread_id)
-            .bind(thread_id)
-            .bind(thread_id)
-            .execute(&mut **tx)
-            .await?;
+        thread_id: Option<&str>,
+        phase: Option<AgentStatus>,
+    ) -> EngineResult<Option<WsServerEvent>> {
+        use AgentStatus::*;
+
+        // Operator states and explicit, still-open Needs You actions outrank
+        // turn activity. A provider failure is represented by its failed thread.
+        let current: Option<(String, bool)> = sqlx::query_as(
+            "SELECT status, EXISTS (
+                 SELECT 1 FROM attention_items WHERE agent_id = agents.id AND resolved_at IS NULL
+             ) FROM agents WHERE id = ? AND hidden_at IS NULL
+             AND status IN ('IDLE','CODING','COMPACTING','VERIFYING','SELF_HEALING',
+                            'WAITING_FOR_CHILDREN','RATE_LIMIT_WAITING','FAILOVER_SWITCHING','NEEDS_YOU')",
+        )
+        .bind(agent_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let Some((current, open_attention)) = current else {
+            return Ok(None);
+        };
+        if open_attention && current == NeedsYou.as_str() {
+            return Ok(None);
         }
-        let stored: String = sqlx::query_scalar("SELECT status FROM agents WHERE id = ?")
+
+        let threads: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id, work_state FROM threads WHERE agent_id = ? AND (
+                work_state IN ('working','compacting','rate_limit_waiting')
+                OR (work_state = 'failed' AND archived = 0 AND settled_at IS NULL)
+             )",
+        )
+        .bind(agent_id)
+        .fetch_all(&mut **tx)
+        .await?;
+        // A slot can outlive its SQL commit until the owner's guard disarms.
+        // Only a still-working row can attest a live backup. Never consult the
+        // previous aggregate to decide whether another owner is switching.
+        let switching = {
+            let slots = self.turn_slots.lock().expect("turn slots lock");
+            threads.iter().any(|(id, state)| {
+                state == "working"
+                    && slots
+                        .get(id)
+                        .is_some_and(|s| s.switching.load(Ordering::SeqCst))
+            })
+        };
+        let has = |state: WorkState| threads.iter().any(|(_, s)| s == state.as_str());
+        // The socket event describes the agent, even when it is another
+        // thread that is still waiting for children.
+        let active_children: u32 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM delegated_tasks d
+             JOIN threads parent ON parent.id = d.parent_thread_id
+             WHERE parent.agent_id = ? AND d.work_state IN ('working','waiting_for_children')",
+        )
+        .bind(agent_id)
+        .fetch_one(&mut **tx)
+        .await?;
+        let status = if open_attention {
+            // Use the current rows. A delayed approval notification may already
+            // have been answered by the time the requesting turn gets here.
+            NeedsYou
+        } else if switching || phase == Some(FailoverSwitching) {
+            FailoverSwitching
+        } else if has(WorkState::Failed) {
+            NeedsYou
+        } else if let Some(phase @ (Coding | Compacting | Verifying | SelfHealing)) = phase {
+            phase
+        } else if has(WorkState::Working) {
+            Coding
+        } else if has(WorkState::Compacting) {
+            Compacting
+        } else if has(WorkState::RateLimitWaiting) {
+            RateLimitWaiting
+        } else if active_children > 0
+            || sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (
+                SELECT 1 FROM delegated_tasks AS d JOIN threads AS t ON t.id = d.child_thread_id
+                WHERE t.agent_id = ? AND d.child_thread_id IS NOT ?
+                  AND d.work_state IN ('working','waiting_for_children')
+            )",
+            )
             .bind(agent_id)
+            .bind(thread_id)
             .fetch_one(&mut **tx)
-            .await?;
-        Ok((AgentStatus::from_db(&stored), active_children))
+            .await?
+        {
+            WaitingForChildren
+        } else {
+            Idle
+        };
+        if current != status.as_str() {
+            self.db
+                .update_agent_status_in_transaction(tx, agent_id, status)
+                .await?;
+        } else if status == FailoverSwitching || thread_id.is_none() {
+            // A sibling settlement is not a new switch. An operator answer
+            // or organization change cannot change the active child count.
+            return Ok(None);
+        }
+        Ok(Some(WsServerEvent::AgentStatusChanged {
+            agent_id: agent_id.to_owned(),
+            status,
+            active_children,
+        }))
     }
 
-    async fn reconcile_agent_status_after_thread(
+    async fn commit_agent_status(
         &self,
+        mut tx: sqlx::Transaction<'_, sqlx::Sqlite>,
         agent_id: &str,
         thread_id: &str,
-    ) -> EngineResult<(AgentStatus, u32)> {
-        let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
-        let reconciled = self
-            .reconcile_agent_status_after_thread_in_transaction(&mut tx, agent_id, thread_id)
+        phase: Option<AgentStatus>,
+    ) -> EngineResult<()> {
+        let event = self
+            .project_agent_status(&mut tx, agent_id, Some(thread_id), phase)
             .await?;
+        self.commit_status_event(tx, event).await?;
+        #[cfg(test)]
+        if phase.is_none() {
+            if let Some((entered, release)) = self.turn_slot(thread_id).after_settlement.get() {
+                entered.notify_one();
+                release.notified().await;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn commit_operator_projection(
+        &self,
+        mut tx: sqlx::Transaction<'_, sqlx::Sqlite>,
+        agent_id: &str,
+    ) -> EngineResult<()> {
+        let event = self
+            .project_agent_status(&mut tx, agent_id, None, None)
+            .await?;
+        self.commit_status_event(tx, event).await
+    }
+
+    /// Pairing owns its commit. Re-read current attention and turns in writer order
+    /// without taking a pairing lock or sending a command back to the actor.
+    async fn refresh_pairing_agents(&self, owners: HashSet<String>) {
+        for agent_id in owners {
+            let result = async {
+                let tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
+                self.commit_operator_projection(tx, &agent_id).await
+            }
+            .await;
+            if let Err(err) = result {
+                // A projection failure cannot undo a committed decision or prevent
+                // reconciliation of the other owners in this batch.
+                tracing::warn!(error = %self.redaction().redact_text(&err.to_string()), "failed to project pairing attention");
+            }
+        }
+    }
+
+    /// Recovery and waiter cleanup can commit rows without a live session actor.
+    /// Preserve the actor's order: all changed cards, then their owners' statuses.
+    pub(crate) async fn publish_pairing_resolutions(
+        &self,
+        items: impl IntoIterator<Item = AttentionItem>,
+    ) {
+        let mut owners = HashSet::new();
+        for item in items {
+            owners.insert(item.agent_id.clone());
+            self.emit_ws(WsServerEvent::AttentionResolved {
+                attention_id: item.id.clone(),
+                item: Some(item),
+            });
+        }
+        self.refresh_pairing_agents(owners).await;
+    }
+
+    async fn commit_status_event(
+        &self,
+        tx: sqlx::Transaction<'_, sqlx::Sqlite>,
+        event: Option<WsServerEvent>,
+    ) -> EngineResult<()> {
+        let _publication = self.status_publication.lock().await;
         tx.commit().await?;
-        Ok(reconciled)
+        if let Some(event) = event {
+            self.emit_ws(event);
+        }
+        Ok(())
     }
 
     /// Atomically decide whether cancellation became terminal before this turn and, if not,
@@ -2009,38 +2181,14 @@ impl OrchestratorEngine {
     /// re-check and restoration against delegated cancellation's own immediate commit.
     async fn restore_idle_unless_terminal_transition(
         &self,
-        thread_id: &str,
+        thread: &Thread,
         baseline: &TurnDelegationBaseline,
     ) -> EngineResult<Option<(WorkState, &'static str)>> {
+        let thread_id = &thread.id;
         let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
-        let current_thread_state: String =
-            sqlx::query_scalar("SELECT work_state FROM threads WHERE id = ?")
-                .bind(thread_id)
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or_else(|| EngineError::NotFound(format!("thread {thread_id}")))?;
-        let current_thread_state = WorkState::from_db(&current_thread_state);
-        let current_task = match baseline.relevant_task_id() {
-            Some(task_id) => {
-                let row: Option<(String, String, i64)> = sqlx::query_as(
-                    "SELECT id, work_state, retry_count FROM delegated_tasks WHERE id = ?",
-                )
-                .bind(task_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-                row.map(|(id, state, retry_count)| {
-                    (id, WorkState::from_db(&state), retry_count as u32)
-                })
-            }
-            None => None,
-        };
-        let terminal = terminal_delegation_transition(
-            baseline,
-            current_thread_state,
-            current_task
-                .as_ref()
-                .map(|task| (task.0.as_str(), task.1, task.2)),
-        );
+        let (current_thread_state, terminal) = self
+            .terminal_transition_in_transaction(&mut tx, thread_id, baseline)
+            .await?;
         if let Some((terminal_state, _)) = terminal {
             // A dispatch can lose the narrow race in which cancellation commits just before
             // the turn writes `working`. Preserve the winning terminal image rather than
@@ -2063,7 +2211,8 @@ impl OrchestratorEngine {
             .execute(&mut *tx)
             .await?;
         }
-        tx.commit().await?;
+        self.commit_agent_status(tx, &thread.agent_id, thread_id, None)
+            .await?;
         Ok(terminal)
     }
 
@@ -2228,8 +2377,9 @@ impl OrchestratorEngine {
         agent_id: &str,
         thread_id: &str,
         baseline: &TurnDelegationBaseline,
+        switching: bool,
     ) -> EngineResult<()> {
-        if self.db.get_thread(thread_id).await?.work_state != WorkState::Working {
+        if !switching && self.db.get_thread(thread_id).await?.work_state != WorkState::Working {
             return Ok(());
         }
         #[cfg(test)]
@@ -2240,12 +2390,13 @@ impl OrchestratorEngine {
 
         let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
         if self
-            .settle_terminal_transition_in_transaction(&mut tx, agent_id, thread_id, baseline)
+            .settle_terminal_transition_in_transaction(&mut tx, thread_id, baseline)
             .await?
             .is_some()
         {
-            tx.commit().await?;
-            return Ok(());
+            return self
+                .commit_agent_status(tx, agent_id, thread_id, None)
+                .await;
         }
         let active_children = self
             .db
@@ -2265,11 +2416,13 @@ impl OrchestratorEngine {
         .execute(&mut *tx)
         .await?;
         let recovered_row = updated.rows_affected() == 1;
-        if recovered_row {
-            self.reconcile_agent_status_after_thread_in_transaction(&mut tx, agent_id, thread_id)
-                .await?;
+        if !recovered_row && !switching {
+            return Ok(());
         }
-        tx.commit().await?;
+        // A committed outcome may have outlived its acknowledgement. Recompute
+        // from durable rows even when there was no working row left to recover.
+        self.commit_agent_status(tx, agent_id, thread_id, None)
+            .await?;
         if recovered_row {
             let _ = self
                 .db
@@ -2391,12 +2544,11 @@ impl OrchestratorEngine {
         Ok((current_thread_state, terminal))
     }
 
-    /// Preserve/repair a terminal cancellation image and reconcile the owning agent in
-    /// the same write transaction that classifies the race.
+    /// Preserve/repair a terminal cancellation image before the caller commits
+    /// the agent projection in the same transaction.
     async fn settle_terminal_transition_in_transaction(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-        agent_id: &str,
         thread_id: &str,
         baseline: &TurnDelegationBaseline,
     ) -> EngineResult<Option<TerminalTurnSettlement>> {
@@ -2411,14 +2563,9 @@ impl OrchestratorEngine {
                 .update_thread_state_in_transaction(tx, thread_id, terminal_state)
                 .await?;
         }
-        let (next_agent_status, active_children) = self
-            .reconcile_agent_status_after_thread_in_transaction(tx, agent_id, thread_id)
-            .await?;
         Ok(Some(TerminalTurnSettlement {
             terminal_state,
             terminal_source,
-            next_agent_status,
-            active_children,
         }))
     }
 
@@ -2429,28 +2576,23 @@ impl OrchestratorEngine {
         agent_id: &str,
         thread_id: &str,
         baseline: &TurnDelegationBaseline,
-    ) -> EngineResult<ProviderFailureOutcome> {
+    ) -> EngineResult<Option<TerminalTurnSettlement>> {
         let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
-        if let Some(settlement) = self
-            .settle_terminal_transition_in_transaction(&mut tx, agent_id, thread_id, baseline)
-            .await?
-        {
-            tx.commit().await?;
-            return Ok(ProviderFailureOutcome::Terminal(settlement));
+        let terminal = self
+            .settle_terminal_transition_in_transaction(&mut tx, thread_id, baseline)
+            .await?;
+        if terminal.is_none() {
+            self.db
+                .update_thread_state_in_transaction(&mut tx, thread_id, WorkState::Failed)
+                .await?;
         }
-        self.db
-            .update_thread_state_in_transaction(&mut tx, thread_id, WorkState::Failed)
+        self.commit_agent_status(tx, agent_id, thread_id, None)
             .await?;
-        self.db
-            .update_agent_status_in_transaction(&mut tx, agent_id, AgentStatus::NeedsYou)
-            .await?;
-        tx.commit().await?;
-        Ok(ProviderFailureOutcome::Failed)
+        Ok(terminal)
     }
 
     async fn note_terminal_turn_outcome(
         &self,
-        agent_id: &str,
         thread_id: &str,
         settlement: &TerminalTurnSettlement,
     ) {
@@ -2466,11 +2608,6 @@ impl OrchestratorEngine {
                 }),
             )
             .await;
-        self.emit_ws(WsServerEvent::AgentStatusChanged {
-            agent_id: agent_id.to_string(),
-            status: settlement.next_agent_status,
-            active_children: settlement.active_children,
-        });
     }
 
     /// Build the durable exact-usage row for a provider response that completed. This is
@@ -2711,10 +2848,8 @@ impl OrchestratorEngine {
                     .update_thread_state_in_transaction(&mut tx, thread_id, terminal_state)
                     .await?;
             }
-            let (next_agent_status, active_children) = self
-                .reconcile_agent_status_after_thread_in_transaction(&mut tx, agent_id, thread_id)
+            self.commit_agent_status(tx, agent_id, thread_id, None)
                 .await?;
-            tx.commit().await?;
             #[cfg(test)]
             if self.lose_next_turn_commit_ack.swap(false, Ordering::SeqCst) {
                 return Err(sqlx::Error::Io(std::io::Error::other(
@@ -2722,12 +2857,12 @@ impl OrchestratorEngine {
                 ))
                 .into());
             }
-            return Ok(CommittedTurnSuccess::DiscardedTerminal {
-                terminal_state,
-                terminal_source,
-                next_agent_status,
-                active_children,
-            });
+            return Ok(CommittedTurnSuccess::DiscardedTerminal(
+                TerminalTurnSettlement {
+                    terminal_state,
+                    terminal_source,
+                },
+            ));
         }
 
         let updated_thread = self
@@ -2827,10 +2962,8 @@ impl OrchestratorEngine {
         self.db
             .update_thread_state_in_transaction(&mut tx, thread_id, next_state)
             .await?;
-        let (next_agent_status, active_children) = self
-            .reconcile_agent_status_after_thread_in_transaction(&mut tx, agent_id, thread_id)
+        self.commit_agent_status(tx, agent_id, thread_id, None)
             .await?;
-        tx.commit().await?;
         #[cfg(test)]
         if self.lose_next_turn_commit_ack.swap(false, Ordering::SeqCst) {
             return Err(
@@ -2841,8 +2974,6 @@ impl OrchestratorEngine {
             assistant_msg,
             updated_thread,
             next_state,
-            next_agent_status,
-            active_children,
             followup_wake,
         })))
     }
@@ -2956,11 +3087,6 @@ impl OrchestratorEngine {
         } else {
             WorkState::Idle
         };
-        let next_agent_status = if active_children > 0 {
-            AgentStatus::WaitingForChildren
-        } else {
-            AgentStatus::Idle
-        };
         // A delayed outbox claim can outlive its turn. Repair only the unfinished
         // transition for the latest reply, preserving subsequent work and operator intent.
         let now = Utc::now().to_rfc3339();
@@ -2979,21 +3105,19 @@ impl OrchestratorEngine {
             .execute(&mut *tx)
             .await?
             .rows_affected() == 1;
-        let agent_settled = thread_settled
-            && sqlx::query(
-                "UPDATE agents SET status = ?, updated_at = ?
-                 WHERE id = ? AND status = 'CODING'
-                   AND NOT EXISTS (SELECT 1 FROM threads WHERE agent_id = agents.id AND id <> ?
-                                   AND work_state IN ('working','compacting','waiting_for_children','rate_limit_waiting'))",
+        if thread_settled
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT status IN ('CODING','FAILOVER_SWITCHING') FROM agents WHERE id = ?",
             )
-            .bind(next_agent_status.as_str())
-            .bind(&now)
             .bind(&thread.agent_id)
-            .bind(&thread.id)
-            .execute(&mut *tx)
+            .fetch_one(&mut *tx)
             .await?
-            .rows_affected() == 1;
-        tx.commit().await?;
+        {
+            self.commit_agent_status(tx, &thread.agent_id, &thread.id, None)
+                .await?;
+        } else {
+            tx.commit().await?;
+        }
 
         if thread_settled {
             let utilization_pct = (thread.context_tokens_used.saturating_mul(100))
@@ -3008,13 +3132,6 @@ impl OrchestratorEngine {
                     tokens_limit: thread.context_tokens_limit,
                     utilization_pct,
                 },
-            });
-        }
-        if agent_settled {
-            self.emit_ws(WsServerEvent::AgentStatusChanged {
-                agent_id: thread.agent_id.clone(),
-                status: next_agent_status,
-                active_children,
             });
         }
         if !thread_settled && !inserted_unavailable {
@@ -3076,32 +3193,19 @@ impl OrchestratorEngine {
         // delegated task became terminal first, no `rate_limit_waiting` image and no live
         // retry job may be published for the dead attempt.
         let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
-        if let Some(settlement) = self
-            .settle_terminal_transition_in_transaction(
-                &mut tx,
-                &thread.agent_id,
-                &thread.id,
-                delegation_baseline,
-            )
-            .await?
-        {
-            tx.commit().await?;
-            return Ok(QuotaRetryOutcome::Terminal(settlement));
-        }
-        self.db
-            .defer_turn_for_quota_in_transaction(
-                &mut tx, &thread.id, payload, &key, retry_at, claim,
-            )
+        let terminal = self
+            .settle_terminal_transition_in_transaction(&mut tx, &thread.id, delegation_baseline)
             .await?;
-        tx.commit().await?;
-
-        let active_children = self.db.count_active_child_delegations(&thread.id).await?;
-        self.emit_ws(WsServerEvent::AgentStatusChanged {
-            agent_id: thread.agent_id.clone(),
-            status: AgentStatus::RateLimitWaiting,
-            active_children,
-        });
-        Ok(QuotaRetryOutcome::Deferred)
+        if terminal.is_none() {
+            self.db
+                .defer_turn_for_quota_in_transaction(
+                    &mut tx, &thread.id, payload, &key, retry_at, claim,
+                )
+                .await?;
+        }
+        self.commit_agent_status(tx, &thread.agent_id, &thread.id, None)
+            .await?;
+        Ok(terminal.map_or(QuotaRetryOutcome::Deferred, QuotaRetryOutcome::Terminal))
     }
 
     pub(crate) fn mission_tick_lock(&self, mission_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -3212,10 +3316,7 @@ impl OrchestratorEngine {
                                 )
                                 .await
                             {
-                                self.emit_ws(WsServerEvent::AttentionResolved {
-                                    attention_id: attention_id.to_string(),
-                                    item: Some(resolved),
-                                });
+                                self.publish_pairing_resolutions([resolved]).await;
                                 return Ok(true);
                             }
                         }
@@ -3243,10 +3344,7 @@ impl OrchestratorEngine {
                         .await
                     {
                         Ok(resolved) => {
-                            self.emit_ws(WsServerEvent::AttentionResolved {
-                                attention_id: attention_id.to_string(),
-                                item: Some(resolved),
-                            });
+                            self.publish_pairing_resolutions([resolved]).await;
                             Ok(true)
                         }
                         Err(err) if err.to_string().contains("already resolved") => Ok(false),
@@ -3269,10 +3367,7 @@ impl OrchestratorEngine {
                         .await
                     {
                         Ok(resolved) => {
-                            self.emit_ws(WsServerEvent::AttentionResolved {
-                                attention_id: attention_id.to_string(),
-                                item: Some(resolved),
-                            });
+                            self.publish_pairing_resolutions([resolved]).await;
                             Ok(true)
                         }
                         Err(err) if err.to_string().contains("already resolved") => Ok(false),
@@ -3292,10 +3387,7 @@ impl OrchestratorEngine {
             .await
         {
             Ok(resolved) => {
-                self.emit_ws(WsServerEvent::AttentionResolved {
-                    attention_id: attention_id.to_string(),
-                    item: Some(resolved),
-                });
+                self.publish_pairing_resolutions([resolved]).await;
                 if let Some(session_id) = &session_id {
                     self.end_open_pairing_siblings_for_generation(
                         session_id,
@@ -3337,6 +3429,7 @@ impl OrchestratorEngine {
     /// Returns true when a pairing approval has no live Noise waiter. The row is expired
     /// fail-closed so a late human approval cannot be reported as a successful pairing.
     pub async fn device_pairing_waiter_gone(&self, attention_id: &str) -> EngineResult<bool> {
+        let registration = self.pairing_waiter_registration.write().await;
         let item = self
             .db
             .get_attention_item(attention_id)
@@ -3354,6 +3447,7 @@ impl OrchestratorEngine {
         {
             return Ok(false);
         }
+        drop(registration);
         self.expire_pairing_attention(attention_id)
             .await
             .map_err(EngineError::Connect)?;
@@ -3520,12 +3614,7 @@ impl OrchestratorEngine {
             }
         };
         let count = items.len();
-        for item in items {
-            self.emit_ws(WsServerEvent::AttentionResolved {
-                attention_id: item.id.clone(),
-                item: Some(item),
-            });
-        }
+        self.publish_pairing_resolutions(items).await;
         count
     }
 
@@ -3606,10 +3695,7 @@ impl OrchestratorEngine {
         {
             Ok(Some(item)) => {
                 self.finish_pairing_enrollment_compensation(attention_id);
-                self.emit_ws(WsServerEvent::AttentionResolved {
-                    attention_id: item.id.clone(),
-                    item: Some(item),
-                });
+                self.publish_pairing_resolutions([item]).await;
                 self.end_open_pairing_siblings(session_id, Some(attention_id), &sibling_cause)
                     .await;
             }
@@ -3772,10 +3858,7 @@ impl OrchestratorEngine {
         {
             Ok(Some(item)) => {
                 self.finish_pairing_enrollment_compensation(attention_id);
-                self.emit_ws(WsServerEvent::AttentionResolved {
-                    attention_id: item.id.clone(),
-                    item: Some(item),
-                });
+                self.publish_pairing_resolutions([item]).await;
             }
             Ok(None) => {
                 self.finish_pairing_enrollment_compensation(attention_id);
@@ -3867,11 +3950,8 @@ impl OrchestratorEngine {
         claimed_item: Option<AttentionItem>,
     ) {
         if let Some(item) = claimed_item {
+            // The actor already published the enrollment transaction's claimed row.
             self.finish_pairing_enrollment_compensation(&item.id);
-            self.emit_ws(WsServerEvent::AttentionResolved {
-                attention_id: item.id.clone(),
-                item: Some(item),
-            });
         } else if let Some(attention_id) = attempt_id {
             self.commit_pairing_enrollment_outcome(
                 attention_id,
@@ -4004,8 +4084,6 @@ impl OrchestratorEngine {
             .bind(&thread_id)
             .execute(&mut *tx)
             .await?;
-            self.reconcile_agent_status_after_thread_in_transaction(&mut tx, &agent_id, &thread_id)
-                .await?;
             sqlx::query(
                 "INSERT INTO orchestration_events (thread_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?)",
             )
@@ -4019,7 +4097,8 @@ impl OrchestratorEngine {
             .bind(&now)
             .execute(&mut *tx)
             .await?;
-            tx.commit().await?;
+            self.commit_agent_status(tx, &agent_id, &thread_id, None)
+                .await?;
             reconciled += 1;
         }
         Ok(reconciled)
@@ -4441,22 +4520,13 @@ impl OrchestratorEngine {
                         Arc::new(move |request| {
                             let engine = Arc::clone(&approval_engine);
                             Box::pin(async move {
-                                let Some(item) = raise_pairing_attention(&engine, &request).await?
+                                let Some((item, mut waiter_guard)) = PairingWaiterDropGuard::start(&engine, &request).await?
                                 else {
                                     return Ok(opensui_connect::PairingApprovalDecision {
                                         approved: false,
                                         attempt_id: None,
                                     });
                                 };
-                                let mut waiter_guard = PairingWaiterDropGuard::new(
-                                    engine.db.clone(),
-                                    engine.ws_tx.clone(),
-                                    Arc::clone(&engine.live_pairing_waiters),
-                                    Arc::clone(&engine.pairing_engine),
-                                    Arc::clone(&engine.pairing_actors),
-                                    item.id.clone(),
-                                    request.pairing_session_id.clone(),
-                                );
                                 let deadline = pairing_attention_deadline(&item)
                                     .unwrap_or_else(|| item.created_at + Duration::seconds(90));
                                 let mut shutdown = engine.subscribe_shutdown();
@@ -5433,7 +5503,7 @@ impl OrchestratorEngine {
                     )
                     .await?;
                 if let QuotaRetryOutcome::Terminal(settlement) = &quota_outcome {
-                    self.note_terminal_turn_outcome(&agent.id, &thread.id, settlement)
+                    self.note_terminal_turn_outcome(&thread.id, settlement)
                         .await;
                 }
                 turn_state_guard.disarm();
@@ -5843,7 +5913,7 @@ impl OrchestratorEngine {
                     )
                     .await?;
                 if let QuotaRetryOutcome::Terminal(settlement) = &quota_outcome {
-                    self.note_terminal_turn_outcome(&agent.id, &thread.id, settlement)
+                    self.note_terminal_turn_outcome(&thread.id, settlement)
                         .await;
                 }
                 turn_state_guard.disarm();
@@ -5884,6 +5954,9 @@ impl OrchestratorEngine {
         let handoff_messages_task = messages.clone();
         let handoff_steps_task = work_steps.clone();
         let execution_provider_label = thread.provider.clone();
+        let dispatch_slot = Arc::clone(&slot);
+        let dispatch_cancel = cancel_rx.clone();
+        let (backup_dispatch, mut backups) = tokio::sync::mpsc::unbounded_channel();
         let mut execution = AbortOnDrop::new(tokio::spawn(async move {
             let _credential_cleanup = credential_cleanup;
             // Keep the private credential byte snapshot alive for the full provider
@@ -5899,7 +5972,13 @@ impl OrchestratorEngine {
                     pinned_instance_id_for_failover.as_deref(),
                     primary_evidence_for_task,
                     execution_evidence_for_task,
-                    matches!(created_by, CreatedBy::User),
+                    interactive,
+                    backup_dispatch,
+                    || {
+                        dispatch_slot.takeover_intent.load(Ordering::SeqCst)
+                            || *dispatch_cancel.borrow()
+                            || dispatch_cancel.has_changed().is_err()
+                    },
                     || {
                         handoff_svc_task
                             .build_handoff(
@@ -5923,6 +6002,7 @@ impl OrchestratorEngine {
         // if an adapter keeps running after its task is aborted.
         let output_cancelled_for_takeover = Arc::clone(&output_cancelled);
         let redactor_for_takeover = Arc::clone(&stream_redactor);
+        let backup_cancel = cancel_rx.clone();
         let (joined, cancel_signalled) = tokio::select! {
             biased;
             _ = wait_turn_cancelled(&mut cancel_rx) => {
@@ -5937,7 +6017,17 @@ impl OrchestratorEngine {
                 const FINAL_POLL_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
                 (tokio::time::timeout(FINAL_POLL_GRACE, execution.as_mut()).await.ok(), true)
             }
-            result = execution.as_mut() => (Some(result), false)
+            result = async {
+                loop {
+                    tokio::select! {
+                        Some(ready) = backups.recv() => {
+                            let permit = self.begin_backup_dispatch(&slot, &thread, &delegation_baseline, &backup_cancel).await;
+                            let _ = ready.send(permit);
+                        }
+                        result = execution.as_mut() => break result,
+                    }
+                }
+            } => (Some(result), false)
         };
         let completed = match joined {
             Some(Ok(result)) => Some(result),
@@ -5980,23 +6070,9 @@ impl OrchestratorEngine {
                 )
                 .await?;
             let terminal = self
-                .restore_idle_unless_terminal_transition(&thread.id, &delegation_baseline)
+                .restore_idle_unless_terminal_transition(&thread, &delegation_baseline)
                 .await?;
-            if terminal.is_none() {
-                turn_state_guard.disarm();
-            } else {
-                // Disarm before any fallible status bookkeeping: once delegated cancellation
-                // is durable, the recovery guard must never restore this thread to Working.
-                turn_state_guard.disarm();
-                let (next_agent_status, active_children) = self
-                    .reconcile_agent_status_after_thread(&agent.id, &thread.id)
-                    .await?;
-                self.emit_ws(WsServerEvent::AgentStatusChanged {
-                    agent_id: agent.id.clone(),
-                    status: next_agent_status,
-                    active_children,
-                });
-            }
+            turn_state_guard.disarm();
             let reason = if terminal.is_some() {
                 "delegated_cancellation"
             } else {
@@ -6047,7 +6123,7 @@ impl OrchestratorEngine {
             // takeover row; the normal commit path below accounts the response as a
             // terminal-state discard instead of rewriting the child to idle.
             let raced_terminal = self
-                .restore_idle_unless_terminal_transition(&thread.id, &delegation_baseline)
+                .restore_idle_unless_terminal_transition(&thread, &delegation_baseline)
                 .await?;
             if raced_terminal.is_none() {
                 {
@@ -6201,65 +6277,25 @@ impl OrchestratorEngine {
                 turn_state_guard.disarm();
                 drop(_commit_guard);
 
-                let (
+                let VisibleTurnCommit {
                     assistant_msg,
                     updated_thread,
                     next_state,
-                    next_agent_status,
-                    active_children,
                     followup_wake,
-                ) = match committed {
-                    CommittedTurnSuccess::Visible(visible) => {
-                        let VisibleTurnCommit {
-                            assistant_msg,
-                            updated_thread,
-                            next_state,
-                            next_agent_status,
-                            active_children,
-                            followup_wake,
-                        } = *visible;
-                        (
-                            assistant_msg,
-                            updated_thread,
-                            next_state,
-                            next_agent_status,
-                            active_children,
-                            followup_wake,
-                        )
-                    }
-                    CommittedTurnSuccess::DiscardedTerminal {
-                        terminal_state,
-                        terminal_source,
-                        next_agent_status,
-                        active_children,
-                    } => {
-                        let _ = self
-                            .db
-                            .append_event(
-                                Some(&thread.id),
-                                "turn.preempted",
-                                json!({
-                                    "reason": "terminal_state_committed",
-                                    "terminal_state": terminal_state.as_str(),
-                                    "terminal_source": terminal_source,
-                                }),
-                            )
+                } = match committed {
+                    CommittedTurnSuccess::Visible(visible) => *visible,
+                    CommittedTurnSuccess::DiscardedTerminal(settlement) => {
+                        self.note_terminal_turn_outcome(&thread.id, &settlement)
                             .await;
-                        self.emit_ws(WsServerEvent::AgentStatusChanged {
-                            agent_id: agent.id.clone(),
-                            status: next_agent_status,
-                            active_children,
-                        });
                         return Err(EngineError::PermissionDenied(format!(
                             "turn preempted: {} already reached terminal state {}; discarding uncommitted output",
-                            terminal_source,
-                            terminal_state.as_str()
+                            settlement.terminal_source,
+                            settlement.terminal_state.as_str()
                         )));
                     }
                 };
 
-                // Durable state is committed at this point. Events and websocket notices
-                // are deliberately emitted only after that boundary.
+                // Only a committed backup reply is failover history.
                 if failed_over {
                     let _ = self
                         .db
@@ -6273,11 +6309,6 @@ impl OrchestratorEngine {
                             }),
                         )
                         .await;
-                    self.emit_ws(WsServerEvent::AgentStatusChanged {
-                        agent_id: agent.id.clone(),
-                        status: AgentStatus::FailoverSwitching,
-                        active_children,
-                    });
                 }
                 self.emit_ws(WsServerEvent::MessageAppended {
                     message: assistant_msg.clone(),
@@ -6336,11 +6367,6 @@ impl OrchestratorEngine {
                     }
                 }
 
-                self.emit_ws(WsServerEvent::AgentStatusChanged {
-                    agent_id: agent.id.clone(),
-                    status: next_agent_status,
-                    active_children,
-                });
                 self.emit_ws(WsServerEvent::ThreadStateChanged {
                     thread_id: thread.id.clone(),
                     work_state: next_state,
@@ -6393,7 +6419,7 @@ impl OrchestratorEngine {
                     )
                     .await?;
                 if let QuotaRetryOutcome::Terminal(settlement) = &quota_outcome {
-                    self.note_terminal_turn_outcome(&agent.id, &thread.id, settlement)
+                    self.note_terminal_turn_outcome(&thread.id, settlement)
                         .await;
                 }
                 turn_state_guard.disarm();
@@ -6439,7 +6465,7 @@ impl OrchestratorEngine {
                     )
                     .await?;
                 if let QuotaRetryOutcome::Terminal(settlement) = &quota_outcome {
-                    self.note_terminal_turn_outcome(&agent.id, &thread.id, settlement)
+                    self.note_terminal_turn_outcome(&thread.id, settlement)
                         .await;
                 }
                 turn_state_guard.disarm();
@@ -6468,23 +6494,9 @@ impl OrchestratorEngine {
                     )
                     .await?;
                 turn_state_guard.disarm();
-                match failure_outcome {
-                    ProviderFailureOutcome::Terminal(settlement) => {
-                        self.note_terminal_turn_outcome(&agent.id, &thread.id, &settlement)
-                            .await;
-                    }
-                    ProviderFailureOutcome::Failed => {
-                        let active_children = self
-                            .db
-                            .count_active_child_delegations(&thread.id)
-                            .await
-                            .unwrap_or(0);
-                        self.emit_ws(WsServerEvent::AgentStatusChanged {
-                            agent_id: agent.id.clone(),
-                            status: AgentStatus::NeedsYou,
-                            active_children,
-                        });
-                    }
+                if let Some(settlement) = failure_outcome {
+                    self.note_terminal_turn_outcome(&thread.id, &settlement)
+                        .await;
                 }
                 Err(other)
             }
@@ -6546,10 +6558,9 @@ impl OrchestratorEngine {
     /// BEGIN IMMEDIATE transaction it reads the current agent and parent rows,
     /// re-validates every ceiling canonical spawning enforces (provider policy,
     /// cross-provider review, effective permission ceiling, max concurrent children),
-    /// inserts the child thread, the delegated task and its START_TURN intent, and
-    /// writes the waiting_for_children projections, the delegation.created event and
-    /// the audit record — all atomically with whatever else the caller's transaction
-    /// commits. In-memory or external effects (path-lock rekeying, broadcasts, lineage
+    /// inserts the child thread, the delegated task and its START_TURN intent.
+    /// Waiting projections follow the publishing commit in both paths.
+    /// In-memory or external effects (path-lock rekeying, broadcasts, lineage
     /// propagation, child dispatch) are NOT done here; the caller runs them after commit.
     ///
     /// Worktree preparation and target-path normalization must happen before the
@@ -6758,15 +6769,26 @@ impl OrchestratorEngine {
         include_event_audit: bool,
     ) -> EngineResult<()> {
         let target = outcome.task.clone();
-        self.db
-            .update_thread_state(&outcome.parent_thread_id, WorkState::WaitingForChildren)
-            .await?;
-        self.set_agent_status(
-            &outcome.agent_id,
-            AgentStatus::WaitingForChildren,
-            &outcome.parent_thread_id,
+        // The parent may still own a turn or a scheduled quota retry. Only an
+        // idle parent can start waiting here. A running parent settles itself.
+        let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(
+            "UPDATE threads SET work_state = 'waiting_for_children', updated_at = ?
+             WHERE id = ? AND agent_id = ? AND work_state = 'idle'
+               AND EXISTS (SELECT 1 FROM delegated_tasks WHERE parent_thread_id = threads.id
+                           AND work_state IN ('working','waiting_for_children'))
+               AND NOT EXISTS (SELECT 1 FROM human_takeovers WHERE thread_id = threads.id
+                               AND status IN ('HANDOFF_PENDING','HUMAN_CONTROL','RESUME_RECONCILIATION'))",
         )
+        .bind(Utc::now().to_rfc3339())
+        .bind(&outcome.parent_thread_id)
+        .bind(&outcome.agent_id)
+        .execute(&mut *tx)
         .await?;
+        // Children are a fallback inferred from active delegations, never a
+        // live phase that can outrank work or a quota wait on any thread.
+        self.commit_agent_status(tx, &outcome.agent_id, &outcome.parent_thread_id, None)
+            .await?;
         if include_event_audit {
             self.db
                 .append_event(
@@ -7307,14 +7329,9 @@ impl OrchestratorEngine {
         let wake = self.reconcile_terminal_delegation(&task).await?;
         self.emit_ws(WsServerEvent::DelegationUpdated { task: task.clone() });
         let child_thread = self.db.get_thread(&task.child_thread_id).await?;
-        let (next_agent_status, active_children) = self
-            .reconcile_agent_status_after_thread(&child_thread.agent_id, &child_thread.id)
+        let tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
+        self.commit_agent_status(tx, &child_thread.agent_id, &child_thread.id, None)
             .await?;
-        self.emit_ws(WsServerEvent::AgentStatusChanged {
-            agent_id: child_thread.agent_id.clone(),
-            status: next_agent_status,
-            active_children,
-        });
         self.try_deliver_parent_wake(&task.parent_thread_id, wake)
             .await?;
         Ok(Some(task))
@@ -8028,14 +8045,9 @@ Reasons: {}",
         status: AgentStatus,
         thread_id: &str,
     ) -> EngineResult<()> {
-        self.db.update_agent_status(agent_id, status).await?;
-        let active_children = self.db.count_active_child_delegations(thread_id).await?;
-        self.emit_ws(WsServerEvent::AgentStatusChanged {
-            agent_id: agent_id.to_string(),
-            status,
-            active_children,
-        });
-        Ok(())
+        let tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
+        self.commit_agent_status(tx, agent_id, thread_id, Some(status))
+            .await
     }
 }
 
@@ -8108,6 +8120,70 @@ impl OrchestratorEngine {
 }
 
 impl OrchestratorEngine {
+    /// Resolve a normal operator answer. Pairing, playbook gates and channel
+    /// actions must go through their own decision and delivery protocols.
+    pub async fn resolve_operator_attention(
+        &self,
+        attention_id: &str,
+        resolution: serde_json::Value,
+    ) -> EngineResult<AttentionItem> {
+        if opensui_vault::contains_raw_secret_field(&resolution, self.redaction()) {
+            return Err(EngineError::InvalidState(
+                "raw secret fields are forbidden; use an opaque secret reference".into(),
+            ));
+        }
+        let resolution = self.redaction().redact_json(&resolution);
+        let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let item = self
+            .db
+            .resolve_attention_item_in_transaction(&mut tx, attention_id, resolution)
+            .await?;
+        if matches!(
+            item.kind,
+            AttentionKind::DevicePairing | AttentionKind::PlaybookGate
+        ) || sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM pending_channel_actions WHERE attention_item_id = ?)",
+        )
+        .bind(attention_id)
+        .fetch_one(&mut *tx)
+        .await?
+        {
+            return Err(EngineError::Conflict(
+                "attention item requires its dedicated resolver".into(),
+            ));
+        }
+        self.commit_attention_answer(tx, &item).await?;
+        Ok(item)
+    }
+
+    /// Unblock only the answered item's own thread, using its state at the
+    /// winning write. An earlier HTTP read cannot authorize clearing a new turn.
+    pub(crate) async fn commit_attention_answer(
+        &self,
+        mut tx: sqlx::Transaction<'_, sqlx::Sqlite>,
+        item: &AttentionItem,
+    ) -> EngineResult<()> {
+        if let Some(thread_id) = &item.thread_id {
+            sqlx::query(
+                "UPDATE threads SET work_state = CASE WHEN EXISTS (
+                     SELECT 1 FROM delegated_tasks WHERE parent_thread_id = threads.id
+                     AND work_state IN ('working','waiting_for_children')
+                 ) THEN 'waiting_for_children' ELSE 'idle' END, updated_at = ?
+                 WHERE id = ? AND agent_id = ? AND work_state IN ('paused','waiting_for_children','failed')
+                   AND NOT EXISTS (SELECT 1 FROM attention_items WHERE thread_id = threads.id
+                                   AND agent_id = threads.agent_id AND resolved_at IS NULL)
+                   AND NOT EXISTS (SELECT 1 FROM human_takeovers WHERE thread_id = threads.id
+                                   AND status IN ('HANDOFF_PENDING','HUMAN_CONTROL','RESUME_RECONCILIATION'))",
+            )
+            .bind(Utc::now().to_rfc3339())
+            .bind(thread_id)
+            .bind(&item.agent_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        self.commit_operator_projection(tx, &item.agent_id).await
+    }
+
     pub async fn organize_thread(
         &self,
         thread_id: &str,
@@ -8125,9 +8201,11 @@ impl OrchestratorEngine {
                 "set_interaction_mode requires interaction_mode".into(),
             ));
         }
+        let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
         let thread = self
             .db
-            .organize_thread(
+            .organize_thread_in_transaction(
+                &mut tx,
                 thread_id,
                 request.action,
                 request.snoozed_until,
@@ -8135,12 +8213,25 @@ impl OrchestratorEngine {
             )
             .await?;
         self.db
-            .append_event(
+            .append_event_in_transaction(
+                &mut tx,
                 Some(thread_id),
                 "thread.organized",
                 json!({"action": request.action.as_str(), "interaction_mode": thread.interaction_mode.as_str()}),
             )
             .await?;
+        if matches!(
+            request.action,
+            ThreadOrganizeAction::Settle
+                | ThreadOrganizeAction::Unsettle
+                | ThreadOrganizeAction::Archive
+                | ThreadOrganizeAction::Unarchive
+        ) {
+            self.commit_operator_projection(tx, &thread.agent_id)
+                .await?;
+        } else {
+            tx.commit().await?;
+        }
         self.emit_ws(WsServerEvent::ThreadUpdated {
             thread: thread.clone(),
         });
@@ -8357,6 +8448,26 @@ impl OrchestratorEngine {
         Ok(request)
     }
 
+    // Dedicated secret actions only close the card. They retain their own
+    // existing mailbox/wake semantics and never resume the thread here.
+    async fn resolve_secret_attention(
+        &self,
+        attention_id: &str,
+        resolution: serde_json::Value,
+    ) -> EngineResult<()> {
+        let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let item = self
+            .db
+            .resolve_attention_item_in_transaction(&mut tx, attention_id, resolution)
+            .await?;
+        self.commit_operator_projection(tx, &item.agent_id).await?;
+        self.emit_ws(WsServerEvent::AttentionResolved {
+            attention_id: item.id.clone(),
+            item: Some(item),
+        });
+        Ok(())
+    }
+
     pub async fn fulfill_secret_request(
         &self,
         request_id: &str,
@@ -8411,19 +8522,12 @@ impl OrchestratorEngine {
             }
         };
         if let Some(attention_id) = &fulfilled.attention_item_id {
-            if let Ok(item) = self
-                .db
-                .resolve_attention_item(
+            let _ = self
+                .resolve_secret_attention(
                     attention_id,
                     json!({"secret_request_id": request_id, "secret_ref_id": secret_ref.id}),
                 )
-                .await
-            {
-                self.emit_ws(WsServerEvent::AttentionResolved {
-                    attention_id: item.id.clone(),
-                    item: Some(item),
-                });
-            }
+                .await;
         }
         let env_var_name = secret_env_var_name(&fulfilled.label);
         let wake = format!(
@@ -8493,19 +8597,12 @@ impl OrchestratorEngine {
     pub async fn cancel_secret_request(&self, request_id: &str) -> EngineResult<SecretRequest> {
         let cancelled = self.db.cancel_secret_request(request_id).await?;
         if let Some(attention_id) = &cancelled.attention_item_id {
-            if let Ok(item) = self
-                .db
-                .resolve_attention_item(
+            let _ = self
+                .resolve_secret_attention(
                     attention_id,
                     json!({"secret_request_id": request_id, "cancelled": true}),
                 )
-                .await
-            {
-                self.emit_ws(WsServerEvent::AttentionResolved {
-                    attention_id: item.id.clone(),
-                    item: Some(item),
-                });
-            }
+                .await;
         }
         Ok(cancelled)
     }
@@ -10484,9 +10581,18 @@ mod turn_guard_tests {
             RedactionRegistry::new(),
             None,
         );
+        let thread = fixture_thread(&engine, tmp, "guard-agent").await;
+        (db, engine, thread)
+    }
+
+    async fn fixture_thread(
+        engine: &OrchestratorEngine,
+        tmp: &tempfile::TempDir,
+        name: &str,
+    ) -> Thread {
         let agent = engine
             .create_agent(CreateAgentRequest {
-                name: "guard-agent".into(),
+                name: name.into(),
                 role_title: "Orchestrator".into(),
                 execution_role: ExecutionRole::Orchestrator,
                 workspace_path: tmp.path().to_string_lossy().to_string(),
@@ -10505,15 +10611,14 @@ mod turn_guard_tests {
             })
             .await
             .unwrap();
-        let thread = engine
+        engine
             .create_root_thread(
                 &agent.id,
                 "guard-thread",
                 Some(&tmp.path().to_string_lossy()),
             )
             .await
-            .unwrap();
-        (db, engine, thread)
+            .unwrap()
     }
 
     async fn persist_pairing_session_row(
@@ -10562,6 +10667,40 @@ mod turn_guard_tests {
             sas: "SAS".into(),
             transcript_hash: [3; 32],
         }
+    }
+
+    async fn pairing_scan(
+        engine: &Arc<OrchestratorEngine>,
+        session_id: &str,
+        device_id: &str,
+    ) -> AttentionItem {
+        let request = remote_pairing_request(engine, session_id, device_id);
+        raise_pairing_attention(engine, &request)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    fn assert_pairing_resolved(event: WsServerEvent, expected: &AttentionItem) {
+        assert!(matches!(
+            event,
+            WsServerEvent::AttentionResolved { attention_id, item: Some(item) }
+                if attention_id == expected.id && item.id == expected.id && item.resolved_at.is_some()
+        ));
+    }
+
+    async fn assert_pairing_status(
+        db: &Database,
+        event: WsServerEvent,
+        owner: &str,
+        expected: AgentStatus,
+    ) {
+        assert!(matches!(
+            event,
+            WsServerEvent::AgentStatusChanged { agent_id, status, .. }
+                if agent_id == owner && status == expected
+        ));
+        assert_eq!(db.get_agent(owner).await.unwrap().status, expected);
     }
 
     #[test]
@@ -10735,11 +10874,10 @@ mod turn_guard_tests {
     async fn expired_pairing_reaper_resolves_overdue_rows_and_broadcasts_restart_recovery() {
         let tmp = tempfile::tempdir().unwrap();
         let providers = ProviderRegistry::new();
-        let (db, engine, _thread) = turn_fixture(&tmp, providers).await;
-        let mut receiver = engine.subscribe_ws();
+        let (db, engine, thread) = turn_fixture(&tmp, providers).await;
         let item = db
             .create_attention_item_with_context(
-                &_thread.agent_id,
+                &thread.agent_id,
                 None,
                 None,
                 AttentionKind::DevicePairing,
@@ -10750,6 +10888,22 @@ mod turn_guard_tests {
             )
             .await
             .unwrap();
+        engine
+            .organize_thread(
+                &thread.id,
+                &ThreadOrganizeRequest {
+                    action: ThreadOrganizeAction::Settle,
+                    snoozed_until: None,
+                    interaction_mode: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            db.get_agent(&thread.agent_id).await.unwrap().status,
+            AgentStatus::NeedsYou
+        );
+        let mut receiver = engine.subscribe_ws();
         let mut context = item.context.clone().unwrap();
         context["expires_at"] = json!((Utc::now() - Duration::seconds(1)).to_rfc3339());
         sqlx::query("UPDATE attention_items SET context_json=? WHERE id=?")
@@ -10765,10 +10919,125 @@ mod turn_guard_tests {
             stored.resolution_payload.unwrap(),
             json!({"expired":true,"approved":false})
         );
-        assert!(matches!(
-            receiver.try_recv(),
-            Ok(WsServerEvent::AttentionResolved { attention_id, .. }) if attention_id == item.id
-        ));
+        assert_pairing_resolved(receiver.try_recv().unwrap(), &item);
+        assert_pairing_status(
+            &db,
+            receiver.try_recv().unwrap(),
+            &thread.agent_id,
+            AgentStatus::Idle,
+        )
+        .await;
+        assert!(receiver.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pairing_actor_deadline_closes_siblings_before_publishing_idle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, engine, thread) = turn_fixture(&tmp, ProviderRegistry::new()).await;
+        let offer = engine.start_connect_pairing(None, None).await.unwrap();
+        let first = pairing_scan(&engine, &offer.session_id, "dev_first").await;
+        let second = pairing_scan(&engine, &offer.session_id, "dev_second").await;
+        assert_eq!(
+            db.get_agent(&thread.agent_id).await.unwrap().status,
+            AgentStatus::NeedsYou
+        );
+        let mut events = engine.subscribe_ws();
+        // Move the actor's own deadline into the past. No engine expiry call
+        // or later turn runs to reconcile the owner's status on its behalf.
+        engine
+            .pairing_actors
+            .register_session(
+                &offer.session_id,
+                opensui_connect::PairingCommandHeader::new(1, "deadline"),
+                opensui_connect::RegisterPairingActorSession {
+                    expires_at: Utc::now() - Duration::seconds(1),
+                    session_generation: 1,
+                },
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut expected = HashSet::from([first.id, second.id]);
+            while !expected.is_empty() {
+                let WsServerEvent::AttentionResolved { attention_id, .. } =
+                    events.recv().await.unwrap()
+                else {
+                    panic!("all sibling resolutions must precede the status change");
+                };
+                assert!(expected.remove(&attention_id));
+                let card = db.get_attention_item(&attention_id).await.unwrap();
+                assert!(card.resolved_at.is_some());
+                assert_eq!(card.resolution_payload.unwrap()["expired"], true);
+            }
+            assert_pairing_status(
+                &db,
+                events.recv().await.unwrap(),
+                &thread.agent_id,
+                AgentStatus::Idle,
+            )
+            .await;
+        })
+        .await
+        .unwrap();
+        assert!(events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pairing_actor_failure_and_disconnect_preserve_other_operator_state() {
+        use AgentStatus::*;
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, engine, thread) = turn_fixture(&tmp, ProviderRegistry::new()).await;
+        let first = engine.start_connect_pairing(None, None).await.unwrap();
+        let item = pairing_scan(&engine, &first.session_id, "dev_failure").await;
+        let command = db
+            .create_attention_item(
+                &thread.agent_id,
+                Some(&thread.id),
+                None,
+                AttentionKind::CommandApproval,
+                "Review command",
+                "inspect",
+                &["Approve".into()],
+            )
+            .await
+            .unwrap();
+        let mut events = engine.subscribe_ws();
+        engine
+            .record_pairing_enrollment_failed(&first.session_id, None, "enrollment failed")
+            .await;
+        assert_pairing_resolved(events.try_recv().unwrap(), &item);
+        assert!(events.is_empty());
+        assert_eq!(
+            db.get_agent(&thread.agent_id).await.unwrap().status,
+            NeedsYou
+        );
+        engine
+            .resolve_operator_attention(&command.id, json!({"choice":"Approve"}))
+            .await
+            .unwrap();
+        assert_pairing_status(&db, events.try_recv().unwrap(), &thread.agent_id, Idle).await;
+
+        db.update_agent_status(&thread.agent_id, Paused)
+            .await
+            .unwrap();
+        let second = engine.start_connect_pairing(None, None).await.unwrap();
+        let item = pairing_scan(&engine, &second.session_id, "dev_disconnect").await;
+        assert!(
+            matches!(events.try_recv().unwrap(), WsServerEvent::AttentionRaised { item: raised } if raised.id == item.id)
+        );
+        engine
+            .pairing_actors
+            .record_disconnect(
+                &second.session_id,
+                opensui_connect::PairingCommandHeader::new(1, "disconnect"),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_pairing_resolved(events.try_recv().unwrap(), &item);
+        assert!(events.is_empty());
+        assert_eq!(db.get_agent(&thread.agent_id).await.unwrap().status, Paused);
     }
 
     #[tokio::test]
@@ -10849,45 +11118,64 @@ mod turn_guard_tests {
     #[tokio::test]
     async fn dropped_pairing_waiter_expires_row_and_late_human_resolve_conflicts() {
         let tmp = tempfile::tempdir().unwrap();
-        let providers = ProviderRegistry::new();
-        let (db, engine, _thread) = turn_fixture(&tmp, providers).await;
-        let item = db
-            .create_attention_item_with_context(
-                &_thread.agent_id,
-                None,
-                None,
-                AttentionKind::DevicePairing,
-                "Approve remote device pairing",
-                "summary",
-                &["Approve pairing".into(), "Reject pairing".into()],
-                Some(json!({"type":"device_pairing","pairing_session_id":"sess_abort","device_id":"dev","device_label":"Phone","platform":"android","requested_scopes":["read-only"],"sas":"SAS"})),
-            )
+        let (db, engine, thread) = turn_fixture(&tmp, ProviderRegistry::new()).await;
+        let offer = engine.start_connect_pairing(None, None).await.unwrap();
+        let request = remote_pairing_request(&engine, &offer.session_id, "dev_abort");
+        let mut raised = engine.subscribe_ws();
+        let scan = PairingWaiterDropGuard::start(&engine, &request);
+        tokio::pin!(scan);
+        // Start the same no-waiter check as an immediate HTTP answer, before
+        // the stream resumes from the raise command and registers its guard.
+        let id = tokio::select! {
+            biased;
+            event = raised.recv() => match event.unwrap() {
+                WsServerEvent::AttentionRaised { item } => item.id,
+                _ => panic!("expected pairing approval"),
+            },
+            _ = &mut scan => panic!("scan completed without a pairing approval"),
+        };
+        let (gone, result) = tokio::join!(biased; engine.device_pairing_waiter_gone(&id), scan);
+        assert!(!gone.unwrap());
+        let (item, guard) = result.unwrap().unwrap();
+        assert_eq!(item.id, id);
+        // Scans route to the oldest visible agent. Exercise both the causal
+        // waiter's direct write and the actor's sibling write for a different owner.
+        let second = fixture_thread(&engine, &tmp, "second").await;
+        db.archive_agent(&thread.agent_id, Utc::now())
             .await
             .unwrap();
-        drop(PairingWaiterDropGuard::new(
-            engine.db.clone(),
-            engine.ws_tx.clone(),
-            Arc::clone(&engine.live_pairing_waiters),
-            Arc::clone(&engine.pairing_engine),
-            Arc::clone(&engine.pairing_actors),
-            item.id.clone(),
-            "sess_abort".into(),
-        ));
-        let mut resolved = false;
-        for _ in 0..30 {
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            if db
-                .get_attention_item(&item.id)
-                .await
-                .unwrap()
-                .resolved_at
-                .is_some()
-            {
-                resolved = true;
-                break;
-            }
+        let sibling = pairing_scan(&engine, &offer.session_id, "dev_sibling").await;
+        db.restore_agent(&thread.agent_id, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(item.agent_id, thread.agent_id);
+        assert_eq!(sibling.agent_id, second.agent_id);
+        for owner in [&item.agent_id, &sibling.agent_id] {
+            assert_eq!(
+                db.get_agent(owner).await.unwrap().status,
+                AgentStatus::NeedsYou
+            );
         }
-        assert!(resolved, "dropped waiter did not expire the pairing row");
+        let mut events = engine.subscribe_ws();
+        drop(guard);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for card in [&item, &sibling] {
+                assert_pairing_resolved(events.recv().await.unwrap(), card);
+                assert_pairing_status(
+                    &db,
+                    events.recv().await.unwrap(),
+                    &card.agent_id,
+                    AgentStatus::Idle,
+                )
+                .await;
+                let stored = db.get_attention_item(&card.id).await.unwrap();
+                assert!(stored.resolved_at.is_some());
+                assert_eq!(stored.resolution_payload.unwrap()["expired"], true);
+            }
+        })
+        .await
+        .unwrap();
+        assert!(events.is_empty());
         assert!(
             !engine.device_pairing_waiter_gone(&item.id).await.unwrap(),
             "already expired rows stay resolved exactly once"
@@ -10952,12 +11240,8 @@ mod turn_guard_tests {
             .await
             .unwrap();
         drop(PairingWaiterDropGuard::new(
-            engine.db.clone(),
-            engine.ws_tx.clone(),
-            Arc::clone(&engine.live_pairing_waiters),
-            Arc::clone(&engine.pairing_engine),
-            Arc::clone(&engine.pairing_actors),
-            approved.id.clone(),
+            Arc::clone(&engine),
+            &approved,
             approved_offer.session_id.clone(),
         ));
         let mut honest = false;
@@ -11055,6 +11339,15 @@ mod turn_guard_tests {
         }
         let a = item(&db, &_thread.agent_id, &offer.session_id, "dev_a").await;
         let b = item(&db, &_thread.agent_id, &offer.session_id, "dev_b").await;
+        engine
+            .set_agent_status(&_thread.agent_id, AgentStatus::NeedsYou, &_thread.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.get_agent(&_thread.agent_id).await.unwrap().status,
+            AgentStatus::NeedsYou
+        );
+        let mut events = engine.subscribe_ws();
         let rejected = db
             .resolve_attention_item(&a.id, json!({"choice":"Reject pairing"}))
             .await
@@ -11068,6 +11361,15 @@ mod turn_guard_tests {
         );
         let b_row = db.get_attention_item(&b.id).await.unwrap();
         assert_eq!(b_row.resolution_payload.unwrap()["cause"], "rejected");
+        assert_pairing_resolved(events.try_recv().unwrap(), &b);
+        assert_pairing_status(
+            &db,
+            events.try_recv().unwrap(),
+            &_thread.agent_id,
+            AgentStatus::Idle,
+        )
+        .await;
+        assert!(events.is_empty());
         assert!(!engine.pairing_session_is_usable_for_approval(&offer.session_id));
 
         // Controlled droprace ordering: approval wins, expiry loses, reconciliation rewrites it.
@@ -11083,9 +11385,7 @@ mod turn_guard_tests {
             .await
             .unwrap();
         reconcile_pairing_waiter_drop(
-            db.clone(),
-            engine.ws_tx.clone(),
-            Arc::clone(&engine.pairing_actors),
+            Arc::clone(&engine),
             c.id.clone(),
             offer2.session_id.clone(),
             1,
@@ -11202,12 +11502,8 @@ mod turn_guard_tests {
         );
 
         drop(PairingWaiterDropGuard::new(
-            db.clone(),
-            engine.ws_tx.clone(),
-            Arc::clone(&engine.live_pairing_waiters),
-            Arc::clone(&engine.pairing_engine),
-            Arc::clone(&engine.pairing_actors),
-            loser.id.clone(),
+            Arc::clone(&engine),
+            &loser,
             offer.session_id.clone(),
         ));
 
@@ -11268,15 +11564,8 @@ mod turn_guard_tests {
             Some(json!({"type":"device_pairing","pairing_session_id":offer.session_id,"device_id":"dev_loser","device_label":"Phone","platform":"android","requested_scopes":["read-only"],"sas":"SAS"})),
         ).await.unwrap();
 
-        let guard = PairingWaiterDropGuard::new(
-            db.clone(),
-            engine.ws_tx.clone(),
-            Arc::clone(&engine.live_pairing_waiters),
-            Arc::clone(&engine.pairing_engine),
-            Arc::clone(&engine.pairing_actors),
-            loser.id.clone(),
-            offer.session_id.clone(),
-        );
+        let guard =
+            PairingWaiterDropGuard::new(Arc::clone(&engine), &loser, offer.session_id.clone());
         // Drop outside the Tokio runtime so the asynchronous row reconciliation cannot race the
         // exact synchronous drop-then-claim interleaving under test.
         std::thread::spawn(move || drop(guard)).join().unwrap();
@@ -11659,12 +11948,8 @@ mod turn_guard_tests {
         );
 
         drop(PairingWaiterDropGuard::new(
-            db.clone(),
-            engine.ws_tx.clone(),
-            Arc::clone(&engine.live_pairing_waiters),
-            Arc::clone(&engine.pairing_engine),
-            Arc::clone(&engine.pairing_actors),
-            loser.id.clone(),
+            Arc::clone(&engine),
+            &loser,
             offer.session_id.clone(),
         ));
         assert_eq!(
@@ -11674,12 +11959,8 @@ mod turn_guard_tests {
         );
 
         drop(PairingWaiterDropGuard::new(
-            db.clone(),
-            engine.ws_tx.clone(),
-            Arc::clone(&engine.live_pairing_waiters),
-            Arc::clone(&engine.pairing_engine),
-            Arc::clone(&engine.pairing_actors),
-            winner.id.clone(),
+            Arc::clone(&engine),
+            &winner,
             offer.session_id.clone(),
         ));
 
@@ -12645,6 +12926,1126 @@ mod turn_guard_tests {
             .await
             .unwrap();
         (db, engine, parent, controlled, started_rx, completed_rx)
+    }
+
+    async fn configure_failover(engine: &OrchestratorEngine, agent_id: &str) {
+        engine
+            .providers()
+            .register(Arc::new(opensui_acp::MockProviderAdapter::new(
+                "mock",
+                "Exhausted primary",
+                vec!["mock-model".into()],
+                Arc::new(|req| {
+                    Err(ProviderError::UsageLimitExceeded {
+                        provider: req.provider,
+                        resets_at: None,
+                        message: "primary exhausted".into(),
+                    })
+                }),
+            )));
+        engine
+            .update_agent(
+                agent_id,
+                UpdateAgentRequest {
+                    backup_models: Some(vec![ModelTarget {
+                        provider: "mock-child".into(),
+                        model: "child-model".into(),
+                        reasoning_effort: "medium".into(),
+                    }]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn observe_status(
+        engine: &OrchestratorEngine,
+        rx: &mut broadcast::Receiver<WsServerEvent>,
+    ) -> (AgentStatus, Vec<AgentStatus>) {
+        let agent = engine.list_agents_filtered(false).await.unwrap().remove(0);
+        let mut statuses = vec![];
+        while let Ok(event) = rx.try_recv() {
+            if let WsServerEvent::AgentStatusChanged {
+                agent_id, status, ..
+            } = event
+            {
+                assert_eq!(agent_id, agent.id);
+                statuses.push(status);
+            }
+        }
+        (agent.status, statuses)
+    }
+
+    async fn hold_turn(
+        engine: &Arc<OrchestratorEngine>,
+        thread: &Thread,
+        started: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+    ) -> tokio::task::JoinHandle<EngineResult<ThreadMessage>> {
+        let runner = engine.clone();
+        let id = thread.id.clone();
+        let turn = tokio::spawn(async move {
+            runner
+                .execute_turn(&id, "try backup", CreatedBy::User, false)
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(3), started.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        turn
+    }
+
+    async fn failover_events(db: &Database, thread: &Thread) -> Vec<serde_json::Value> {
+        sqlx::query_scalar::<_, String>(
+            "SELECT payload_json FROM orchestration_events WHERE thread_id = ? AND event_type = 'provider.failover'",
+        )
+        .bind(&thread.id)
+        .fetch_all(db.pool())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|event| serde_json::from_str(&event).unwrap())
+        .collect()
+    }
+
+    #[tokio::test]
+    async fn failover_status_during_backup_and_after_settlement() {
+        use AgentStatus::*;
+        for (failure, expected) in [
+            (None, Idle),
+            (Some(ControlledFailureMode::Execution), NeedsYou),
+            (Some(ControlledFailureMode::UsageLimit), RateLimitWaiting),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (db, engine, thread, backup, mut started, _) =
+                controlled_delegation_fixture(&tmp).await;
+            configure_failover(&engine, &thread.agent_id).await;
+            // Also exercise a backup immediately after pre-send compaction.
+            let mut expected_live = vec![Coding];
+            if expected == RateLimitWaiting {
+                db.update_thread_session(
+                    &thread.id,
+                    "mock",
+                    "mock-model",
+                    Some("full-session"),
+                    false,
+                    Some(thread.context_tokens_limit),
+                )
+                .await
+                .unwrap();
+                expected_live.push(Compacting);
+            }
+            expected_live.push(FailoverSwitching);
+            let mut ws = engine.subscribe_ws();
+            let turn = hold_turn(&engine, &thread, &mut started).await;
+            assert_eq!(
+                observe_status(&engine, &mut ws).await,
+                (FailoverSwitching, expected_live)
+            );
+            let held = db.get_thread(&thread.id).await.unwrap();
+            assert_eq!(held.work_state, WorkState::Working);
+            assert_eq!(held.provider, "mock");
+            assert!(failover_events(&db, &thread).await.is_empty());
+            if let Some(mode) = failure {
+                backup.fail_with(mode);
+            }
+            backup.release.notify_one();
+            let result = turn.await.unwrap();
+            assert_eq!(
+                observe_status(&engine, &mut ws).await,
+                (expected, vec![expected])
+            );
+            let history = failover_events(&db, &thread).await;
+            let rows: Vec<(String, Option<i64>)> =
+                sqlx::query_as("SELECT provider, turn_seq FROM usage_ledger WHERE thread_id = ?")
+                    .bind(&thread.id)
+                    .fetch_all(db.pool())
+                    .await
+                    .unwrap();
+            if failure.is_none() {
+                let reply = result.unwrap();
+                assert_eq!(
+                    history,
+                    vec![
+                        json!({"from":"mock","to_provider":"mock-child","to_model":"child-model"})
+                    ]
+                );
+                assert_eq!(rows, vec![("mock-child".into(), Some(reply.seq))]);
+            } else {
+                assert!(result.is_err());
+                assert!(history.is_empty());
+                assert_eq!(rows, vec![("mock-child".into(), None)]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn failover_status_clears_on_takeover_or_dropped_turn() {
+        use AgentStatus::*;
+        for (takeover, expected, state) in [
+            (true, Idle, WorkState::Idle),
+            (false, Idle, WorkState::Idle),
+            (false, RateLimitWaiting, WorkState::RateLimitWaiting),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (db, engine, thread, backup, mut started, _) =
+                controlled_delegation_fixture(&tmp).await;
+            configure_failover(&engine, &thread.agent_id).await;
+            let mut ws = engine.subscribe_ws();
+            let turn = hold_turn(&engine, &thread, &mut started).await;
+            assert_eq!(
+                observe_status(&engine, &mut ws).await,
+                (FailoverSwitching, vec![Coding, FailoverSwitching])
+            );
+            if takeover {
+                engine
+                    .create_thread_takeover(&thread.id, &json!({}))
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    turn.await.unwrap(),
+                    Err(EngineError::PermissionDenied(_))
+                ));
+                let provider: String = sqlx::query_scalar(
+                    "SELECT provider FROM usage_ledger WHERE thread_id = ? AND usage_status = 'UNAVAILABLE'",
+                ).bind(&thread.id).fetch_one(db.pool()).await.unwrap();
+                assert_eq!(provider, "mock-child");
+            } else {
+                let hook = engine.install_guard_cleanup_test_hook(&thread.id);
+                turn.abort();
+                assert!(turn.await.unwrap_err().is_cancelled());
+                if expected == RateLimitWaiting {
+                    // A deferral may already be durable when drop cleanup acquires
+                    // the lease. Do not turn that state back into idle.
+                    db.defer_turn_for_quota(
+                        &thread.id,
+                        json!({"thread_id": thread.id}),
+                        "held-backup",
+                        Utc::now() + Duration::minutes(1),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                }
+                hook.release.notify_one();
+                tokio::time::timeout(std::time::Duration::from_secs(3), hook.finished.notified())
+                    .await
+                    .unwrap();
+            }
+            assert!(backup.cancel_observed.load(Ordering::SeqCst));
+            assert_eq!(
+                observe_status(&engine, &mut ws).await,
+                (expected, vec![expected])
+            );
+            let settled = db.get_thread(&thread.id).await.unwrap();
+            assert_eq!(settled.work_state, state);
+            assert_eq!(settled.provider, "mock");
+            assert!(failover_events(&db, &thread).await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn failover_status_tracks_the_remaining_sibling() {
+        use AgentStatus::*;
+        for (provider, remaining) in [("mock-child", Coding), ("mock", FailoverSwitching)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (db, engine, thread, backup, mut started, _) =
+                controlled_delegation_fixture(&tmp).await;
+            configure_failover(&engine, &thread.agent_id).await;
+            let sibling = engine
+                .create_thread_with_options(
+                    &thread.agent_id,
+                    "sibling",
+                    thread.repo_path.as_deref(),
+                    crate::provider_control::CreateThreadExecutionOptions {
+                        provider: Some(provider.into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let mut ws = engine.subscribe_ws();
+            let first = hold_turn(&engine, &thread, &mut started).await;
+            let second = hold_turn(&engine, &sibling, &mut started).await;
+            assert_eq!(
+                observe_status(&engine, &mut ws).await,
+                (FailoverSwitching, vec![Coding, FailoverSwitching])
+            );
+            // Notify wakes the oldest waiter first. Both are parked in the same mock.
+            backup.release.notify_one();
+            first.await.unwrap().unwrap();
+            assert_eq!(
+                db.get_thread(&sibling.id).await.unwrap().work_state,
+                WorkState::Working
+            );
+            assert_eq!(
+                observe_status(&engine, &mut ws).await,
+                (
+                    remaining,
+                    if remaining == Coding {
+                        vec![Coding]
+                    } else {
+                        vec![]
+                    }
+                )
+            );
+            backup.release.notify_one();
+            second.await.unwrap().unwrap();
+            assert_eq!(observe_status(&engine, &mut ws).await, (Idle, vec![Idle]));
+        }
+    }
+
+    #[tokio::test]
+    async fn failover_status_preserves_sibling_quota_and_failure() {
+        use AgentStatus::*;
+        for (failure, state, expected) in [
+            (
+                ControlledFailureMode::UsageLimit,
+                WorkState::RateLimitWaiting,
+                RateLimitWaiting,
+            ),
+            (
+                ControlledFailureMode::Execution,
+                WorkState::Failed,
+                NeedsYou,
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (db, engine, thread, backup, mut started, _) =
+                controlled_delegation_fixture(&tmp).await;
+            configure_failover(&engine, &thread.agent_id).await;
+            let sibling = engine
+                .create_root_thread(&thread.agent_id, "sibling", thread.repo_path.as_deref())
+                .await
+                .unwrap();
+            let mut ws = engine.subscribe_ws();
+            let first = hold_turn(&engine, &thread, &mut started).await;
+            assert_eq!(
+                observe_status(&engine, &mut ws).await,
+                (FailoverSwitching, vec![Coding, FailoverSwitching])
+            );
+
+            // The held adapter is already pinned. Give the sibling its own
+            // independent release and outcome for the same backup target.
+            let (second_backup, _, _) = ControlledProvider::new();
+            engine.providers.register(second_backup.clone());
+            second_backup.fail_with(failure);
+            second_backup.release.notify_one();
+            let result = engine
+                .execute_turn(&sibling.id, "sibling", CreatedBy::System, false)
+                .await;
+            let settled = db.get_thread(&sibling.id).await.unwrap();
+            assert_eq!(settled.work_state, state);
+            let retries: Vec<String> = sqlx::query_scalar(
+                "SELECT run_after FROM outbox_effects WHERE kind='RETRY_RATE_LIMIT'
+                 AND status='PENDING' AND json_extract(payload_json,'$.thread_id')=?
+                 AND json_extract(payload_json,'$.created_by')='system'
+                 AND json_extract(payload_json,'$.input_message_id') IS NOT NULL",
+            )
+            .bind(&sibling.id)
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+            match failure {
+                ControlledFailureMode::UsageLimit => {
+                    assert!(matches!(
+                        result,
+                        Err(EngineError::Provider(
+                            ProviderError::UsageLimitExceeded { .. }
+                        ))
+                    ));
+                    assert_eq!(
+                        retries,
+                        vec![settled.rate_limit_reset_at.unwrap().to_rfc3339()]
+                    );
+                }
+                ControlledFailureMode::Execution => {
+                    assert!(matches!(
+                        result,
+                        Err(EngineError::Provider(ProviderError::ExecutionFailed { .. }))
+                    ));
+                    assert!(retries.is_empty());
+                    assert!(settled.rate_limit_reset_at.is_none());
+                }
+            }
+            let receipts: Vec<(String, String)> = sqlx::query_as(
+                "SELECT provider, usage_status FROM usage_ledger WHERE thread_id = ?",
+            )
+            .bind(&sibling.id)
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+            assert_eq!(receipts, vec![("mock-child".into(), "UNAVAILABLE".into())]);
+            assert!(failover_events(&db, &sibling).await.is_empty());
+            assert_eq!(
+                observe_status(&engine, &mut ws).await,
+                (FailoverSwitching, vec![])
+            );
+
+            backup.release.notify_one();
+            first.await.unwrap().unwrap();
+            assert_eq!(
+                observe_status(&engine, &mut ws).await,
+                (expected, vec![expected])
+            );
+            assert_eq!(db.get_thread(&sibling.id).await.unwrap().work_state, state);
+        }
+    }
+
+    #[tokio::test]
+    async fn failover_status_uses_committed_state_before_sibling_disarms() {
+        use AgentStatus::*;
+        for (state, expected) in [
+            (WorkState::RateLimitWaiting, RateLimitWaiting),
+            (WorkState::WaitingForChildren, WaitingForChildren),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (db, engine, thread, backup, mut started, _) =
+                controlled_delegation_fixture(&tmp).await;
+            configure_failover(&engine, &thread.agent_id).await;
+            let sibling = engine
+                .create_root_thread(&thread.agent_id, "sibling", thread.repo_path.as_deref())
+                .await
+                .unwrap();
+            let mut ws = engine.subscribe_ws();
+            let first = hold_turn(&engine, &thread, &mut started).await;
+            let (second_backup, mut second_started, _) = ControlledProvider::new();
+            engine.providers.register(second_backup.clone());
+            let second = hold_turn(&engine, &sibling, &mut second_started).await;
+            assert_eq!(
+                observe_status(&engine, &mut ws).await,
+                (FailoverSwitching, vec![Coding, FailoverSwitching])
+            );
+            if state == WorkState::RateLimitWaiting {
+                second_backup.fail_with(ControlledFailureMode::UsageLimit);
+            } else {
+                manual_delegated_task_fixture(&db, &sibling, "still-active").await;
+            }
+
+            // Park the sibling after its SQL commit, before its guard can
+            // disarm. Let the other backup finish entirely in that window.
+            let slot = engine.turn_slot(&sibling.id);
+            let (entered, release) = slot.after_settlement.get_or_init(Default::default);
+            second_backup.release.notify_one();
+            tokio::time::timeout(std::time::Duration::from_secs(3), entered.notified())
+                .await
+                .unwrap();
+            assert!(slot.switching.load(Ordering::SeqCst));
+            assert_eq!(db.get_thread(&sibling.id).await.unwrap().work_state, state);
+            assert_eq!(
+                observe_status(&engine, &mut ws).await,
+                (FailoverSwitching, vec![])
+            );
+            backup.release.notify_one();
+            tokio::time::timeout(std::time::Duration::from_secs(3), first)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                observe_status(&engine, &mut ws).await,
+                (expected, vec![expected])
+            );
+            release.notify_one();
+            assert_eq!(
+                second.await.unwrap().is_err(),
+                state == WorkState::RateLimitWaiting
+            );
+            assert_eq!(observe_status(&engine, &mut ws).await, (expected, vec![]));
+        }
+    }
+
+    #[tokio::test]
+    async fn failover_status_preserves_attention_and_interrupted_siblings() {
+        use AgentStatus::*;
+        for takeover in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (db, engine, thread, _, mut started, _) = controlled_delegation_fixture(&tmp).await;
+            configure_failover(&engine, &thread.agent_id).await;
+            let mut ws = engine.subscribe_ws();
+            let turn = hold_turn(&engine, &thread, &mut started).await;
+            assert_eq!(
+                observe_status(&engine, &mut ws).await,
+                (FailoverSwitching, vec![Coding, FailoverSwitching])
+            );
+            let (other, _, _) = ControlledProvider::new();
+            engine.providers.register(other.clone());
+            for mode in [
+                ControlledFailureMode::UsageLimit,
+                ControlledFailureMode::Execution,
+            ] {
+                let sibling = engine
+                    .create_root_thread(&thread.agent_id, "sibling", thread.repo_path.as_deref())
+                    .await
+                    .unwrap();
+                other.fail_with(mode);
+                other.release.notify_one();
+                engine
+                    .execute_turn(&sibling.id, "sibling", CreatedBy::System, false)
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    observe_status(&engine, &mut ws).await,
+                    (FailoverSwitching, vec![])
+                );
+            }
+            if takeover {
+                engine
+                    .create_thread_takeover(&thread.id, &json!({}))
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    turn.await.unwrap(),
+                    Err(EngineError::PermissionDenied(_))
+                ));
+                assert_eq!(
+                    observe_status(&engine, &mut ws).await,
+                    (NeedsYou, vec![NeedsYou])
+                );
+            } else {
+                // An explicit human approval wins immediately, even though
+                // the provider errors alone were deferred in the aggregate.
+                let action = db
+                    .create_attention_item(
+                        &thread.agent_id,
+                        Some(&thread.id),
+                        None,
+                        AttentionKind::CommandApproval,
+                        "Approval",
+                        "Inspect command",
+                        &["Approve".into(), "Cancel".into()],
+                    )
+                    .await
+                    .unwrap();
+                engine
+                    .set_agent_status(&thread.agent_id, NeedsYou, &thread.id)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    observe_status(&engine, &mut ws).await,
+                    (NeedsYou, vec![NeedsYou])
+                );
+                let hook = engine.install_guard_cleanup_test_hook(&thread.id);
+                turn.abort();
+                assert!(turn.await.unwrap_err().is_cancelled());
+                hook.release.notify_one();
+                tokio::time::timeout(std::time::Duration::from_secs(3), hook.finished.notified())
+                    .await
+                    .unwrap();
+                assert_eq!(observe_status(&engine, &mut ws).await, (NeedsYou, vec![]));
+                assert!(db
+                    .get_attention_item(&action.id)
+                    .await
+                    .unwrap()
+                    .resolved_at
+                    .is_none());
+            }
+            assert_eq!(
+                db.get_thread(&thread.id).await.unwrap().work_state,
+                WorkState::Idle
+            );
+            assert!(failover_events(&db, &thread).await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn failover_status_reprojects_organized_failures() {
+        use AgentStatus::*;
+        use ThreadOrganizeAction::*;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, engine, thread, backup, _, _) = controlled_delegation_fixture(&tmp).await;
+        configure_failover(&engine, &thread.agent_id).await;
+        backup.fail_with(ControlledFailureMode::Execution);
+        backup.release.notify_one();
+        engine
+            .execute_turn(&thread.id, "fail", CreatedBy::User, false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            db.get_agent(&thread.agent_id).await.unwrap().status,
+            NeedsYou
+        );
+        let sibling = engine
+            .create_root_thread(&thread.agent_id, "other", thread.repo_path.as_deref())
+            .await
+            .unwrap();
+        let mut ws = engine.subscribe_ws();
+        for (action, sibling_state, expected) in [
+            (Settle, WorkState::Idle, Idle),
+            (Unsettle, WorkState::Idle, NeedsYou),
+            (Archive, WorkState::Idle, Idle),
+            (Unarchive, WorkState::Idle, NeedsYou),
+            (Settle, WorkState::Failed, NeedsYou),
+            (Archive, WorkState::RateLimitWaiting, RateLimitWaiting),
+            (Unsettle, WorkState::Working, Coding),
+            (Unarchive, WorkState::Working, NeedsYou),
+        ] {
+            db.update_thread_state(&sibling.id, sibling_state)
+                .await
+                .unwrap();
+            let before = db.get_agent(&thread.agent_id).await.unwrap().status;
+            let organized = engine
+                .organize_thread(
+                    &thread.id,
+                    &ThreadOrganizeRequest {
+                        action,
+                        snoozed_until: None,
+                        interaction_mode: None,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(organized.work_state, WorkState::Failed);
+            let events = if before == expected {
+                vec![]
+            } else {
+                vec![expected]
+            };
+            assert_eq!(
+                observe_status(&engine, &mut ws).await,
+                (expected, events),
+                "{action:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn failover_status_attention_resolution_reveals_held_backup() {
+        use AgentStatus::*;
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, engine, thread, backup, mut started, _) =
+            controlled_delegation_fixture(&tmp).await;
+        configure_failover(&engine, &thread.agent_id).await;
+        let turn = hold_turn(&engine, &thread, &mut started).await;
+        assert_eq!(
+            db.get_agent(&thread.agent_id).await.unwrap().status,
+            FailoverSwitching
+        );
+        for title in ["first", "second"] {
+            db.create_attention_item(
+                &thread.agent_id,
+                Some(&thread.id),
+                None,
+                AttentionKind::CommandApproval,
+                title,
+                "inspect",
+                &["Approve".into()],
+            )
+            .await
+            .unwrap();
+        }
+        let approvals = db.list_open_attention_items().await.unwrap();
+        assert_eq!(approvals.len(), 2);
+        engine
+            .set_agent_status(&thread.agent_id, NeedsYou, &thread.id)
+            .await
+            .unwrap();
+        let mut ws = engine.subscribe_ws();
+        for (item, expected) in approvals.iter().zip([NeedsYou, FailoverSwitching]) {
+            engine
+                .resolve_operator_attention(&item.id, json!({"choice":"Approve"}))
+                .await
+                .unwrap();
+            assert_eq!(
+                db.get_thread(&thread.id).await.unwrap().work_state,
+                WorkState::Working
+            );
+            let events = if expected == NeedsYou {
+                vec![]
+            } else {
+                vec![expected]
+            };
+            assert_eq!(observe_status(&engine, &mut ws).await, (expected, events));
+        }
+        backup.release.notify_one();
+        turn.await.unwrap().unwrap();
+        assert_eq!(observe_status(&engine, &mut ws).await, (Idle, vec![Idle]));
+    }
+
+    #[tokio::test]
+    async fn failover_status_pairing_retry_reveals_held_backup_after_last_approval() {
+        use AgentStatus::*;
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, engine, thread, backup, mut started, _) =
+            controlled_delegation_fixture(&tmp).await;
+        configure_failover(&engine, &thread.agent_id).await;
+        let turn = hold_turn(&engine, &thread, &mut started).await;
+        assert_eq!(
+            db.get_agent(&thread.agent_id).await.unwrap().status,
+            FailoverSwitching
+        );
+
+        let first = engine.start_connect_pairing(None, None).await.unwrap();
+        let second = engine.start_connect_pairing(None, None).await.unwrap();
+        let mut events = engine.subscribe_ws();
+        let a = pairing_scan(&engine, &first.session_id, "dev_one").await;
+        assert!(
+            matches!(events.try_recv().unwrap(), WsServerEvent::AttentionRaised { item } if item.id == a.id)
+        );
+        assert_pairing_status(&db, events.try_recv().unwrap(), &thread.agent_id, NeedsYou).await;
+        let b = pairing_scan(&engine, &second.session_id, "dev_two").await;
+        assert!(
+            matches!(events.try_recv().unwrap(), WsServerEvent::AttentionRaised { item } if item.id == b.id)
+        );
+        assert!(engine.expire_pairing_attention(&a.id).await.unwrap());
+        assert_pairing_resolved(events.try_recv().unwrap(), &a);
+        assert!(db
+            .get_attention_item(&b.id)
+            .await
+            .unwrap()
+            .resolved_at
+            .is_none());
+        assert_eq!(
+            db.get_agent(&thread.agent_id).await.unwrap().status,
+            NeedsYou
+        );
+        assert!(events.is_empty());
+
+        assert_eq!(
+            engine
+                .advance_connect_pairing_generation(&second.session_id, Some(1), Some("retry"))
+                .await
+                .unwrap(),
+            2
+        );
+        let superseded = db.get_attention_item(&b.id).await.unwrap();
+        assert!(superseded.resolved_at.is_some());
+        assert_eq!(superseded.resolution_payload.unwrap()["superseded"], true);
+        assert_pairing_resolved(events.try_recv().unwrap(), &b);
+        assert_pairing_status(
+            &db,
+            events.try_recv().unwrap(),
+            &thread.agent_id,
+            FailoverSwitching,
+        )
+        .await;
+        assert!(events.is_empty());
+        assert_eq!(
+            db.get_thread(&thread.id).await.unwrap().work_state,
+            WorkState::Working
+        );
+        backup.release.notify_one();
+        turn.await.unwrap().unwrap();
+        assert_eq!(
+            observe_status(&engine, &mut events).await,
+            (Idle, vec![Idle])
+        );
+    }
+
+    #[tokio::test]
+    async fn failover_status_secret_cancellation_clears_last_approval() {
+        use AgentStatus::*;
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, engine, thread, _, _, _) = controlled_delegation_fixture(&tmp).await;
+        let request = engine
+            .create_secret_request(&thread.id, &thread.agent_id, "test", "test", None)
+            .await
+            .unwrap();
+        db.update_agent_status(&thread.agent_id, NeedsYou)
+            .await
+            .unwrap();
+        let mut ws = engine.subscribe_ws();
+        engine.cancel_secret_request(&request.id).await.unwrap();
+        assert_eq!(observe_status(&engine, &mut ws).await, (Idle, vec![Idle]));
+    }
+
+    #[tokio::test]
+    async fn failover_status_answer_and_thread_unblock_commit_together() {
+        use AgentStatus::*;
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, engine, thread, _, _, _) = controlled_delegation_fixture(&tmp).await;
+        db.update_thread_state(&thread.id, WorkState::Failed)
+            .await
+            .unwrap();
+        db.update_agent_status(&thread.agent_id, NeedsYou)
+            .await
+            .unwrap();
+        let item = db
+            .create_attention_item(
+                &thread.agent_id,
+                Some(&thread.id),
+                None,
+                AttentionKind::BuildBlocker,
+                "failure",
+                "inspect",
+                &["Dismiss".into()],
+            )
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER reject_status BEFORE UPDATE OF status ON agents
+             BEGIN SELECT RAISE(ABORT, 'status projection fault'); END",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let mut ws = engine.subscribe_ws();
+        let answer = || engine.resolve_operator_attention(&item.id, json!({"choice":"Dismiss"}));
+        assert!(answer().await.is_err());
+        assert!(db
+            .get_attention_item(&item.id)
+            .await
+            .unwrap()
+            .resolved_at
+            .is_none());
+        assert_eq!(
+            db.get_thread(&thread.id).await.unwrap().work_state,
+            WorkState::Failed
+        );
+        assert_eq!(observe_status(&engine, &mut ws).await, (NeedsYou, vec![]));
+        sqlx::query("DROP TRIGGER reject_status")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        answer().await.unwrap();
+        assert_eq!(
+            db.get_thread(&thread.id).await.unwrap().work_state,
+            WorkState::Idle
+        );
+        assert_eq!(observe_status(&engine, &mut ws).await, (Idle, vec![Idle]));
+        db.update_thread_state(&thread.id, WorkState::Failed)
+            .await
+            .unwrap();
+        db.update_agent_status(&thread.agent_id, Paused)
+            .await
+            .unwrap();
+        assert!(answer()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("already resolved"));
+        assert_eq!(
+            db.get_thread(&thread.id).await.unwrap().work_state,
+            WorkState::Failed
+        );
+        engine
+            .organize_thread(
+                &thread.id,
+                &ThreadOrganizeRequest {
+                    action: ThreadOrganizeAction::Settle,
+                    snoozed_until: None,
+                    interaction_mode: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(observe_status(&engine, &mut ws).await, (Paused, vec![]));
+    }
+
+    #[tokio::test]
+    async fn failover_status_channel_answer_only_unblocks_the_winning_request() {
+        use AgentStatus::*;
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, engine, thread, _, _, _) = controlled_delegation_fixture(&tmp).await;
+        let request = engine
+            .project_request_confirmation_for_thread(
+                &thread.id,
+                &thread.agent_id,
+                "inspect",
+                "confirm",
+                None,
+                vec![],
+                None,
+            )
+            .await
+            .unwrap();
+        let action_id = request["action_id"].as_str().unwrap();
+        let item_id = request["attention_item_id"].as_str().unwrap();
+        db.update_thread_state(&thread.id, WorkState::Failed)
+            .await
+            .unwrap();
+        db.update_agent_status(&thread.agent_id, NeedsYou)
+            .await
+            .unwrap();
+        let mut ws = engine.subscribe_ws();
+        assert!(engine
+            .resolve_operator_attention(item_id, json!({"choice":"Cancel"}))
+            .await
+            .is_err());
+        assert!(db
+            .get_attention_item(item_id)
+            .await
+            .unwrap()
+            .resolved_at
+            .is_none());
+        let winner = engine
+            .resolve_channel_action_operator(action_id, "reject", None)
+            .await
+            .unwrap();
+        assert!(!winner.already_resolved);
+        assert_eq!(
+            db.get_thread(&thread.id).await.unwrap().work_state,
+            WorkState::Idle
+        );
+        assert_eq!(observe_status(&engine, &mut ws).await, (Idle, vec![Idle]));
+        db.update_thread_state(&thread.id, WorkState::Failed)
+            .await
+            .unwrap();
+        db.update_agent_status(&thread.agent_id, NeedsYou)
+            .await
+            .unwrap();
+        let replay = engine
+            .resolve_attention_item_unified(item_id, "reject", None, "opensui-owner")
+            .await
+            .unwrap();
+        assert!(replay.already_resolved);
+        assert_eq!(
+            db.get_thread(&thread.id).await.unwrap().work_state,
+            WorkState::Failed
+        );
+        assert_eq!(observe_status(&engine, &mut ws).await, (NeedsYou, vec![]));
+    }
+
+    #[tokio::test]
+    async fn failover_status_spawning_preserves_the_live_parent_turn() {
+        use AgentStatus::*;
+        for (provider, expected) in [("mock", FailoverSwitching), ("mock-child", Coding)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (db, engine, thread, held, mut started, _) =
+                controlled_delegation_fixture(&tmp).await;
+            configure_failover(&engine, &thread.agent_id).await;
+            let parent = engine
+                .create_thread_with_options(
+                    &thread.agent_id,
+                    "parent",
+                    thread.repo_path.as_deref(),
+                    crate::provider_control::CreateThreadExecutionOptions {
+                        provider: Some(provider.into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let turn = hold_turn(&engine, &parent, &mut started).await;
+            let mut ws = engine.subscribe_ws();
+            engine
+                .providers
+                .register(Arc::new(opensui_acp::MockProviderAdapter::echo(
+                    "mock-child",
+                )));
+            let mut request = controlled_delegate_request("during-turn");
+            request.mode = DelegationMode::Wait;
+            let child = engine
+                .spawn_delegated_task(&parent.id, request)
+                .await
+                .unwrap();
+            assert_eq!(child.work_state, WorkState::ResultAvailable);
+            assert_eq!(
+                db.get_thread(&parent.id).await.unwrap().work_state,
+                WorkState::Working
+            );
+            let (status, events) = observe_status(&engine, &mut ws).await;
+            assert_eq!(status, expected);
+            assert!(
+                events.iter().all(|status| *status == expected),
+                "{events:?}"
+            );
+            held.release.notify_one();
+            turn.await.unwrap().unwrap();
+            assert_eq!(observe_status(&engine, &mut ws).await, (Idle, vec![Idle]));
+        }
+    }
+
+    #[tokio::test]
+    async fn failover_status_quota_waiting_parent_spawns_child() {
+        assert_quota_during_spawn(true).await;
+    }
+
+    #[tokio::test]
+    async fn failover_status_quota_waiting_sibling_during_spawn() {
+        assert_quota_during_spawn(false).await;
+    }
+
+    async fn assert_quota_during_spawn(same_parent: bool) {
+        use AgentStatus::*;
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, engine, limited, backup, _, _) = controlled_delegation_fixture(&tmp).await;
+        configure_failover(&engine, &limited.agent_id).await;
+        backup.fail_with(ControlledFailureMode::UsageLimit);
+        backup.release.notify_one();
+        assert!(matches!(
+            engine
+                .execute_turn(&limited.id, "limited", CreatedBy::System, false)
+                .await,
+            Err(EngineError::Provider(
+                ProviderError::UsageLimitExceeded { .. }
+            ))
+        ));
+        let limited = db.get_thread(&limited.id).await.unwrap();
+        assert_eq!(limited.work_state, WorkState::RateLimitWaiting);
+        assert_eq!(
+            db.get_agent(&limited.agent_id).await.unwrap().status,
+            RateLimitWaiting
+        );
+        let parent = if same_parent {
+            limited.clone()
+        } else {
+            engine
+                .create_root_thread(&limited.agent_id, "parent", limited.repo_path.as_deref())
+                .await
+                .unwrap()
+        };
+        // Park after the spawn projections, before the driver can legitimately publish Coding.
+        let mut ws = engine.subscribe_ws();
+        let hook = engine.install_delegated_spawn_rekey_test_hook("quota-child");
+        let _lease = engine
+            .turn_slot(&parent.id)
+            .lease
+            .clone()
+            .lock_owned()
+            .await;
+        let runner = engine.clone();
+        let parent_id = parent.id.clone();
+        let spawn = tokio::spawn(async move {
+            let mut request = controlled_delegate_request("quota-child");
+            request.mode = DelegationMode::Wait;
+            runner.spawn_delegated_task(&parent_id, request).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), hook.entered.notified())
+            .await
+            .unwrap();
+        let projection = observe_status(&engine, &mut ws).await;
+        let waiting = db.get_thread(&limited.id).await.unwrap();
+        assert_eq!(
+            (waiting.work_state, projection),
+            (
+                WorkState::RateLimitWaiting,
+                (RateLimitWaiting, vec![RateLimitWaiting])
+            )
+        );
+        if !same_parent {
+            assert_eq!(
+                db.get_thread(&parent.id).await.unwrap().work_state,
+                WorkState::WaitingForChildren
+            );
+        }
+        // Run the child to completion with its wake durably queued behind the parent lease.
+        *backup.failure_mode.lock().unwrap() = None;
+        backup.release.notify_one();
+        hook.release.notify_one();
+        let task = tokio::time::timeout(std::time::Duration::from_secs(5), spawn)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(task.work_state, WorkState::ResultAvailable);
+        assert_eq!(
+            observe_status(&engine, &mut ws).await,
+            (RateLimitWaiting, vec![Coding, RateLimitWaiting])
+        );
+        let after = db.get_thread(&limited.id).await.unwrap();
+        assert_eq!(after.work_state, WorkState::RateLimitWaiting);
+        assert_eq!(after.rate_limit_reset_at, limited.rate_limit_reset_at);
+        let receipts: Vec<String> =
+            sqlx::query_scalar("SELECT usage_status FROM usage_ledger WHERE thread_id = ?")
+                .bind(&limited.id)
+                .fetch_all(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(receipts, vec!["UNAVAILABLE"]);
+        let retries: Vec<String> = sqlx::query_scalar(
+            "SELECT run_after FROM outbox_effects WHERE kind='RETRY_RATE_LIMIT' AND status='PENDING'
+             AND json_extract(payload_json,'$.thread_id')=? AND json_extract(payload_json,'$.created_by')='system'",
+        ).bind(&limited.id).fetch_all(db.pool()).await.unwrap();
+        assert_eq!(
+            retries,
+            vec![limited.rate_limit_reset_at.unwrap().to_rfc3339()]
+        );
+        let wakes: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM outbox_effects WHERE kind='WAKE_PARENT' AND status='PENDING'
+             AND json_extract(payload_json,'$.thread_id')=?",
+        )
+        .bind(&parent.id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(wakes, 1);
+    }
+
+    #[tokio::test]
+    async fn failover_status_does_not_start_after_durable_cancellation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, engine, parent, primary, mut started, _) =
+            controlled_delegation_fixture(&tmp).await;
+        configure_failover(&engine, &parent.agent_id).await;
+        let (child, task) =
+            manual_delegated_task_fixture(&db, &parent, "cancel-before-backup").await;
+        primary.fail_with(ControlledFailureMode::UsageLimit);
+        let mut ws = engine.subscribe_ws();
+        let turn = hold_turn(&engine, &child, &mut started).await;
+        // Commit terminal truth before the primary returns, without firing the
+        // watch signal yet. Dispatch must independently re-check the delegation.
+        db.finish_delegation_and_reserve_wake(
+            &task.id,
+            WorkState::Cancelled,
+            "cancelled",
+            None,
+            render_child_wake,
+        )
+        .await
+        .unwrap();
+        primary.release.notify_one();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), turn)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.is_err());
+        assert_eq!(primary.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            db.get_thread(&child.id).await.unwrap().work_state,
+            WorkState::Cancelled
+        );
+        let (status, events) = observe_status(&engine, &mut ws).await;
+        assert_eq!(status, AgentStatus::Idle);
+        assert!(!events.contains(&AgentStatus::FailoverSwitching));
+        assert!(failover_events(&db, &child).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failover_status_clears_on_delegated_cancellation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, engine, parent, backup, mut started, _) =
+            controlled_delegation_fixture(&tmp).await;
+        configure_failover(&engine, &parent.agent_id).await;
+        let (child, task) = manual_delegated_task_fixture(&db, &parent, "backup-cancel").await;
+        let child = db
+            .update_thread_execution(
+                &child.id,
+                "mock",
+                None,
+                "mock-model",
+                "medium",
+                false,
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        let mut ws = engine.subscribe_ws();
+        let turn = hold_turn(&engine, &child, &mut started).await;
+        assert_eq!(
+            observe_status(&engine, &mut ws).await.0,
+            AgentStatus::FailoverSwitching
+        );
+        engine
+            .cancel_delegated_task_cascade(&task.id, None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            turn.await.unwrap(),
+            Err(EngineError::PermissionDenied(_))
+        ));
+        assert!(backup.cancel_observed.load(Ordering::SeqCst));
+        assert_eq!(
+            db.get_thread(&child.id).await.unwrap().work_state,
+            WorkState::Cancelled
+        );
+        assert_eq!(
+            observe_status(&engine, &mut ws).await,
+            (AgentStatus::Idle, vec![AgentStatus::Idle])
+        );
+        assert!(failover_events(&db, &child).await.is_empty());
     }
 
     fn controlled_delegate_request(key: &str) -> DelegateTaskRequest {

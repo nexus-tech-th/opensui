@@ -1,9 +1,11 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use futures_util::future::BoxFuture;
+use opensui_protocol::AttentionItem;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
@@ -99,6 +101,7 @@ pub enum PairingActorEvent {
 }
 
 pub type PairingEventSink = Arc<dyn Fn(PairingActorEvent) + Send + Sync>;
+type AttentionProjection = Arc<dyn Fn(HashSet<String>) -> BoxFuture<'static, ()> + Send + Sync>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PairingActorOutcome<T> {
@@ -345,6 +348,7 @@ pub struct PairingActorRegistry {
     repo: ConnectRepository,
     config: PairingActorConfig,
     event_sink: Option<PairingEventSink>,
+    attention_projection: Option<AttentionProjection>,
     actors: Arc<Mutex<HashMap<String, ActorSlot>>>,
     next_actor_id: AtomicU64,
     live_tasks: Arc<AtomicUsize>,
@@ -367,6 +371,7 @@ impl PairingActorRegistry {
             repo,
             config,
             event_sink: None,
+            attention_projection: None,
             actors: Arc::new(Mutex::new(HashMap::new())),
             next_actor_id: AtomicU64::new(1),
             live_tasks: Arc::new(AtomicUsize::new(0)),
@@ -376,6 +381,14 @@ impl PairingActorRegistry {
 
     pub fn with_event_sink(mut self, sink: PairingEventSink) -> Self {
         self.event_sink = Some(sink);
+        self
+    }
+
+    /// Await the control plane's projection of affected agents after the committed
+    /// attention events, before replying or processing the next session command.
+    /// The callback must not call back into the actor.
+    pub fn with_attention_projection(mut self, project: AttentionProjection) -> Self {
+        self.attention_projection = Some(project);
         self
     }
 
@@ -500,6 +513,7 @@ impl PairingActorRegistry {
         let repo = self.repo.clone();
         let config = self.config.clone();
         let event_sink = self.event_sink.clone();
+        let attention_projection = self.attention_projection.clone();
         let actors = Arc::clone(&self.actors);
         let live_tasks = Arc::clone(&self.live_tasks);
         let shutdown_rx = self.shutdown_tx.subscribe();
@@ -521,6 +535,7 @@ impl PairingActorRegistry {
                 repo,
                 config,
                 event_sink,
+                attention_projection,
                 actors,
                 shutdown_rx,
                 state: ActorRuntimeState::default(),
@@ -901,6 +916,7 @@ struct PairingSessionActor {
     repo: ConnectRepository,
     config: PairingActorConfig,
     event_sink: Option<PairingEventSink>,
+    attention_projection: Option<AttentionProjection>,
     actors: Arc<Mutex<HashMap<String, ActorSlot>>>,
     shutdown_rx: watch::Receiver<bool>,
     state: ActorRuntimeState,
@@ -910,6 +926,23 @@ impl PairingSessionActor {
     fn emit(&self, event: PairingActorEvent) {
         if let Some(sink) = &self.event_sink {
             sink(event);
+        }
+    }
+
+    async fn emit_attention(&self, items: impl IntoIterator<Item = AttentionItem>) {
+        let mut owners = HashSet::new();
+        for item in items {
+            owners.insert(item.agent_id.clone());
+            self.emit(if item.resolved_at.is_some() {
+                PairingActorEvent::AttentionResolved(item)
+            } else {
+                PairingActorEvent::AttentionUpserted(item)
+            });
+        }
+        if let Some(project) = &self.attention_projection {
+            if !owners.is_empty() {
+                project(owners).await;
+            }
         }
     }
 
@@ -1519,7 +1552,12 @@ impl PairingSessionActor {
                 {
                     Ok(g) => g,
                     Err(ConnectError::PairingNotFound) => db_gen,
-                    Err(err) => return Err(err),
+                    Err(err) => {
+                        // Expiry or a waiter drop can win the in-memory race after
+                        // SQLite already committed the superseded cards.
+                        self.emit_attention(superseded).await;
+                        return Err(err);
+                    }
                 };
                 (synced.max(db_gen), superseded)
             }
@@ -1550,9 +1588,7 @@ impl PairingSessionActor {
             }
             Err(err) => return Err(err),
         };
-        for item in superseded_items {
-            self.emit(PairingActorEvent::AttentionResolved(item));
-        }
+        self.emit_attention(superseded_items).await;
         self.state.session_generation = effective;
         self.state.active_attempt_correlation = None;
         self.state.winning_attention_id = None;
@@ -1632,7 +1668,7 @@ impl PairingSessionActor {
                     None,
                 )
                 .await;
-            self.emit(PairingActorEvent::AttentionUpserted(item.clone()));
+            self.emit_attention([item.clone()]).await;
         }
         self.state.record_correlation(gen, &header.correlation_id);
         Ok(PairingActorOutcome::Applied(created))
@@ -1760,10 +1796,8 @@ impl PairingSessionActor {
             self.state.terminal_status = Some("rejected".to_string());
         }
 
-        self.emit(PairingActorEvent::AttentionResolved(item.clone()));
-        for sibling in &siblings {
-            self.emit(PairingActorEvent::AttentionResolved(sibling.clone()));
-        }
+        self.emit_attention(std::iter::once(&item).chain(&siblings).cloned())
+            .await;
         self.state.record_correlation(gen, &header.correlation_id);
         Ok(PairingActorOutcome::Applied((
             item,
@@ -1855,9 +1889,6 @@ impl PairingSessionActor {
                 return Err(err);
             }
         };
-        if let Some(outcome_item) = &persisted.outcome_item {
-            self.emit(PairingActorEvent::AttentionResolved(outcome_item.clone()));
-        }
         let sibling_resolution = serde_json::json!({
             "choice": "Approve pairing",
             "approved": false,
@@ -1877,9 +1908,8 @@ impl PairingSessionActor {
             )
             .await
             .unwrap_or_default();
-        for sib in &sibling_items {
-            self.emit(PairingActorEvent::AttentionResolved(sib.clone()));
-        }
+        self.emit_attention(persisted.outcome_item.iter().chain(&sibling_items).cloned())
+            .await;
         self.state.post_commit_stage = Some(PairingPostCommitStage::EnrollmentCommitted);
         self.state.post_commit_deadline = Some(Instant::now() + self.config.post_commit_grace);
         self.state.record_correlation(gen, &header.correlation_id);
@@ -2047,9 +2077,6 @@ impl PairingSessionActor {
                 .database()
                 .commit_device_pairing_enrollment_outcome(att_id, false, reason_str)
                 .await?;
-            if let Some(item) = &updated_item {
-                self.emit(PairingActorEvent::AttentionResolved(item.clone()));
-            }
         }
         let sibling_items = self
             .repo
@@ -2068,9 +2095,8 @@ impl PairingSessionActor {
             )
             .await
             .unwrap_or_default();
-        for sib in &sibling_items {
-            self.emit(PairingActorEvent::AttentionResolved(sib.clone()));
-        }
+        self.emit_attention(updated_item.iter().chain(&sibling_items).cloned())
+            .await;
         self.state.terminal_status = Some("disconnected".to_string());
         self.state.record_correlation(gen, &header.correlation_id);
         Ok(PairingActorOutcome::Applied(PairingDisconnectResult {
@@ -2138,9 +2164,6 @@ impl PairingSessionActor {
                 .database()
                 .commit_device_pairing_enrollment_outcome(att_id, false, reason)
                 .await?;
-            if let Some(item) = &updated_item {
-                self.emit(PairingActorEvent::AttentionResolved(item.clone()));
-            }
         }
         let sibling_items = self
             .repo
@@ -2159,9 +2182,8 @@ impl PairingSessionActor {
             )
             .await
             .unwrap_or_default();
-        for sib in &sibling_items {
-            self.emit(PairingActorEvent::AttentionResolved(sib.clone()));
-        }
+        self.emit_attention(updated_item.iter().chain(&sibling_items).cloned())
+            .await;
         self.state.terminal_status = Some("failed".to_string());
         self.state.record_correlation(gen, &header.correlation_id);
         Ok(PairingActorOutcome::Applied(PairingFailureResult {
@@ -2215,9 +2237,7 @@ impl PairingSessionActor {
                 )
                 .await
                 .unwrap_or_default();
-            for sib in siblings {
-                self.emit(PairingActorEvent::AttentionResolved(sib));
-            }
+            self.emit_attention(siblings).await;
         }
         self.state.record_correlation(gen, &header.correlation_id);
         Ok(PairingActorOutcome::Applied(recorded))
@@ -2265,9 +2285,7 @@ impl PairingSessionActor {
                 )
                 .await
                 .unwrap_or_default();
-            for sib in siblings {
-                self.emit(PairingActorEvent::AttentionResolved(sib));
-            }
+            self.emit_attention(siblings).await;
         }
         Ok(PairingActorOutcome::Applied(recorded))
     }
@@ -2381,9 +2399,8 @@ impl PairingSessionActor {
             )
             .await?;
 
-        for item in &cancellation.attention_items {
-            self.emit(PairingActorEvent::AttentionResolved(item.clone()));
-        }
+        self.emit_attention(cancellation.attention_items.iter().cloned())
+            .await;
         if let Some(stage) = cancellation.post_commit_stage {
             self.state.post_commit_stage = Some(stage);
         } else if !cancellation.stale_generation {
