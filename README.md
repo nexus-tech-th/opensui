@@ -358,7 +358,9 @@ Yes. **Add project** scans the daemon user's home folder up to four levels deep 
 <summary><strong>How does stdio MCP sandboxing work?</strong></summary>
 <br />
 
-Local stdio MCP commands run on the daemon host and currently require Linux with Bubblewrap, `prlimit`, and user namespaces enabled. They start with a private network namespace and a 64 MiB temporary home. Trusted commands can be granted host-network access only through explicit operator consent; changing the command or arguments requires fresh consent, and changing network access clears previous Vault bindings, discovered tools, and Droplet permissions.
+Local stdio MCP commands run on the daemon host. **In v0.3.0 they require Linux** with Bubblewrap, `prlimit` and user namespaces enabled. Linux gives each command a private network namespace and a 64 MiB temporary home by default.
+
+A daemon built from `main` also supports [custom standalone servers on macOS](docs/MACOS_STDIO_MCP.md) under Seatbelt. These run as a single process with read-only file access and optional outbound TCP. The [provisioned stdio catalog](packaging/mcp-stdio/README.md) remains Linux-only.
 
 </details>
 
@@ -366,7 +368,7 @@ Local stdio MCP commands run on the daemon host and currently require Linux with
 <summary><strong>What about Windows, npm, Homebrew, and Docker?</strong></summary>
 <br />
 
-Windows x64 supports the [PowerShell installer](scripts/install.ps1) and the unsigned [desktop app](docs/INSTALL.md#desktop-app-installers). Local stdio MCP tools require Linux. Use [Homebrew](docs/INSTALL.md#6-homebrew) on macOS (CLI or app) or Linux (CLI). `@opensui/cli` has not been published to npm. For Docker, [build from source with Compose](docs/INSTALL.md#4-docker-headless-installation) or use the Linux x64 image if you have GHCR package access.
+Windows x64 supports the [PowerShell installer](scripts/install.ps1) and the unsigned [desktop app](docs/INSTALL.md#desktop-app-installers). Local stdio MCP tools in v0.3.0 require a Linux daemon. Use [Homebrew](docs/INSTALL.md#6-homebrew) on macOS (CLI or app) or Linux (CLI). `@opensui/cli` has not been published to npm. For Docker, [build from source with Compose](docs/INSTALL.md#4-docker-headless-installation) or use the Linux x64 image if you have GHCR package access.
 
 </details>
 
@@ -579,15 +581,18 @@ opensui pr guide <pr-id>
 opensui pr review <pr-id> --decision approve --comment "Looks good"
 ```
 
-For an application that requires a key or access token, obtain it from the provider and save it in the application's Vault field. Run **Test & Discover**, choose which Droplets may use the application, and grant them the individual tools they need. The daemon checks both permissions on each Droplet call.
+For an application that requires a key or access token, obtain it from the provider and save it in the application's Vault field. Run **Test and discover**, choose which Droplets may use the application, and grant them the individual tools they need. The daemon checks both permissions on each Droplet call.
 
 `opensui apps permissions <id>` lists the current grants. To replace them, repeat `--allow` for every tool that should keep access. Use `--clear` to revoke all tool grants.
 
 The Apps screen asks you to reload if another operator changes the application or its grants while you are editing permissions. REST clients can use the same check on `PUT /api/applications/{id}/agent-tools` by sending `if_current` with the application's `updated_at` as `application_revision` and the previously loaded grant list as `tools`. A stale selection returns HTTP 409.
 
-Local stdio apps run on the daemon host. They require Linux with Bubblewrap, `prlimit` and user namespaces enabled. Playwright, PostgreSQL, Discord and Brave Search use version-locked executables provisioned once on that host. See the [stdio provisioning guide](packaging/mcp-stdio/README.md).
+Choose a local stdio app for the machine running `opensui serve`.
 
-Local commands start with a private network namespace and a 64 MiB temporary home. To connect a trusted command to external services, enable **Allow this command to use the daemon host's network** in its settings, or send `"allow_stdio_network": true` in its operator configuration. This grants access to local services and the internet, including the ability to send credentials to any destination. Changing the command or arguments requires fresh network consent. Changing network access clears previous Vault bindings, tool discovery, and Droplet permissions.
+- **Linux (v0.3.0 or `main`)** requires Bubblewrap, `prlimit` and user namespaces. [Provision the pinned servers](packaging/mcp-stdio/README.md) for Playwright, PostgreSQL, Discord and Brave Search on Linux only.
+- **macOS (source build from `main` only)** supports [custom standalone stdio servers](docs/MACOS_STDIO_MCP.md). Choose **Custom app → Local stdio** and supply the absolute path to a compatible executable.
+
+Network access is off by default. For a trusted command, enable **Allow this command to use the daemon host's network** in its settings, or send `"allow_stdio_network": true` in its operator configuration. This shares the host network on Linux and permits outbound TCP on macOS. Either grant lets the server reach local services and send credentials to external destinations. Changing the command or arguments requires fresh network consent. Changing network access clears previous Vault bindings, tool discovery, and Droplet permissions.
 
 If an install receipt is lost, repeat `apps install` or `apps add` with the same `--request-id <UUID>` to recover the installation. After uninstalling, use a new request ID to reinstall.
 
