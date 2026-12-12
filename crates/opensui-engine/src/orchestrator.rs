@@ -5928,6 +5928,8 @@ impl OrchestratorEngine {
         let handoff_messages_task = messages.clone();
         let handoff_steps_task = work_steps.clone();
         let execution_provider_label = thread.provider.clone();
+        let dispatch_slot = Arc::clone(&slot);
+        let dispatch_cancel = cancel_rx.clone();
         let (backup_dispatch, mut backups) = tokio::sync::mpsc::unbounded_channel();
         let mut execution = AbortOnDrop::new(tokio::spawn(async move {
             let _credential_cleanup = credential_cleanup;
@@ -5946,6 +5948,11 @@ impl OrchestratorEngine {
                     execution_evidence_for_task,
                     interactive,
                     backup_dispatch,
+                    || {
+                        dispatch_slot.takeover_intent.load(Ordering::SeqCst)
+                            || *dispatch_cancel.borrow()
+                            || dispatch_cancel.has_changed().is_err()
+                    },
                     || {
                         handoff_svc_task
                             .build_handoff(

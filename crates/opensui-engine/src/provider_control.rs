@@ -2373,21 +2373,33 @@ impl OrchestratorEngine {
         backup_dispatch: tokio::sync::mpsc::UnboundedSender<
             tokio::sync::oneshot::Sender<EngineResult<()>>,
         >,
+        interrupted: impl Fn() -> bool,
         handoff_builder: F,
     ) -> EngineResult<ProviderExecutionOutcome>
     where
         F: Fn() -> String,
     {
-        fn record_dispatch(
-            sink: &ProviderExecutionEvidenceSink,
-            evidence: &ProviderExecutionEvidence,
-        ) {
-            *sink.lock().expect("provider execution evidence lock") = Some(evidence.clone());
-        }
+        // Abort cannot stop a poll already running on another worker. Check at
+        // each dispatch boundary, including a same-poll session-expiry retry.
+        let record_dispatch = |evidence: &ProviderExecutionEvidence| {
+            let mut current = evidence_sink
+                .lock()
+                .expect("provider execution evidence lock");
+            if interrupted() {
+                return false;
+            }
+            *current = Some(evidence.clone());
+            true
+        };
 
         let primary_adapter = self.providers().get(&req.provider)?;
-        record_dispatch(&evidence_sink, &primary_evidence);
-        match primary_adapter.execute_turn(req.clone()).await {
+        let primary_req = req.clone();
+        if !record_dispatch(&primary_evidence) {
+            return Err(EngineError::PermissionDenied(
+                "turn ended before provider dispatch".into(),
+            ));
+        }
+        match primary_adapter.execute_turn(primary_req).await {
             Ok(resp) => Ok(ProviderExecutionOutcome {
                 provider: req.provider.clone(),
                 model: req.model.clone(),
@@ -2395,7 +2407,10 @@ impl OrchestratorEngine {
                 failed_over: false,
                 evidence: primary_evidence,
             }),
-            Err(ProviderError::SessionExpired { .. }) => {
+            // Preserve the actual final error before any async retry preparation
+            // can yield and let task cancellation discard it.
+            Err(err) if interrupted() => Err(err.into()),
+            Err(expired @ ProviderError::SessionExpired { .. }) => {
                 if let (Some(instance_id), Some(generation)) = (
                     primary_evidence.provider_instance_id.as_deref(),
                     primary_evidence.instance_auth_generation.as_deref(),
@@ -2427,8 +2442,11 @@ impl OrchestratorEngine {
                 let handoff = handoff_builder();
                 opensui_acp::upsert_portable_handoff_delta(&mut req.turn_context_deltas, &handoff);
                 req.portable_handoff = Some(handoff);
-                record_dispatch(&evidence_sink, &primary_evidence);
-                let resp = primary_adapter.execute_turn(req.clone()).await?;
+                let retry_req = req.clone();
+                if !record_dispatch(&primary_evidence) {
+                    return Err(expired.into());
+                }
+                let resp = primary_adapter.execute_turn(retry_req).await?;
                 Ok(ProviderExecutionOutcome {
                     provider: req.provider.clone(),
                     model: req.model.clone(),
@@ -2544,7 +2562,9 @@ impl OrchestratorEngine {
                     };
                     backup_dispatch.send(ready).map_err(|_| cancelled())?;
                     permit.await.map_err(|_| cancelled())??;
-                    record_dispatch(&evidence_sink, &backup_evidence);
+                    if !record_dispatch(&backup_evidence) {
+                        return Err(last_err.into());
+                    }
                     match adapter.execute_turn(backup_req).await {
                         Ok(resp) => {
                             return Ok(ProviderExecutionOutcome {
@@ -2555,6 +2575,7 @@ impl OrchestratorEngine {
                                 evidence: backup_evidence,
                             });
                         }
+                        Err(err) if interrupted() => return Err(err.into()),
                         Err(err) => last_err = err,
                     }
                 }
