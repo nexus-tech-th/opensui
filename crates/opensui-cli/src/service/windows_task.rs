@@ -7,6 +7,7 @@ use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
+mod definition;
 #[cfg(windows)]
 pub(super) mod native;
 
@@ -114,7 +115,10 @@ impl Task {
     <Source>{source}</Source>
     <Description>OpenSUI per-user daemon at sign-in</Description>
   </RegistrationInfo>
-  <Triggers><LogonTrigger><UserId>{sid}</UserId></LogonTrigger></Triggers>
+  <Triggers><LogonTrigger>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <UserId>{sid}</UserId>
+  </LogonTrigger></Triggers>
   <Principals><Principal id="User">
     <UserId>{sid}</UserId>
     <LogonType>InteractiveToken</LogonType>
@@ -141,7 +145,7 @@ fn unsafe_text(text: &str) -> bool {
         || text.chars().any(char::is_control)
 }
 
-fn local_path(path: &Path) -> Result<String> {
+pub(crate) fn local_path(path: &Path) -> Result<String> {
     let raw = path.to_str().context("Windows task path must be Unicode")?;
     // Rust can return the verbatim drive prefix for an ordinary local path.
     let raw = raw.strip_prefix(r"\\?\").unwrap_or(raw);
@@ -246,6 +250,53 @@ mod tests {
         let xml = render(&cfg).unwrap();
         assert!(xml.contains("&quot;--allow-remote&quot;"));
         assert!(xml.contains("&quot;--tailscale&quot; &quot;auto&quot;"));
+    }
+
+    #[test]
+    fn registered_definition_accepts_equivalent_scheduler_defaults() {
+        let xml = render(&config()).unwrap();
+        definition::verify(&xml).unwrap();
+        let normalized = xml
+            .replace("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>", "")
+            .replace("<Settings>", "<Settings><Enabled>true</Enabled><RunOnlyIfIdle>false</RunOnlyIfIdle><IdleSettings/><AllowStartOnDemand>1</AllowStartOnDemand>")
+            .replace("<LogonTrigger>", "<LogonTrigger><Enabled>1</Enabled>")
+            .replace("</LogonTrigger>", "<Delay>PT0M</Delay></LogonTrigger>")
+            .replace("PT0S", "PT0H0M0S");
+        definition::verify(&normalized).unwrap();
+    }
+
+    #[test]
+    fn registered_definition_rejects_single_field_edits_with_the_same_source() {
+        let xml = render(&config()).unwrap();
+        for (from, to) in [
+            (r#"id="User""#, r#"id="Other""#),
+            (r#"Context="User""#, r#"Context="Other""#),
+            ("</Principals>", r#"<Principal id="Other"/></Principals>"#),
+            ("<LogonTrigger>", "<LogonTrigger><Enabled>false</Enabled>"),
+            ("<LogonTrigger>", "<LogonTrigger><StartBoundary>2050-01-01T00:00:00</StartBoundary>"),
+            ("<LogonTrigger>", "<LogonTrigger><EndBoundary>2050-01-01T00:00:00</EndBoundary>"),
+            ("<LogonTrigger>", "<LogonTrigger><Repetition><Interval>PT1M</Interval></Repetition>"),
+            ("</LogonTrigger>", "<Delay>PT1M</Delay></LogonTrigger>"),
+            ("PT0S", "PT1H"),
+            ("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>", ""),
+            ("IgnoreNew", "Parallel"),
+            ("<DisallowStartIfOnBatteries>false", "<DisallowStartIfOnBatteries>true"),
+            ("<StopIfGoingOnBatteries>false", "<StopIfGoingOnBatteries>true"),
+            ("<Settings>", "<Settings><RunOnlyIfIdle>true</RunOnlyIfIdle>"),
+            ("<Settings>", "<Settings><RunOnlyIfNetworkAvailable>true</RunOnlyIfNetworkAvailable>"),
+            ("<Settings>", "<Settings><Enabled>false</Enabled>"),
+            ("<Settings>", "<Settings><AllowStartOnDemand>false</AllowStartOnDemand>"),
+            ("<Settings>", "<Settings><WakeToRun>true</WakeToRun>"),
+            ("<Settings>", "<Settings><RestartOnFailure><Interval>PT1M</Interval><Count>1</Count></RestartOnFailure>"),
+        ] {
+            let edited = xml.replacen(from, to, 1);
+            assert!(definition::verify(&edited).is_err(), "{to}");
+        }
+        let (trigger, settings) = xml.split_once("<Settings>").unwrap();
+        for limit in ["", "<ExecutionTimeLimit>PT1H</ExecutionTimeLimit>"] {
+            let edited = settings.replace("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>", limit);
+            assert!(definition::verify(&format!("{trigger}<Settings>{edited}")).is_err());
+        }
     }
 
     #[test]

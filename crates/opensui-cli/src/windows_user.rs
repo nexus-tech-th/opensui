@@ -5,7 +5,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use windows::core::{HSTRING, PWSTR};
 use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL};
 use windows::Win32::Security::Authorization::{
@@ -13,14 +13,15 @@ use windows::Win32::Security::Authorization::{
     SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
 };
 use windows::Win32::Security::{
-    GetAce, GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetTokenInformation,
-    LookupAccountNameW, TokenUser, ACCESS_ALLOWED_ACE, ACE_HEADER, DACL_SECURITY_INFORMATION,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
-    SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
+    GetAce, GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
+    GetTokenInformation, LookupAccountNameW, MapGenericMask, TokenUser, ACCESS_ALLOWED_ACE,
+    ACE_HEADER, DACL_SECURITY_INFORMATION, GENERIC_MAPPING, PROTECTED_DACL_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
 };
 use windows::Win32::Storage::FileSystem::{
-    GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, WRITE_DAC,
+    GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ALL_ACCESS,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, WRITE_DAC,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -95,19 +96,56 @@ impl Drop for Descriptor {
 
 impl Descriptor {
     pub(crate) fn user_only(sid: &str) -> Result<Self> {
+        Self::from_sddl(&format!("D:P(A;;GA;;;{sid})"))
+    }
+
+    fn from_sddl(sddl: &str) -> Result<Self> {
+        ensure!(!sddl.contains('\0'), "invalid Windows security descriptor");
         let mut sd = PSECURITY_DESCRIPTOR::default();
-        let sddl = HSTRING::from(format!("D:P(A;;GA;;;{sid})"));
-        // SAFETY: the SDDL contains only the OS-provided SID. The returned
-        // descriptor remains allocated for the lifetime of this wrapper.
+        // SAFETY: Windows parses the entire NUL-terminated SDDL and allocates
+        // the descriptor, which stays alive for the lifetime of this wrapper.
         unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                &sddl,
+                &HSTRING::from(sddl),
                 SDDL_REVISION_1,
                 &mut sd,
                 None,
             )?;
         }
         Ok(Self(sd))
+    }
+
+    fn protected_grants(&self) -> Result<Vec<(String, u32)>> {
+        // SAFETY: both descriptor constructors return OS-validated ACLs.
+        // ACE and SID pointers borrow this descriptor only within this call.
+        unsafe {
+            let mut flags = 0;
+            GetSecurityDescriptorControl(self.0, &mut flags, &mut 0)?;
+            let mut present = Default::default();
+            let mut acl = std::ptr::null_mut();
+            GetSecurityDescriptorDacl(self.0, &mut present, &mut acl, &mut Default::default())?;
+            ensure!(
+                flags & SE_DACL_PROTECTED.0 != 0 && present.as_bool() && !acl.is_null(),
+                "expected a protected Windows ACL"
+            );
+            let mut grants = Vec::new();
+            for index in 0..(*acl).AceCount {
+                let mut raw = std::ptr::null_mut();
+                GetAce(acl, index.into(), &mut raw)?;
+                const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+                let header = &*raw.cast::<ACE_HEADER>();
+                ensure!(
+                    header.AceType == ACCESS_ALLOWED_ACE_TYPE
+                        && header.AceFlags == 0
+                        && header.AceSize as usize >= size_of::<ACCESS_ALLOWED_ACE>(),
+                    "unexpected Windows permission entry"
+                );
+                let ace = raw.cast::<ACCESS_ALLOWED_ACE>();
+                let trustee = PSID(std::ptr::addr_of_mut!((*ace).SidStart).cast());
+                grants.push((sid_string(trustee)?, (*ace).Mask));
+            }
+            Ok(grants)
+        }
     }
 
     pub(crate) fn attributes(&self) -> SECURITY_ATTRIBUTES {
@@ -117,6 +155,42 @@ impl Descriptor {
             bInheritHandle: false.into(),
         }
     }
+}
+
+pub(crate) fn verify_task_descriptor(sddl: &str, sid: &str) -> Result<()> {
+    let descriptor = Descriptor::from_sddl(sddl)?;
+    let mut owner = PSID::default();
+    // SAFETY: owner points into the descriptor and is used before it is dropped.
+    unsafe {
+        GetSecurityDescriptorOwner(descriptor.0, &mut owner, &mut Default::default())?;
+        ensure!(
+            !owner.0.is_null() && sid_string(owner)? == sid,
+            "unexpected Windows task owner"
+        );
+    }
+    // Task Scheduler uses file rights. It can add a redundant read grant for
+    // the principal and return generic or expanded masks in either ACE order.
+    let mapping = GENERIC_MAPPING {
+        GenericRead: FILE_GENERIC_READ.0,
+        GenericWrite: FILE_GENERIC_WRITE.0,
+        GenericExecute: FILE_GENERIC_EXECUTE.0,
+        GenericAll: FILE_ALL_ACCESS.0,
+    };
+    let (mut user, mut system) = (0, 0);
+    for (trustee, mut mask) in descriptor.protected_grants()? {
+        // SAFETY: the mask and the mapping are initialized local values.
+        unsafe { MapGenericMask(&mut mask, &mapping) };
+        match trustee.as_str() {
+            "S-1-5-18" => system |= mask,
+            account if account == sid => user |= mask,
+            _ => bail!("unexpected Windows task trustee"),
+        }
+    }
+    ensure!(
+        user == FILE_ALL_ACCESS.0 && system == FILE_ALL_ACCESS.0,
+        "unexpected Windows task access rights"
+    );
+    Ok(())
 }
 
 pub(crate) fn open_private_token(path: &Path) -> Result<File> {
@@ -173,46 +247,27 @@ pub(crate) fn open_private_token(path: &Path) -> Result<File> {
 
 fn verify_token_acl(file: &File, sid: &str) -> Result<()> {
     let handle = HANDLE(file.as_raw_handle());
-    // SAFETY: Windows validates the returned DACL. Its ACL and ACE pointers
-    // stay within actual_sd until this scope ends.
+    // SAFETY: the OS returns an owned descriptor for the live token handle.
     unsafe {
         // A filesystem without persistent ACLs must fail before writing a secret.
         let mut sd = PSECURITY_DESCRIPTOR::default();
-        let mut actual = std::ptr::null_mut();
         GetSecurityInfo(
             handle,
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION,
             None,
             None,
-            Some(&mut actual),
+            None,
             None,
             Some(&mut sd),
         )
         .ok()?;
         ensure!(!sd.0.is_null(), "missing daemon token security descriptor");
         let actual_sd = Descriptor(sd);
-        let mut flags = 0;
-        GetSecurityDescriptorControl(actual_sd.0, &mut flags, &mut 0)?;
+        let grants = actual_sd.protected_grants()?;
         ensure!(
-            flags & SE_DACL_PROTECTED.0 != 0 && !actual.is_null() && (*actual).AceCount == 1,
+            grants.len() == 1 && grants[0].0 == sid,
             "Windows daemon token requires a protected user-only ACL"
-        );
-        let mut raw = std::ptr::null_mut();
-        GetAce(actual, 0, &mut raw)?;
-        const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
-        let header = &*raw.cast::<ACE_HEADER>();
-        ensure!(
-            header.AceType == ACCESS_ALLOWED_ACE_TYPE
-                && header.AceFlags == 0
-                && header.AceSize as usize >= size_of::<ACCESS_ALLOWED_ACE>(),
-            "unexpected Windows daemon token permission entry"
-        );
-        let user =
-            PSID(std::ptr::addr_of_mut!((*raw.cast::<ACCESS_ALLOWED_ACE>()).SidStart).cast());
-        ensure!(
-            sid_string(user)? == sid,
-            "Windows daemon token permission is for a different user"
         );
     }
     Ok(())
@@ -222,6 +277,29 @@ fn verify_token_acl(file: &File, sid: &str) -> Result<()> {
 mod tests {
     use super::*;
     use crate::bootstrap::load_or_create_daemon_token;
+
+    #[test]
+    fn task_acl_accepts_only_equivalent_protected_owner_and_system_grants() {
+        let sid = "S-1-5-21-111-222-333-1001";
+        let good = format!("O:{sid}D:P(A;;FA;;;SY)(A;;FA;;;{sid})");
+        verify_task_descriptor(&good, sid).unwrap();
+        let equivalent =
+            format!("O:{sid}D:P(A;;GA;;;{sid})(A;;FR;;;{sid})(A;;0x1f01ff;;;S-1-5-18)");
+        verify_task_descriptor(&equivalent, sid).unwrap();
+        for invalid in [
+            good.replace("D:P", "D:"),
+            good.replace(&format!("O:{sid}"), "O:BA"),
+            good.replace("FA;;;SY", "FR;;;SY"),
+            good.replace(&format!("FA;;;{sid}"), &format!("FR;;;{sid}")),
+            good.replace("(A;;FA;;;SY)", ""),
+            good.replace("(A;;FA;;;SY)", "(A;ID;FA;;;SY)"),
+            format!("{good}(A;;FR;;;WD)"),
+            format!("{good}(D;;FW;;;SY)"),
+            format!("{good}\0(A;;FA;;;WD)"),
+        ] {
+            assert!(verify_task_descriptor(&invalid, sid).is_err());
+        }
+    }
 
     #[test]
     fn initialized_and_existing_tokens_have_only_the_process_user_ace() {

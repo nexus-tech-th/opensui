@@ -1,11 +1,21 @@
 # Run OpenSUI at Windows sign-in
 
+**Source builds only.** The released v0.3.0 CLI lacks this feature. With
+that release, follow the [installation guide](INSTALL.md#first-browser-sign-in)
+and run `opensui serve` in a terminal.
+
 On Windows, `opensui service` manages a **per-user Task Scheduler logon task**.
 It runs in your existing signed-in session with your user profile, provider
 logins, vault and daemon token. OpenSUI does not install a machine-wide
 Service Control Manager service, store your Windows password or request elevation.
 Expect the daemon to be available only while you are signed in. Locking the
-desktop keeps the session alive. Signing out ends it.
+desktop keeps the session alive. Signing out ends it, and Windows can end the
+process without waiting for a graceful shutdown. There is no start at boot
+before sign-in and no automatic retry after a crash or failed start. Run
+`opensui service start` to try again or wait until your next sign-in.
+
+The task starts once at sign-in, skips duplicate launches and can run on
+battery power without a time limit. It does not wake a sleeping computer.
 
 The task uses a [user-specific logon trigger](https://learn.microsoft.com/en-us/windows/win32/taskschd/taskschedulerschema-logontrigger-triggergroup-element)
 and the [interactive token and least-privilege run level](https://learn.microsoft.com/en-us/windows/win32/taskschd/security-contexts-for-running-tasks).
@@ -32,8 +42,9 @@ opensui link
 - Omit `--start` to register the task for the next sign-in without starting it
   now. Installing the same options again reuses the registration. To change
   options, run `opensui service uninstall` and then install again.
-- The Windows installer registers and starts a task only with an explicit
-  `-Service`. Preview it with `& .\scripts\install.ps1 -Service -DryRun`.
+- From this checkout, the Windows installer can build, register and start
+  the task with `& .\scripts\install.ps1 -FromSource -Service`. Add `-DryRun`
+  to preview the plan. Omitting `-FromSource` selects a release download.
   Without `-Service`, including with `-NoService`, it leaves tasks alone.
   `-Service` cannot be combined with `-NoService` or `-System`. The CLI rejects
   `--system`, `--service-user` and `--service-group` on Windows.
@@ -96,24 +107,35 @@ opensui service uninstall
 - If registration is denied by policy, the CLI reports it. For interactive use
   you can run `opensui serve` yourself. A failed `--start` can leave a valid
   registration. Inspect the status and use `opensui service uninstall` to
-  remove it. If the task's account, trigger, action or ownership marker has
-  changed, the CLI refuses to manage it. Inspect the named task in Task
+  remove it. The CLI checks the account, action context, trigger, launch
+  settings, executable, arguments and ownership marker. It also checks that
+  your account owns the task and only your account and SYSTEM have full
+  access, with inheritance disabled. It refuses to manage a modified task,
+  including one with a disabled trigger. Inspect the named task in Task
   Scheduler and confirm its origin before making manual changes.
 - `opensui update` restarts a verified running task after replacing the binary
   unless you pass `--no-restart`. It leaves a stopped task stopped. Full
   `opensui uninstall` also removes the executable after confirmation and
-  retains data unless you explicitly pass `--purge-data`. A task cleanup
-  error stops full uninstall before binary removal or data purge.
+  retains data unless you explicitly pass `--purge-data`. The CLI checks
+  removal permissions, availability of Windows PowerShell for fallback
+  cleanup and any requested purge before unregistering the task.
+  A task cleanup error stops full uninstall before binary removal or data
+  purge. If Windows locks the running executable, the CLI renames it and
+  uses Windows PowerShell to retry deleting that one file for up
+  to 20 seconds. The Unicode path is passed as literal data. If the lock
+  persists, a temporary file can remain in the installation directory.
 
 ## Native verification
 
 `cargo test --workspace` covers rendering and validation on every platform.
-Windows also checks the token ACL, linked-file refusal, print-only CLI and
-unsupported switches. Hosted Windows CI runs the real Task Scheduler lifecycle
-with a temporary executable and data directory, a loopback port, Tailscale off
-and cleanup scoped to that exact test registration. The test verifies daemon
-health, restart, shutdown, preserved credentials and refusal to manage a
-same-name foreign task. On an isolated signed-in Windows test machine, opt in
+Windows also checks the token ACL, linked-file refusal, print-only CLI,
+installer opt-in plans and unsupported switches. Hosted Windows CI runs the
+real Task Scheduler lifecycle with a temporary executable and data directory,
+a loopback port, Tailscale off and cleanup scoped to that exact test
+registration. The test verifies daemon health, restart, shutdown, full
+uninstall from a Unicode path, preserved
+credentials and refusal to manage registrations with altered settings or
+permissions. On an isolated signed-in Windows test machine, opt in
 explicitly to that mutating test with the following command sequence.
 
 ```powershell

@@ -23,6 +23,8 @@ opensui --version
 opensui doctor
 ```
 
+On Windows, run the released **v0.3.0** CLI with `opensui serve`. Builds from the current source tree also support an [opt-in Windows sign-in task](WINDOWS_LOGON_TASK.md). The installer leaves Task Scheduler unchanged by default.
+
 Release binaries serve the bundled Web UI, including **Apps → App Directory**. To serve a development build, point `OPENSUI_WEB_DIST` at a directory containing its `index.html`.
 
 When a source build has no embedded UI and no valid `OPENSUI_WEB_DIST` override, the daemon checks these directories in order.

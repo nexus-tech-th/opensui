@@ -26,8 +26,8 @@ use opensui_cli::render::{
     array_field, bool_field, f64_field, inline_text, render_pairing_offer, str_field, u64_field,
 };
 use opensui_cli::self_update::{
-    perform_self_update, purge_data_dir, remove_installed_binary, SelfUpdateOptions,
-    DEFAULT_RELEASE_REPOSITORY,
+    perform_self_update, prepare_binary_removal, purge_data_dir, validate_data_purge,
+    SelfUpdateOptions, DEFAULT_RELEASE_REPOSITORY,
 };
 use opensui_cli::service::{self, background_service_status, install_service};
 use opensui_connect::IdentityKeypair;
@@ -1452,6 +1452,11 @@ async fn cmd_uninstall(
         }
     }
 
+    let current_exe = std::env::current_exe().context("locate current opensui executable")?;
+    let remove_binary = prepare_binary_removal(&current_exe, force)?;
+    if purge_data {
+        validate_data_purge(data_dir)?;
+    }
     match service::uninstall_service(system).await {
         Ok(lines) => print_service_lines(lines),
         #[cfg(windows)]
@@ -1462,8 +1467,7 @@ async fn cmd_uninstall(
         Err(err) => eprintln!("Warning: service cleanup incomplete: {err}"),
     }
 
-    let current_exe = std::env::current_exe().context("locate current opensui executable")?;
-    if remove_installed_binary(&current_exe, force)? {
+    if remove_binary()? {
         println!("Removed opensui binary: {}", current_exe.display());
     } else {
         println!(

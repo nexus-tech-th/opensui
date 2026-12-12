@@ -12,6 +12,8 @@ use crate::env_detect::detect_environment;
 #[cfg(any(windows, test))]
 mod windows_task;
 #[cfg(windows)]
+pub(crate) use windows_task::local_path as windows_local_path;
+#[cfg(windows)]
 pub use windows_task::native::LogonSession;
 #[cfg(windows)]
 use windows_task::native::{self as scheduler, Control};

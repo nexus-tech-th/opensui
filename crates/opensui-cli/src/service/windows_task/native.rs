@@ -1,21 +1,22 @@
 //! Local Task Scheduler 2.0. All COM objects stay on one blocking thread, and
 //! task management needs no helper executable or localized CLI output.
-use super::{local_path, Task};
+use super::{definition, local_path, Task};
 use crate::service::ServiceInstallConfig;
-use crate::windows_user::{current_sid, is_account};
+use crate::windows_user::{current_sid, is_account, verify_task_descriptor};
 use anyhow::{bail, ensure, Context, Result};
 use std::os::windows::fs::MetadataExt;
 use std::time::{Duration, Instant};
 use windows::core::{Interface, BSTR, HSTRING};
 use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+use windows::Win32::Security::{DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION};
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, FILE_ATTRIBUTE_REPARSE_POINT};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::TaskScheduler::{
     IExecAction, ILogonTrigger, IRegisteredTask, ITaskFolder, ITaskService, TaskScheduler,
-    TASK_CREATE, TASK_LOGON_INTERACTIVE_TOKEN, TASK_RUNLEVEL_LUA, TASK_STATE_DISABLED,
-    TASK_STATE_QUEUED, TASK_STATE_READY, TASK_STATE_RUNNING,
+    TASK_CREATE, TASK_DONT_ADD_PRINCIPAL_ACE, TASK_LOGON_INTERACTIVE_TOKEN, TASK_RUNLEVEL_LUA,
+    TASK_STATE_DISABLED, TASK_STATE_QUEUED, TASK_STATE_READY, TASK_STATE_RUNNING,
 };
 use windows::Win32::System::Variant::VARIANT;
 
@@ -96,18 +97,29 @@ impl Task {
         // SAFETY: all COM output parameters point to initialized values, and
         // cast() uses QueryInterface to require the specific action/trigger.
         unsafe {
+            // The registration's ACL can change independently of its definition.
+            let security = (OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION).0 as i32;
+            verify_task_descriptor(
+                &String::try_from(task.GetSecurityDescriptor(security)?)?,
+                &self.sid,
+            )?;
+            definition::verify(&String::try_from(task.Xml()?)?)?;
+            ensure!(task.Enabled()?.as_bool(), "Windows logon task is disabled");
             let definition = task.Definition()?;
             let principal = definition.Principal()?;
+            let mut id = BSTR::new();
             let mut user = BSTR::new();
             let mut logon = Default::default();
             let mut level = Default::default();
+            principal.Id(&mut id)?;
             principal.UserId(&mut user)?;
             principal.LogonType(&mut logon)?;
             principal.RunLevel(&mut level)?;
             ensure!(
-                logon == TASK_LOGON_INTERACTIVE_TOKEN
+                id == "User"
+                    && logon == TASK_LOGON_INTERACTIVE_TOKEN
                     && level == TASK_RUNLEVEL_LUA
-                    && is_account(&user.to_string(), &self.sid)?,
+                    && is_account(&String::try_from(user)?, &self.sid)?,
                 "unexpected task principal"
             );
             let triggers = definition.Triggers()?;
@@ -115,18 +127,20 @@ impl Task {
             triggers.Count(&mut count)?;
             ensure!(count == 1, "unexpected task triggers");
             let mut target = BSTR::new();
-            triggers
-                .get_Item(1)?
-                .cast::<ILogonTrigger>()?
-                .UserId(&mut target)?;
+            let trigger = triggers.get_Item(1)?.cast::<ILogonTrigger>()?;
+            let mut enabled = Default::default();
+            trigger.Enabled(&mut enabled)?;
+            trigger.UserId(&mut target)?;
             ensure!(
-                is_account(&target.to_string(), &self.sid)?,
-                "unexpected logon identity"
+                enabled.as_bool() && is_account(&String::try_from(target)?, &self.sid)?,
+                "disabled logon trigger or unexpected logon identity"
             );
 
             let actions = definition.Actions()?;
+            let mut context = BSTR::new();
+            actions.Context(&mut context)?;
             actions.Count(&mut count)?;
-            ensure!(count == 1, "unexpected task actions");
+            ensure!(count == 1 && context == "User", "unexpected task actions");
             let exec = actions.get_Item(1)?.cast::<IExecAction>()?;
             let mut path = BSTR::new();
             let mut arguments = BSTR::new();
@@ -136,9 +150,9 @@ impl Task {
             exec.Arguments(&mut arguments)?;
             exec.WorkingDirectory(&mut directory)?;
             definition.RegistrationInfo()?.Source(&mut source)?;
-            let arguments = arguments.to_string();
+            let arguments = String::try_from(arguments)?;
             ensure!(
-                path.to_string().eq_ignore_ascii_case(&self.exe)
+                String::try_from(path)?.eq_ignore_ascii_case(&self.exe)
                     && directory.is_empty()
                     && source == self.source(&arguments),
                 "unexpected logon task command or ownership marker"
@@ -255,13 +269,13 @@ pub(crate) async fn install(
         } else {
             // TASK_CREATE cannot replace a task created since lookup. The
             // scheduler needs SYSTEM access, the daemon itself does not.
-            let acl = format!("D:P(A;;FA;;;SY)(A;;FA;;;{})", task.sid);
+            let acl = format!("O:{0}D:P(A;;FA;;;SY)(A;;FA;;;{0})", task.sid);
             // SAFETY: local folder, validated XML, no credentials or runtime arguments.
             let registered = unsafe {
                 root.RegisterTask(
                     &BSTR::from(&task.name),
                     &BSTR::from(xml),
-                    TASK_CREATE.0,
+                    TASK_CREATE.0 | TASK_DONT_ADD_PRINCIPAL_ACE.0,
                     &VARIANT::default(),
                     &VARIANT::default(),
                     TASK_LOGON_INTERACTIVE_TOKEN,
@@ -275,11 +289,6 @@ pub(crate) async fn install(
             );
             registered
         };
-        // SAFETY: the scheduler may have an existing but disabled registration.
-        ensure!(
-            unsafe { registration.Enabled()? }.as_bool(),
-            "Windows logon task is disabled. Review it in Task Scheduler"
-        );
         let hint = if start {
             task.start(&registration)
                 .context("logon task is installed, but startup failed")?;

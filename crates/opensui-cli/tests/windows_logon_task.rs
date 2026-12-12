@@ -2,7 +2,7 @@
 
 use std::path::Path;
 use std::process::{Command, Output};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::core::{Interface, BSTR};
 use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
@@ -11,7 +11,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::TaskScheduler::{
     IExecAction, ITaskFolder, ITaskService, TaskScheduler, TASK_CREATE,
-    TASK_LOGON_INTERACTIVE_TOKEN,
+    TASK_DONT_ADD_PRINCIPAL_ACE, TASK_LOGON_INTERACTIVE_TOKEN,
 };
 use windows::Win32::System::Variant::VARIANT;
 
@@ -79,6 +79,45 @@ fn print_and_dry_run_are_identical_and_never_register_or_initialize() {
     assert!(!data.exists());
 }
 
+#[test]
+fn installer_plans_a_task_only_with_explicit_service_opt_in() {
+    let temp = tempfile::tempdir().unwrap();
+    let prefix = temp.path().join("install");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/install.ps1");
+    let plan = |switches: &[&str]| {
+        Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&script)
+            .args(["-DryRun", "-NoModifyPath", "-Prefix"])
+            .arg(&prefix)
+            .args(switches)
+            .env("OPENSUI_INSTALL_BASE_URL", "http://127.0.0.1:1")
+            .env_remove("OPENSUI_VERSION")
+            .env_remove("OPENSUI_INSTALL_MODE")
+            .env("OPENSUI_DATA_DIR", temp.path().join("data"))
+            .output()
+            .unwrap()
+    };
+    for flags in [&[][..], &["-NoService"]] {
+        let text = success(plan(flags));
+        assert!(text.contains("INSTALL_LOGON_TASK=false"));
+        assert!(!text.contains("service install --start"));
+    }
+    let opt_in = success(plan(&["-Service"]));
+    assert!(opt_in.contains("INSTALL_LOGON_TASK=true"));
+    assert!(opt_in.contains("service install --start"));
+    for conflict in ["-NoService", "-System"] {
+        assert!(!plan(&["-Service", conflict]).status.success());
+    }
+    assert!(temp.path().read_dir().unwrap().next().is_none());
+}
+
 struct Com;
 impl Drop for Com {
     fn drop(&mut self) {
@@ -88,11 +127,47 @@ impl Drop for Com {
 
 // Cleanup on assertion failure, including failures after registration but before
 // CLI verification. Never stop/delete by a name alone, even in this test.
+#[derive(Clone)]
 struct TestTask<'a> {
     root: ITaskFolder,
     name: BSTR,
     exe: &'a Path,
     source: String,
+}
+
+impl TestTask<'_> {
+    // TASK_CREATE will never overwrite something registered since our lookup.
+    fn register_fixture(&self, xml: &str, acl: &str) -> Self {
+        let empty = VARIANT::default();
+        // SAFETY: limited to the test apartment and a unique copied executable.
+        let registered = unsafe {
+            self.root
+                .RegisterTask(
+                    &self.name,
+                    &BSTR::from(xml),
+                    TASK_CREATE.0 | TASK_DONT_ADD_PRINCIPAL_ACE.0,
+                    &empty,
+                    &empty,
+                    TASK_LOGON_INTERACTIVE_TOKEN,
+                    &VARIANT::from(acl),
+                )
+                .unwrap()
+        };
+        let mut guard = self.clone();
+        guard.source = field(xml, "Source").to_owned();
+        let mut source = BSTR::new();
+        unsafe {
+            registered
+                .Definition()
+                .unwrap()
+                .RegistrationInfo()
+                .unwrap()
+                .Source(&mut source)
+                .unwrap()
+        };
+        assert_eq!(source, guard.source);
+        guard
+    }
 }
 
 impl Drop for TestTask<'_> {
@@ -148,7 +223,7 @@ async fn real_logon_task_lifecycle_and_foreign_task_refusal() {
         return;
     }
     let temp = tempfile::tempdir().unwrap();
-    let bin = temp.path().join("OpenSUI & 水");
+    let bin = temp.path().join("OpenSUI & 水 !value! ^");
     std::fs::create_dir(&bin).unwrap();
     let exe = bin.join("opensui.exe");
     std::fs::copy(env!("CARGO_BIN_EXE_opensui"), &exe).unwrap();
@@ -177,7 +252,7 @@ async fn real_logon_task_lifecycle_and_foreign_task_refusal() {
         unsafe { root.GetTask(&name) }.unwrap_err().code(),
         ERROR_FILE_NOT_FOUND.to_hresult()
     );
-    let mut task = TestTask {
+    let task = TestTask {
         root,
         name,
         exe: &exe,
@@ -186,6 +261,14 @@ async fn real_logon_task_lifecycle_and_foreign_task_refusal() {
     assert!(!data.exists());
     assert!(cli(&["service", "status"]).contains("not installed"));
     assert!(cli(&install).contains("per-user logon task"));
+    assert!(cli(&["service", "status"]).contains("stopped"));
+    let original = exe.metadata().unwrap().permissions();
+    let mut read_only = original.clone();
+    read_only.set_readonly(true);
+    std::fs::set_permissions(&exe, read_only).unwrap();
+    let refused = run(&exe, &data, &["uninstall", "--yes"]);
+    std::fs::set_permissions(&exe, original).unwrap();
+    assert!(!refused.status.success());
     assert!(cli(&["service", "status"]).contains("stopped"));
     let conflict = run(
         &exe,
@@ -215,6 +298,14 @@ async fn real_logon_task_lifecycle_and_foreign_task_refusal() {
     let initial = std::fs::read(&token).unwrap();
     let sentinel = data.join("keep.txt");
     std::fs::write(&sentinel, "keep").unwrap();
+    // Preflight must reject an unsafe purge before touching a live registration.
+    let unowned = temp.path().join("unowned");
+    std::fs::create_dir(&unowned).unwrap();
+    let refused = run(&exe, &unowned, &["uninstall", "--yes", "--purge-data"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("ownership marker"));
+    assert!(cli(&["service", "status"]).contains(": running,"));
+
     cli(&["service", "restart"]);
     assert!(client
         .get(&health)
@@ -241,38 +332,106 @@ async fn real_logon_task_lifecycle_and_foreign_task_refusal() {
     assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "keep");
     assert!(data.join("state.sqlite").is_file());
 
-    // Same name and action, different ownership marker. Even top-level
-    // uninstall must leave the task, test binary and data intact.
+    let sid = field(&xml, "UserId");
+    let acl = format!("O:{sid}D:P(A;;FA;;;SY)(A;;FA;;;{sid})");
+    let assert_refused = |fixture: &TestTask<'_>| {
+        for args in [
+            &install[..],
+            &["service", "status"],
+            &["service", "start"],
+            &["service", "stop"],
+            &["service", "restart"],
+            &["service", "uninstall"],
+            &["uninstall", "--yes", "--purge-data"],
+        ] {
+            let output = run(&exe, &data, args);
+            assert!(!output.status.success(), "{args:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("foreign or modified"),
+                "{args:?}"
+            );
+            assert!(unsafe { fixture.root.GetTask(&fixture.name) }.is_ok());
+            assert!(exe.is_file() && sentinel.is_file());
+        }
+    };
+    // Keep every other field, including the ACL, correct for the Source test.
     let foreign = format!("test.fixture.{}", uuid::Uuid::new_v4());
-    let changed = xml
-        .replace(&task.source, &foreign)
-        .replace("<Settings>", "<Settings><Enabled>false</Enabled>");
-    unsafe {
-        task.root
-            .RegisterTask(
-                &task.name,
-                &BSTR::from(changed),
-                TASK_CREATE.0,
-                &empty,
-                &empty,
-                TASK_LOGON_INTERACTIVE_TOKEN,
-                &empty,
-            )
-            .unwrap();
-    }
-    task.source = foreign;
-    for args in [
-        &install[..],
-        &["service", "start"],
-        &["service", "uninstall"],
-        &["uninstall", "--yes"],
+    assert_refused(&task.register_fixture(&xml.replace(&task.source, &foreign), &acl));
+
+    // Keep the original Source and action while changing just one condition.
+    for (before, after) in [
+        ("<LogonTrigger>", "<LogonTrigger><Enabled>false</Enabled>"),
+        ("</LogonTrigger>", "<Delay>PT1M</Delay></LogonTrigger>"),
+        (
+            "<LogonTrigger>",
+            "<LogonTrigger><StartBoundary>2050-01-01T00:00:00</StartBoundary>",
+        ),
+        (
+            "<LogonTrigger>",
+            "<LogonTrigger><EndBoundary>2050-01-01T00:00:00</EndBoundary>",
+        ),
+        (
+            "<LogonTrigger>",
+            "<LogonTrigger><Repetition><Interval>PT5M</Interval></Repetition>",
+        ),
+        ("IgnoreNew", "Parallel"),
+        (
+            "<StopIfGoingOnBatteries>false",
+            "<StopIfGoingOnBatteries>true",
+        ),
+        (
+            "<Settings>",
+            "<Settings><AllowStartOnDemand>false</AllowStartOnDemand>",
+        ),
+        (
+            "PT0S</ExecutionTimeLimit>\n  </Settings>",
+            "PT1H</ExecutionTimeLimit>\n  </Settings>",
+        ),
     ] {
-        let output = run(&exe, &data, args);
-        assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("foreign or modified"));
-        assert!(unsafe { task.root.GetTask(&task.name) }.is_ok());
-        assert!(exe.is_file() && sentinel.is_file());
+        let edited = xml.replacen(before, after, 1);
+        assert!(edited != xml, "fixture must change the intended field");
+        let changed = task.register_fixture(&edited, &acl);
+        assert_eq!(changed.source, task.source);
+        assert_refused(&changed);
     }
-    drop(task);
+    // Change the registered ACL independently. The task XML/Source is intact.
+    {
+        let fixture = task.register_fixture(&xml, &acl);
+        assert!(cli(&["service", "status"]).contains("stopped"));
+        unsafe {
+            fixture
+                .root
+                .GetTask(&fixture.name)
+                .unwrap()
+                .SetSecurityDescriptor(
+                    &BSTR::from(format!("D:P(A;;FA;;;SY)(A;;FA;;;{sid})(A;;FR;;;BA)")),
+                    TASK_DONT_ADD_PRINCIPAL_ACE.0,
+                )
+                .unwrap();
+        }
+        assert_refused(&fixture);
+    }
     assert!(cli(&["service", "status"]).contains("not installed"));
+
+    // Full uninstall from this copied executable must stop the daemon, remove
+    // the registration and binary, and leave all data (including token) intact.
+    cli(&[&install[..], &["--start"]].concat());
+    assert!(cli(&["uninstall", "--yes"]).contains("Preserved OpenSUI data"));
+    assert_eq!(
+        unsafe { task.root.GetTask(&task.name) }.unwrap_err().code(),
+        ERROR_FILE_NOT_FOUND.to_hresult()
+    );
+    assert!(client.get(&health).send().await.is_err());
+    assert!(!exe.exists());
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while bin.read_dir().unwrap().next().is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "delayed cleanup left a file behind"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(std::fs::read(&token).unwrap() == initial);
+    assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "keep");
+    assert!(data.join("state.sqlite").is_file());
 }
