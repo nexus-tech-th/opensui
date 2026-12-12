@@ -537,6 +537,8 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+    outputs:
+      manifest_digest: ${{ steps.render.outputs.manifest_digest }}
     env:
       RELEASE_VERSION: ${{ needs.stage-release.outputs.version }}
       INCLUDE_DESKTOP: ${{ needs.stage-release.outputs.include_desktop }}
@@ -553,9 +555,11 @@ jobs:
           path: release-assets
 
       - name: Render and syntax-check Homebrew formula and cask
+        id: render
         shell: bash
         run: |
           set -euo pipefail
+          echo "manifest_digest=$(sha256sum release-assets/SHA256SUMS.txt | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           render_args=(
             --version "$RELEASE_VERSION"
             --checksums release-assets/SHA256SUMS.txt
@@ -653,72 +657,72 @@ jobs:
       tag: ${{ github.ref_name }}
     permissions: {}
 
-  publish-npm:
-    name: Publish npm packages
-    needs:
-      - build-web-ui
-      - publish-release
+  publish-homebrew:
+    name: Update Homebrew tap
+    needs: [build-web-ui, stage-release, render-homebrew, publish-release, post-publish-verify]
     if: >-
-      ${{ !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_NPM_PUBLISH == 'true' &&
-          needs.build-web-ui.result == 'success' && needs.publish-release.result == 'success' }}
-    runs-on: ubuntu-22.04
+      ${{ success() && github.repository == 'nexus-tech-th/opensui' &&
+          github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+          vars.ENABLE_HOMEBREW_PUBLISH == 'true' &&
+          needs.stage-release.outputs.include_desktop == 'true' &&
+          !contains(needs.stage-release.outputs.version, '-') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: read
-      id-token: write
+    environment: homebrew
     env:
-      RELEASE_VERSION: ${{ needs.build-web-ui.outputs.version }}
-      RELEASE_TAG: ${{ needs.build-web-ui.outputs.tag }}
+      RELEASE_TAG: ${{ needs.stage-release.outputs.tag }}
     steps:
-      - name: Checkout
+      - name: Checkout release tools
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.build-web-ui.outputs.commit }}
           persist-credentials: false
 
-      - name: Download CLI archives
+      - name: Download the syntax-checked tap
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: cli-*
-          path: release-assets
-          merge-multiple: true
+          name: homebrew-tap
+          path: dist/homebrew
 
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - name: Check published manifest against the verified release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MANIFEST_DIGEST: ${{ needs.render-homebrew.outputs.manifest_digest }}
+        run: python3 scripts/release/distribution_assets.py homebrew
+
+      - name: Read public tap at main
+        id: tap
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: 22
-          package-manager-cache: false
-          registry-url: https://registry.npmjs.org/
+          repository: nexus-tech-th/homebrew-tap
+          ref: main
+          path: tap
+          persist-credentials: false
 
-      - name: Generate platform npm packages
-        shell: bash
-        run: |
-          node scripts/generate-npm-platform-pkgs.mjs \
-            --version "$RELEASE_VERSION" \
-            --artifacts-dir release-assets \
-            --out-dir dist/npm
-
-      - name: Synchronize package versions
-        shell: bash
-        run: node scripts/release/sync_npm_package_versions.mjs
-
-      - name: Verify npm launcher version identity
-        shell: bash
-        run: node scripts/release/verify_npm_launcher_version.mjs
-
-      - name: Publish platform packages
-        shell: bash
+      - name: Commit both files only if the checked tap head is unchanged
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          while IFS= read -r package_dir; do
-            echo "Publishing ${package_dir}"
-            npm publish --provenance --access public "$package_dir"
-          done < platform-package-dirs.txt
+          TAP_HEAD: ${{ steps.tap.outputs.commit }}
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: python3 scripts/release/update_homebrew.py --publish
 
-      - name: Publish @opensui/cli
-        shell: bash
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish --provenance --access public ./packages/cli
+  publish-npm:
+    name: Publish npm packages
+    needs: [build-web-ui, publish-release, post-publish-verify]
+    if: >-
+      ${{ success() && github.repository == 'nexus-tech-th/opensui' &&
+          github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+          vars.ENABLE_NPM_PUBLISH == 'true' }}
+    uses: ./.github/workflows/publish-npm.yml # zizmor: ignore[self-repository] job-level reusable call, see .github/zizmor.yml
+    permissions:
+      contents: read
+      attestations: read
+      id-token: write
+    with:
+      tag: ${{ needs.build-web-ui.outputs.tag }}
+      commit: ${{ needs.build-web-ui.outputs.commit }}
+      publish: true
 
   publish-docker:
     name: Publish GHCR container image
