@@ -355,6 +355,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const mountedRef = useRef(true);
   const hydrateRunRef = useRef(0);
   const authEpochRef = useRef(0);
+  // Order reads against accepted socket events synchronously, even when React batches them.
+  const agentStatusRevisionRef = useRef(0);
   const authTransitionQueueRef = useRef<Promise<void>>(Promise.resolve());
   const authTransitionEntriesRef = useRef(new Set<{ abandon: (error: Error) => void }>());
   const noticeIdRef = useRef(0);
@@ -560,6 +562,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     // when present in memory, is exchanged before the control-plane snapshot is requested.
     await api.bootstrapAuthSession().catch(() => undefined);
     const before = stateRef.current;
+    const agentStatusRevision = agentStatusRevisionRef.current;
     const result = await loadWorkspaceSnapshotWithFallback(api, {
       previous: before.connectionMode === 'live' ? snapshotFromState(before) : undefined,
       mutationEpochs: before.panelMutationEpochs,
@@ -591,7 +594,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     }
     const signInLinkRedeemed = result.mode === 'live' && takeSignInLinkRedeemed();
     if (signInLinkRedeemed) setExplicitlyLocked(false);
-    dispatch({ type: 'hydrate', result, resetGuides: result.mode !== before.connectionMode });
+    dispatch({ type: 'hydrate', result, agentStatusRevision, resetGuides: result.mode !== before.connectionMode });
     if (signInLinkRedeemed) notify("You're signed in.", 'success');
     const endedPairing = before.pairingEnd;
     if (result.mode === 'live' && endedPairing && endedPairing.reason !== 'paired') {
@@ -750,7 +753,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         // Once a hello established this connection's world, later drift (a boot boundary proven
         // over HTTP, for instance) means these events belong to a foreign world: drop them.
         if (conn.helloBootId !== null && conn.helloBootId !== api.getAcceptedBootId()) return;
-        dispatch({ type: 'ws-event', event });
+        if (event.type === 'agent_status_changed') agentStatusRevisionRef.current += 1;
+        dispatch({ type: 'ws-event', event, agentStatusRevision: agentStatusRevisionRef.current });
       };
       socket.onclose = () => {
         if (closed || conn.deliberateClose || activeConn !== conn) return;
@@ -1261,12 +1265,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const retryPanel = useCallback(
     async (panel: PanelKey, expectedMutationEpoch?: number) => {
       const authEpoch = authEpochRef.current;
+      const agentStatusRevision = agentStatusRevisionRef.current;
       const mutationEpoch = expectedMutationEpoch ?? stateRef.current.panelMutationEpochs[panel] ?? 0;
       const current = () => authEpoch === authEpochRef.current;
       dispatch({ type: 'panel-retrying', panel, retrying: true });
       try {
         const data = await PANEL_LOADERS[panel](api);
-        if (current()) dispatch({ type: 'panel-loaded', panel, data, mutationEpoch });
+        if (current()) dispatch({ type: 'panel-loaded', panel, data, mutationEpoch, agentStatusRevision });
         return current();
       } catch (error) {
         if (current()) dispatch({ type: 'panel-failed', panel, error: describeError(error) });

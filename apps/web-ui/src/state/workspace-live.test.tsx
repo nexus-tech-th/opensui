@@ -1,5 +1,6 @@
 import { act, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { api } from '../lib/api';
 import { defaultDroplet } from '../lib/demo-data';
 import { enqueueOfflineAction } from '../lib/offline-outbox';
 import {
@@ -26,6 +27,20 @@ async function liveWorkspace() {
   const harness = renderWithWorkspace();
   await harness.ready('live');
   return harness;
+}
+
+function holdAgentsResponse(agents: FakeDaemon['data']['agents']) {
+  let release!: () => void;
+  const handler = vi.fn(() => new Promise<Response>((resolve) => {
+    daemon.restore('GET /api/agents');
+    const snapshot = json(agents);
+    release = () => resolve(snapshot);
+  }));
+  daemon.on('GET /api/agents', handler);
+  return {
+    started: () => waitFor(() => expect(handler).toHaveBeenCalledOnce()),
+    release: () => release(),
+  };
 }
 
 const demoIds = /agent_kori|agent_sora|mission_parity|att_pr_review/;
@@ -160,6 +175,127 @@ describe('live hydration and graceful degradation', () => {
     await act(async () => FakeSocket.latest().open());
     await waitFor(() => expect(harness.value().state.agents[0].status).toBe('CODING'));
     expect(daemon.callsTo('GET', '/api/agents').length).toBeGreaterThan(loadsBefore);
+  });
+});
+
+describe('live agent status during list reads', () => {
+  const change = { type: 'agent_status_changed', agent_id: 'live_agent', active_children: 0 };
+
+  async function openWorkspace() {
+    const harness = await liveWorkspace();
+    await waitFor(() => expect(FakeSocket.instances).toHaveLength(1));
+    const socket = FakeSocket.latest();
+    act(() => socket.open());
+    return { harness, socket };
+  }
+
+  it('keeps live status when an older agents response finishes reconnect hydration', async () => {
+    const { harness, socket: first } = await openWorkspace();
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        first.drop();
+        await vi.advanceTimersToNextTimerAsync();
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+    const replacement = FakeSocket.latest();
+    expect(replacement).not.toBe(first);
+
+    daemon.data.missions = [mission({ title: 'Missed during disconnect' })];
+    const read = holdAgentsResponse([agent({ name: 'Renamed', status: 'IDLE' })]);
+    act(() => replacement.open());
+    await read.started();
+    expect(harness.value().state.refreshing).toBe(true);
+    act(() => replacement.emit({ ...change, status: 'CODING' }));
+    expect(harness.value().state.agents[0].status).toBe('CODING');
+
+    await act(async () => read.release());
+    await waitFor(() => expect(harness.value().state.refreshing).toBe(false));
+    expect(harness.value().state.missions[0].title).toBe('Missed during disconnect');
+    expect(harness.value().state.agents[0].name).toBe('Renamed');
+    expect(harness.value().state.agents[0].status).toBe('CODING');
+  });
+
+  it('merges only overlapping live statuses into an agents retry and accepts a later refresh', async () => {
+    daemon.data.agents = [agent(), agent({ id: 'second' }), agent({ id: 'removed' }), agent({ id: 'quiet' })];
+    const { harness, socket } = await openWorkspace();
+    const snapshot = [
+      agent({ id: 'quiet', status: 'PLANNING' }),
+      agent({ id: 'second', role_title: 'Reviewer', status: 'PAUSED' }),
+      agent({ name: 'Renamed' }),
+      agent({ id: 'new', status: 'CODING' }),
+    ];
+    const read = holdAgentsResponse(snapshot);
+    let retry!: Promise<boolean>;
+    act(() => { retry = harness.value().retryPanel('agents'); });
+    await read.started();
+    act(() => {
+      socket.emit({ ...change, status: 'CODING' });
+      socket.emit({ ...change, agent_id: 'second', status: 'VERIFYING' });
+      socket.emit({ ...change, agent_id: 'removed', status: 'CODING' });
+      socket.emit({ ...change, status: 'NEEDS_YOU' });
+      socket.emit({ ...change, agent_id: 'second', status: 'IDLE' });
+    });
+    await act(async () => {
+      read.release();
+      expect(await retry).toBe(true);
+    });
+    expect(harness.value().state.agents).toEqual([
+      snapshot[0],
+      { ...snapshot[1], status: 'IDLE' },
+      { ...snapshot[2], status: 'NEEDS_YOU' },
+      snapshot[3],
+    ]);
+    expect(harness.value().state.agentStatusRevisions.has('removed')).toBe(false);
+
+    await act(async () => harness.value().refreshWorkspace());
+    expect(harness.value().state.agents).toEqual(daemon.data.agents);
+  });
+
+  it('keeps a newer authoritative status when an earlier retry finishes last', async () => {
+    const { harness, socket } = await openWorkspace();
+    const read = holdAgentsResponse([agent()]);
+    let retry!: Promise<boolean>;
+    act(() => { retry = harness.value().retryPanel('agents'); });
+    await read.started();
+    daemon.data.agents = [agent({ status: 'PAUSED' })];
+    await act(async () => {
+      socket.emit({ ...change, status: 'CODING' });
+      await harness.value().refreshWorkspace();
+    });
+    expect(harness.value().state.agents[0].status).toBe('PAUSED');
+    await act(async () => {
+      read.release();
+      expect(await retry).toBe(true);
+    });
+    expect(harness.value().state.agents[0].status).toBe('PAUSED');
+  });
+
+  it.each(['sign-out', 'daemon restart'])('does not replay live status across %s', async (boundary) => {
+    const { harness, socket } = await openWorkspace();
+    const read = holdAgentsResponse([agent()]);
+    let refresh!: Promise<void>;
+    act(() => { refresh = harness.value().refreshWorkspace(); });
+    await read.started();
+    act(() => socket.emit({ ...change, status: 'CODING' }));
+    expect(harness.value().state.agents[0].status).toBe('CODING');
+    daemon.data.agents = [agent({ name: 'New session', status: 'PLANNING' })];
+    if (boundary === 'sign-out') {
+      await act(async () => { expect(await harness.value().signOutEverywhere()).toBe(true); });
+      expect(harness.value().state.agents).toEqual([]);
+      await act(async () => { expect(await harness.value().unlockDaemon('fake-token', false)).toBe(true); });
+    } else {
+      daemon.rotateBootId('replacement');
+      await act(async () => { await api.health(); });
+    }
+    await waitFor(() => expect(harness.value().state.agents).toEqual(daemon.data.agents));
+    await act(async () => {
+      read.release();
+      await refresh;
+    });
+    expect(harness.value().state.agents).toEqual(daemon.data.agents);
   });
 });
 
