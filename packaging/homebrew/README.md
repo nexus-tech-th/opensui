@@ -58,7 +58,7 @@ Generate deterministic, syntax-valid tap files directly from a release's `SHA256
 
 ```sh
 python3 scripts/release/render_homebrew.py \
-  --version 0.2.1 \
+  --version 0.3.0 \
   --checksums path/to/SHA256SUMS.txt \
   --out-dir dist/homebrew
 ```

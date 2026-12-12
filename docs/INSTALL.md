@@ -8,12 +8,12 @@ OpenSUI ships as a single self-contained `opensui` binary with the Web UI PWA em
 | --- | --- |
 | macOS or Linux, automatic desktop/headless detection | `curl -fsSL https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.sh \| sh` |
 | Headless Linux server with systemd service | `curl -fsSL https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.sh \| sh -s -- --mode server --service` |
-| Windows PowerShell 5.1+ / pwsh 7+ (experimental; the test suite does not run on Windows yet) | `irm https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.ps1 \| iex` |
+| Windows PowerShell 5.1+ / pwsh 7+ (full CI Rust test suite verified; local stdio MCP requires Linux) | `irm https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.ps1 \| iex` |
 | Homebrew (pre-tap) | Tap files rendered per release (`homebrew-tap` artifact); tap repo not published yet — see [Homebrew Packaging Template](#6-homebrew-packaging-template-pre-tap) |
-| Docker headless server | Pull `ghcr.io/nexus-tech-th/opensui:latest` (published on `v*.*.*` releases) or run `docker compose up -d`; see [Docker headless installation](#4-docker-headless-installation) |
+| Docker headless server | Pull `ghcr.io/nexus-tech-th/opensui:v0.3.0` (`:latest`, published on `v*.*.*` releases) or run `docker compose up -d`; see [Docker headless installation](#4-docker-headless-installation) |
 | From source | See [From source](#7-from-source) |
 
-The `@opensui/cli` npm package is not published for v0.2.1, so npm and npx installation are coming later rather than current install options.
+The `@opensui/cli` npm package (`0.3.0`) is tested in CI and release-wired (gated behind `ENABLE_NPM_PUBLISH`), not yet published to the public npm registry for v0.3.0, so npm and npx installation remain upcoming options.
 
 After installation, verify the binary:
 
@@ -34,13 +34,13 @@ When a source build has no embedded UI and no valid `OPENSUI_WEB_DIST` override,
 
 Every `v*.*.*` release publishes unsigned alpha desktop installers alongside the CLI archives and `SHA256SUMS.txt`:
 
-| Platform | Release artifact | Installation |
+| Platform | Release artifact (e.g. `v0.3.0`) | Installation |
 | --- | --- | --- |
-| macOS Apple Silicon | `opensui-desktop-v<version>-aarch64-apple-darwin.dmg` | Open the DMG and drag **OpenSUI** into Applications. |
-| macOS Intel | `opensui-desktop-v<version>-x86_64-apple-darwin.dmg` | Open the DMG and drag **OpenSUI** into Applications. |
-| Windows x64 | `opensui-desktop-v<version>-x86_64-pc-windows-msvc-setup.exe` | Run the NSIS installer. |
-| Linux x64, Debian/Ubuntu | `opensui-desktop-v<version>-x86_64-unknown-linux-gnu.deb` | Install with `sudo apt install ./opensui-desktop-v<version>-x86_64-unknown-linux-gnu.deb`. |
-| Linux x64, portable | `opensui-desktop-v<version>-x86_64-unknown-linux-gnu.AppImage` | Make it executable with `chmod +x` and run it. If the host has no FUSE, run it with `--appimage-extract-and-run`. |
+| macOS Apple Silicon | `opensui-desktop-v0.3.0-aarch64-apple-darwin.dmg` | Open the DMG and drag **OpenSUI** into Applications. |
+| macOS Intel | `opensui-desktop-v0.3.0-x86_64-apple-darwin.dmg` | Open the DMG and drag **OpenSUI** into Applications. |
+| Windows x64 | `opensui-desktop-v0.3.0-x86_64-pc-windows-msvc-setup.exe` | Run the NSIS installer. |
+| Linux x64, Debian/Ubuntu | `opensui-desktop-v0.3.0-x86_64-unknown-linux-gnu.deb` | Install with `sudo apt install ./opensui-desktop-v0.3.0-x86_64-unknown-linux-gnu.deb`. |
+| Linux x64, portable | `opensui-desktop-v0.3.0-x86_64-unknown-linux-gnu.AppImage` | Make it executable with `chmod +x` and run it. If the host has no FUSE, run it with `--appimage-extract-and-run`. |
 
 These macOS and Windows installers are **unsigned alpha artifacts**. macOS Gatekeeper may require an explicit confirmation (for example, right-click **Open** after verifying the download), and Windows SmartScreen may show a publisher warning on first launch. Before overriding either warning, verify the exact file SHA-256 against the release `SHA256SUMS.txt` and, when possible, verify the GitHub build-provenance attestation with `gh attestation verify <downloaded-file> --repo nexus-tech-th/opensui`.
 
@@ -102,7 +102,7 @@ After adding a project, choose **Summon a droplet here** to start working in tha
 
 ## Day-1 Provider Sign-In (Zero Terminal Required)
 
-After the daemon is running, open the Web UI (or a source-built desktop shell) and go to **Settings → Providers & Accounts**. Provider processes and secrets remain on the daemon host, while the browser or device-code portion of sign-in can happen on the phone, tablet, or computer you are actually holding. OpenSUI supports three sign-in paths:
+After the daemon is running, open the Web UI (or the desktop app) and go to **Settings → Providers & Accounts**. Provider processes and secrets remain on the daemon host, while the browser or device-code portion of sign-in can happen on the phone, tablet, or computer you are actually holding. OpenSUI supports three sign-in paths:
 
 ### 1. Browser OAuth / Device Code Login
 
@@ -298,10 +298,12 @@ OpenSUI's multi-stage [Dockerfile](../Dockerfile) and [docker-compose.yml](../do
 Every `v*.*.*` release tag verified by `scripts/ci/test-docker.sh` publishes container images for `linux/amd64` to GitHub Container Registry tagged `v<version>`, `<version>`, and `latest` (omitting `latest` on prereleases), along with a signed GitHub build-provenance attestation:
 
 ```bash
-docker pull ghcr.io/nexus-tech-th/opensui:latest
+docker pull ghcr.io/nexus-tech-th/opensui:v0.3.0
+# Or track the latest stable release tag:
+# docker pull ghcr.io/nexus-tech-th/opensui:latest
 
 # Optional: verify the container image's GitHub build-provenance attestation
-gh attestation verify oci://ghcr.io/nexus-tech-th/opensui:latest --owner nexus-tech-th
+gh attestation verify oci://ghcr.io/nexus-tech-th/opensui:v0.3.0 --owner nexus-tech-th
 ```
 
 Run the published image with the same hardened loopback-first configuration as [docker-compose.yml](../docker-compose.yml) (Linux host networking):
@@ -321,7 +323,7 @@ docker run -d \
   -e TMPDIR=/tmp \
   -v opensui-data:/data \
   -v opensui-home:/home/opensui \
-  ghcr.io/nexus-tech-th/opensui:latest
+  ghcr.io/nexus-tech-th/opensui:v0.3.0
 ```
 
 ### Build and run from a checkout with Docker Compose
@@ -348,7 +350,7 @@ Hardening and networking notes:
 
 ## 5. npm / npx installation (coming later)
 
-`@opensui/cli` is not published for v0.2.1. These commands are planned for a later release but are not install commands today:
+`@opensui/cli` (`0.3.0`) is tested in CI and wired for release publishing behind `ENABLE_NPM_PUBLISH`, but is not published to the public npm registry for v0.3.0 by default. These commands are planned once npm publishing is enabled rather than current install commands today:
 
 ```bash
 npm i -g @opensui/cli
@@ -440,7 +442,7 @@ opensui update
 Upgrade or pin to a specific version:
 
 ```bash
-opensui update --version v0.2.1
+opensui update --version v0.3.0
 ```
 
 If OpenSUI is running as a user service, restart it after an upgrade:
