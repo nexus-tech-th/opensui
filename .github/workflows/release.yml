@@ -723,8 +723,6 @@ jobs:
       tag: ${{ needs.build-web-ui.outputs.tag }}
       commit: ${{ needs.build-web-ui.outputs.commit }}
       publish: true
-    secrets:
-      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
 
   publish-docker:
     name: Publish GHCR container image

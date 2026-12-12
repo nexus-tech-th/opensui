@@ -4,10 +4,12 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
-import { PLATFORM_MATRIX, bareReleaseVersion } from "../../packages/cli/lib/platform.mjs";
+import { GITHUB_REPO, PLATFORM_MATRIX, bareReleaseVersion } from "../../packages/cli/lib/platform.mjs";
 
+const registry = "https://registry.npmjs.org/";
 const version = bareReleaseVersion(process.env.RELEASE_TAG);
 const platforms = Object.values(PLATFORM_MATRIX);
 const packed = path.resolve("dist/packed");
@@ -31,6 +33,8 @@ function pack() {
     const manifest = JSON.parse(fs.readFileSync(path.join(directory, "package.json"), "utf8"));
     assert.equal(manifest.name, name);
     assert.equal(manifest.version, version, `wrong release version for ${name}`);
+    assert.equal(manifest.repository?.url, `https://github.com/${GITHUB_REPO}.git`, `wrong repository for ${name}`);
+    assert.ok(!manifest.private, `private package: ${name}`);
     assert.deepEqual(manifest.publishConfig, { access: "public" });
     if (name === "@opensui/cli") {
       assert.equal(manifest.bin.opensui, `./${executable}`);
@@ -65,10 +69,8 @@ function pack() {
   fs.appendFileSync(process.env.GITHUB_OUTPUT, `integrity=${JSON.stringify(integrity)}\n`);
 }
 
-async function publish() {
-  assert.ok(process.env.NODE_AUTH_TOKEN, "NPM_TOKEN is required");
+async function pendingPackages() {
   const integrity = JSON.parse(process.env.PACKAGE_INTEGRITY);
-  const registry = "https://registry.npmjs.org/";
   const pending = [];
   for (const { name } of packages) {
     const digest = createHash("sha512").update(fs.readFileSync(tarball(name))).digest("base64");
@@ -76,33 +78,72 @@ async function publish() {
     const response = await fetch(registry + name.replace("/", "%2f"), {
       redirect: "error", signal: AbortSignal.timeout(30000),
     });
-    if (response.status !== 404) {
-      assert.ok(response.ok, `registry lookup failed for ${name} (HTTP ${response.status})`);
-      const metadata = await response.json();
-      assert.equal(metadata.name, name);
-      const existing = metadata.versions[version];
-      if (existing) {
-        assert.equal(existing.dist.integrity, integrity[name], `conflicting publication of ${name}`);
-        console.log(`Already published ${name}@${version} with matching integrity`);
-        continue;
-      }
-      if (!version.includes("-")) {
-        const newer = Object.keys(metadata.versions).some((v) =>
-          /^\d+\.\d+\.\d+$/.test(v) && v.localeCompare(version, "en", { numeric: true }) > 0);
-        assert.ok(!newer, `refusing to downgrade ${name}`);
-      }
+    assert.notEqual(response.status, 404, `bootstrap the public package ${name} before enabling OIDC`);
+    assert.ok(response.ok, `registry lookup failed for ${name} (HTTP ${response.status})`);
+    const metadata = await response.json();
+    assert.equal(metadata.name, name);
+    const existing = metadata.versions[version];
+    if (existing) {
+      assert.equal(existing.dist.integrity, integrity[name], `conflicting publication of ${name}`);
+      console.log(`Already published ${name}@${version} with matching integrity`);
+      continue;
+    }
+    if (!version.includes("-")) {
+      const newer = Object.keys(metadata.versions).some((v) =>
+        /^\d+\.\d+\.\d+$/.test(v) && v.localeCompare(version, "en", { numeric: true }) > 0);
+      assert.ok(!newer, `refusing to downgrade ${name}`);
     }
     pending.push(name);
   }
+  return pending;
+}
 
-  for (const name of pending) {
-    execFileSync("npm", [
-      "publish", "--ignore-scripts", "--provenance", "--access", "public", "--registry", registry,
-      ...(version.includes("-") ? ["--tag", "next"] : []), tarball(name),
-    ], { stdio: "inherit" });
+function requireVersion(tool, actual, minimum) {
+  assert.ok(/^\d+\.\d+\.\d+$/.test(actual) && actual.localeCompare(minimum, "en", { numeric: true }) >= 0,
+    `npm Trusted Publishing requires ${tool} >= ${minimum}`);
+}
+
+async function publish() {
+  const env = process.env;
+  assert.ok(env.ENABLE_NPM_PUBLISH === "true" && env.NPM_PUBLISH_REQUESTED === "true",
+    "npm publication must be enabled and explicitly requested");
+  assert.ok(!env.npm_config_dry_run && !env.NPM_CONFIG_DRY_RUN, "use pack for a dry run");
+  assert.ok(env.GITHUB_ACTIONS === "true" && env.RUNNER_ENVIRONMENT === "github-hosted" &&
+    env.GITHUB_REPOSITORY === GITHUB_REPO && env.ACTIONS_ID_TOKEN_REQUEST_URL && env.ACTIONS_ID_TOKEN_REQUEST_TOKEN,
+    "npm publication requires GitHub-hosted Actions with id-token: write");
+  assert.ok((env.GITHUB_EVENT_NAME === "push" && env.GITHUB_REF === `refs/tags/v${version}`) ||
+    (env.GITHUB_EVENT_NAME === "workflow_dispatch" && env.GITHUB_REF === "refs/heads/main" && !version.includes("-")),
+    "unexpected npm publication ref or event");
+  requireVersion("Node.js", process.versions.node, "22.14.0");
+
+  // npm falls back to configured credentials if the OIDC exchange fails. Isolate
+  // project, user and global config and pass only the OIDC and provenance context.
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "opensui-npm-"));
+  try {
+    const npmEnv = { HOME: cwd };
+    for (const key of [
+      "PATH", "CI", "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "RUNNER_ENVIRONMENT",
+      "GITHUB_ACTIONS", "GITHUB_EVENT_NAME", "GITHUB_REF", "GITHUB_REPOSITORY", "GITHUB_REPOSITORY_ID",
+      "GITHUB_REPOSITORY_OWNER_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_RUN_ID", "GITHUB_SERVER_URL", "GITHUB_SHA",
+      "GITHUB_WORKFLOW_REF",
+    ]) npmEnv[key] = env[key];
+    // An explicit prefix also prevents npm walking up to a parent project's .npmrc.
+    const npm = (command, args, stdio) => execFileSync("npm", [command, "--prefix", cwd, ...args],
+      { cwd, env: npmEnv, stdio });
+    requireVersion("npm", npm("--version", []).toString().trim(), "11.5.1");
+
+    for (const name of await pendingPackages()) {
+      npm("publish", [
+        "--ignore-scripts", "--provenance", "--access", "public", "--registry", registry,
+        ...(version.includes("-") ? ["--tag", "next"] : []), tarball(name),
+      ], "inherit");
+    }
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
   }
 }
 
+assert.equal(process.argv.length, 3, "expected only pack or publish");
 if (process.argv[2] === "pack") pack();
 else if (process.argv[2] === "publish") await publish();
 else throw new Error("expected pack or publish");

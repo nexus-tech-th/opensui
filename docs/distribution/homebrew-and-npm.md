@@ -29,23 +29,86 @@ process. The repository templates have placeholder checksums.
 
 ## npm
 
-1. Confirm publishing rights to the public `@opensui` scope for `cli` and
-   `cli-{linux-x64,linux-arm64,darwin-x64,darwin-arm64,win32-x64}`. For a
-   first publish the credential must allow package creation. Configure
-   `NPM_TOKEN` for noninteractive publishing with the minimum scope and
-   expiry. Prefer the `npm` environment with required reviewers and deployment
-   access limited to release tags and `main`. A repository secret also works.
-2. For **an existing release such as v0.3.0**, run **Publish npm from a GitHub
-   Release** on `main` with the latest published stable tag. Leave **publish**
-   unchecked for verification and offline packing only. The workflow checks
-   main ancestry, all ten assets against the published manifest and each CLI
-   archive's release-workflow attestation against the tag and commit. It
-   packages the tagged launcher without rebuilding binaries or changing tags.
-3. Set `ENABLE_NPM_PUBLISH=true` and repeat with **publish** checked to publish.
-   This also enables future tag runs. Prereleases from tag runs use `next`.
-   Both paths publish with npm provenance. For a manual run, npm provenance
-   identifies the dispatch workflow on `main`, and the binary attestations
-   identify the original release commit.
+The workflows use [npm Trusted Publishing](https://docs.npmjs.com/trusted-publishers/)
+with GitHub OIDC. Leave the repository variable `ENABLE_NPM_PUBLISH` unset
+until setup is complete. No npm secret is required. The publish job runs on
+GitHub-hosted Ubuntu with Node 24 and checks npm's minimum versions (Node
+22.14.0 and npm 11.5.1). It runs npm in a clean directory without inherited
+credentials. A failed OIDC exchange stops publication.
+
+### Verify and pack an existing release
+
+Run **Publish npm from a GitHub Release** on `main` with the latest published
+stable tag, for example `v0.3.0`. Leave **publish** unchecked. The workflow
+checks main ancestry, all ten assets against the published manifest and
+each CLI archive's release-workflow attestation against the tag and commit.
+It packages the tagged launcher without rebuilding binaries. The dry run
+saves six tarballs as a one-day `npm-packages-<attempt>` artifact without
+requesting OIDC or invoking `npm publish`.
+
+### One-time setup
+
+1. Confirm you control the npm scope and have publish rights to **all six**
+   public packages, including creation rights for any missing name.
+
+   - `@opensui/cli-linux-x64` and `@opensui/cli-linux-arm64`
+   - `@opensui/cli-darwin-x64` and `@opensui/cli-darwin-arm64`
+   - `@opensui/cli-win32-x64` and `@opensui/cli`
+
+2. **If a package does not exist**, it has no settings for a trusted
+   publisher. A maintainer can [publish the first public version](https://docs.npmjs.com/creating-and-publishing-scoped-public-packages/)
+   interactively with 2FA. This is a real release without npm CI provenance.
+   [A published version cannot be reused](https://docs.npmjs.com/cli/commands/npm-publish/).
+   Trusted Publishing can sign subsequent versions.
+
+   - Download the reviewed dry-run artifact onto a trusted workstation.
+     Extract it outside the checkout. Check each tarball against its
+     `Packed` line in that run. The value after `sha512-` must match
+     `openssl dgst -sha512 -binary FILE.tgz | openssl base64 -A`.
+   - Use [interactive login](https://docs.npmjs.com/cli/commands/npm-login/)
+     with `npm login --auth-type=web --registry=https://registry.npmjs.org/`.
+     Keep the session in local user configuration only. Never commit an
+     `.npmrc` or copy credentials to Actions.
+   - For each approved first publication, run
+     `npm publish ./FILE.tgz --access public --ignore-scripts --registry=https://registry.npmjs.org/`
+     with the corresponding filename and complete the 2FA prompts.
+     Publish the five native versions before the launcher. Stop on any
+     integrity conflict. Run `npm logout --registry=https://registry.npmjs.org/`
+     when finished.
+
+3. Protect the GitHub environment named `npm` with required reviewers.
+   Allow deployments only from protected release tags and, for manual
+   publishing, protected `main`. Keep the repository public for
+   [npm provenance](https://docs.npmjs.com/generating-provenance-statements/).
+4. On npmjs.com, open **Settings → Trusted publishing** for **each package**.
+   Add a GitHub Actions connection for each path you intend to use. Set
+   owner `nexus-tech-th`, repository `opensui`, environment `npm` and allow
+   direct `npm publish`. Stage-only access is insufficient. Leave separate
+   dist-tag management disabled.
+
+   | Path | Workflow filename to enter |
+   | --- | --- |
+   | Automatic tag push through the reusable workflow | `release.yml` |
+   | Manual **Publish npm from a GitHub Release** on `main` | `publish-npm.yml` |
+
+   npm validates the **caller** for reusable workflows. Enter the filename
+   alone. Both the caller and the publishing job grant `id-token: write`.
+   Create each connection close to its first real release. npm currently
+   requires a successful publish within **two days** for each new connection.
+   Recreate expired connections. A dry run or a retry that skips an existing
+   version cannot validate a connection. After verifying setup, select
+   **Require two-factor authentication and disallow tokens** on each package.
+
+### Publish through GitHub Actions
+
+Set `ENABLE_NPM_PUBLISH=true` to enable future tag releases and permit manual
+publishing. For an existing release, repeat the manual run with **publish**
+checked. Review the verification results before approving the `npm` deployment.
+The job rechecks the tag and release asset IDs after approval and validates
+all six SHA-512 digests and public registry entries before publishing.
+Native packages go first and the launcher goes last. Tag prereleases use
+`next`. Manual npm provenance identifies the workflow on `main`, while the
+binary attestations identify the original release commit.
 
 A retry skips only byte-identical npm versions. A conflict stops the run
 before any publish. Inspect failures before retrying and never replace a

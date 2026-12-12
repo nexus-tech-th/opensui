@@ -1,6 +1,7 @@
 """Offline distribution tests. Only npm pack runs for real, with scripts and network disabled."""
 
 import base64
+import hashlib
 import io
 import json
 import os
@@ -175,6 +176,44 @@ class DistributionTests(DistributionFixture):
 class NpmTests(DistributionFixture):
     version = json.loads((REPO / "packages/cli/package.json").read_text())["version"]
 
+    def test_workflow_limits_oidc_to_opted_in_publication(self):
+        workflows = REPO / ".github/workflows"
+        release = (workflows / "release.yml").read_text()
+        caller = release.split("\n  publish-npm:\n")[1].split("\n  publish-docker:\n")[0]
+        workflow = (workflows / "publish-npm.yml").read_text()
+        pack, publish = workflow.split("\n  publish:\n")
+        self.assertIn("needs: [build-web-ui, publish-release, post-publish-verify]", caller)
+        self.assertIn("uses: ./.github/workflows/publish-npm.yml", caller)
+        self.assertIn("github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", caller)
+        self.assertIn("vars.ENABLE_NPM_PUBLISH == 'true'", caller)
+        self.assertIn("publish: true", caller)
+        self.assertNotRegex(caller + workflow, r"secrets[.:]|NPM_TOKEN|NODE_AUTH_TOKEN|registry-url:")
+        self.assertIn("type: boolean\n        default: false", pack)
+        self.assertIn("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'", pack)
+        self.assertIn("github.ref == format('refs/tags/{0}', inputs.tag)", pack)
+        self.assertIn("distribution_assets.py npm", pack)
+        self.assertIn('git archive "$RELEASE_COMMIT" packages/cli', pack)
+        self.assertIn("npm_packages.mjs pack", pack)
+        self.assertNotIn("id-token:", pack)
+        self.assertNotIn("npm_packages.mjs publish", pack)
+        self.assertIn("if: github.event_name == 'workflow_dispatch' || (inputs.publish && "
+                      "vars.ENABLE_NPM_PUBLISH == 'true')", pack)
+        self.assertIn("path: dist/packed/*.tgz", pack)
+        self.assertIn("if: inputs.publish && vars.ENABLE_NPM_PUBLISH == 'true'", publish)
+        for job in (pack, publish):
+            self.assertIn("runs-on: ubuntu-24.04", job)
+            self.assertIn("node-version: 24", job)
+            self.assertIn("package-manager-cache: false", job)
+        for job in (caller, publish):
+            self.assertIn("id-token: write", job)
+        self.assertIn("needs: pack", publish)
+        self.assertIn("environment: npm", publish)
+        self.assertIn("artifact-ids: ${{ needs.pack.outputs.artifact }}", publish)
+        self.assertIn("PACKAGE_INTEGRITY: ${{ needs.pack.outputs.integrity }}", publish)
+        self.assertIn("ENABLE_NPM_PUBLISH: ${{ vars.ENABLE_NPM_PUBLISH }}", publish)
+        self.assertIn("NPM_PUBLISH_REQUESTED: ${{ inputs.publish }}", publish)
+        self.assertLess(publish.index("distribution_assets.py recheck"), publish.index("npm_packages.mjs publish"))
+
     def test_real_npm_generator_pack_and_mock_publication(self):
         env = {"HOME": str(self.root), "PATH": os.environ["PATH"], "RELEASE_TAG": self.tag,
                "GITHUB_OUTPUT": str(self.root / "output"), "npm_config_offline": "true",
@@ -185,12 +224,19 @@ class NpmTests(DistributionFixture):
         subprocess.run([NODE, REPO / "scripts/generate-npm-platform-pkgs.mjs", "--version", self.tag,
                         "--artifacts-dir", self.assets, "--out-dir", "dist/npm"], cwd=self.root, env=env, check=True)
         manifest = launcher / "package.json"
-        original = manifest.read_bytes()
-        manifest.write_text(original.decode().replace(self.version, "9.8.7"))
-        bad = subprocess.run([*cmd, "pack"], cwd=self.root, env=env, capture_output=True)
-        self.assertNotEqual(bad.returncode, 0)
-        self.assertIn(b"wrong release version", bad.stderr)
-        manifest.write_bytes(original)
+        original = manifest.read_text()
+        for changes, error in [
+            ({"version": "9.8.7"}, b"wrong release version"),
+            ({"repository": {"url": "https://example.com/fork.git"}}, b"wrong repository"),
+            ({"private": True}, b"private package"),
+            ({"optionalDependencies": {}}, b"launcher must pin"),
+        ]:
+            with self.subTest(changes=changes):
+                manifest.write_text(json.dumps({**json.loads(original), **changes}))
+                bad = subprocess.run([*cmd, "pack"], cwd=self.root, env=env, capture_output=True)
+                self.assertNotEqual(bad.returncode, 0)
+                self.assertIn(error, bad.stderr)
+        manifest.write_text(original)
         subprocess.run([*cmd, "pack"], cwd=self.root, env=env, check=True)
         integrity = json.loads(Path(env["GITHUB_OUTPUT"]).read_text().split("=", 1)[1])
         self.assertEqual(len(integrity), 6)
@@ -201,6 +247,8 @@ class NpmTests(DistributionFixture):
                 package = json.load(archive.extractfile("package/package.json"))
                 self.assertEqual(package["version"], self.version)
                 self.assertIn(package["name"], integrity)
+                self.assertEqual(package["repository"]["url"], "https://github.com/nexus-tech-th/opensui.git")
+                self.assertEqual(package["publishConfig"], {"access": "public"})
                 if package["name"] == "@opensui/cli":
                     self.assertEqual(package["optionalDependencies"],
                                      {name: self.version for name in integrity if name != "@opensui/cli"})
@@ -217,36 +265,137 @@ class NpmTests(DistributionFixture):
             )
             self.assertEqual(result.strip(), f"opensui-{self.tag}-{platform.machine()}-unknown-linux-gnu.tar.gz")
 
-        self.check_mock_publication(env, integrity, cmd[1])
+        self.check_mock_publication(integrity)
 
-    def check_mock_publication(self, env, integrity, script):
+    def mock_publisher(self, tag, integrity):
         # No real npm on PATH and no HTTP client in the publication process.
-        (self.root / "npm").write_text('#!/bin/sh\necho "$*" >> calls\n')
-        (self.root / "npm").chmod(0o755)
+        npm = self.root / "npm"
+        npm.write_text("""#!/bin/sh
+set -eu
+root=${0%/*}
+[ "$HOME" = "$PWD" ] && [ "$HOME" != "$root" ] && [ "$2" = "--prefix" ] && [ "$3" = "$PWD" ] || exit 10
+[ -z "${NODE_AUTH_TOKEN-}${NPM_TOKEN-}${NPM_ID_TOKEN-}${SIGSTORE_ID_TOKEN-}" ] || exit 11
+[ -z "${npm_config_userconfig-}${NPM_CONFIG_GLOBALCONFIG-}${npm_config_registry-}" ] || exit 12
+[ "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" = "oidc-test" ] && [ -n "$ACTIONS_ID_TOKEN_REQUEST_URL" ] || exit 13
+[ "$GITHUB_ACTIONS" = "true" ] && [ -n "$GITHUB_WORKFLOW_REF" ] && [ -n "$GITHUB_SHA" ] || exit 14
+if [ "$1" = "--version" ]; then
+    read -r version < "$root/npm-version"
+    echo "$version"
+    exit 0
+fi
+[ "$1" = "publish" ] || exit 15
+echo "$*" >> "$root/calls"
+[ ! -f "$root/fail-exchange" ]
+""")
+        npm.chmod(0o755)
         (self.root / "stub.mjs").write_text("""
+          if (process.env.OLD_NODE) Object.defineProperty(process.versions, "node", { value: "22.13.1" });
           globalThis.fetch = async (url) => {
+            if (new URL(url).origin !== "https://registry.npmjs.org") throw Error("wrong registry");
             const name = decodeURIComponent(new URL(url).pathname.slice(1));
+            if (name === process.env.MISSING) return { status: 404, ok: false };
             const integrity = JSON.parse(process.env.EXISTING)[name];
-            const versions = { [process.env.RELEASE_TAG.slice(1)]: { dist: { integrity } } };
-            return { status: integrity ? 200 : 404, ok: true, json: async () => ({name, versions}) };
+            const versions = integrity ? { [process.env.RELEASE_TAG.slice(1)]: { dist: { integrity } } } : {};
+            return { status: 200, ok: true, json: async () => ({name, versions}) };
           };
         """)
-        env.update(PATH=str(self.root), NODE_AUTH_TOKEN="test-only", PACKAGE_INTEGRITY=json.dumps(integrity))
-        publish = [NODE, "--import", "./stub.mjs", script, "publish"]
-        log = self.root / "calls"
-        env["EXISTING"] = json.dumps({"@opensui/cli": "different"})
+        repo = "nexus-tech-th/opensui"
+        self.publish_env = {
+            "PATH": str(self.root), "HOME": str(self.root), "RELEASE_TAG": tag,
+            "PACKAGE_INTEGRITY": json.dumps(integrity), "EXISTING": "{}",
+            "ENABLE_NPM_PUBLISH": "true", "NPM_PUBLISH_REQUESTED": "true",
+            "GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted",
+            "GITHUB_REPOSITORY": repo, "GITHUB_SHA": "a" * 40,
+            "GITHUB_EVENT_NAME": "push", "GITHUB_REF": f"refs/tags/{tag}",
+            "GITHUB_WORKFLOW_REF": f"{repo}/.github/workflows/release.yml@refs/tags/{tag}",
+            "ACTIONS_ID_TOKEN_REQUEST_URL": "https://example.invalid/oidc",
+            "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "oidc-test",
+        }
+        self.publish = [NODE, "--import", "./stub.mjs", REPO / "scripts/release/npm_packages.mjs", "publish"]
+        self.log = self.root / "calls"
+        self.npm_version = self.root / "npm-version"
+        self.npm_version.write_text("11.5.1\n")
+
+    def rejected(self, error, *args, **overrides):
+        result = subprocess.run([*self.publish, *args], cwd=self.root,
+                                env={**self.publish_env, **overrides}, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(error, result.stderr)
+        self.assertNotIn(b"oidc-test", result.stderr)
+        self.assertFalse(self.log.exists())
+
+    def test_publish_requires_opt_in_and_github_oidc(self):
+        self.mock_publisher("v0.3.0", {})
+        for key in ("ENABLE_NPM_PUBLISH", "NPM_PUBLISH_REQUESTED"):
+            for value in ("", "false", "off"):
+                with self.subTest(key=key, value=value):
+                    self.rejected(b"explicitly requested", **{key: value})
+        self.rejected(b"dry run", npm_config_dry_run="true")
+        self.rejected(b"expected only pack or publish", "--dry-run")
+        for key, value in (("GITHUB_ACTIONS", "false"), ("RUNNER_ENVIRONMENT", "self-hosted"),
+                           ("GITHUB_REPOSITORY", "other/fork"), ("ACTIONS_ID_TOKEN_REQUEST_URL", ""),
+                           ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")):
+            with self.subTest(key=key):
+                self.rejected(b"GitHub-hosted Actions", NODE_AUTH_TOKEN="must-not-work", **{key: value})
+        self.rejected(b"ref or event", GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF="refs/heads/topic")
+        self.rejected(b"ref or event", GITHUB_EVENT_NAME="push", GITHUB_REF="refs/tags/v1.2.3")
+        self.rejected(b"requires Node.js >= 22.14.0", OLD_NODE="true")
+        self.npm_version.write_text("11.5.0\n")
+        self.rejected(b"requires npm >= 11.5.1")
+
+    def test_prerelease_is_tag_only_and_uses_next(self):
+        tag = "v0.3.0-rc.1"
+        packed = self.root / "dist/packed"
+        packed.mkdir(parents=True)
+        names = [*json.loads((REPO / "packages/cli/package.json").read_text())["optionalDependencies"], "@opensui/cli"]
+        integrity = {}
+        for name in names:
+            file = packed / f"{name[1:].replace('/', '-')}-{tag[1:]}.tgz"
+            file.write_bytes(name.encode())
+            integrity[name] = "sha512-" + base64.b64encode(hashlib.sha512(file.read_bytes()).digest()).decode()
+        self.mock_publisher(tag, integrity)
+        self.rejected(b"ref or event", GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF="refs/heads/main")
+        subprocess.run(self.publish, cwd=self.root, env=self.publish_env, check=True)
+        calls = self.log.read_text().splitlines()
+        self.assertEqual(len(calls), 6)
+        self.assertTrue(all("--tag next " in args for args in calls))
+
+    def check_mock_publication(self, integrity):
+        self.mock_publisher(self.tag, integrity)
+        env, publish, log = self.publish_env, self.publish, self.log
+        if "-" not in self.version:
+            env.update(GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF="refs/heads/main",
+                       GITHUB_WORKFLOW_REF="nexus-tech-th/opensui/.github/workflows/publish-npm.yml@refs/heads/main")
+        self.rejected(b"bootstrap", MISSING="@opensui/cli")
+        self.rejected(b"conflicting publication", EXISTING=json.dumps({"@opensui/cli": "different"}))
+        self.rejected(b"tarball changed", PACKAGE_INTEGRITY=json.dumps({**integrity, "@opensui/cli": "different"}))
+
+        subprocess.run(publish, cwd=self.root, env=env, check=True)
+        calls = log.read_text().splitlines()
+        self.assertEqual(len(calls), 6)
+        self.assertTrue(calls[-1].endswith(f"/opensui-cli-{self.version}.tgz"))
+        self.assertTrue(all("--ignore-scripts --provenance --access public --registry https://registry.npmjs.org/"
+                            in args and "oidc-test" not in args for args in calls))
+        if "-" not in self.version:
+            self.assertTrue(all("--tag" not in args for args in calls))
+        log.unlink()
+
+        # Neither a failed exchange nor inherited npm configuration can select a token.
+        (self.root / ".npmrc").write_text("@opensui:registry=https://example.invalid/\n")
+        env.update(npm_config_userconfig=str(self.root / ".npmrc"),
+                   NODE_AUTH_TOKEN="unused", NPM_TOKEN="unused", NPM_ID_TOKEN="unused", SIGSTORE_ID_TOKEN="unused",
+                   NPM_CONFIG_GLOBALCONFIG=str(self.root / ".npmrc"), npm_config_registry="https://example.invalid/")
+        fail = self.root / "fail-exchange"
+        fail.touch()
         result = subprocess.run(publish, cwd=self.root, env=env, capture_output=True)
-        self.assertIn(b"conflicting publication", result.stderr)
-        self.assertFalse(log.exists())
-        bad = {**env, "PACKAGE_INTEGRITY": json.dumps({**integrity, "@opensui/cli": "different"})}
-        result = subprocess.run(publish, cwd=self.root, env=bad, capture_output=True)
-        self.assertIn(b"tarball changed", result.stderr)
-        self.assertFalse(log.exists())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len(log.read_text().splitlines()), 1)
+        log.unlink()
+        fail.unlink()
         skipped = "@opensui/cli-linux-x64"
         env["EXISTING"] = json.dumps({skipped: integrity[skipped]})
         subprocess.run(publish, cwd=self.root, env=env, check=True)
         calls = log.read_text().splitlines()
         self.assertEqual(len(calls), 5)
         self.assertTrue(calls[-1].endswith(f"/opensui-cli-{self.version}.tgz"))
-        self.assertTrue(all("--provenance --access public" in args and "cli-linux-x64" not in args
-                            and "test-only" not in args for args in calls))
+        self.assertTrue(all("cli-linux-x64" not in args and "unused" not in args for args in calls))
