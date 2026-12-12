@@ -74,6 +74,9 @@ enum Commands {
     },
     /// Start the headless OpenSUI Rust daemon (HTTP + WebSocket + Control-Plane MCP)
     Serve {
+        #[cfg(windows)]
+        #[arg(long, hide = true)]
+        windows_logon_task: bool,
         #[arg(long, default_value = "127.0.0.1:4310")]
         bind: SocketAddr,
         /// Explicitly opt into exposing the authenticated control plane off-loopback
@@ -290,7 +293,7 @@ impl InstallProfile {
 
 #[derive(Subcommand)]
 enum ServiceAction {
-    /// Install the hardened systemd unit or launchd agent for this host
+    /// Install a systemd unit, launchd agent or Windows per-user logon task
     Install {
         #[arg(long, default_value = "127.0.0.1:4310")]
         bind: SocketAddr,
@@ -319,8 +322,8 @@ enum ServiceAction {
         /// Start the service immediately after installation
         #[arg(long, default_value_t = false)]
         start: bool,
-        /// Print the generated unit/plist without installing it
-        #[arg(long, default_value_t = false)]
+        /// Print the unit, plist or Windows task XML without installing or starting it
+        #[arg(long, visible_alias = "dry-run", default_value_t = false)]
         print_unit: bool,
         /// Automatic Tailscale listener access written into the service invocation
         #[arg(long, value_enum, env = "OPENSUI_TAILSCALE", default_value_t = TailscaleCliMode::Auto)]
@@ -739,6 +742,8 @@ async fn main() -> Result<()> {
         Commands::Apps { action } => applications::run(&daemon_client(&data_dir)?, action).await?,
         Commands::Doctor => cmd_doctor(&data_dir).await?,
         Commands::Serve {
+            #[cfg(windows)]
+            windows_logon_task,
             bind,
             allow_remote,
             relay_url,
@@ -746,6 +751,8 @@ async fn main() -> Result<()> {
             tailscale,
         } => {
             cmd_serve(
+                #[cfg(windows)]
+                windows_logon_task,
                 &data_dir,
                 bind,
                 allow_remote,
@@ -1323,9 +1330,24 @@ async fn cmd_update(
         );
     }
 
-    let user_installed = service::user_service_installed();
-    let user_active = user_installed && systemd_service_active(false).await;
-    let system_active = systemd_service_active(true).await;
+    #[cfg(not(windows))]
+    let (user_installed, user_active, system_active) = {
+        let installed = service::user_service_installed();
+        (
+            installed,
+            installed && systemd_service_active(false).await,
+            systemd_service_active(true).await,
+        )
+    };
+    #[cfg(windows)]
+    let (user_installed, user_active, system_active) = if outcome.updated && !no_restart {
+        let (installed, active) = service::windows_user_service_state()
+            .await
+            .context("update installed but the Windows logon task could not be verified")?;
+        (installed, active, false)
+    } else {
+        (false, false, false)
+    };
     match update_restart_decision(
         outcome.updated,
         no_restart,
@@ -1354,6 +1376,7 @@ async fn cmd_update(
     Ok(())
 }
 
+#[cfg(not(windows))]
 async fn systemd_service_active(system: bool) -> bool {
     if !cfg!(target_os = "linux") {
         return !system && service::nonlinux_user_service_active();
@@ -1431,6 +1454,11 @@ async fn cmd_uninstall(
 
     match service::uninstall_service(system).await {
         Ok(lines) => print_service_lines(lines),
+        #[cfg(windows)]
+        Err(err) => {
+            return Err(err).context("Windows task cleanup failed. Binary and data retained")
+        }
+        #[cfg(not(windows))]
         Err(err) => eprintln!("Warning: service cleanup incomplete: {err}"),
     }
 
@@ -1578,6 +1606,7 @@ async fn cmd_doctor(data_dir: &Path) -> Result<()> {
 }
 
 async fn cmd_serve(
+    #[cfg(windows)] windows_logon_task: bool,
     data_dir: &Path,
     bind: SocketAddr,
     allow_remote: bool,
@@ -1610,6 +1639,11 @@ async fn cmd_serve(
         );
     }
 
+    #[cfg(windows)]
+    let session = windows_logon_task
+        .then(service::LogonSession::begin)
+        .transpose()?
+        .map(std::sync::Arc::new);
     let environment = detect_environment();
     print_environment_profile(&environment);
     let web_dist = opensui_server::embedded_ui::resolve_web_dist_dir(Some(data_dir));
@@ -1638,7 +1672,19 @@ async fn cmd_serve(
     options.web_dist = web_dist;
     options.allowed_hosts = allowed_hosts;
     options.tailscale_mode = tailscale.server_mode();
-    opensui_server::serve_with_options_ready_callback(options, |ready| {
+    #[cfg(windows)]
+    let ready_session = {
+        options.shutdown_rx = session.as_ref().map(|s| s.shutdown.clone());
+        session.clone()
+    };
+    opensui_server::serve_with_options_ready_callback(options, move |ready| {
+        #[cfg(windows)]
+        if let Some(session) = ready_session {
+            if let Err(err) = session.signal_ready() {
+                tracing::error!("failed to signal Windows logon task readiness: {err}");
+            }
+            return;
+        }
         if stdout_is_terminal() {
             let links = serde_json::to_value(ready.mint_sign_in_links()).unwrap_or(Value::Null);
             print!(
