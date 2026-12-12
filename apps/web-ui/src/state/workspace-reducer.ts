@@ -137,6 +137,8 @@ export interface WorkspaceState {
   lastRefreshAt: string | null;
   providers: WorkspaceSnapshot['providers'];
   agents: Agent[];
+  /** Last live status event per listed agent, independent of the daemon's metadata. */
+  agentStatusRevisions: ReadonlyMap<string, number>;
   threads: Thread[];
   messagesByThread: Record<string, ThreadMessage[]>;
   delegationsByThread: Record<string, DelegatedTask[]>;
@@ -203,12 +205,12 @@ export interface WorkspaceState {
 }
 
 export type Action =
-  | { type: 'hydrate'; result: WorkspaceHydrationResult; resetGuides?: boolean }
+  | { type: 'hydrate'; result: WorkspaceHydrationResult; resetGuides?: boolean; agentStatusRevision?: number }
   | { type: 'daemon-unreachable' }
   | { type: 'set-refreshing'; refreshing: boolean }
   | { type: 'live-socket'; status: LiveSocketState }
   | { type: 'panel-retrying'; panel: PanelKey; retrying: boolean }
-  | { type: 'panel-loaded'; panel: PanelKey; data: Partial<WorkspaceSnapshot>; mutationEpoch?: number }
+  | { type: 'panel-loaded'; panel: PanelKey; data: Partial<WorkspaceSnapshot>; mutationEpoch?: number; agentStatusRevision?: number }
   | { type: 'panel-failed'; panel: PanelKey; error: string }
   | { type: 'thread-loading'; threadId: string }
   | { type: 'thread-loaded'; threadId: string; messages: ThreadMessage[]; delegations: DelegatedTask[] | null }
@@ -281,7 +283,7 @@ export type Action =
   | { type: 'pr-guide-load-finished'; prId: string; epoch: number }
   | { type: 'update-pr-review-decision'; prId: string; reviewDecision: string; ownerReviewedHeadSha?: string | null; ownerReviewedAt?: string | null; ownerReviewPosting?: OwnerReviewPostingDto | null; mutationEpoch?: number }
   | { type: 'update-pr-review-posting'; prId: string; posting: OwnerReviewPostingDto; mutationEpoch?: number }
-  | { type: 'ws-event'; event: WsServerEvent }
+  | { type: 'ws-event'; event: WsServerEvent; agentStatusRevision?: number }
   | { type: 'pairing-outcome'; outcome: ConnectPairingOutcomeDto };
 
 export function createInitialWorkspaceState(): WorkspaceState {
@@ -295,6 +297,7 @@ export function createInitialWorkspaceState(): WorkspaceState {
     lastRefreshAt: null,
     providers: [],
     agents: [],
+    agentStatusRevisions: new Map(),
     threads: [],
     messagesByThread: {},
     delegationsByThread: {},
@@ -455,7 +458,26 @@ function removeAttention(state: WorkspaceState, attentionId: string): WorkspaceS
   return { ...state, vaultReceipts, attention: state.attention.filter((item) => item.id !== attentionId) };
 }
 
-function hydrate(state: WorkspaceState, result: WorkspaceHydrationResult, resetGuides = false): WorkspaceState {
+function mergeAgentRead(state: WorkspaceState, incoming: Agent[], revisionAtStart?: number) {
+  const agentStatusRevisions = new Map<string, number>();
+  if (revisionAtStart === undefined || !state.agentStatusRevisions.size) {
+    return { agents: incoming, agentStatusRevisions };
+  }
+  // The list and all metadata belong to the response. Keep only statuses updated
+  // during this read, using the current value so a later refresh can supersede it.
+  const current = new Map(state.agents.map(({ id, status }) => [id, status]));
+  const agents = incoming.map((agent) => {
+    const revision = state.agentStatusRevisions.get(agent.id);
+    if (revision === undefined) return agent;
+    agentStatusRevisions.set(agent.id, revision);
+    const status = current.get(agent.id);
+    return revision > revisionAtStart && status !== undefined ? { ...agent, status } : agent;
+  });
+  return { agents, agentStatusRevisions };
+}
+
+function hydrate(state: WorkspaceState, action: Extract<Action, { type: 'hydrate' }>): WorkspaceState {
+  const { result, resetGuides, agentStatusRevision } = action;
   const { snapshot: fetchedSnapshot, mode } = result;
   const sameWorld = state.connectionMode === mode;
   const snapshot = { ...fetchedSnapshot };
@@ -486,6 +508,7 @@ function hydrate(state: WorkspaceState, result: WorkspaceHydrationResult, resetG
   return {
     ...state,
     ...snapshot,
+    ...mergeAgentRead(state, snapshot.agents, sameWorld && mode === 'live' ? agentStatusRevision : undefined),
     messagesByThread,
     // Demo artefacts must not survive a switch to the live daemon, and vice versa. A
     // reconnect or silently replaced auth session is equally a guide-cache boundary even
@@ -545,7 +568,7 @@ function upgradeEndedPairingIfTrusted(state: WorkspaceState, devices: ConnectDev
 export function workspaceReducer(state: WorkspaceState, action: Action): WorkspaceState {
   switch (action.type) {
     case 'hydrate':
-      return hydrate(state, action.result, Boolean(action.resetGuides));
+      return hydrate(state, action);
     case 'daemon-unreachable':
       return {
         ...state,
@@ -566,7 +589,14 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
         && action.mutationEpoch !== (state.panelMutationEpochs[action.panel] ?? 0)
       ) return state;
       const { [action.panel]: _cleared, ...panelErrors } = state.panelErrors;
-      const next = { ...state, ...action.data, panelErrors };
+      const next = {
+        ...state,
+        ...action.data,
+        ...(action.panel === 'agents' && action.data.agents
+          ? mergeAgentRead(state, action.data.agents, action.agentStatusRevision)
+          : {}),
+        panelErrors,
+      };
       if (action.panel !== 'agents' && action.panel !== 'threads') return next;
       const selection = pickSelection(next, next.selectedAgentId, next.selectedThreadId);
       return { ...next, selectedAgentId: selection.agentId, selectedThreadId: selection.threadId };
@@ -861,7 +891,7 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
       // A provable world change (server boot id) or explicit auth transition: evidence and
       // in-flight markers from the dead world are void the moment the boundary is known —
       // never deferred to the next hydration.
-      return { ...state, prGuidesById: {}, prGuideLoadsInFlightById: {} };
+      return { ...state, agentStatusRevisions: new Map(), prGuidesById: {}, prGuideLoadsInFlightById: {} };
     case 'pr-guide-load-started':
       return { ...state, prGuideLoadsInFlightById: { ...state.prGuideLoadsInFlightById, [action.prId]: action.epoch } };
     case 'pr-guide-load-finished': {
@@ -904,7 +934,7 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
     case 'pairing-outcome':
       return reduceRecoveredPairingOutcome(state, action.outcome);
     case 'ws-event':
-      return reduceWsEvent(state, action.event);
+      return reduceWsEvent(state, action.event, action.agentStatusRevision);
     default:
       return state;
   }
@@ -1100,10 +1130,14 @@ function reduceRecoveredPairingOutcome(state: WorkspaceState, outcome: ConnectPa
   });
 }
 
-function reduceWsEvent(state: WorkspaceState, event: WsServerEvent): WorkspaceState {
+function reduceWsEvent(state: WorkspaceState, event: WsServerEvent, agentStatusRevision?: number): WorkspaceState {
   switch (event.type) {
-    case 'agent_status_changed':
-      return workspaceReducer(state, { type: 'update-agent-status', agentId: event.agent_id, status: event.status });
+    case 'agent_status_changed': {
+      if (!state.agents.some((agent) => agent.id === event.agent_id)) return state;
+      const next = workspaceReducer(state, { type: 'update-agent-status', agentId: event.agent_id, status: event.status });
+      if (agentStatusRevision === undefined) return next;
+      return { ...next, agentStatusRevisions: new Map(state.agentStatusRevisions).set(event.agent_id, agentStatusRevision) };
+    }
     case 'thread_state_changed':
       return {
         ...state,
