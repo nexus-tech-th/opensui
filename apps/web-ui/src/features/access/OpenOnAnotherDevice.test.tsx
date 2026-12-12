@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CommandPalette } from '../../components/CommandPalette';
 import { LeftRail } from '../../components/layout/LeftRail';
 import { MobileNav } from '../../components/layout/MobileNav';
-import { FAKE_SIGN_IN_CODE, FakeSocket, installFakeDaemon, json, renderWithWorkspace, type FakeDaemon } from '../../test/fake-daemon';
+import { agent, FAKE_SIGN_IN_CODE, FakeSocket, installFakeDaemon, json, renderWithWorkspace, type FakeDaemon } from '../../test/fake-daemon';
 import { captureSignInLink, hasPendingSignInCode } from '../../lib/sign-in-link';
 import { openOnAnotherDevice, OpenOnAnotherDeviceModalHost, OpenOnAnotherDevicePanel } from './OpenOnAnotherDevice';
 
@@ -224,20 +224,35 @@ describe('Open on another device', () => {
     daemon.on('POST /api/auth/sessions/revoke-all', () => json({ error: 'temporary', message: 'temporary failure' }, 500));
     const harness = renderWithWorkspace(<OpenOnAnotherDevicePanel />);
     await harness.ready('live');
-    await waitFor(() => expect(FakeSocket.instances.length).toBeGreaterThan(0));
-    act(() => FakeSocket.latest().open());
-    act(() => FakeSocket.latest().emit({ type: 'agent_status_changed', agent_id: 'live_agent', status: 'CODING', active_children: 0 }));
-    expect(harness.value().state.agents.find((agent) => agent.id === 'live_agent')?.status).toBe('CODING');
+    await waitFor(() => expect(FakeSocket.instances).toHaveLength(1));
+    const first = FakeSocket.latest();
+    const liveStatus = () => harness.value().state.agents.find((item) => item.id === 'live_agent')?.status;
+    const statusChange = { type: 'agent_status_changed', agent_id: 'live_agent', active_children: 0 };
+    act(() => first.open());
+    act(() => first.emit({ ...statusChange, status: 'CODING' }));
+    expect(liveStatus()).toBe('CODING');
 
     fireEvent.click(await screen.findByRole('button', { name: 'Sign out of all browsers' }));
     fireEvent.click(screen.getByRole('button', { name: 'Yes, sign out everywhere' }));
+    // The auth epoch changed synchronously, even though the old socket is still open.
+    expect(first.closed).toBe(false);
+    act(() => first.emit({ ...statusChange, status: 'PAUSED' }));
+    expect(liveStatus()).toBe('CODING');
     expect(await screen.findByText('Couldn’t sign out everywhere. Try again.')).toBeTruthy();
     expect(harness.value().state.connectionMode).toBe('live');
 
+    // The notice can render before the socket effect runs. Open the replacement and
+    // observe its catch-up snapshot before sending the next live event.
+    await waitFor(() => expect(FakeSocket.instances).toHaveLength(2));
     const socketAfterFailure = FakeSocket.latest();
+    expect(first.closed).toBe(true);
     expect(socketAfterFailure.closed).toBe(false);
-    act(() => socketAfterFailure.emit({ type: 'agent_status_changed', agent_id: 'live_agent', status: 'PAUSED', active_children: 0 }));
-    expect(harness.value().state.agents.find((agent) => agent.id === 'live_agent')?.status).toBe('PAUSED');
+    daemon.data.agents = [agent({ status: 'VERIFYING' })];
+    act(() => socketAfterFailure.open());
+    await waitFor(() => expect(liveStatus()).toBe('VERIFYING'));
+    expect(harness.value().state).toMatchObject({ connectionMode: 'live', liveSocket: 'open' });
+    act(() => socketAfterFailure.emit({ ...statusChange, status: 'PAUSED' }));
+    expect(liveStatus()).toBe('PAUSED');
   });
 
 
