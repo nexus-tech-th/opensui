@@ -1,8 +1,9 @@
 # Run OpenSUI at Windows sign-in
 
-**Source builds only.** The released v0.3.0 CLI lacks this feature. With
-that release, follow the [installation guide](INSTALL.md#first-browser-sign-in)
-and run `opensui serve` in a terminal.
+**The Windows v0.3.0 release lacks logon task support.** Running the
+installer from `main` still downloads a release by default. For v0.3.0,
+omit `-Service` and run `opensui serve` in a terminal as described in the
+[installation guide](INSTALL.md#first-browser-sign-in).
 
 On Windows, `opensui service` manages a **per-user Task Scheduler logon task**.
 It runs in your existing signed-in session with your user profile, provider
@@ -24,13 +25,27 @@ for the built-in Administrator account or when UAC is disabled.
 
 ## Install explicitly
 
-Run these commands in an ordinary PowerShell session from a stable, trusted
-installation of `opensui.exe`. Stop any foreground daemon using the same data
-directory first. If the desktop app also runs, set
+Use an ordinary PowerShell session. Stop any foreground daemon using the
+same data directory first. If the desktop app also runs, set
 `OPENSUI_AUTOSTART_DAEMON=false` for the app so it attaches to this daemon.
 
+To build from this checkout, install and start the task, run
+`& .\scripts\install.ps1 -FromSource -Service`. For a release that includes
+logon task support, use `& .\scripts\install.ps1 -Service`. Add `-DryRun` to
+preview either plan offline without building, downloading or checking a binary.
+
+With `-Service`, the installer checks the verified download or local build
+using `service install --print-unit` and discards the private output. If the
+binary cannot render the task, the installer stops before replacing the
+installed executable, changing PATH, initializing data or registering a task.
+It never switches to a source build automatically. Without `-Service`, including
+with `-NoService`, the installer skips the check and leaves tasks alone.
+`-Service` cannot be combined with `-NoService` or `-System`.
+
+If you already have a compatible `opensui.exe` in a stable, trusted location,
+you can register the task directly.
+
 ```powershell
-opensui service install --print-unit
 opensui service install --start
 opensui service status
 opensui link
@@ -42,12 +57,7 @@ opensui link
 - Omit `--start` to register the task for the next sign-in without starting it
   now. Installing the same options again reuses the registration. To change
   options, run `opensui service uninstall` and then install again.
-- From this checkout, the Windows installer can build, register and start
-  the task with `& .\scripts\install.ps1 -FromSource -Service`. Add `-DryRun`
-  to preview the plan. Omitting `-FromSource` selects a release download.
-  Without `-Service`, including with `-NoService`, it leaves tasks alone.
-  `-Service` cannot be combined with `-NoService` or `-System`. The CLI rejects
-  `--system`, `--service-user` and `--service-group` on Windows.
+- The CLI rejects `--system`, `--service-user` and `--service-group` on Windows.
 
 The default bind is `127.0.0.1:4310` and the normal automatic Tailscale discovery
 applies. For a fixed alternate port, a private data directory and no automatic

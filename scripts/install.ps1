@@ -5,7 +5,8 @@
 .DESCRIPTION
   Downloads the verified opensui.exe release binary for x86_64 Windows and
   installs it into %LOCALAPPDATA%\OpenSUI\bin by default.
-  Only -Service installs and starts a per-user Task Scheduler logon task.
+  -Service requires a build with per-user Task Scheduler logon task support.
+  For a source build, run .\scripts\install.ps1 -FromSource -Service from a checkout.
 #>
 [CmdletBinding()]
 param(
@@ -325,6 +326,34 @@ function Expand-ZipArchiveSafely {
     }
 }
 
+function Test-WindowsLogonTaskSupport {
+    param([Parameter(Mandatory = $true)][string]$Binary)
+
+    # v0.3.0 accepts --help on Windows but rejects the print-only operation.
+    # Drain both pipes privately. Task XML includes the user's SID and paths,
+    # and CLI diagnostics can contain environment values.
+    $probe = [System.Diagnostics.Process]::new()
+    try {
+        $probe.StartInfo.FileName = $Binary
+        $probe.StartInfo.Arguments = 'service install --print-unit'
+        $probe.StartInfo.UseShellExecute = $false
+        $probe.StartInfo.CreateNoWindow = $true
+        $probe.StartInfo.RedirectStandardOutput = $true
+        $probe.StartInfo.RedirectStandardError = $true
+        $probe.Start() | Out-Null
+        $stdout = $probe.StandardOutput.BaseStream.CopyToAsync([System.IO.Stream]::Null)
+        $stderr = $probe.StandardError.BaseStream.CopyToAsync([System.IO.Stream]::Null)
+        $probe.WaitForExit()
+        $stdout.Wait()
+        $stderr.Wait()
+        return $probe.ExitCode -eq 0
+    } catch {
+        return $false
+    } finally {
+        $probe.Dispose()
+    }
+}
+
 function Install-FileAtomicallyWindows {
     param(
         [Parameter(Mandatory = $true)][string]$Source,
@@ -580,6 +609,9 @@ function Invoke-OpenSUIInstall {
             Write-Output '  3. Verify the exact SHA256SUMS.txt entry before extraction'
             Write-Output '  4. Reject unsafe zip paths before extraction'
         }
+        if ($Service) {
+            Write-Output '     Check Windows logon task support on the staged binary. Stop before installation if the check fails.'
+        }
         Write-Output "  5. Install $installBin"
         Write-Output "  6. Run $installBin init"
         if ($Service) {
@@ -639,6 +671,15 @@ function Invoke-OpenSUIInstall {
         }
     }
 
+    if ($Service -and -not (Test-WindowsLogonTaskSupport -Binary $binarySource)) {
+        $build = if ($FromSource) { 'this source build' } else { "OpenSUI $Version" }
+        $message = "Cannot use -Service with $build. Windows logon tasks are unsupported or the task preview failed. Installation unchanged. Omit -Service and run 'opensui serve' to start manually."
+        if (-not $FromSource) {
+            $message += " For logon task support, run '.\scripts\install.ps1 -FromSource -Service' from a compatible checkout."
+        }
+        throw $message
+    }
+
     Install-FileAtomicallyWindows -Source $binarySource -Destination $installBin
     Write-Host "Installed: $installBin"
 
@@ -690,9 +731,6 @@ function Invoke-OpenSUIInstall {
         Write-Host '  opensui service status'
     } else {
         Write-Host '  opensui serve'
-        if (-not $NoService) {
-            Write-Host '  # For a per-user logon task, use opensui service install --start in place of opensui serve.'
-        }
     }
     Write-Host '  opensui link'
 }
