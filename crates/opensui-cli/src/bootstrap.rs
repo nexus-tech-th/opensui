@@ -144,7 +144,18 @@ pub fn load_or_create_daemon_token(data_dir: &Path) -> Result<DaemonTokenFile> {
 
     secure_data_dir(data_dir)?;
     let path = data_dir.join("daemon.token");
-    if let Ok(existing) = std::fs::read_to_string(&path) {
+    #[cfg(windows)]
+    let mut file = crate::windows_user::open_private_token(&path)?;
+    #[cfg(windows)]
+    let existing = {
+        use std::io::Read;
+        let mut bytes = zeroize::Zeroizing::new(Vec::new());
+        file.read_to_end(&mut bytes)?;
+        std::str::from_utf8(&bytes).map(str::to_owned)
+    };
+    #[cfg(not(windows))]
+    let existing = std::fs::read_to_string(&path);
+    if let Ok(existing) = existing {
         let trimmed = existing.trim();
         if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
             secure_token_file(&path)?;
@@ -159,6 +170,15 @@ pub fn load_or_create_daemon_token(data_dir: &Path) -> Result<DaemonTokenFile> {
     let mut bytes = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut bytes);
     let token = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    #[cfg(windows)]
+    {
+        use std::io::{Seek, Write};
+        file.rewind()?;
+        file.set_len(0)?;
+        writeln!(file, "{token}")?;
+        file.sync_all()?;
+    }
+    #[cfg(not(windows))]
     std::fs::write(&path, format!("{token}\n"))
         .with_context(|| format!("write daemon token file {}", path.display()))?;
     secure_token_file(&path)?;
