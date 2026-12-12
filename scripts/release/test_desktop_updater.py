@@ -25,6 +25,38 @@ TEST_PUBLIC = base64.b64encode(
 ).decode()
 
 
+def make_app(work, target, version):
+    bundle = work / target
+    contents = bundle / "macos/OpenSUI.app/Contents"
+    macos = contents / "MacOS"
+    macos.mkdir(parents=True)
+    (contents / "Info.plist").write_bytes(plistlib.dumps({
+        "CFBundleIdentifier": "dev.opensui.desktop", "CFBundleExecutable": "opensui-desktop",
+        "CFBundleShortVersionString": version,
+    }))
+    for name in ("opensui", "opensui-desktop"):
+        exe = macos / name
+        cpu = b"\x0c" if target.startswith("aarch64") else b"\x07"
+        exe.write_bytes(b"\xcf\xfa\xed\xfe" + cpu + b"\x00\x00\x01" + name.encode())
+        exe.chmod(0o755)
+    return bundle
+
+
+def sign_fixtures(work, assets, version):
+    disposable = work / "disposable.key"
+    password = "temporary-test-only"
+    env = {"PATH": os.environ["PATH"], "CI": "true"}
+    subprocess.run(
+        ["node", str(updater.CLI), "signer", "generate", "--ci", "-p", password, "-w", str(disposable)],
+        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
+    )
+    key = (work / "disposable.key.pub").read_text().strip()
+    env.update({PUBLIC: key, PRIVATE: disposable.read_text().strip(), PASSWORD: password})
+    with patch.dict(os.environ, env, clear=True):
+        updater.sign(assets, version)
+    return key
+
+
 class DesktopUpdaterTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -63,26 +95,10 @@ class DesktopUpdaterTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             updater.configure()
 
-    def app(self, target):
-        bundle = self.work / target
-        contents = bundle / "macos/OpenSUI.app/Contents"
-        macos = contents / "MacOS"
-        macos.mkdir(parents=True)
-        (contents / "Info.plist").write_bytes(plistlib.dumps({
-            "CFBundleIdentifier": "dev.opensui.desktop", "CFBundleExecutable": "opensui-desktop",
-            "CFBundleShortVersionString": VERSION,
-        }))
-        for name in ("opensui", "opensui-desktop"):
-            exe = macos / name
-            cpu = b"\x0c" if target.startswith("aarch64") else b"\x07"
-            exe.write_bytes(b"\xcf\xfa\xed\xfe" + cpu + b"\x00\x00\x01" + name.encode())
-            exe.chmod(0o755)
-        return bundle
-
     def test_mac_archive_must_contain_both_correct_executables_and_matching_app(self):
         for scenario in ("link", "missing", "arch", "version", "mode"):
             with self.subTest(scenario=scenario):
-                bundle = self.app(scenario)
+                bundle = make_app(self.work, scenario, VERSION)
                 contents = bundle / "macos/OpenSUI.app/Contents"
                 sidecar = contents / "MacOS/opensui"
                 if scenario == "link":
@@ -104,7 +120,7 @@ class DesktopUpdaterTest(unittest.TestCase):
         fixture.root = self.assets
         fixture.write_all_assets()
         for target in ("aarch64-apple-darwin", "x86_64-apple-darwin"):
-            updater.archive_app(self.assets, VERSION, target, self.app(target))
+            updater.archive_app(self.assets, VERSION, target, make_app(self.work, target, VERSION))
 
     def test_no_unsigned_fallback_or_unexpected_release_assets(self):
         self.prepare()
@@ -130,15 +146,7 @@ class DesktopUpdaterTest(unittest.TestCase):
     @unittest.skipUnless(updater.CLI.exists(), "install apps/desktop dependencies to run the Tauri CLI proof")
     def test_real_tauri_signatures_exact_feed_checksums_and_tamper_rejection(self):
         self.prepare()
-        disposable = self.work / "disposable.key"
-        password = "temporary-test-only"
-        subprocess.run(
-            ["node", str(updater.CLI), "signer", "generate", "--ci", "-p", password, "-w", str(disposable)],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
-        )
-        key = (self.work / "disposable.key.pub").read_text().strip()
-        os.environ.update({PUBLIC: key, PRIVATE: disposable.read_text().strip(), PASSWORD: password})
-        updater.sign(self.assets, VERSION)
+        os.environ[PUBLIC] = sign_fixtures(self.work, self.assets, VERSION)
         names, errors = release.validate(self.assets, VERSION, True, True, True)
         self.assertEqual(errors, [])
         self.assertEqual(len(names), 18)

@@ -287,7 +287,13 @@ jobs:
 
       - name: Validate desktop configuration
         shell: bash
-        run: pnpm --dir apps/desktop check
+        env:
+          INCLUDE_UPDATER: ${{ needs.build-web-ui.outputs.include_updater }}
+        run: |
+          if [[ "$INCLUDE_UPDATER" == true ]]; then
+            : "${OPENSUI_UPDATER_PUBLIC_KEY:?Missing desktop updater public key}"
+          fi
+          pnpm --dir apps/desktop check
 
       - name: Select native desktop signing for a release tag
         id: os-signing
@@ -335,7 +341,8 @@ jobs:
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         run: scripts/release/Sign-DesktopWindows.ps1 -Phase Prepare
 
-      # Tauri signs the nested code and the installer before creating updater artifacts.
+      # The compile and bundle commands inherit the same public key. Only
+      # stage-release signs updater artifacts, after native packaging and checks.
       - name: Build Tauri desktop bundles
         shell: bash
         env:
@@ -405,6 +412,12 @@ jobs:
       - name: Archive final verified app for the signed updater
         if: runner.os == 'macOS' && needs.build-web-ui.outputs.include_updater == 'true'
         run: python3 scripts/release/desktop_updater.py archive-app --assets-dir dist
+
+      - name: Verify the archived app and stapled ticket before updater signing
+        if: runner.os == 'macOS' && steps.os-signing.outputs.enabled == 'true' && needs.build-web-ui.outputs.include_updater == 'true'
+        env:
+          MACOS_CERTIFICATE_SHA1: ${{ vars.MACOS_CERTIFICATE_SHA1 }}
+        run: python3 scripts/release/sign_macos.py verify-archive
 
       - name: Upload desktop artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -790,6 +803,13 @@ jobs:
           name: canonical-release-assets
           path: release-assets
 
+      - name: Set up Node for updater signature verification
+        if: env.INCLUDE_UPDATER == 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
       - name: Create draft, upload exact assets, verify, then publish
         shell: bash
         env:
@@ -857,7 +877,7 @@ jobs:
 
   publish-npm:
     name: Publish npm packages
-    needs: [build-web-ui, publish-release, post-publish-verify]
+    needs: [build-web-ui, render-homebrew, publish-release, post-publish-verify]
     if: >-
       ${{ success() && github.repository == 'nexus-tech-th/opensui' &&
           github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
@@ -870,6 +890,7 @@ jobs:
     with:
       tag: ${{ needs.build-web-ui.outputs.tag }}
       commit: ${{ needs.build-web-ui.outputs.commit }}
+      manifest_digest: ${{ needs.render-homebrew.outputs.manifest_digest }}
       publish: true
 
   publish-docker:

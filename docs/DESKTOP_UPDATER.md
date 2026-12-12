@@ -41,6 +41,8 @@ The default release contract remains five CLI archives and five desktop installe
 
 The release workflow passes the validated public key to each desktop build. Only the dedicated signing step in `stage-release` gets the two secrets, after dependency installation and packaging. It runs the locked CLI's `signer sign --app-version` against each canonical package and builds the static feed from the resulting signatures. The two macOS archives, five detached `.sig` files and `latest.json` join the ten standard artifacts in the exact `SHA256SUMS.txt` manifest. The validator rechecks the Ed25519 signatures, signed comments, filenames, versions and feed bytes before staging and again before draft publication. Existing installer checks, attestation and exact uploaded-asset checks still apply. Prerelease tags do not replace the latest stable feed.
 
+[Homebrew and npm publication](distribution/homebrew-and-npm.md) check the published release against the verified manifest on tag runs. Repacking a signed release for npm also requires the matching repository public key, even if updates are disabled for future builds.
+
 The Rust client bounds the manifest to 64 KiB and package to 512 MiB, permits only HTTPS release redirects, and checks the exact repository, tag, platform and package filename. It uses Tauri's `restore_update` to apply the version and target checks to the fetched manifest. `Update::verify` authenticates downloaded bytes and `Update::install` checks them again. The manifest itself is untrusted. No update URL, key, install path, package bytes or downgrade option crosses IPC. No webview network or plugin permissions are required.
 
 ## Local proof

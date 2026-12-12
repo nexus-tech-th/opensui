@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import textwrap
 import unittest
@@ -44,8 +45,33 @@ class SigningWorkflowTests(unittest.TestCase):
             self.assertLess(DESKTOP.index("tauri build --no-bundle"), DESKTOP.index(uses[0]))
             self.assertLess(DESKTOP.index(uses[0]), DESKTOP.index("name: Build Tauri desktop bundles"))
         self.assertLess(DESKTOP.index("sign_macos.py verify-app"), DESKTOP.index("package-desktop-unix.sh"))
-        self.assertLess(DESKTOP.index("sign_macos.py sign-dmg"), DESKTOP.index("name: Upload desktop artifacts"))
+        order = ["package-desktop-unix.sh", "sign_macos.py sign-dmg", "sign_macos.py cleanup",
+                 "desktop_updater.py archive-app", "sign_macos.py verify-archive", "name: Upload desktop artifacts"]
+        self.assertEqual(sorted(order, key=DESKTOP.index), order)
         self.assertLess(DESKTOP.index("-Phase Verify"), DESKTOP.index("Package-DesktopWindows.ps1"))
+        self.assertLess(DESKTOP.index("Package-DesktopWindows.ps1"), DESKTOP.index("name: Upload desktop artifacts"))
+
+    def test_updater_key_is_public_at_compile_and_bundle_and_private_only_after_packaging(self):
+        tag_gate = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
+        configure = WORKFLOW.split("name: Resolve signed updater settings")[1].split("      - name: ")[0]
+        self.assertIn(tag_gate, configure)
+        self.assertIn("OPENSUI_UPDATER_PUBLIC_KEY: ${{ vars.OPENSUI_UPDATER_PUBLIC_KEY }}", configure)
+        public = "OPENSUI_UPDATER_PUBLIC_KEY: ${{ needs.build-web-ui.outputs.updater_public_key }}"
+        self.assertIn(public, DESKTOP.split("    steps:")[0])
+        self.assertEqual(DESKTOP.count("OPENSUI_UPDATER_PUBLIC_KEY: "), 1)
+        self.assertLess(DESKTOP.index("Missing desktop updater public key"), DESKTOP.index("tauri build --no-bundle"))
+        stage = WORKFLOW.split("\n  stage-release:\n")[1].split("\n  test-install-linux:\n")[0]
+        self.assertIn("      - build-desktop", stage)
+        self.assertIn(public, stage)
+        signer = [step for step in WORKFLOW.split("      - name: ") if "secrets.TAURI_" in step]
+        self.assertEqual(len(signer), 1)
+        self.assertIn(tag_gate + " && env.INCLUDE_UPDATER == 'true'", signer[0])
+        self.assertIn("secrets.TAURI_SIGNING_PRIVATE_KEY }}", signer[0])
+        self.assertIn("secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}", signer[0])
+        self.assertIn("run: python3 scripts/release/desktop_updater.py sign", signer[0])
+        self.assertLess(stage.index("pnpm --dir apps/desktop install"), stage.index(signer[0]))
+        self.assertLess(stage.index(signer[0]), stage.index("validate_release_assets.py"))
+        self.assertNotIn("TAURI_SIGNING_PRIVATE_KEY", WORKFLOW.replace(signer[0], ""))
 
     def test_platform_switches(self):
         selector = shell_body("Select native desktop signing for a release tag")
@@ -63,14 +89,27 @@ class SigningWorkflowTests(unittest.TestCase):
 
     def test_unsigned_build_and_signed_bundle_commands(self):
         script = shell_body("Build Tauri desktop bundles")
+        compile_only = workflow_step("Compile desktop before importing signing credentials").split("run: ")[1]
+        validate = shell_body("Validate desktop configuration")
         with tempfile.TemporaryDirectory() as tmp:
             pnpm = Path(tmp) / "pnpm"
-            pnpm.write_text('#!/bin/sh\nprintf "%s\\n" "$@" "$APPLE_API_KEY_PATH"\n')
+            pnpm.write_text('#!/bin/sh\ntest "$OPENSUI_UPDATER_PUBLIC_KEY" = "$EXPECTED_KEY" || exit 1\n'
+                            'printf "%s\\n" "$@" "$APPLE_API_KEY_PATH"\n')
             pnpm.chmod(0o755)
+            base = {"PATH": f"{tmp}:{os.defpath}", "TARGET": "test", "BUNDLES": "test"}
+            missing = subprocess.run(["bash", "-eu", "-c", validate], env=dict(base, INCLUDE_UPDATER="true"),
+                                     capture_output=True)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn(b"Missing desktop updater public key", missing.stderr)
             for runner, enabled in (("Linux", ""), ("macOS", "false"), ("Windows", "true"), ("macOS", "true")):
-                env = {"PATH": f"{tmp}:{os.defpath}", "TARGET": "test", "BUNDLES": "test",
-                       "OS_SIGNING": enabled, "RUNNER_OS": runner, "RUNNER_TEMP": "/temp dir",
+                key = "pinned-public-key" if enabled != "false" else ""
+                env = {**base, "OS_SIGNING": enabled, "RUNNER_OS": runner, "RUNNER_TEMP": "/temp dir",
+                       "INCLUDE_UPDATER": "true" if key else "false",
+                       "OPENSUI_UPDATER_PUBLIC_KEY": key, "EXPECTED_KEY": key,
                        "MACOS_KEY_ID": "id", "MACOS_ISSUER": "issuer"}
+                subprocess.run(["bash", "-eu", "-c", validate], env=env, capture_output=True, check=True)
+                if enabled == "true":
+                    subprocess.run(["bash", "-eu", "-c", compile_only], env=env, capture_output=True, check=True)
                 output = subprocess.check_output(["bash", "-eu", "-c", script], env=env, text=True)
                 args = output.splitlines()
                 signed = enabled == "true"
@@ -128,8 +167,6 @@ class MacSigningTests(unittest.TestCase):
             output = json.dumps({"status": self.notary_status}).encode()
         elif command[:2] == ["hdiutil", "attach"]:
             self.make_app(Path(command[-2]) / "OpenSUI.app")
-        elif command[0] == "tar":
-            self.make_app(Path(command[-1]) / "OpenSUI.app")
         rc = int(self.failure is not None and self.failure in command)
         return subprocess.CompletedProcess(command, rc, output, self.secret.encode())
 
@@ -171,15 +208,24 @@ class MacSigningTests(unittest.TestCase):
         self.assertTrue(all(PIN in cmd[-2] for cmd in self.commands if "-R" in cmd))
 
     def test_verifies_archived_app_without_rewriting_it(self):
-        sign_macos.prepare(self.work, PIN)
         app = self.root / "OpenSUI.app"
         self.make_app(app)
-        archive = self.root / "OpenSUI.app.tar.gz"
-        archive.write_bytes(b"mock updater")
-        sign_macos.verify_bundle(app, PIN)
+        archive = self.root / "opensui-desktop-v0.4.0-aarch64-apple-darwin.app.tar.gz"
+        with self.assertRaises(sign_macos.SigningError):
+            sign_macos.verify_archive(archive, PIN)
+        with tarfile.open(archive, "w:gz") as payload:
+            payload.add(app, arcname=app.name)
+        original = archive.read_bytes()
+        sign_macos.prepare(self.work, PIN)
+        sign_macos.cleanup(self.work)
+        sign_macos.verify_archive(archive, PIN)
         checks = [cmd[-1] for cmd in self.commands if cmd[:3] == ["xcrun", "stapler", "validate"]]
-        self.assertEqual(len(set(checks)), 2)
-        self.assertEqual(archive.read_bytes(), b"mock updater")
+        self.assertEqual(len(checks), 1)
+        self.assertNotEqual(checks[0], str(app))
+        self.failure = "validate"
+        with self.assertRaises(sign_macos.SigningError):
+            sign_macos.verify_archive(archive, PIN)
+        self.assertEqual(archive.read_bytes(), original)
 
     def test_dmg_notary_status_staple_validation_and_nested_checks(self):
         sign_macos.prepare(self.work, PIN)
@@ -216,10 +262,16 @@ class WindowsSigningTests(unittest.TestCase):
         self.setup = self.release / "bundle/nsis/mock-setup.exe"
         self.setup.parent.mkdir(parents=True)
         self.setup.write_bytes(b"updater-signed-installer")
-        staged = tauri / "binaries" / f"opensui-{target}.exe"
-        staged.parent.mkdir()
-        staged.write_bytes(b"mock-signed-sidecar")
-        (self.release / "opensui.exe").write_bytes(staged.read_bytes())
+        header = bytearray(128)
+        header[:2] = b"MZ"
+        header[0x3c] = 0x40
+        header[0x40:0x46] = b"PE\0\0\x64\x86"
+        (self.release / "opensui-desktop.exe").write_bytes(header + b"host")
+        self.staged = tauri / "binaries" / f"opensui-{target}.exe"
+        self.staged.parent.mkdir()
+        self.staged.write_bytes(header + b"mock-signed-sidecar")
+        (self.release / "opensui.exe").write_bytes(self.staged.read_bytes())
+        (self.root / "nsis-sidecar").write_bytes(self.staged.read_bytes())
         for path, body in (
             ("Windows Kits/10/bin/10.0.1/x64/signtool.exe",
              'test "$1" = verify && test "$FAIL" != signtool'),
@@ -229,7 +281,7 @@ class WindowsSigningTests(unittest.TestCase):
                 output=${4#-o}
                 printf mock-host > "$output/opensui-desktop.exe"
                 if [ "$FAIL" != missing ]; then
-                    printf mock-signed-sidecar > "$output/opensui.exe"
+                    cp nsis-sidecar "$output/opensui.exe"
                 fi
                 if [ "$FAIL" = hash ]; then printf different > "$output/opensui.exe"; fi
             """),
@@ -287,6 +339,29 @@ class WindowsSigningTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(list(self.root.glob("opensui-nsis-*")), [])
         self.assertEqual(self.setup.read_bytes(), b"updater-signed-installer")
+
+    def test_canonical_package_is_the_verified_installer_byte_for_byte(self):
+        result = self.execute("Verify")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        env = dict(self.env, SCRIPT=str(SCRIPTS / "Package-DesktopWindows.ps1"),
+                   NSIS=str(self.setup.parent), SIDECAR=str(self.staged))
+        command = """
+        function Copy-Item($LiteralPath, $Destination, [switch]$Force) {
+            [IO.File]::Copy($LiteralPath, $Destination, $true)
+            if ($env:FAIL -eq 'copy') { [IO.File]::AppendAllText($Destination, 'changed') }
+        }
+        & $env:SCRIPT -BundleDir $env:NSIS -Target $env:TARGET -Version $env:RELEASE_VERSION -DistDir dist -SidecarPath $env:SIDECAR
+        """
+        for failure in ("none", "copy"):
+            result = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", command],
+                                    cwd=self.root, env=dict(env, FAIL=failure), capture_output=True, text=True)
+            if failure == "none":
+                self.assertEqual(result.returncode, 0, result.stderr)
+                name = f"opensui-desktop-v{env['RELEASE_VERSION']}-{env['TARGET']}-setup.exe"
+                self.assertEqual((self.root / "dist" / name).read_bytes(), self.setup.read_bytes())
+            else:
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("differs from the verified NSIS", result.stderr)
 
 
 if __name__ == "__main__":

@@ -46,11 +46,13 @@ submits the app and staples it before creating any updater archive.
 
 The job checks the Apple chain, Developer ID Application certificate type,
 pinned leaf, app integrity, both executables, stapled ticket and Gatekeeper
-assessment. If present, the updater archive is extracted into a temporary
-directory for the same checks. The existing Unix packager builds a separate
-DMG. The job signs that DMG, requires an `Accepted` notary result, staples and
-validates the image, and rechecks the app inside a read-only mount. Cleanup
-restores the keychain search list and removes the temporary keychain and .p8.
+assessment. The Unix packager builds a separate DMG. The job signs that DMG,
+requires an `Accepted` notary result, staples and validates the image, and
+rechecks the app inside a read-only mount. Cleanup restores the keychain
+search list and removes the temporary keychain and .p8. When updates are
+enabled, the job then archives the verified app as `.app.tar.gz`, extracts
+the final archive in a temporary directory and repeats the app checks,
+including ticket validation, before upload.
 
 ### Windows
 
@@ -78,7 +80,8 @@ Tauri restores the unpatched host after bundling. The job verifies the installer
 and extracts the actual installed host and sidecar with 7-Zip. Each must pass
 SignTool verification and have a valid timestamped Authenticode signature from
 the pinned certificate. The extracted sidecar must match the signed staged
-file by SHA-256. The Windows packager copies the installer byte for byte.
+file by SHA-256. The Windows packager compares the SHA-256 of the canonical
+`-setup.exe` with the verified NSIS installer before upload.
 
 ## Operate and troubleshoot
 
@@ -86,9 +89,11 @@ file by SHA-256. The Windows packager copies the installer byte for byte.
    secret material and corresponding pin together, with release creation paused.
 2. A manual run checks the unsigned path only. On an authorized tag release,
    confirm both macOS jobs and the Windows job that you enabled completed their
-   verification and cleanup steps before upload. Keep all build options needed
-   by the updater on both the initial `tauri build --no-bundle` and the final
-   `tauri bundle` command. Supply updater signing credentials only for bundling.
+   verification and cleanup steps before upload. The initial
+   `tauri build --no-bundle` and final `tauri bundle` commands inherit the same
+   [updater public key](DESKTOP_UPDATER.md). Only the dedicated signer in
+   `stage-release` receives the encrypted updater private key and password,
+   after packaging and all native checks have succeeded.
 3. Missing inputs, an expired or mismatched identity, unavailable timestamping,
    failed notarization, missing tickets or verification errors stop release staging.
    Inspect the failed phase and Apple's submission status privately. A notary

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 
+import desktop_updater
 import validate_release_assets as assets
 from render_homebrew import DEFAULT_REPO as REPO
 
@@ -24,12 +25,21 @@ def check_release(tag, *, allow_prerelease=False):
     if (release["tag_name"] != tag or release["draft"] is not False
             or release["prerelease"] is not prerelease or not release["published_at"]):
         raise ValueError("expected the latest published stable release or the requested prerelease")
-    names = assets.canonical_assets(version, include_desktop=True) + [assets.MANIFEST_NAME]
-    if sorted(asset["name"] for asset in release["assets"]) != sorted(names):
+    # The opt-in for future builds says nothing about a previously published tag.
+    # The feed selects a complete contract. Even one stray updater file fails.
+    published = [asset["name"] for asset in release["assets"]]
+    names = assets.canonical_assets(version, include_desktop=True)
+    if desktop_updater.FEED in published:
+        names.extend(desktop_updater.extra_assets(version))
+    names.append(assets.MANIFEST_NAME)
+    if sorted(published) != sorted(names):
         raise ValueError("published asset names differ from the canonical release")
-    # Replacing a release asset changes its ID, even if the filename stays the same.
-    asset_ids = ",".join(sorted(str(int(asset["id"])) for asset in release["assets"]))
-    return version, names, asset_ids
+    # Pin both the set and each name-to-ID binding across environment approval.
+    # A sorted list of IDs alone cannot detect two assets trading names.
+    ids = {asset["name"]: asset["id"] for asset in release["assets"]}
+    if any(type(i) is not int for i in ids.values()) or len(set(ids.values())) != len(ids):
+        raise ValueError("invalid or duplicate release asset IDs")
+    return version, names, json.dumps(ids, sort_keys=True, separators=(",", ":"))
 
 
 def main():
@@ -60,12 +70,20 @@ def main():
         download.extend(["--pattern", name])
     subprocess.run(download, check=True)
 
+    manifest = ROOT / assets.MANIFEST_NAME
+    # A tag run already has a proven manifest. Pin its contents before accepting
+    # either format, including when every updater asset has been stripped.
+    if mode == "homebrew" or pushed:
+        if assets.sha256_file(manifest) != os.environ["MANIFEST_DIGEST"]:
+            raise ValueError("published manifest differs from the verified release")
     if mode == "homebrew":
-        if assets.sha256_file(ROOT / assets.MANIFEST_NAME) != os.environ["MANIFEST_DIGEST"]:
-            raise ValueError("published manifest differs from the verified Homebrew render")
+        entries, errors = assets.read_manifest(manifest)
+        if errors or set(entries) != set(names) - {assets.MANIFEST_NAME}:
+            raise ValueError("published assets differ from the verified Homebrew manifest")
         return
 
-    _, errors = assets.validate(ROOT, version, include_desktop=True, write_manifest=False)
+    _, errors = assets.validate(ROOT, version, include_desktop=True, write_manifest=False,
+                                include_updater=desktop_updater.FEED in names)
     if errors:
         raise ValueError("; ".join(errors))
     for name in assets.canonical_assets(version):

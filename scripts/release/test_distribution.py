@@ -15,6 +15,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
+import desktop_updater
 import distribution_assets as distribution
 import render_homebrew
 import update_homebrew
@@ -63,6 +64,50 @@ class DistributionFixture(unittest.TestCase):
 
 
 class DistributionTests(DistributionFixture):
+    def test_manifest_attestation_and_installer_gates_before_distribution(self):
+        workflow = (REPO / ".github/workflows/release.yml").read_text()
+        attest = workflow.split("\n  attest-release:\n")[1].split("\n  render-homebrew:\n")[0]
+        self.assertIn("name: canonical-release-assets", attest)
+        self.assertIn("subject-checksums: release-assets/SHA256SUMS.txt", attest)
+        publish = workflow.split("\n  publish-release:\n")[1].split("\n  post-publish-verify:\n")[0]
+        for gate in ("attest-release", "test-install-linux", "test-install-macos", "test-install-windows"):
+            self.assertIn(f"needs.{gate}.result == 'success'", publish)
+        self.assertIn("INCLUDE_UPDATER: ${{ needs.build-web-ui.outputs.include_updater }}", publish)
+        self.assertIn("OPENSUI_UPDATER_PUBLIC_KEY: ${{ needs.build-web-ui.outputs.updater_public_key }}", publish)
+        self.assertIn("uses: ./.github/workflows/release-verify.yml", workflow)
+        brew = workflow.split("\n  publish-homebrew:\n")[1].split("\n  publish-npm:\n")[0]
+        self.assertIn("publish-release, post-publish-verify]", brew)
+        self.assertIn("vars.ENABLE_HOMEBREW_PUBLISH == 'true'", brew)
+        self.assertIn("environment: homebrew", brew)
+        self.assertIn("contents: read", brew)
+        self.assertNotIn("contents: write", brew)
+        self.assertNotIn("TAURI_", brew)
+        self.assertIn("MANIFEST_DIGEST: ${{ needs.render-homebrew.outputs.manifest_digest }}", brew)
+        self.assertLess(brew.index("distribution_assets.py homebrew"), brew.index("secrets.HOMEBREW_TAP_TOKEN"))
+        self.assertEqual(brew.count("secrets."), 1)
+
+    def test_only_exact_ordinary_and_signed_sets_are_accepted(self):
+        ordinary = [item["name"] for item in self.release["assets"]]
+        extra = desktop_updater.extra_assets(self.version)
+        signed = ordinary + extra
+        with patch.object(subprocess, "check_output") as gh:
+            def check(names):
+                items = [{"name": name, "id": i} for i, name in enumerate(names)]
+                gh.return_value = json.dumps({**self.release, "assets": items})
+                return distribution.check_release(self.tag)[1]
+
+            for names in (ordinary, signed):
+                self.assertCountEqual(check(reversed(names)), names)
+                for name in names:
+                    with self.subTest(missing=name), self.assertRaises(ValueError):
+                        check([item for item in names if item != name])
+                for more in (names[:1], ["updater.pub"], ["latest.json"], extra[:1]):
+                    with self.subTest(added=more), self.assertRaises(ValueError):
+                        check(names + more)
+            for replacement in (extra[0], "latest.json.sig", extra[1].replace(self.version, "9.9.9")):
+                with self.subTest(replacement=replacement), self.assertRaises(ValueError):
+                    check([replacement, *signed[1:]])
+
     def test_rejects_noncanonical_unpublished_or_stale_releases(self):
         with patch.object(subprocess, "check_output") as gh:
             for tag in ("v1.0.0-rc.1", "v01.0.0", "v1.2.3/../bad", "1.2.3", self.tag + "\n"):
@@ -182,7 +227,8 @@ class NpmTests(DistributionFixture):
         caller = release.split("\n  publish-npm:\n")[1].split("\n  publish-docker:\n")[0]
         workflow = (workflows / "publish-npm.yml").read_text()
         pack, publish = workflow.split("\n  publish:\n")
-        self.assertIn("needs: [build-web-ui, publish-release, post-publish-verify]", caller)
+        self.assertIn("needs: [build-web-ui, render-homebrew, publish-release, post-publish-verify]", caller)
+        self.assertIn("manifest_digest: ${{ needs.render-homebrew.outputs.manifest_digest }}", caller)
         self.assertIn("uses: ./.github/workflows/publish-npm.yml", caller)
         self.assertIn("github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", caller)
         self.assertIn("vars.ENABLE_NPM_PUBLISH == 'true'", caller)
@@ -192,6 +238,9 @@ class NpmTests(DistributionFixture):
         self.assertIn("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'", pack)
         self.assertIn("github.ref == format('refs/tags/{0}', inputs.tag)", pack)
         self.assertIn("distribution_assets.py npm", pack)
+        self.assertIn("OPENSUI_UPDATER_PUBLIC_KEY: ${{ vars.OPENSUI_UPDATER_PUBLIC_KEY }}", pack)
+        self.assertIn("MANIFEST_DIGEST: ${{ inputs.manifest_digest }}", pack)
+        self.assertIn("asset_ids: ${{ steps.source.outputs.asset_ids }}", pack)
         self.assertIn('git archive "$RELEASE_COMMIT" packages/cli', pack)
         self.assertIn("npm_packages.mjs pack", pack)
         self.assertNotIn("id-token:", pack)
@@ -208,6 +257,7 @@ class NpmTests(DistributionFixture):
             self.assertIn("id-token: write", job)
         self.assertIn("needs: pack", publish)
         self.assertIn("environment: npm", publish)
+        self.assertIn("ASSET_IDS: ${{ needs.pack.outputs.asset_ids }}", publish)
         self.assertIn("artifact-ids: ${{ needs.pack.outputs.artifact }}", publish)
         self.assertIn("PACKAGE_INTEGRITY: ${{ needs.pack.outputs.integrity }}", publish)
         self.assertIn("ENABLE_NPM_PUBLISH: ${{ vars.ENABLE_NPM_PUBLISH }}", publish)

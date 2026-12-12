@@ -15,6 +15,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 
 
@@ -114,15 +115,15 @@ def verify_app(app: Path, fingerprint: str) -> None:
     run("syspolicy_check", "distribution", app)
 
 
-def verify_bundle(app: Path, fingerprint: str) -> None:
-    verify_app(app, fingerprint)
-    # If Tauri also emitted an updater archive, inspect a copy of its payload.
-    # Signing or stapling here would invalidate the updater signature.
-    archive = app.with_suffix(".app.tar.gz")
-    if archive.exists():
-        with tempfile.TemporaryDirectory() as scratch:
-            run("tar", "-xzf", archive, "-C", scratch)
-            verify_app(Path(scratch) / app.name, fingerprint)
+def verify_archive(archive: Path, fingerprint: str) -> None:
+    # archive-app runs after DMG creation. Verify the actual upload, including
+    # the stapled ticket after tar extraction, without modifying the archive.
+    if not archive.is_file() or archive.is_symlink():
+        raise SigningError("missing or linked macOS updater archive")
+    with tempfile.TemporaryDirectory() as scratch:
+        with tarfile.open(archive, "r:gz") as payload:
+            payload.extractall(scratch, filter="data")
+        verify_app(Path(scratch) / "OpenSUI.app", fingerprint)
 
 
 def sign_dmg(work: Path, dmg: Path, fingerprint: str) -> None:
@@ -149,7 +150,7 @@ def sign_dmg(work: Path, dmg: Path, fingerprint: str) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=["prepare", "verify-app", "sign-dmg", "cleanup"])
+    parser.add_argument("phase", choices=["prepare", "verify-app", "sign-dmg", "verify-archive", "cleanup"])
     phase = parser.parse_args().phase
     os.umask(0o077)
     work = Path(required("RUNNER_TEMP")) / "opensui-signing"
@@ -164,8 +165,10 @@ def main() -> None:
     if phase == "prepare":
         prepare(work, fingerprint)
     elif phase == "verify-app":
-        verify_bundle(Path("apps/desktop/src-tauri/target") / target / "release/bundle/macos/OpenSUI.app",
-                      fingerprint)
+        verify_app(Path("apps/desktop/src-tauri/target") / target / "release/bundle/macos/OpenSUI.app",
+                   fingerprint)
+    elif phase == "verify-archive":
+        verify_archive(Path(f"dist/opensui-desktop-v{version}-{target}.app.tar.gz"), fingerprint)
     else:
         sign_dmg(work, Path(f"dist/opensui-desktop-v{version}-{target}.dmg"), fingerprint)
 
@@ -175,5 +178,5 @@ if __name__ == "__main__":
         main()
     except SigningError as exc:
         sys.exit(f"macOS signing: {exc}")
-    except (OSError, binascii.Error, ValueError, AttributeError):
+    except (OSError, binascii.Error, ValueError, AttributeError, tarfile.TarError):
         sys.exit("macOS signing: invalid signing material, tool output or temporary filesystem state")
