@@ -238,6 +238,9 @@ jobs:
       - name: Install Web UI dependencies
         run: pnpm --dir apps/web-ui install --frozen-lockfile
 
+      - name: Check Ubuntu packages against pinned Playwright
+        run: scripts/ci/test-install-chromium-headless-shell.sh
+
       - name: Build Web UI
         run: pnpm --dir apps/web-ui build
 
@@ -258,7 +261,7 @@ jobs:
         run: cargo build --release --locked --bin opensui --features embed-web-ui
 
       - name: Install Chromium headless shell
-        run: pnpm --dir apps/web-ui exec playwright-core install --with-deps chromium-headless-shell
+        run: scripts/ci/install-chromium-headless-shell.sh
 
       - name: Run installer and first-run smoke test
         # The script bounds every step itself; this is a second guard against a hang.

@@ -579,7 +579,7 @@ jobs:
         run: pnpm --dir apps/web-ui install --frozen-lockfile
 
       - name: Install Chromium headless shell
-        run: pnpm --dir apps/web-ui exec playwright-core install --with-deps chromium-headless-shell
+        run: scripts/ci/install-chromium-headless-shell.sh
 
       - name: Run full installer and first-run smoke test
         shell: bash
