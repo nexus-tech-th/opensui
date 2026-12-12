@@ -276,16 +276,113 @@ jobs:
         shell: bash
         run: pnpm --dir apps/desktop check
 
+      - name: Select native desktop signing for a release tag
+        id: os-signing
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && runner.os != 'Linux'
+        shell: bash
+        env:
+          ENABLE_MACOS_SIGNING: ${{ vars.ENABLE_MACOS_SIGNING }}
+          ENABLE_WINDOWS_SIGNING: ${{ vars.ENABLE_WINDOWS_SIGNING }}
+        run: |
+          case "$RUNNER_OS" in
+            macOS) enabled=$ENABLE_MACOS_SIGNING ;;
+            Windows) enabled=$ENABLE_WINDOWS_SIGNING ;;
+            *) exit 1 ;;
+          esac
+          case "$enabled" in
+            true) echo 'enabled=true' >> "$GITHUB_OUTPUT" ;;
+            false|'') echo 'enabled=false' >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::Expected a signing switch of true, false or unset"; exit 1 ;;
+          esac
+
+      # Keep credentials out of beforeBuildCommand, pnpm install and Rust build scripts.
+      - name: Compile desktop before importing signing credentials
+        if: steps.os-signing.outputs.enabled == 'true'
+        shell: bash
+        run: pnpm --dir apps/desktop exec tauri build --no-bundle --target "$TARGET" --config src-tauri/tauri.sidecar.conf.json
+
+      - name: Prepare temporary Developer ID keychain and notarization key
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && runner.os == 'macOS' && steps.os-signing.outputs.enabled == 'true'
+        shell: bash
+        env:
+          MACOS_CERTIFICATE_SHA1: ${{ vars.MACOS_CERTIFICATE_SHA1 }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_API_KEY: ${{ vars.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ vars.APPLE_API_ISSUER }}
+        run: python3 scripts/release/sign_macos.py prepare
+
+      - name: Prepare temporary Authenticode certificate and sign Windows sidecar
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && runner.os == 'Windows' && steps.os-signing.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE_SHA1: ${{ vars.WINDOWS_CERTIFICATE_SHA1 }}
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: scripts/release/Sign-DesktopWindows.ps1 -Phase Prepare
+
+      # Tauri signs the nested code and the installer before creating updater artifacts.
       - name: Build Tauri desktop bundles
         shell: bash
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
-        run: pnpm --dir apps/desktop exec tauri build --bundles "$BUNDLES" --target "$TARGET" --config src-tauri/tauri.sidecar.conf.json
+          OS_SIGNING: ${{ steps.os-signing.outputs.enabled }}
+          MACOS_KEY_ID: ${{ runner.os == 'macOS' && steps.os-signing.outputs.enabled == 'true' && vars.APPLE_API_KEY || '' }}
+          MACOS_ISSUER: ${{ runner.os == 'macOS' && steps.os-signing.outputs.enabled == 'true' && vars.APPLE_API_ISSUER || '' }}
+        run: |
+          command=build
+          config=(--config src-tauri/tauri.sidecar.conf.json)
+          if [[ "$OS_SIGNING" == true ]]; then
+            command=bundle
+            config+=(--config "$RUNNER_TEMP/opensui-signing/tauri.signing.json")
+            if [[ "$RUNNER_OS" == macOS ]]; then
+              export APPLE_API_KEY="$MACOS_KEY_ID" APPLE_API_ISSUER="$MACOS_ISSUER"
+              export APPLE_API_KEY_PATH="$RUNNER_TEMP/opensui-signing/AuthKey.p8"
+            fi
+          fi
+          pnpm --dir apps/desktop exec tauri "$command" --bundles "$BUNDLES" --target "$TARGET" "${config[@]}"
+
+      - name: Remove temporary Authenticode certificate and private key
+        if: always() && runner.os == 'Windows' && steps.os-signing.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE_SHA1: ${{ vars.WINDOWS_CERTIFICATE_SHA1 }}
+        run: scripts/release/Sign-DesktopWindows.ps1 -Phase Cleanup
+
+      - name: Verify Authenticode on NSIS installer and embedded host and sidecar
+        if: runner.os == 'Windows' && steps.os-signing.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE_SHA1: ${{ vars.WINDOWS_CERTIFICATE_SHA1 }}
+        run: scripts/release/Sign-DesktopWindows.ps1 -Phase Verify
+
+      - name: Verify notarized macOS app and nested executables
+        if: runner.os == 'macOS' && steps.os-signing.outputs.enabled == 'true'
+        shell: bash
+        env:
+          MACOS_CERTIFICATE_SHA1: ${{ vars.MACOS_CERTIFICATE_SHA1 }}
+        run: python3 scripts/release/sign_macos.py verify-app
 
       - name: Package Unix desktop artifacts
         if: runner.os != 'Windows'
         shell: bash
         run: scripts/release/package-desktop-unix.sh "apps/desktop/src-tauri/target/${TARGET}/release/bundle" "$TARGET" "$RELEASE_VERSION" dist
+
+      # The project's DMG is built separately from the updater's .app.tar.gz.
+      - name: Sign, notarize, staple and verify the macOS DMG
+        if: runner.os == 'macOS' && steps.os-signing.outputs.enabled == 'true'
+        shell: bash
+        env:
+          MACOS_CERTIFICATE_SHA1: ${{ vars.MACOS_CERTIFICATE_SHA1 }}
+          APPLE_API_KEY: ${{ vars.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ vars.APPLE_API_ISSUER }}
+        run: python3 scripts/release/sign_macos.py sign-dmg
+
+      - name: Remove temporary Developer ID keychain and notarization key
+        if: always() && runner.os == 'macOS' && steps.os-signing.outputs.enabled == 'true'
+        shell: bash
+        run: python3 scripts/release/sign_macos.py cleanup
 
       - name: Package Windows desktop artifact
         if: runner.os == 'Windows'
