@@ -46,6 +46,8 @@ jobs:
       version: ${{ steps.release-meta.outputs.version }}
       tag: ${{ steps.release-meta.outputs.tag }}
       commit: ${{ steps.release-commit.outputs.commit }}
+      include_updater: ${{ steps.updater.outputs.enabled == 'true' }}
+      updater_public_key: ${{ steps.updater.outputs.public_key }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -80,6 +82,16 @@ jobs:
         run: |
           scripts/release/fetch-main.sh
           scripts/release/verify-tag-in-main.sh "$RELEASE_COMMIT" refs/remotes/origin/main
+
+      # Freeze the public verification key once, after the tag-in-main gate.
+      # Manual builds never enable the updater or need signing credentials.
+      - name: Resolve signed updater settings
+        id: updater
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          ENABLE_DESKTOP_UPDATER: ${{ vars.ENABLE_DESKTOP_UPDATER }}
+          OPENSUI_UPDATER_PUBLIC_KEY: ${{ vars.OPENSUI_UPDATER_PUBLIC_KEY }}
+        run: python3 scripts/release/desktop_updater.py configure
 
       - name: Setup pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -207,6 +219,7 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       BUNDLES: ${{ matrix.bundles }}
+      OPENSUI_UPDATER_PUBLIC_KEY: ${{ needs.build-web-ui.outputs.updater_public_key }}
       RELEASE_VERSION: ${{ needs.build-web-ui.outputs.version }}
     steps:
       - name: Checkout
@@ -292,6 +305,10 @@ jobs:
         shell: pwsh
         run: scripts/release/Package-DesktopWindows.ps1 -BundleDir "apps\desktop\src-tauri\target\${env:TARGET}\release\bundle\nsis" -Target "${env:TARGET}" -Version "${env:RELEASE_VERSION}" -DistDir dist -SidecarPath "apps\desktop\src-tauri\binaries\opensui-${env:TARGET}.exe"
 
+      - name: Archive final verified app for the signed updater
+        if: runner.os == 'macOS' && needs.build-web-ui.outputs.include_updater == 'true'
+        run: python3 scripts/release/desktop_updater.py archive-app --assets-dir dist
+
       - name: Upload desktop artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -322,6 +339,8 @@ jobs:
       RELEASE_VERSION: ${{ needs.build-web-ui.outputs.version }}
       RELEASE_TAG: ${{ needs.build-web-ui.outputs.tag }}
       INCLUDE_DESKTOP: ${{ needs.build-desktop.result == 'success' }}
+      INCLUDE_UPDATER: ${{ needs.build-web-ui.outputs.include_updater }}
+      OPENSUI_UPDATER_PUBLIC_KEY: ${{ needs.build-web-ui.outputs.updater_public_key }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -353,6 +372,33 @@ jobs:
             echo "include_desktop=$INCLUDE_DESKTOP"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Set up pnpm for the pinned Tauri signer
+        if: env.INCLUDE_UPDATER == 'true'
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10.13.1
+          run_install: false
+
+      - name: Set up Node for the pinned Tauri signer
+        if: env.INCLUDE_UPDATER == 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Install pinned Tauri signer
+        if: env.INCLUDE_UPDATER == 'true'
+        run: pnpm --dir apps/desktop install --frozen-lockfile --ignore-scripts
+
+      # Only sign the final packaged bytes. No private updater key in Tauri
+      # builds, package installation, pull requests, dry runs or publishing.
+      - name: Sign desktop update packages and generate latest.json
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && env.INCLUDE_UPDATER == 'true'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: python3 scripts/release/desktop_updater.py sign
+
       - name: Validate artifacts and generate SHA256SUMS.txt
         shell: bash
         run: |
@@ -364,6 +410,9 @@ jobs:
           )
           if [[ "$INCLUDE_DESKTOP" == true ]]; then
             validation_args+=(--include-desktop)
+          fi
+          if [[ "$INCLUDE_UPDATER" == true ]]; then
+            validation_args+=(--include-updater)
           fi
           python3 scripts/release/validate_release_assets.py "${validation_args[@]}"
           (cd release-assets && sha256sum --check SHA256SUMS.txt)
@@ -624,6 +673,8 @@ jobs:
       RELEASE_TAG: ${{ needs.stage-release.outputs.tag }}
       INCLUDE_DESKTOP: ${{ needs.stage-release.outputs.include_desktop }}
       RELEASE_COMMIT: ${{ needs.build-web-ui.outputs.commit }}
+      INCLUDE_UPDATER: ${{ needs.build-web-ui.outputs.include_updater }}
+      OPENSUI_UPDATER_PUBLIC_KEY: ${{ needs.build-web-ui.outputs.updater_public_key }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
