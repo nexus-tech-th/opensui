@@ -325,13 +325,7 @@ impl ProviderAuthManager {
             ProviderAuthError::StartFailed(format!("failed to spawn {program}: {err}"))
         })?;
         #[cfg(windows)]
-        let windows_job = {
-            let job = opensui_sandbox::WindowsJobGuard::create_kill_on_close();
-            if let Some(guard) = job.as_ref() {
-                let _ = guard.assign_child(&child);
-            }
-            job
-        };
+        let windows_job = opensui_sandbox::WindowsJobGuard::attach_child(&child);
         let stdout = child.stdout.take().ok_or_else(|| {
             ProviderAuthError::StartFailed("provider login stdout was not piped".into())
         })?;
@@ -1113,13 +1107,7 @@ async fn run_bounded_command_with_home(
         .spawn()
         .map_err(|err| format!("spawn failed: {err}"))?;
     #[cfg(windows)]
-    let windows_job = {
-        let job = opensui_sandbox::WindowsJobGuard::create_kill_on_close();
-        if let Some(guard) = job.as_ref() {
-            let _ = guard.assign_child(&child);
-        }
-        job
-    };
+    let windows_job = opensui_sandbox::WindowsJobGuard::attach_child(&child);
     let stdout = child
         .stdout
         .take()
@@ -1151,10 +1139,12 @@ async fn run_bounded_command_with_home(
         }
         Err(_) => {
             #[cfg(windows)]
-            let job_killed = windows_job.as_ref().is_some_and(|job| job.terminate(1));
+            {
+                let _ =
+                    opensui_sandbox::terminate_windows_child_tree(windows_job.as_ref(), child.id());
+            }
             #[cfg(not(windows))]
-            let job_killed = false;
-            if !job_killed {
+            {
                 kill_process_group(child.id().unwrap_or(0));
             }
             let _ = child.start_kill();
@@ -1319,10 +1309,14 @@ async fn monitor_login_child(
             // Forced termination: child.wait() has NOT returned yet, so the child's PID
             // cannot be reused by the OS until wait() completes below.
             #[cfg(windows)]
-            let job_killed = windows_job.as_ref().is_some_and(|job| job.terminate(1));
+            {
+                let _ = opensui_sandbox::terminate_windows_child_tree(
+                    windows_job.as_ref(),
+                    child.id().or((child_pgid != 0).then_some(child_pgid)),
+                );
+            }
             #[cfg(not(windows))]
-            let job_killed = false;
-            if !job_killed {
+            {
                 kill_process_group(child_pgid);
             }
             let _ = child.start_kill();
@@ -1376,11 +1370,6 @@ fn kill_process_group(pid: u32) {
             libc::kill(-(pid as i32), libc::SIGKILL);
         }
     }
-}
-
-#[cfg(windows)]
-fn kill_process_group(pid: u32) {
-    let _ = opensui_sandbox::terminate_windows_process_tree(pid);
 }
 
 #[cfg(all(not(unix), not(windows)))]

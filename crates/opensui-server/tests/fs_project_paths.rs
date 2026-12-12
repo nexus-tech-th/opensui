@@ -360,8 +360,16 @@ async fn fs_routes_and_project_path_contract_are_enforced() {
         body,
         json!({"error":"not_a_directory","message":"That path is a file, not a folder."})
     );
+    let fs_root = fixture
+        ._data_tmp
+        .path()
+        .ancestors()
+        .last()
+        .expect("temp dir has filesystem root")
+        .to_string_lossy()
+        .to_string();
     for (path, message) in [
-        ("/", "A filesystem root can't be a project."),
+        (fs_root.as_str(), "A filesystem root can't be a project."),
         (
             fixture
                 ._data_tmp

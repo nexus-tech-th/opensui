@@ -86,7 +86,19 @@ mod windows_job {
     }
 
     impl WindowsJobGuard {
-        pub fn create_kill_on_close() -> Option<Self> {
+        /// Create a kill-on-close Job Object and assign `child` to it. Returns `Some(guard)`
+        /// only when both job setup and `AssignProcessToJobObject` succeed so callers can
+        /// never mistake an empty/unassigned job for authoritative tree ownership.
+        pub fn attach_child(child: &tokio::process::Child) -> Option<Self> {
+            let job = Self::create_kill_on_close()?;
+            if job.assign_child(child) {
+                Some(job)
+            } else {
+                None
+            }
+        }
+
+        fn create_kill_on_close() -> Option<Self> {
             // SAFETY: null security attributes and null name create a private, unnamed Job Object.
             let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
             if raw.is_null() {
@@ -114,7 +126,7 @@ mod windows_job {
             Some(Self { handle })
         }
 
-        pub fn assign_child(&self, child: &tokio::process::Child) -> bool {
+        fn assign_child(&self, child: &tokio::process::Child) -> bool {
             let Some(raw_process_handle) = child.raw_handle() else {
                 return false;
             };
@@ -156,10 +168,22 @@ mod windows_job {
             .map(|status| status.success())
             .unwrap_or(false)
     }
+
+    /// Authoritatively terminate a Windows child process tree. Runs `taskkill /PID <pid> /T /F`
+    /// first while the direct child may still be alive (catching any descendant spawned before
+    /// `AssignProcessToJobObject` completed), then terminates the Job Object (catching every
+    /// member including orphans whose intermediate parent already exited).
+    pub fn terminate_windows_child_tree(job: Option<&WindowsJobGuard>, pid: Option<u32>) -> bool {
+        let tree_killed = pid.is_some_and(terminate_windows_process_tree);
+        let job_killed = job.is_some_and(|guard| guard.terminate(1));
+        tree_killed || job_killed
+    }
 }
 
 #[cfg(windows)]
-pub use windows_job::{terminate_windows_process_tree, WindowsJobGuard};
+pub use windows_job::{
+    terminate_windows_child_tree, terminate_windows_process_tree, WindowsJobGuard,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SandboxStream {
@@ -391,12 +415,10 @@ where
     command.process_group(0);
 
     let mut child = command.spawn()?;
+    let child_pid = child.id();
+    let deadline = Instant::now() + timeout_duration;
     #[cfg(windows)]
-    let (windows_job, windows_job_assigned) = {
-        let job = WindowsJobGuard::create_kill_on_close();
-        let assigned = job.as_ref().is_some_and(|guard| guard.assign_child(&child));
-        (job, assigned)
-    };
+    let windows_job = WindowsJobGuard::attach_child(&child);
 
     let stdout = child.stdout.take().ok_or_else(|| {
         io::Error::new(io::ErrorKind::BrokenPipe, "child stdout pipe unavailable")
@@ -408,14 +430,14 @@ where
     let stdout_captured = Arc::new(Mutex::new(CapturedOutput::default()));
     let stderr_captured = Arc::new(Mutex::new(CapturedOutput::default()));
     let on_output = Arc::new(on_output);
-    let stdout_task = tokio::spawn(read_bounded_streaming(
+    let mut stdout_task = tokio::spawn(read_bounded_streaming(
         stdout,
         max_output_bytes,
         SandboxStream::Stdout,
         Arc::clone(&stdout_captured),
         Arc::clone(&on_output),
     ));
-    let stderr_task = tokio::spawn(read_bounded_streaming(
+    let mut stderr_task = tokio::spawn(read_bounded_streaming(
         stderr,
         max_output_bytes,
         SandboxStream::Stderr,
@@ -433,38 +455,16 @@ where
     });
 
     let wait_result = tokio::time::timeout(timeout_duration, child.wait()).await;
-    let (exit_code, timed_out) = match wait_result {
+    let (exit_code, initial_timed_out) = match wait_result {
         Ok(Ok(status)) => (status.code(), false),
         Ok(Err(err)) => return Err(err.into()),
         Err(_) => {
-            #[cfg(unix)]
-            let mut process_group_needs_fallback = true;
-            #[cfg(unix)]
-            if let Some(pid) = child.id() {
-                // The child is spawned as a process-group leader. Kill the complete
-                // group so shell grandchildren cannot survive holding stdout/stderr open.
-                // Guard the conversion before negation; ESRCH simply means the process
-                // group already exited between timeout and cleanup.
-                if pid > 0 && pid <= libc::pid_t::MAX as u32 {
-                    let result = unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
-                    process_group_needs_fallback = result != 0
-                        && std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
-                }
-            }
-            #[cfg(windows)]
-            let process_group_needs_fallback = {
-                let job_killed = windows_job_assigned
-                    && windows_job.as_ref().is_some_and(|job| job.terminate(1));
-                if !job_killed {
-                    let tree_killed = child.id().is_some_and(terminate_windows_process_tree);
-                    !tree_killed
-                } else {
-                    false
-                }
-            };
-            #[cfg(all(not(unix), not(windows)))]
-            let process_group_needs_fallback = true;
-            if process_group_needs_fallback {
+            let needs_direct_kill = !kill_spawned_tree(
+                child_pid,
+                #[cfg(windows)]
+                windows_job.as_ref(),
+            );
+            if needs_direct_kill {
                 child.start_kill().ok();
             }
             let _ = tokio::time::timeout(POST_KILL_WAIT_TIMEOUT, child.wait()).await;
@@ -472,11 +472,54 @@ where
         }
     };
 
-    let drain_limit = timed_out.then_some(POST_KILL_DRAIN_TIMEOUT);
-    let stdout = join_capture(stdout_task, stdout_captured, drain_limit).await?;
-    let stderr = join_capture(stderr_task, stderr_captured, drain_limit).await?;
+    let (stdout, stderr, timed_out) = if initial_timed_out {
+        let stdout =
+            join_capture(stdout_task, stdout_captured, Some(POST_KILL_DRAIN_TIMEOUT)).await?;
+        let stderr =
+            join_capture(stderr_task, stderr_captured, Some(POST_KILL_DRAIN_TIMEOUT)).await?;
+        (stdout, stderr, true)
+    } else {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let drain_both = tokio::time::timeout(remaining, async {
+            tokio::join!(&mut stdout_task, &mut stderr_task)
+        })
+        .await;
+        match drain_both {
+            Ok((out_res, err_res)) => {
+                let stdout = finish_capture(Some(out_res), stdout_captured)?;
+                let stderr = finish_capture(Some(err_res), stderr_captured)?;
+                (stdout, stderr, false)
+            }
+            Err(_) => {
+                // The direct child exited naturally, but a surviving background grandchild
+                // held stdout/stderr open past the ExecSpec wall-clock timeout. Terminate
+                // the entire process group / Windows Job Object and finish a bounded drain.
+                let _ = kill_spawned_tree(
+                    child_pid,
+                    #[cfg(windows)]
+                    windows_job.as_ref(),
+                );
+                let stdout =
+                    join_capture(stdout_task, stdout_captured, Some(POST_KILL_DRAIN_TIMEOUT))
+                        .await?;
+                let stderr =
+                    join_capture(stderr_task, stderr_captured, Some(POST_KILL_DRAIN_TIMEOUT))
+                        .await?;
+                (stdout, stderr, true)
+            }
+        }
+    };
+    let stdin_limit = if timed_out {
+        Some(POST_KILL_DRAIN_TIMEOUT)
+    } else {
+        Some(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .max(POST_KILL_DRAIN_TIMEOUT),
+        )
+    };
     if let Some(mut task) = stdin_task {
-        let stdin_join = match drain_limit {
+        let stdin_join = match stdin_limit {
             Some(limit) => match tokio::time::timeout(limit, &mut task).await {
                 Ok(res) => Some(res),
                 Err(_) => {
@@ -508,6 +551,34 @@ where
         stdout,
         stderr,
     })
+}
+
+fn kill_spawned_tree(
+    child_pid: Option<u32>,
+    #[cfg(windows)] windows_job: Option<&WindowsJobGuard>,
+) -> bool {
+    #[cfg(unix)]
+    {
+        if let Some(pid) = child_pid {
+            // The child is spawned as a process-group leader. Kill the complete
+            // group so shell grandchildren cannot survive holding stdout/stderr open.
+            if pid > 0 && pid <= libc::pid_t::MAX as u32 {
+                let result = unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
+                return result == 0
+                    || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+            }
+        }
+        false
+    }
+    #[cfg(windows)]
+    {
+        terminate_windows_child_tree(windows_job, child_pid)
+    }
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        let _ = child_pid;
+        false
+    }
 }
 
 async fn read_bounded_streaming<R, F>(
@@ -556,6 +627,13 @@ async fn join_capture(
         },
         None => Some(task.await),
     };
+    finish_capture(join_result, captured)
+}
+
+fn finish_capture(
+    join_result: Option<Result<io::Result<()>, tokio::task::JoinError>>,
+    captured: Arc<Mutex<CapturedOutput>>,
+) -> io::Result<CapturedOutput> {
     let take_captured = || {
         let mut guard = captured.lock().unwrap_or_else(|err| err.into_inner());
         std::mem::take(&mut *guard)
@@ -712,6 +790,29 @@ mod tests {
             .unwrap();
         assert_eq!(drained.bytes, b"partial-output");
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_grandchild_holding_stdout_cannot_exceed_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let invocation = host_shell_invocation("sleep 30 & echo shell-exited").unwrap();
+        let output = run_process_invocation(
+            &invocation,
+            tmp.path(),
+            &safe_inherited_env(),
+            Duration::from_millis(250),
+            1024,
+        )
+        .await
+        .unwrap();
+        assert!(output.timed_out);
+        assert!(
+            output.duration_ms < 2_000,
+            "background grandchild holding stdout exceeded timeout: {}ms",
+            output.duration_ms
+        );
+        assert!(String::from_utf8_lossy(&output.stdout.bytes).contains("shell-exited"));
     }
 
     #[cfg(windows)]

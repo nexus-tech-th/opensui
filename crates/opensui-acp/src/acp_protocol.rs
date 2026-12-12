@@ -735,13 +735,6 @@ pub(crate) fn kill_child_process_group(child: &Child) {
     }
 }
 
-#[cfg(windows)]
-pub(crate) fn kill_child_process_group(child: &Child) {
-    if let Some(pid) = child.id() {
-        let _ = opensui_sandbox::terminate_windows_process_tree(pid);
-    }
-}
-
 #[cfg(all(not(unix), not(windows)))]
 pub(crate) fn kill_child_process_group(_child: &Child) {}
 
@@ -750,11 +743,14 @@ fn terminate_child_process_tree(
     #[cfg(windows)] windows_job: Option<&opensui_sandbox::WindowsJobGuard>,
 ) -> bool {
     #[cfg(windows)]
-    if windows_job.is_some_and(|job| job.terminate(1)) {
-        return true;
+    {
+        opensui_sandbox::terminate_windows_child_tree(windows_job, child.id())
     }
-    kill_child_process_group(child);
-    cfg!(windows) && child.id().is_some()
+    #[cfg(not(windows))]
+    {
+        kill_child_process_group(child);
+        false
+    }
 }
 
 async fn remove_named_container(cleanup: Option<ContainerCleanup>) {
@@ -1137,10 +1133,59 @@ struct ContainerCleanup {
 struct SpawnPlan {
     program: PathBuf,
     args: Vec<OsString>,
+    raw_windows_arg: Option<String>,
     cwd: PathBuf,
     env: BTreeMap<String, String>,
     env_file: Option<EnvFileGuard>,
     container_cleanup: Option<ContainerCleanup>,
+}
+
+#[cfg(any(windows, test))]
+fn split_windows_cmd_raw_args(
+    program: &str,
+    args: &[String],
+) -> Result<Option<(Vec<OsString>, String)>, String> {
+    if executable_stem(program) != "cmd" {
+        return Ok(None);
+    }
+    let mut prefix: Vec<OsString> = Vec::new();
+    let mut has_strip_quotes_flag = false;
+    for (index, arg) in args.iter().enumerate() {
+        let lower = arg.to_ascii_lowercase();
+        if lower == "/s" {
+            has_strip_quotes_flag = true;
+        }
+        if lower == "/c" || lower == "/k" {
+            let payload = args[index + 1..].join(" ");
+            if payload.trim().is_empty() {
+                return Ok(None);
+            }
+            if !has_strip_quotes_flag {
+                prefix.push(OsString::from("/S"));
+            }
+            prefix.push(OsString::from(arg));
+            let raw_arg = opensui_sandbox::format_windows_cmd_raw_arg(&payload)
+                .map_err(|err| err.to_string())?;
+            return Ok(Some((prefix, raw_arg)));
+        }
+        if arg.len() > 2 && (lower.starts_with("/c") || lower.starts_with("/k")) {
+            let mut parts = vec![arg[2..].to_string()];
+            parts.extend(args[index + 1..].iter().cloned());
+            let payload = parts.join(" ");
+            if payload.trim().is_empty() {
+                return Ok(None);
+            }
+            if !has_strip_quotes_flag {
+                prefix.push(OsString::from("/S"));
+            }
+            prefix.push(OsString::from(&arg[..2]));
+            let raw_arg = opensui_sandbox::format_windows_cmd_raw_arg(&payload)
+                .map_err(|err| err.to_string())?;
+            return Ok(Some((prefix, raw_arg)));
+        }
+        prefix.push(OsString::from(arg));
+    }
+    Ok(None)
 }
 
 struct SpawnedProcess {
@@ -1157,9 +1202,30 @@ async fn spawn_sandboxed_command(
     redaction: &RedactionRegistry,
 ) -> Result<SpawnedProcess, String> {
     let plan = build_spawn_plan(command, context, redaction).await?;
-    let mut process = Command::new(&plan.program);
+    let mut process = {
+        #[cfg(windows)]
+        {
+            if let Some(raw_arg) = &plan.raw_windows_arg {
+                use std::os::windows::process::CommandExt;
+                let mut std_cmd = std::process::Command::new(&plan.program);
+                std_cmd.args(&plan.args);
+                std_cmd.raw_arg(raw_arg);
+                Command::from(std_cmd)
+            } else {
+                let mut cmd = Command::new(&plan.program);
+                cmd.args(&plan.args);
+                cmd
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = &plan.raw_windows_arg;
+            let mut cmd = Command::new(&plan.program);
+            cmd.args(&plan.args);
+            cmd
+        }
+    };
     process
-        .args(&plan.args)
         .current_dir(&plan.cwd)
         .env_clear()
         .envs(&plan.env)
@@ -1176,13 +1242,7 @@ async fn spawn_sandboxed_command(
         )
     })?;
     #[cfg(windows)]
-    let windows_job = {
-        let job = opensui_sandbox::WindowsJobGuard::create_kill_on_close();
-        if let Some(guard) = job.as_ref() {
-            let _ = guard.assign_child(&child);
-        }
-        job
-    };
+    let windows_job = opensui_sandbox::WindowsJobGuard::attach_child(&child);
     Ok(SpawnedProcess {
         child,
         #[cfg(windows)]
@@ -1273,9 +1333,18 @@ async fn build_spawn_plan(
                 .unwrap_or_else(|| PathBuf::from(&command.program));
             #[cfg(not(windows))]
             let program = PathBuf::from(&command.program);
+            #[cfg(windows)]
+            let (args, raw_windows_arg) =
+                match split_windows_cmd_raw_args(&command.program, &command.args)? {
+                    Some((prefix_args, raw_arg)) => (prefix_args, Some(raw_arg)),
+                    None => (command.args.iter().map(OsString::from).collect(), None),
+                };
+            #[cfg(not(windows))]
+            let (args, raw_windows_arg) = (command.args.iter().map(OsString::from).collect(), None);
             Ok(SpawnPlan {
                 program,
-                args: command.args.iter().map(OsString::from).collect(),
+                args,
+                raw_windows_arg,
                 cwd: execution_cwd.clone(),
                 env: full_env,
                 env_file: None,
@@ -1369,6 +1438,7 @@ async fn build_tier1_plan(
             .path
             .ok_or_else(|| "bwrap probe did not return an executable path".to_string())?,
         args,
+        raw_windows_arg: None,
         cwd: execution_cwd.clone(),
         env,
         env_file: None,
@@ -1448,6 +1518,7 @@ async fn build_tier2_plan(
     Ok(SpawnPlan {
         program: runtime_path.clone(),
         args,
+        raw_windows_arg: None,
         cwd: execution_cwd,
         env: safe_inherited_env(),
         env_file,
@@ -1798,7 +1869,7 @@ fn shell_payload(command: &str, args: &[String]) -> Result<Option<ShellPayload>,
         while index < args.len() {
             let arg = &args[index];
             let lower = arg.to_ascii_lowercase();
-            if matches!(lower.as_str(), "-e" | "-ec" | "-enc")
+            if matches!(lower.as_str(), "-e" | "-en" | "-ec" | "-enc")
                 || is_powershell_flag_prefix(&lower, "-encodedcommand", 3)
             {
                 return Err(
@@ -1958,6 +2029,9 @@ fn shell_script_commands(
     // pipelines. Any expansion or redirection is outside that strict model.
     if script.contains('$') || script.contains('`') {
         return Err("shell payload contains expansion or command substitution".into());
+    }
+    if is_windows_shell && script.contains('%') {
+        return Err("Windows shell payload contains environment expansion".into());
     }
     if script.contains('<') || script.contains('>') {
         return Err("shell payload contains redirection".into());
@@ -3395,12 +3469,12 @@ fn is_execution_control_path(workspace: &Path, path: &Path) -> bool {
             _ => None,
         })
         .collect();
-    components.len() >= 2
-        && components.first().map(String::as_str) == Some(".git")
-        && matches!(
-            components.get(1).map(String::as_str),
-            Some("hooks") | Some("config")
-        )
+    if let Some(git_pos) = components.iter().position(|part| part == ".git") {
+        return components[git_pos + 1..]
+            .iter()
+            .any(|part| matches!(part.as_str(), "hooks" | "config" | "config.worktree"));
+    }
+    false
 }
 
 #[derive(Clone)]
@@ -4252,7 +4326,10 @@ for line in sys.stdin:
                 vec!["/c", "del", "/f", "/q", "C:/Users/Administrator/secret.txt"],
             ),
             ("powershell.exe", vec!["-EncodedCommand", "ZQBjaABvAA=="]),
+            ("powershell.exe", vec!["-en", "ZQBjaABvAA=="]),
+            ("powershell", vec!["-Command", "rm -Recurse -Force C:\\"]),
             ("cmd.exe", vec!["/c", "r^m^d^i^r /s /q C:\\"]),
+            ("cmd.exe", vec!["/c", "rmdir /s /q %HOMEDRIVE%%HOMEPATH%"]),
         ] {
             let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
             assert!(
@@ -4370,5 +4447,79 @@ for line in sys.stdin:
         let root = tmp.path().join("workspace");
         std::fs::create_dir_all(&root).unwrap();
         assert!(resolve_workspace_path(&root, Path::new("/definitely/outside"), false).is_err());
+    }
+
+    #[test]
+    fn execution_control_paths_cover_nested_git_hooks_and_config() {
+        let workspace = Path::new("/workspace");
+        assert!(is_execution_control_path(
+            workspace,
+            Path::new("/workspace/.git/hooks/pre-commit")
+        ));
+        assert!(is_execution_control_path(
+            workspace,
+            Path::new("/workspace/.git/config")
+        ));
+        assert!(is_execution_control_path(
+            workspace,
+            Path::new("/workspace/.git/modules/sub/hooks/post-checkout")
+        ));
+        assert!(is_execution_control_path(
+            workspace,
+            Path::new("/workspace/.git/worktrees/wt/config")
+        ));
+        assert!(is_execution_control_path(
+            workspace,
+            Path::new("/workspace/.git/worktrees/wt/config.worktree")
+        ));
+        assert!(is_execution_control_path(
+            workspace,
+            Path::new("/workspace/vendor/sub/.git/hooks/post-merge")
+        ));
+        assert!(!is_execution_control_path(
+            workspace,
+            Path::new("/workspace/src/config/hooks.rs")
+        ));
+        assert!(!is_execution_control_path(
+            workspace,
+            Path::new("/workspace/.git/HEAD")
+        ));
+    }
+
+    #[test]
+    fn split_windows_cmd_raw_args_preserves_inner_quotes_and_rejects_newlines() {
+        let (prefix, raw) = split_windows_cmd_raw_args(
+            "cmd.exe",
+            &["/c".to_string(), "echo \"hello world\"".to_string()],
+        )
+        .unwrap()
+        .expect("cmd /c should produce a raw_arg plan");
+        assert_eq!(prefix, vec![OsString::from("/S"), OsString::from("/c")]);
+        assert_eq!(raw, "\"echo \"hello world\"\"");
+
+        let (prefix_with_s, raw_attached) = split_windows_cmd_raw_args(
+            r"C:\Windows\System32\cmd.exe",
+            &["/D".to_string(), "/S".to_string(), "/Cecho ok".to_string()],
+        )
+        .unwrap()
+        .expect("attached /C payload should produce a raw_arg plan");
+        assert_eq!(
+            prefix_with_s,
+            vec![
+                OsString::from("/D"),
+                OsString::from("/S"),
+                OsString::from("/C")
+            ]
+        );
+        assert_eq!(raw_attached, "\"echo ok\"");
+
+        assert!(split_windows_cmd_raw_args(
+            "cmd",
+            &["/c".to_string(), "echo ok\r\nwhoami".to_string()]
+        )
+        .is_err());
+        assert!(split_windows_cmd_raw_args("git", &["status".to_string()])
+            .unwrap()
+            .is_none());
     }
 }

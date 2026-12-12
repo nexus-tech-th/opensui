@@ -30,8 +30,7 @@ pub(crate) struct ShellCommandInvocation {
 
 /// Validate and wrap a Windows `cmd.exe /D /S /C` command line in outer double quotes
 /// without MSVC `CommandLineToArgvW` backslash-escaping inner quotes.
-#[cfg(any(windows, test))]
-pub(crate) fn format_windows_cmd_raw_arg(command: &str) -> SandboxResult<String> {
+pub fn format_windows_cmd_raw_arg(command: &str) -> SandboxResult<String> {
     if command.contains(['\0', '\r', '\n']) {
         return Err(SandboxError::InvalidSpec(
             "Windows cmd.exe shell command must not contain NUL, CR, or LF characters".to_string(),

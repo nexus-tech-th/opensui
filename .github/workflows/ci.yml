@@ -516,6 +516,7 @@ jobs:
       - deps
       - workflow-lint
       - docker
+      - cross-platform
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -530,10 +531,12 @@ jobs:
         shell: bash
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
+          SKIP_CROSS_PLATFORM: ${{ inputs.skip-cross-platform == true }}
         run: |
           set -euo pipefail
           printf '%s\n' "$NEEDS_JSON" | jq .
-          if printf '%s\n' "$NEEDS_JSON" | jq -e 'to_entries | all(.value.result == "success")' >/dev/null; then
+          if printf '%s\n' "$NEEDS_JSON" | jq -e --arg skip_cross "$SKIP_CROSS_PLATFORM" \
+            'to_entries | all(.value.result == "success" or ($skip_cross == "true" and .key == "cross-platform" and .value.result == "skipped"))' >/dev/null; then
             echo 'All required CI jobs succeeded.'
           else
             echo 'One or more required CI jobs did not succeed.' >&2

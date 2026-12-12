@@ -15,13 +15,7 @@ pub(crate) struct ProcessGroupSupervisor {
 impl ProcessGroupSupervisor {
     pub(crate) fn new(child: Child) -> Self {
         #[cfg(windows)]
-        let windows_job = {
-            let job = opensui_sandbox::WindowsJobGuard::create_kill_on_close();
-            if let Some(guard) = job.as_ref() {
-                let _ = guard.assign_child(&child);
-            }
-            job
-        };
+        let windows_job = opensui_sandbox::WindowsJobGuard::attach_child(&child);
         Self {
             child: Some(child),
             #[cfg(windows)]
@@ -73,15 +67,10 @@ impl ProcessGroupSupervisor {
         }
         #[cfg(windows)]
         {
-            let job_killed = self
-                .windows_job
-                .as_ref()
-                .is_some_and(|job| job.terminate(1));
-            if !job_killed {
-                if let Some(pid) = self.child.as_ref().and_then(Child::id) {
-                    let _ = opensui_sandbox::terminate_windows_process_tree(pid);
-                }
-            }
+            let _ = opensui_sandbox::terminate_windows_child_tree(
+                self.windows_job.as_ref(),
+                self.child.as_ref().and_then(Child::id),
+            );
         }
     }
 }
