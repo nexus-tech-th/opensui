@@ -1041,7 +1041,17 @@ function pairingOutcomePayload(outcome: ConnectPairingOutcomeDto): Record<string
 }
 
 function reduceRecoveredPairingOutcome(state: WorkspaceState, outcome: ConnectPairingOutcomeDto): WorkspaceState {
-  if (outcome.status === 'cancelled' && state.activePairing?.offer.session_id === outcome.session_id) {
+  const active = state.activePairing;
+  if (
+    active
+    && active.offer.session_id === outcome.session_id
+    && typeof active.sessionGeneration === 'number'
+    && typeof outcome.session_generation === 'number'
+    && outcome.session_generation < active.sessionGeneration
+  ) {
+    return state;
+  }
+  if (outcome.status === 'cancelled' && active?.offer.session_id === outcome.session_id) {
     return workspaceReducer(state, { type: 'end-pairing', reason: 'cancelled', deviceId: outcome.device_id ?? null });
   }
   if (outcome.status === 'expired' && state.activePairing?.offer.session_id === outcome.session_id) {

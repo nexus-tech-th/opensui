@@ -2228,7 +2228,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         return true;
       }
       try {
-        const result = await api.cancelConnectPairing(sessionId);
+        const result = await api.cancelConnectPairing(sessionId, active.sessionGeneration);
         if (result.enrollment_committed === true || result.status === 'enrolled') {
           notify(result.message ?? 'Device enrollment already committed; revoke the device instead.', 'error');
           await refreshConnectDevices({ background: true }).catch(() => stateRef.current.connectDevices);
@@ -2244,6 +2244,20 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           notify(result.message ?? `That pairing session already ended as ${result.status}.`, 'info');
           return true;
         }
+        if (
+          result.status === 'stale_generation'
+          || result.stale_generation === true
+          || result.cancelled === false
+        ) {
+          notify(
+            result.message ?? 'A newer pairing retry superseded that attempt; refreshing pairing status.',
+            'info',
+          );
+          await reconcilePairingOutcome(sessionId).catch(() =>
+            refreshConnectDevices({ background: true }).catch(() => stateRef.current.connectDevices),
+          );
+          return false;
+        }
         dispatch({ type: 'end-pairing', reason: 'cancelled' });
         notify('Pairing cancelled. That QR and short code can no longer be used.', 'success');
         return true;
@@ -2252,7 +2266,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         return false;
       }
     });
-  }, [fail, notify, refreshConnectDevices, runExclusive]);
+  }, [fail, notify, reconcilePairingOutcome, refreshConnectDevices, runExclusive]);
 
   const revokeDevice = useCallback(
     async (deviceId: string) =>

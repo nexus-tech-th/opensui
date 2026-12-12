@@ -35,6 +35,8 @@ pub enum ConnectError {
     PairingApprovalRequired,
     #[error("pairing session not found")]
     PairingNotFound,
+    #[error("active pairing actor limit exceeded")]
+    PairingActorCapacityExceeded,
     #[error("host-approved SAS does not match the Noise transcript SAS")]
     PairingSasMismatch,
     #[error("device pairing acknowledgement failed: {0}")]

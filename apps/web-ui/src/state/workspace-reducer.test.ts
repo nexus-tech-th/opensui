@@ -248,4 +248,37 @@ describe('device pairing causal reducer ordering', () => {
     });
     expect(state.pairingEnd?.postCommitStage).toBe('ready');
   });
+
+  it('ignores stale-generation recovered pairing outcomes while active pairing is on a newer generation', () => {
+    let state = workspaceReducer(createInitialWorkspaceState(), {
+      type: 'start-pairing',
+      pairing: { ...offer, session_generation: 2 },
+      baselineDeviceIds: [],
+    });
+    expect(state.activePairing?.sessionGeneration).toBe(2);
+
+    state = workspaceReducer(state, {
+      type: 'pairing-outcome',
+      outcome: {
+        session_id: 'sess_pair',
+        session_generation: 1,
+        status: 'cancelled',
+        resolved_at: new Date().toISOString(),
+      },
+    });
+    expect(state.activePairing?.sessionGeneration).toBe(2);
+    expect(state.pairingEnd).toBeNull();
+
+    state = workspaceReducer(state, {
+      type: 'pairing-outcome',
+      outcome: {
+        session_id: 'sess_pair',
+        session_generation: 1,
+        status: 'expired',
+        resolved_at: new Date().toISOString(),
+      },
+    });
+    expect(state.activePairing?.sessionGeneration).toBe(2);
+    expect(state.pairingEnd).toBeNull();
+  });
 });

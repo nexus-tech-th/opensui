@@ -2508,75 +2508,77 @@ async fn resolve_attention(
 
     let mut action_resolution = None;
     let mut resolution_thread_id = None;
-    let (item, pairing_siblings) = if let Some(linked_action) = linked_action {
-        let decision = attention_channel_decision(&payload);
-        let choice = payload.get("choice").and_then(Value::as_str);
-        let mut selected_project_id = payload
-            .get("selected_project_id")
-            .and_then(Value::as_str)
-            .or_else(|| payload.get("project_id").and_then(Value::as_str))
-            .map(str::to_string)
-            .or_else(|| {
-                choice
-                    .filter(|choice| {
-                        linked_action
-                            .candidate_project_ids
-                            .iter()
-                            .any(|candidate| candidate == choice)
-                    })
-                    .map(str::to_string)
-            });
-        if selected_project_id.is_none() {
-            if let Some(choice) = choice {
-                for candidate in &linked_action.candidate_project_ids {
-                    let Ok(project) = state.engine.db().get_project(candidate).await else {
-                        continue;
-                    };
-                    let display = format!("{} ({})", project.name, project.slug);
-                    if choice == display
-                        || choice == project.name
-                        || choice == project.slug
-                        || choice == project.id
-                    {
-                        selected_project_id = Some(candidate.clone());
-                        break;
+    let (item, pairing_siblings, handled_by_pairing_actor) =
+        if let Some(linked_action) = linked_action {
+            let decision = attention_channel_decision(&payload);
+            let choice = payload.get("choice").and_then(Value::as_str);
+            let mut selected_project_id = payload
+                .get("selected_project_id")
+                .and_then(Value::as_str)
+                .or_else(|| payload.get("project_id").and_then(Value::as_str))
+                .map(str::to_string)
+                .or_else(|| {
+                    choice
+                        .filter(|choice| {
+                            linked_action
+                                .candidate_project_ids
+                                .iter()
+                                .any(|candidate| candidate == choice)
+                        })
+                        .map(str::to_string)
+                });
+            if selected_project_id.is_none() {
+                if let Some(choice) = choice {
+                    for candidate in &linked_action.candidate_project_ids {
+                        let Ok(project) = state.engine.db().get_project(candidate).await else {
+                            continue;
+                        };
+                        let display = format!("{} ({})", project.name, project.slug);
+                        if choice == display
+                            || choice == project.name
+                            || choice == project.slug
+                            || choice == project.id
+                        {
+                            selected_project_id = Some(candidate.clone());
+                            break;
+                        }
                     }
                 }
             }
-        }
-        let outcome = state
-            .engine
-            .clone()
-            .resolve_attention_item_unified(
-                &attention_id,
-                &decision,
-                selected_project_id.as_deref(),
-                "opensui-owner",
-            )
-            .await
-            .map_err(|e| api_err(&state, e))?;
-        resolution_thread_id = outcome.thread_id.clone();
-        action_resolution = Some(json!({
-            "action": outcome.action,
-            "already_resolved": outcome.already_resolved,
-            "thread_id": outcome.thread_id,
-        }));
-        (
-            state
+            let outcome = state
                 .engine
-                .db()
-                .get_attention_item(&attention_id)
+                .clone()
+                .resolve_attention_item_unified(
+                    &attention_id,
+                    &decision,
+                    selected_project_id.as_deref(),
+                    "opensui-owner",
+                )
                 .await
-                .map_err(|e| api_err(&state, e))?,
-            Vec::new(),
-        )
-    } else {
-        if existing_kind == Some(AttentionKind::DevicePairing) {
-            state
+                .map_err(|e| api_err(&state, e))?;
+            resolution_thread_id = outcome.thread_id.clone();
+            action_resolution = Some(json!({
+                "action": outcome.action,
+                "already_resolved": outcome.already_resolved,
+                "thread_id": outcome.thread_id,
+            }));
+            (
+                state
+                    .engine
+                    .db()
+                    .get_attention_item(&attention_id)
+                    .await
+                    .map_err(|e| api_err(&state, e))?,
+                Vec::new(),
+                false,
+            )
+        } else if existing_kind == Some(AttentionKind::DevicePairing) {
+            let (item, siblings) = state
                 .engine
                 .resolve_device_pairing_attention(&attention_id, redacted.clone())
                 .await
-                .map_err(|e| api_err(&state, e))?
+                .map_err(|e| api_err(&state, e))?;
+            (item, siblings, true)
         } else {
             (
                 state
@@ -2586,10 +2588,12 @@ async fn resolve_attention(
                     .await
                     .map_err(|e| api_err(&state, e))?,
                 Vec::new(),
+                false,
             )
-        }
-    };
-    state.engine.invalidate_pairing_session_if_rejected(&item);
+        };
+    if !handled_by_pairing_actor {
+        state.engine.invalidate_pairing_session_if_rejected(&item);
+    }
     let audit_thread_id = item.thread_id.clone().or(resolution_thread_id.clone());
     let _ = state
         .engine
@@ -2605,37 +2609,43 @@ async fn resolve_attention(
             redacted,
         )
         .await;
-    state.engine.broadcast_ws(WsServerEvent::AttentionResolved {
-        attention_id: attention_id.clone(),
-        item: Some(item.clone()),
-    });
-    for sibling in pairing_siblings {
+    if !handled_by_pairing_actor {
         state.engine.broadcast_ws(WsServerEvent::AttentionResolved {
-            attention_id: sibling.id.clone(),
-            item: Some(sibling),
+            attention_id: attention_id.clone(),
+            item: Some(item.clone()),
         });
-    }
-    if item.kind == AttentionKind::DevicePairing {
-        if let Some(session_id) = pairing_session_id.as_deref() {
-            match item
-                .resolution_payload
-                .as_ref()
-                .and_then(|payload| payload.get("choice"))
-                .and_then(Value::as_str)
-            {
-                Some("Approve pairing") => {
-                    state
-                        .engine
-                        .end_open_pairing_siblings(session_id, Some(&item.id), "paired_elsewhere")
-                        .await;
+        for sibling in pairing_siblings {
+            state.engine.broadcast_ws(WsServerEvent::AttentionResolved {
+                attention_id: sibling.id.clone(),
+                item: Some(sibling),
+            });
+        }
+        if item.kind == AttentionKind::DevicePairing {
+            if let Some(session_id) = pairing_session_id.as_deref() {
+                match item
+                    .resolution_payload
+                    .as_ref()
+                    .and_then(|payload| payload.get("choice"))
+                    .and_then(Value::as_str)
+                {
+                    Some("Approve pairing") => {
+                        state
+                            .engine
+                            .end_open_pairing_siblings(
+                                session_id,
+                                Some(&item.id),
+                                "paired_elsewhere",
+                            )
+                            .await;
+                    }
+                    Some("Reject pairing") => {
+                        state
+                            .engine
+                            .end_open_pairing_siblings(session_id, Some(&item.id), "rejected")
+                            .await;
+                    }
+                    _ => {}
                 }
-                Some("Reject pairing") => {
-                    state
-                        .engine
-                        .end_open_pairing_siblings(session_id, Some(&item.id), "rejected")
-                        .await;
-                }
-                _ => {}
             }
         }
     }
@@ -4566,6 +4576,8 @@ fn api_err(state: &AppState, err: impl std::fmt::Display) -> (StatusCode, String
         || lower.contains("unique constraint")
     {
         StatusCode::CONFLICT
+    } else if lower.contains("active pairing actor limit exceeded") {
+        StatusCode::SERVICE_UNAVAILABLE
     } else if lower.contains("device pairing acknowledgement") && lower.contains("signature") {
         StatusCode::FORBIDDEN
     } else if lower.contains("device pairing acknowledgement")

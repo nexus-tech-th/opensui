@@ -41,7 +41,8 @@ CREATE TABLE IF NOT EXISTS connect_pairing_cancellations (
   cause TEXT,
   cancelled_at TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-  PRIMARY KEY (pairing_session_id, session_generation)
+  PRIMARY KEY (pairing_session_id, session_generation),
+  FOREIGN KEY (pairing_session_id) REFERENCES connect_pairing_sessions(id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS connect_pairing_outcomes (
@@ -62,7 +63,8 @@ CREATE TABLE IF NOT EXISTS connect_pairing_outcomes (
   resolved_at TEXT,
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
   updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-  PRIMARY KEY (pairing_session_id, session_generation)
+  PRIMARY KEY (pairing_session_id, session_generation),
+  FOREIGN KEY (pairing_session_id) REFERENCES connect_pairing_sessions(id) ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS idx_connect_pairing_outcomes_attention
@@ -82,5 +84,6 @@ CREATE TABLE IF NOT EXISTS connect_pairing_acknowledgements (
   verified_at TEXT NOT NULL,
   ready_at TEXT,
   ready_connect_session_id TEXT,
-  PRIMARY KEY (pairing_session_id, session_generation)
+  PRIMARY KEY (pairing_session_id, session_generation),
+  FOREIGN KEY (pairing_session_id) REFERENCES connect_pairing_sessions(id) ON DELETE CASCADE
 );

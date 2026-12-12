@@ -11,10 +11,11 @@ use uuid::Uuid;
 
 use crate::error::{ConnectError, ConnectResult};
 use crate::identity::IdentityKeypair;
+use crate::noise::PairingPsk;
 use crate::pairing::{
     DevicePairingAckV1, GenerationCancelMemoryOutcome, LocalTofuEnrollmentInput, PairingEngine,
     PairingPostCommitStage, PairingSessionStatus, RemoteNoiseEnrollment,
-    RemoteNoiseEnrollmentInput,
+    RemoteNoiseEnrollmentInput, MAX_PAIRING_ATTEMPTS,
 };
 use crate::repo::{
     ConnectDeviceRecord, ConnectPairingCancellation, ConnectPairingCancellationStatus,
@@ -31,6 +32,7 @@ pub struct PairingActorConfig {
     pub channel_capacity: usize,
     pub post_commit_grace: Duration,
     pub idle_ttl_fallback: Duration,
+    pub max_active_actors: usize,
 }
 
 impl Default for PairingActorConfig {
@@ -39,6 +41,7 @@ impl Default for PairingActorConfig {
             channel_capacity: 64,
             post_commit_grace: Duration::from_secs(30),
             idle_ttl_fallback: Duration::from_secs(15 * 60),
+            max_active_actors: 256,
         }
     }
 }
@@ -132,6 +135,12 @@ pub struct PairingScanAttemptResult {
 }
 
 #[derive(Clone, Debug)]
+pub struct PreAuthAttemptReservation {
+    pub session_generation: u64,
+    pub psk: PairingPsk,
+}
+
+#[derive(Clone, Debug)]
 pub struct RaisePairingAttentionParams {
     pub agent_id: String,
     pub thread_id: Option<String>,
@@ -193,9 +202,26 @@ enum ActorCommand {
         params: RegisterPairingActorSession,
         reply: oneshot::Sender<ConnectResult<u64>>,
     },
+    BeginPreAuthAttempt {
+        header: PairingCommandHeader,
+        reply: oneshot::Sender<ConnectResult<PairingActorOutcome<PreAuthAttemptReservation>>>,
+    },
+    RecordFailedScanAttempt {
+        header: PairingCommandHeader,
+        reply: oneshot::Sender<ConnectResult<PairingActorOutcome<PairingScanAttemptResult>>>,
+    },
+    MarkAttemptAuthenticated {
+        header: PairingCommandHeader,
+        reply: oneshot::Sender<ConnectResult<PairingActorOutcome<u64>>>,
+    },
     RecordScanAttempt {
         header: PairingCommandHeader,
         reply: oneshot::Sender<ConnectResult<PairingActorOutcome<PairingScanAttemptResult>>>,
+    },
+    RejectSession {
+        header: PairingCommandHeader,
+        attention_id: Option<String>,
+        reply: oneshot::Sender<ConnectResult<PairingActorOutcome<bool>>>,
     },
     AdvanceGeneration {
         header: PairingCommandHeader,
@@ -273,13 +299,38 @@ struct ActorHandle {
     tx: mpsc::Sender<ActorCommand>,
 }
 
-struct LiveTaskDropGuard {
-    counter: Arc<AtomicUsize>,
+enum ActorSlot {
+    Running(ActorHandle),
+    Draining {
+        actor_id: u64,
+        done: watch::Receiver<bool>,
+    },
 }
 
-impl Drop for LiveTaskDropGuard {
+struct ActorExitCleanupGuard {
+    session_id: String,
+    actor_id: u64,
+    actors: Arc<Mutex<HashMap<String, ActorSlot>>>,
+    done_tx: watch::Sender<bool>,
+    live_tasks: Arc<AtomicUsize>,
+}
+
+impl Drop for ActorExitCleanupGuard {
     fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::AcqRel);
+        {
+            let mut guard = self.actors.lock().expect("pairing actors map lock");
+            if let Some(entry) = guard.get(&self.session_id) {
+                let is_mine = match entry {
+                    ActorSlot::Running(h) => h.actor_id == self.actor_id,
+                    ActorSlot::Draining { actor_id, .. } => *actor_id == self.actor_id,
+                };
+                if is_mine {
+                    guard.remove(&self.session_id);
+                }
+            }
+        }
+        let _ = self.done_tx.send(true);
+        self.live_tasks.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -289,7 +340,7 @@ pub struct PairingActorRegistry {
     repo: ConnectRepository,
     config: PairingActorConfig,
     event_sink: Option<PairingEventSink>,
-    actors: Arc<Mutex<HashMap<String, ActorHandle>>>,
+    actors: Arc<Mutex<HashMap<String, ActorSlot>>>,
     next_actor_id: AtomicU64,
     live_tasks: Arc<AtomicUsize>,
     shutdown_tx: watch::Sender<bool>,
@@ -350,28 +401,85 @@ impl PairingActorRegistry {
         self.live_task_count()
     }
 
-    fn get_or_spawn_actor(&self, session_id: &str) -> ActorHandle {
-        if *self.shutdown_tx.borrow() {
-            return self.spawn_actor(session_id);
+    async fn session_exists(&self, session_id: &str) -> ConnectResult<bool> {
+        if self.pairing_engine.session_exists(session_id) {
+            return Ok(true);
         }
-        let mut guard = self.actors.lock().expect("pairing actors map lock");
-        if let Some(existing) = guard.get(session_id) {
-            if !existing.tx.is_closed() {
-                return existing.clone();
-            }
-            guard.remove(session_id);
-        }
-        self.create_and_spawn_locked(&mut guard, session_id)
+        self.repo.pairing_session_exists(session_id).await
     }
 
-    fn spawn_actor(&self, session_id: &str) -> ActorHandle {
-        let mut guard = self.actors.lock().expect("pairing actors map lock");
-        self.create_and_spawn_locked(&mut guard, session_id)
+    async fn get_or_spawn_actor(
+        &self,
+        session_id: &str,
+        allow_missing: bool,
+    ) -> ConnectResult<ActorHandle> {
+        loop {
+            if *self.shutdown_tx.borrow() {
+                return Err(ConnectError::InvalidInput(
+                    "pairing actor shut down before completing command".to_string(),
+                ));
+            }
+            let wait_done = {
+                let mut guard = self.actors.lock().expect("pairing actors map lock");
+                match guard.get(session_id) {
+                    Some(ActorSlot::Running(existing)) if !existing.tx.is_closed() => {
+                        return Ok(existing.clone());
+                    }
+                    Some(ActorSlot::Running(_)) => {
+                        guard.remove(session_id);
+                        None
+                    }
+                    Some(ActorSlot::Draining { done, .. }) => Some(done.clone()),
+                    None => None,
+                }
+            };
+            if let Some(mut done) = wait_done {
+                let _ = done.wait_for(|finished| *finished).await;
+                continue;
+            }
+            if !allow_missing && !self.session_exists(session_id).await? {
+                return Err(ConnectError::PairingNotFound);
+            }
+            let next_step = {
+                let mut guard = self.actors.lock().expect("pairing actors map lock");
+                if *self.shutdown_tx.borrow() {
+                    return Err(ConnectError::InvalidInput(
+                        "pairing actor shut down before completing command".to_string(),
+                    ));
+                }
+                let draining_done = match guard.get(session_id) {
+                    Some(ActorSlot::Running(existing)) if !existing.tx.is_closed() => {
+                        Some(Ok(existing.clone()))
+                    }
+                    Some(ActorSlot::Running(_)) => {
+                        guard.remove(session_id);
+                        None
+                    }
+                    Some(ActorSlot::Draining { done, .. }) => Some(Err(done.clone())),
+                    None => None,
+                };
+                match draining_done {
+                    Some(step) => step,
+                    None => {
+                        if guard.len() >= self.config.max_active_actors.max(1) {
+                            return Err(ConnectError::PairingActorCapacityExceeded);
+                        }
+                        Ok(self.create_and_spawn_locked(&mut guard, session_id))
+                    }
+                }
+            };
+            match next_step {
+                Ok(handle) => return Ok(handle),
+                Err(mut done) => {
+                    let _ = done.wait_for(|finished| *finished).await;
+                }
+            }
+        }
     }
 
     fn create_and_spawn_locked(
         &self,
-        guard: &mut HashMap<String, ActorHandle>,
+        guard: &mut HashMap<String, ActorSlot>,
         session_id: &str,
     ) -> ActorHandle {
         let actor_id = self.next_actor_id.fetch_add(1, Ordering::Relaxed);
@@ -380,7 +488,7 @@ impl PairingActorRegistry {
             actor_id,
             tx: tx.clone(),
         };
-        guard.insert(session_id.to_string(), handle.clone());
+        guard.insert(session_id.to_string(), ActorSlot::Running(handle.clone()));
 
         let session_id_owned = session_id.to_string();
         let pairing_engine = Arc::clone(&self.pairing_engine);
@@ -393,8 +501,13 @@ impl PairingActorRegistry {
         live_tasks.fetch_add(1, Ordering::AcqRel);
 
         tokio::spawn(async move {
-            let _drop_guard = LiveTaskDropGuard {
-                counter: live_tasks,
+            let (done_tx, done_rx) = watch::channel(false);
+            let _exit_guard = ActorExitCleanupGuard {
+                session_id: session_id_owned.clone(),
+                actor_id,
+                actors: Arc::clone(&actors),
+                done_tx,
+                live_tasks,
             };
             let actor = PairingSessionActor {
                 session_id: session_id_owned,
@@ -407,7 +520,7 @@ impl PairingActorRegistry {
                 shutdown_rx,
                 state: ActorRuntimeState::default(),
             };
-            actor.run(rx).await;
+            actor.run(rx, done_rx).await;
         });
 
         handle
@@ -418,13 +531,22 @@ impl PairingActorRegistry {
         session_id: &str,
         make_cmd: impl Fn(oneshot::Sender<ConnectResult<R>>) -> ActorCommand,
     ) -> ConnectResult<R> {
+        self.call_inner(session_id, false, make_cmd).await
+    }
+
+    async fn call_inner<R>(
+        &self,
+        session_id: &str,
+        allow_missing: bool,
+        make_cmd: impl Fn(oneshot::Sender<ConnectResult<R>>) -> ActorCommand,
+    ) -> ConnectResult<R> {
         if session_id.trim().is_empty() || session_id.len() > 128 {
             return Err(ConnectError::InvalidInput(
                 "pairing session id must be 1..128 characters".into(),
             ));
         }
-        for _ in 0..3 {
-            let handle = self.get_or_spawn_actor(session_id);
+        for _ in 0..8 {
+            let handle = self.get_or_spawn_actor(session_id, allow_missing).await?;
             let (tx, rx) = oneshot::channel();
             if handle.tx.send(make_cmd(tx)).await.is_err() {
                 continue;
@@ -445,9 +567,66 @@ impl PairingActorRegistry {
         header: PairingCommandHeader,
         params: RegisterPairingActorSession,
     ) -> ConnectResult<u64> {
-        self.call(session_id, move |reply| ActorCommand::RegisterSession {
+        self.call_inner(session_id, true, move |reply| {
+            ActorCommand::RegisterSession {
+                header: header.clone(),
+                params: params.clone(),
+                reply,
+            }
+        })
+        .await
+    }
+
+    pub async fn begin_pre_auth_attempt(
+        &self,
+        session_id: &str,
+        header: PairingCommandHeader,
+    ) -> ConnectResult<PairingActorOutcome<PreAuthAttemptReservation>> {
+        self.call(session_id, move |reply| ActorCommand::BeginPreAuthAttempt {
             header: header.clone(),
-            params: params.clone(),
+            reply,
+        })
+        .await
+    }
+
+    pub async fn record_failed_scan_attempt(
+        &self,
+        session_id: &str,
+        header: PairingCommandHeader,
+    ) -> ConnectResult<PairingActorOutcome<PairingScanAttemptResult>> {
+        self.call(session_id, move |reply| {
+            ActorCommand::RecordFailedScanAttempt {
+                header: header.clone(),
+                reply,
+            }
+        })
+        .await
+    }
+
+    pub async fn mark_pairing_attempt_authenticated(
+        &self,
+        session_id: &str,
+        header: PairingCommandHeader,
+    ) -> ConnectResult<PairingActorOutcome<u64>> {
+        self.call(session_id, move |reply| {
+            ActorCommand::MarkAttemptAuthenticated {
+                header: header.clone(),
+                reply,
+            }
+        })
+        .await
+    }
+
+    pub async fn reject_session(
+        &self,
+        session_id: &str,
+        header: PairingCommandHeader,
+        attention_id: Option<&str>,
+    ) -> ConnectResult<PairingActorOutcome<bool>> {
+        let attention_id = attention_id.map(str::to_string);
+        self.call(session_id, move |reply| ActorCommand::RejectSession {
+            header: header.clone(),
+            attention_id: attention_id.clone(),
             reply,
         })
         .await
@@ -649,6 +828,7 @@ impl PairingActorRegistry {
 #[derive(Debug, Default)]
 struct ActorRuntimeState {
     hydrated: bool,
+    not_found: bool,
     session_generation: u64,
     active_attempt_correlation: Option<String>,
     winning_attention_id: Option<String>,
@@ -675,7 +855,8 @@ impl ActorRuntimeState {
     }
 
     fn should_exit_immediately(&self) -> bool {
-        self.terminal_status.is_some()
+        self.not_found
+            || self.terminal_status.is_some()
             || self.post_commit_stage == Some(PairingPostCommitStage::Ready)
     }
 
@@ -698,7 +879,7 @@ struct PairingSessionActor {
     repo: ConnectRepository,
     config: PairingActorConfig,
     event_sink: Option<PairingEventSink>,
-    actors: Arc<Mutex<HashMap<String, ActorHandle>>>,
+    actors: Arc<Mutex<HashMap<String, ActorSlot>>>,
     shutdown_rx: watch::Receiver<bool>,
     state: ActorRuntimeState,
 }
@@ -711,10 +892,16 @@ impl PairingSessionActor {
     }
 
     async fn ensure_hydrated(&mut self) -> ConnectResult<()> {
+        self.ensure_hydrated_inner(false).await
+    }
+
+    async fn ensure_hydrated_inner(&mut self, allow_unregistered: bool) -> ConnectResult<()> {
         if self.state.hydrated {
             return Ok(());
         }
+        let mut found = false;
         if let Ok(snap) = self.pairing_engine.snapshot(&self.session_id) {
+            found = true;
             self.state.session_generation = snap.session_generation.max(1);
             self.state.expires_at.get_or_insert(snap.expires_at);
             self.state.winning_attention_id = self
@@ -736,11 +923,13 @@ impl PairingSessionActor {
                 }
             }
         }
-        if let Some(db_gen) = self
+        if let Some((db_gen, db_expires_at)) = self
             .repo
-            .load_pairing_session_generation(&self.session_id)
+            .load_pairing_session_state(&self.session_id)
             .await?
         {
+            found = true;
+            self.state.expires_at.get_or_insert(db_expires_at);
             if db_gen > self.state.session_generation {
                 self.state.session_generation = db_gen;
                 self.pairing_engine
@@ -748,6 +937,7 @@ impl PairingSessionActor {
             }
         }
         if let Some(durable) = self.repo.pairing_outcome_snapshot(&self.session_id).await? {
+            found = true;
             if durable.session_generation > self.state.session_generation {
                 self.state.session_generation = durable.session_generation;
             }
@@ -771,6 +961,10 @@ impl PairingSessionActor {
             ) {
                 self.state.terminal_status = Some(durable.status);
             }
+        }
+        if !found && !allow_unregistered {
+            self.state.not_found = true;
+            return Err(ConnectError::PairingNotFound);
         }
         if self.state.session_generation == 0 {
             self.state.session_generation = 1;
@@ -815,9 +1009,9 @@ impl PairingSessionActor {
         None
     }
 
-    async fn run(mut self, mut rx: mpsc::Receiver<ActorCommand>) {
+    async fn run(mut self, mut rx: mpsc::Receiver<ActorCommand>, done_rx: watch::Receiver<bool>) {
         loop {
-            if *self.shutdown_rx.borrow() {
+            if *self.shutdown_rx.borrow() || self.state.should_exit_immediately() {
                 break;
             }
             let deadline = self.state.next_deadline(self.config.idle_ttl_fallback);
@@ -826,9 +1020,9 @@ impl PairingSessionActor {
                     break;
                 }
                 _ = tokio::time::sleep_until(deadline) => {
-                    if self.state.post_commit_stage.is_some() {
-                        // Post-commit grace expired: exit actor cleanly while leaving SQLite
-                        // at `enrollment_committed` or `device_acknowledged` recovery floor.
+                    if self.state.not_found || self.state.post_commit_stage.is_some() {
+                        // Missing session or post-commit grace expired: exit cleanly without
+                        // writing expiry rows against nonexistent/already-committed sessions.
                         break;
                     }
                     let _ = self.handle_expire(&PairingCommandHeader::current("actor-expiry-reaper")).await;
@@ -846,13 +1040,20 @@ impl PairingSessionActor {
             }
         }
 
-        // Remove ourselves before closing & draining `rx` so any caller racing with shutdown
-        // cleanly spawns/hydrates a fresh actor after `SendError`.
+        // Transition slot to `Draining` BEFORE closing and draining `rx`, and retain the
+        // `Draining` tombstone in `self.actors` until draining finishes. Callers seeing `Draining`
+        // wait on `done_rx` so a replacement actor can never overlap this draining actor.
         {
             let mut guard = self.actors.lock().expect("pairing actors map lock");
             if let Some(entry) = guard.get(&self.session_id) {
-                if entry.actor_id == self.actor_id {
-                    guard.remove(&self.session_id);
+                if matches!(entry, ActorSlot::Running(h) if h.actor_id == self.actor_id) {
+                    guard.insert(
+                        self.session_id.clone(),
+                        ActorSlot::Draining {
+                            actor_id: self.actor_id,
+                            done: done_rx,
+                        },
+                    );
                 }
             }
         }
@@ -872,8 +1073,30 @@ impl PairingSessionActor {
                 let res = self.handle_register_session(&header, params).await;
                 let _ = reply.send(res);
             }
+            ActorCommand::BeginPreAuthAttempt { header, reply } => {
+                let res = self.handle_begin_pre_auth_attempt(&header).await;
+                let _ = reply.send(res);
+            }
+            ActorCommand::RecordFailedScanAttempt { header, reply } => {
+                let res = self.handle_record_failed_scan_attempt(&header).await;
+                let _ = reply.send(res);
+            }
+            ActorCommand::MarkAttemptAuthenticated { header, reply } => {
+                let res = self.handle_mark_attempt_authenticated(&header).await;
+                let _ = reply.send(res);
+            }
             ActorCommand::RecordScanAttempt { header, reply } => {
                 let res = self.handle_record_scan_attempt(&header).await;
+                let _ = reply.send(res);
+            }
+            ActorCommand::RejectSession {
+                header,
+                attention_id,
+                reply,
+            } => {
+                let res = self
+                    .handle_reject_session(&header, attention_id.as_deref())
+                    .await;
                 let _ = reply.send(res);
             }
             ActorCommand::AdvanceGeneration { header, reply } => {
@@ -992,7 +1215,8 @@ impl PairingSessionActor {
         header: &PairingCommandHeader,
         params: RegisterPairingActorSession,
     ) -> ConnectResult<u64> {
-        self.ensure_hydrated().await?;
+        self.state.not_found = false;
+        self.ensure_hydrated_inner(true).await?;
         let gen = params
             .session_generation
             .max(self.state.session_generation)
@@ -1001,6 +1225,138 @@ impl PairingSessionActor {
         self.state.expires_at = Some(params.expires_at);
         self.state.record_correlation(gen, &header.correlation_id);
         Ok(gen)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn record_lifecycle_outcome_allowing_in_memory(
+        &self,
+        gen: u64,
+        correlation_id: &str,
+        attention_id: Option<&str>,
+        device_id: Option<&str>,
+        outcome: &str,
+        reason: Option<&str>,
+        cause: Option<&str>,
+        resolved_at: Option<DateTime<Utc>>,
+    ) -> ConnectResult<bool> {
+        match self
+            .repo
+            .record_pairing_lifecycle_outcome(
+                &self.session_id,
+                gen,
+                correlation_id,
+                attention_id,
+                device_id,
+                outcome,
+                reason,
+                cause,
+                resolved_at,
+            )
+            .await
+        {
+            Ok(recorded) => Ok(recorded),
+            Err(ConnectError::PairingNotFound)
+                if self.pairing_engine.session_exists(&self.session_id) =>
+            {
+                Ok(true)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn handle_begin_pre_auth_attempt(
+        &mut self,
+        header: &PairingCommandHeader,
+    ) -> ConnectResult<PairingActorOutcome<PreAuthAttemptReservation>> {
+        self.ensure_hydrated().await?;
+        if let Some(rej) = self.check_pre_commit_live(header) {
+            return Ok(rej);
+        }
+        let gen = self.state.session_generation.max(1);
+        let (psk, mem_gen) = self
+            .pairing_engine
+            .begin_pre_auth_attempt(&self.session_id)?;
+        if mem_gen != gen {
+            self.pairing_engine
+                .release_pre_auth_attempt(&self.session_id);
+            return Ok(PairingActorOutcome::StaleGeneration {
+                expected_generation: mem_gen,
+                current_generation: gen,
+            });
+        }
+        self.state.record_correlation(gen, &header.correlation_id);
+        Ok(PairingActorOutcome::Applied(PreAuthAttemptReservation {
+            session_generation: gen,
+            psk,
+        }))
+    }
+
+    async fn handle_record_failed_scan_attempt(
+        &mut self,
+        header: &PairingCommandHeader,
+    ) -> ConnectResult<PairingActorOutcome<PairingScanAttemptResult>> {
+        self.ensure_hydrated().await?;
+        if let Some(rej) = self.check_pre_commit_live(header) {
+            self.pairing_engine
+                .release_pre_auth_attempt(&self.session_id);
+            return Ok(rej);
+        }
+        let gen = self.state.session_generation.max(1);
+        let (attempt_count, mem_gen) = self
+            .pairing_engine
+            .finish_pre_auth_attempt_failed(&self.session_id)?;
+        if mem_gen != gen {
+            return Ok(PairingActorOutcome::StaleGeneration {
+                expected_generation: mem_gen,
+                current_generation: gen,
+            });
+        }
+        match self.repo.record_pairing_attempt(&self.session_id).await {
+            Ok(_) | Err(ConnectError::PairingNotFound) => {}
+            Err(err) => return Err(err),
+        }
+        if attempt_count >= MAX_PAIRING_ATTEMPTS && self.state.active_attempt_correlation.is_none()
+        {
+            let _ = self
+                .record_lifecycle_outcome_allowing_in_memory(
+                    gen,
+                    &header.correlation_id,
+                    None,
+                    None,
+                    "failed",
+                    Some("pairing attempt limit exceeded"),
+                    Some("failed"),
+                    Some(Utc::now()),
+                )
+                .await?;
+            self.state.terminal_status = Some("failed".to_string());
+        }
+        self.state.record_correlation(gen, &header.correlation_id);
+        Ok(PairingActorOutcome::Applied(PairingScanAttemptResult {
+            attempt_count,
+            session_generation: gen,
+            correlation_id: header.correlation_id.clone(),
+        }))
+    }
+
+    async fn handle_mark_attempt_authenticated(
+        &mut self,
+        header: &PairingCommandHeader,
+    ) -> ConnectResult<PairingActorOutcome<u64>> {
+        self.ensure_hydrated().await?;
+        if let Some(rej) = self.check_pre_commit_live(header) {
+            self.pairing_engine
+                .release_pre_auth_attempt(&self.session_id);
+            return Ok(rej);
+        }
+        let gen = self.state.session_generation.max(1);
+        let verified_gen = self
+            .pairing_engine
+            .complete_pre_auth_attempt_authenticated(&self.session_id, Some(gen))?;
+        self.state.active_attempt_correlation = Some(header.correlation_id.clone());
+        self.state
+            .record_correlation(verified_gen, &header.correlation_id);
+        Ok(PairingActorOutcome::Applied(verified_gen))
     }
 
     async fn handle_record_scan_attempt(
@@ -1042,19 +1398,65 @@ impl PairingSessionActor {
         if let Some(rej) = self.check_pre_commit_live(header) {
             return Ok(rej);
         }
-        let new_gen = self
-            .pairing_engine
-            .advance_session_generation(&self.session_id)?;
-        let db_gen = match self
+        if let Ok(snap) = self.pairing_engine.snapshot(&self.session_id) {
+            if !matches!(
+                snap.status,
+                PairingSessionStatus::Pending | PairingSessionStatus::Approved
+            ) || snap.post_commit_stage.is_some()
+                || snap.committed_generation.is_some()
+            {
+                return Err(ConnectError::PairingConsumed);
+            }
+        }
+        let (effective, superseded_items) = match self
             .repo
-            .advance_pairing_session_generation(&self.session_id, &header.correlation_id)
+            .advance_pairing_session_generation_with_superseded(
+                &self.session_id,
+                &header.correlation_id,
+            )
             .await
         {
-            Ok(gen) => gen,
-            Err(ConnectError::PairingNotFound) => new_gen,
+            Ok((db_gen, superseded)) => {
+                let synced = match self
+                    .pairing_engine
+                    .sync_or_advance_session_generation(&self.session_id, db_gen)
+                {
+                    Ok(g) => g,
+                    Err(ConnectError::PairingNotFound) => db_gen,
+                    Err(err) => return Err(err),
+                };
+                (synced.max(db_gen), superseded)
+            }
+            Err(ConnectError::PairingNotFound) => {
+                let new_gen = self
+                    .pairing_engine
+                    .advance_session_generation(&self.session_id)?;
+                let prev_gen = new_gen.saturating_sub(1).max(1);
+                let superseded = self
+                    .repo
+                    .database()
+                    .resolve_open_device_pairing_siblings_for_generation(
+                        &self.session_id,
+                        Some(prev_gen),
+                        None,
+                        serde_json::json!({
+                            "approved": false,
+                            "superseded": true,
+                            "session_generation": prev_gen,
+                            "superseded_by_generation": new_gen,
+                            "cause": "superseded",
+                            "reason": "superseded by newer pairing generation",
+                        }),
+                    )
+                    .await
+                    .unwrap_or_default();
+                (new_gen, superseded)
+            }
             Err(err) => return Err(err),
         };
-        let effective = new_gen.max(db_gen);
+        for item in superseded_items {
+            self.emit(PairingActorEvent::AttentionResolved(item));
+        }
         self.state.session_generation = effective;
         self.state.active_attempt_correlation = None;
         self.state.winning_attention_id = None;
@@ -1073,6 +1475,19 @@ impl PairingSessionActor {
             return Ok(rej);
         }
         let gen = self.state.session_generation.max(1);
+        if self.state.winning_attention_id.is_some()
+            || self
+                .pairing_engine
+                .pairing_winner(&self.session_id)
+                .is_some()
+        {
+            return Err(ConnectError::PairingConsumed);
+        }
+        if let Ok(status) = self.pairing_engine.status(&self.session_id) {
+            if status != PairingSessionStatus::Pending {
+                return Err(ConnectError::PairingConsumed);
+            }
+        }
         if params.bind_attempt_correlation {
             if let Some(active) = &self.state.active_attempt_correlation {
                 if active != &header.correlation_id {
@@ -1104,6 +1519,23 @@ impl PairingSessionActor {
             )
             .await?;
         if let Some(item) = &created {
+            let device_id = item
+                .context
+                .as_ref()
+                .and_then(|c| c.get("device_id"))
+                .and_then(|v| v.as_str());
+            let _ = self
+                .record_lifecycle_outcome_allowing_in_memory(
+                    gen,
+                    &header.correlation_id,
+                    Some(&item.id),
+                    device_id,
+                    "claimed",
+                    Some("pairing approval requested"),
+                    None,
+                    None,
+                )
+                .await;
             self.emit(PairingActorEvent::AttentionUpserted(item.clone()));
         }
         self.state.record_correlation(gen, &header.correlation_id);
@@ -1166,14 +1598,17 @@ impl PairingSessionActor {
                             );
                         }
                         opensui_db::DevicePairingClaimCommitState::Indeterminate => {
-                            engine_for_recovery.invalidate_session(&session_for_recovery);
+                            engine_for_recovery.invalidate_session_for_generation(
+                                &session_for_recovery,
+                                Some(gen),
+                            );
                         }
                     }))
                 },
             )
             .await;
 
-        let (item, siblings) = match result {
+        let (item, mut siblings) = match result {
             Ok(pair) => pair,
             Err(err) => return Err(err.into()),
         };
@@ -1181,9 +1616,7 @@ impl PairingSessionActor {
         if choice_is_approve {
             self.state.winning_attention_id = Some(item.id.clone());
             let _ = self
-                .repo
-                .record_pairing_lifecycle_outcome(
-                    &self.session_id,
+                .record_lifecycle_outcome_allowing_in_memory(
                     gen,
                     &header.correlation_id,
                     Some(&item.id),
@@ -1199,9 +1632,7 @@ impl PairingSessionActor {
                 .pairing_engine
                 .cancel_session_for_generation(&self.session_id, Some(gen));
             let _ = self
-                .repo
-                .record_pairing_lifecycle_outcome(
-                    &self.session_id,
+                .record_lifecycle_outcome_allowing_in_memory(
                     gen,
                     &header.correlation_id,
                     Some(&item.id),
@@ -1212,6 +1643,24 @@ impl PairingSessionActor {
                     item.resolved_at,
                 )
                 .await;
+            let reject_siblings = self
+                .repo
+                .database()
+                .resolve_open_device_pairing_siblings_for_generation(
+                    &self.session_id,
+                    Some(gen),
+                    Some(&item.id),
+                    serde_json::json!({
+                        "approved": false,
+                        "reason": "rejected",
+                        "cause": "rejected",
+                        "sibling": true,
+                        "session_generation": gen,
+                    }),
+                )
+                .await
+                .unwrap_or_default();
+            siblings.extend(reject_siblings);
             self.state.terminal_status = Some("rejected".to_string());
         }
 
@@ -1253,7 +1702,8 @@ impl PairingSessionActor {
         {
             Ok(dev) => dev,
             Err(err) => {
-                self.pairing_engine.invalidate_session(&self.session_id);
+                self.pairing_engine
+                    .invalidate_session_for_generation(&self.session_id, Some(gen));
                 return Err(err);
             }
         };
@@ -1304,7 +1754,8 @@ impl PairingSessionActor {
         {
             Ok(persisted) => persisted,
             Err(err) => {
-                self.pairing_engine.invalidate_session(&self.session_id);
+                self.pairing_engine
+                    .invalidate_session_for_generation(&self.session_id, Some(gen));
                 return Err(err);
             }
         };
@@ -1438,7 +1889,15 @@ impl PairingSessionActor {
         }
         let gen = self.state.session_generation.max(1);
         if let Some(active) = &self.state.active_attempt_correlation {
-            if active != &header.correlation_id {
+            let winner_matches = attention_id.is_some()
+                && self.state.winning_attention_id.as_deref() == attention_id;
+            let winner_unset_for_internal_drop = self.state.winning_attention_id.is_none()
+                && attention_id.is_some()
+                && header.correlation_id.starts_with("waiter-drop-disconnect_");
+            if active != &header.correlation_id
+                && !winner_matches
+                && !winner_unset_for_internal_drop
+            {
                 return Ok(PairingActorOutcome::StaleCorrelation {
                     correlation_id: header.correlation_id.clone(),
                     current_generation: gen,
@@ -1448,14 +1907,17 @@ impl PairingSessionActor {
         let reason_str = reason.unwrap_or("the phone disconnected before pairing finished");
         if let Some(att_id) = attention_id {
             self.pairing_engine
-                .invalidate_session_for_waiter_drop(&self.session_id, att_id);
+                .invalidate_session_for_waiter_drop_for_generation(
+                    &self.session_id,
+                    att_id,
+                    Some(gen),
+                );
         } else {
-            self.pairing_engine.invalidate_session(&self.session_id);
+            self.pairing_engine
+                .invalidate_session_for_generation(&self.session_id, Some(gen));
         }
         let recorded = self
-            .repo
-            .record_pairing_lifecycle_outcome(
-                &self.session_id,
+            .record_lifecycle_outcome_allowing_in_memory(
                 gen,
                 &header.correlation_id,
                 attention_id,
@@ -1534,8 +1996,17 @@ impl PairingSessionActor {
         }
         let gen = self.state.session_generation.max(1);
         if let Some(active) = &self.state.active_attempt_correlation {
+            let winner_mismatch = self
+                .state
+                .winning_attention_id
+                .as_deref()
+                .is_some_and(|w| Some(w) != attention_id);
+            let is_internal_enroll_fail =
+                header.correlation_id.starts_with("enroll-fail_") && attention_id.is_some();
             if active != &header.correlation_id
-                && self.state.winning_attention_id.as_deref() != attention_id
+                && (winner_mismatch
+                    || (!is_internal_enroll_fail
+                        && self.state.winning_attention_id.as_deref() != attention_id))
             {
                 return Ok(PairingActorOutcome::StaleCorrelation {
                     correlation_id: header.correlation_id.clone(),
@@ -1543,11 +2014,10 @@ impl PairingSessionActor {
                 });
             }
         }
-        self.pairing_engine.invalidate_session(&self.session_id);
+        self.pairing_engine
+            .invalidate_session_for_generation(&self.session_id, Some(gen));
         let recorded = self
-            .repo
-            .record_pairing_lifecycle_outcome(
-                &self.session_id,
+            .record_lifecycle_outcome_allowing_in_memory(
                 gen,
                 &header.correlation_id,
                 attention_id,
@@ -1605,6 +2075,58 @@ impl PairingSessionActor {
         }))
     }
 
+    async fn handle_reject_session(
+        &mut self,
+        header: &PairingCommandHeader,
+        attention_id: Option<&str>,
+    ) -> ConnectResult<PairingActorOutcome<bool>> {
+        self.ensure_hydrated().await?;
+        if let Some(rej) = self.check_pre_commit_live(header) {
+            return Ok(rej);
+        }
+        let gen = self.state.session_generation.max(1);
+        let _ = self
+            .pairing_engine
+            .cancel_session_for_generation(&self.session_id, Some(gen));
+        let recorded = self
+            .record_lifecycle_outcome_allowing_in_memory(
+                gen,
+                &header.correlation_id,
+                attention_id,
+                None,
+                "rejected",
+                Some("pairing rejected by owner"),
+                Some("rejected"),
+                Some(Utc::now()),
+            )
+            .await?;
+        if recorded {
+            self.state.terminal_status = Some("rejected".to_string());
+            let siblings = self
+                .repo
+                .database()
+                .resolve_open_device_pairing_siblings_for_generation(
+                    &self.session_id,
+                    Some(gen),
+                    attention_id,
+                    serde_json::json!({
+                        "approved": false,
+                        "reason": "rejected",
+                        "cause": "rejected",
+                        "sibling": true,
+                        "session_generation": gen,
+                    }),
+                )
+                .await
+                .unwrap_or_default();
+            for sib in siblings {
+                self.emit(PairingActorEvent::AttentionResolved(sib));
+            }
+        }
+        self.state.record_correlation(gen, &header.correlation_id);
+        Ok(PairingActorOutcome::Applied(recorded))
+    }
+
     async fn handle_expire(
         &mut self,
         header: &PairingCommandHeader,
@@ -1614,11 +2136,10 @@ impl PairingSessionActor {
             return Ok(rej);
         }
         let gen = self.state.session_generation.max(1);
-        self.pairing_engine.invalidate_session(&self.session_id);
+        self.pairing_engine
+            .invalidate_session_for_generation(&self.session_id, Some(gen));
         let recorded = self
-            .repo
-            .record_pairing_lifecycle_outcome(
-                &self.session_id,
+            .record_lifecycle_outcome_allowing_in_memory(
                 gen,
                 &header.correlation_id,
                 None,
@@ -1946,6 +2467,7 @@ mod tests {
                 channel_capacity: 32,
                 post_commit_grace: Duration::from_secs(5),
                 idle_ttl_fallback: Duration::from_secs(60),
+                max_active_actors: 256,
             },
         ));
         let (host, offer) =
@@ -2090,6 +2612,7 @@ mod tests {
                 channel_capacity: 16,
                 post_commit_grace: Duration::from_millis(30),
                 idle_ttl_fallback: Duration::from_secs(60),
+                max_active_actors: 256,
             },
         ));
         let (host, offer) =
@@ -2226,6 +2749,199 @@ mod tests {
             durable.enrolled || durable.cancelled,
             "expected deterministic single terminal state, got {durable:?}"
         );
+        let remaining = registry.shutdown_and_drain(Duration::from_secs(1)).await;
+        assert_eq!(remaining, 0);
+        assert_eq!(registry.active_actor_count(), 0);
+        assert_eq!(registry.live_task_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn unknown_session_spawns_zero_actors_and_writes_zero_orphan_rows() {
+        let repo = test_repo().await;
+        let engine = Arc::new(PairingEngine::new());
+        let registry = Arc::new(PairingActorRegistry::new(Arc::clone(&engine), repo.clone()));
+
+        for sid in ["pair_unknown_1", "pair_unknown_2", "pair_unknown_3"] {
+            let scan_err = registry
+                .begin_pre_auth_attempt(sid, PairingCommandHeader::current("scan-unknown"))
+                .await
+                .unwrap_err();
+            assert!(matches!(scan_err, ConnectError::PairingNotFound));
+
+            let snap_err = registry.snapshot(sid).await.unwrap_err();
+            assert!(matches!(snap_err, ConnectError::PairingNotFound));
+
+            let cancel_err = registry
+                .cancel_session(sid, PairingCommandHeader::current("cancel-unknown"))
+                .await
+                .unwrap_err();
+            assert!(matches!(cancel_err, ConnectError::PairingNotFound));
+        }
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(registry.active_actor_count(), 0);
+        assert_eq!(registry.live_task_count(), 0);
+        let outcomes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM connect_pairing_outcomes")
+            .fetch_one(repo.database().pool())
+            .await
+            .unwrap();
+        let cancels: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM connect_pairing_cancellations")
+            .fetch_one(repo.database().pool())
+            .await
+            .unwrap();
+        assert_eq!(outcomes, 0);
+        assert_eq!(cancels, 0);
+    }
+
+    #[tokio::test]
+    async fn max_active_actors_cap_fails_closed_for_new_sessions() {
+        let repo = test_repo().await;
+        let engine = Arc::new(PairingEngine::new());
+        let registry = Arc::new(PairingActorRegistry::with_config(
+            Arc::clone(&engine),
+            repo.clone(),
+            PairingActorConfig {
+                channel_capacity: 16,
+                post_commit_grace: Duration::from_secs(5),
+                idle_ttl_fallback: Duration::from_secs(60),
+                max_active_actors: 2,
+            },
+        ));
+
+        let (_h1, offer1) =
+            create_registered_session(&registry, "env_1", Duration::from_secs(60)).await;
+        let (_h2, offer2) =
+            create_registered_session(&registry, "env_1", Duration::from_secs(60)).await;
+        assert_eq!(registry.active_actor_count(), 2);
+
+        // Creating a third valid session fails closed at the actor cap.
+        let host3 = IdentityKeypair::generate();
+        let cfg3 = PairingSessionConfig::new("env_1", host3.noise_fingerprint(true));
+        let offer3 = engine.create_session(cfg3).unwrap();
+        repo.insert_pairing_session_metadata_with_id(
+            &offer3.session_id,
+            NewPairingSessionMetadata {
+                environment_id: "env_1".into(),
+                code_hash: None,
+                lookup_key_hash: Some(offer3.lookup_key_hash.clone()),
+                psk_secret_ref: "test-ephemeral".into(),
+                routes: serde_json::json!([]),
+                scopes: vec!["sessions.read".into()],
+                requires_approval: true,
+                expires_at: offer3.expires_at,
+            },
+            1,
+        )
+        .await
+        .unwrap();
+
+        let cap_err = registry.snapshot(&offer3.session_id).await.unwrap_err();
+        assert!(matches!(
+            cap_err,
+            ConnectError::PairingActorCapacityExceeded
+        ));
+        assert_eq!(registry.active_actor_count(), 2);
+
+        // Existing actors remain reachable even when the cap is full.
+        assert_eq!(
+            registry
+                .snapshot(&offer1.session_id)
+                .await
+                .unwrap()
+                .session_generation,
+            1
+        );
+        assert_eq!(
+            registry
+                .snapshot(&offer2.session_id)
+                .await
+                .unwrap()
+                .session_generation,
+            1
+        );
+
+        let remaining = registry.shutdown_and_drain(Duration::from_secs(1)).await;
+        assert_eq!(remaining, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn actor_exit_drain_preserves_strict_single_actor_serialization() {
+        let repo = test_repo().await;
+        let engine = Arc::new(PairingEngine::new());
+        let registry = Arc::new(PairingActorRegistry::with_config(
+            Arc::clone(&engine),
+            repo.clone(),
+            PairingActorConfig {
+                channel_capacity: 64,
+                post_commit_grace: Duration::from_millis(10),
+                idle_ttl_fallback: Duration::from_secs(60),
+                max_active_actors: 64,
+            },
+        ));
+        let (host, offer) =
+            create_registered_session(&registry, "env_1", Duration::from_secs(60)).await;
+        let phone = IdentityKeypair::generate();
+        let dev_id = device_identity_for(&phone, "dev_serial_1", "Serial Phone");
+
+        // Commit local TOFU so the actor enters its very short post-commit grace and exits
+        // repeatedly while concurrent `mark_ready` and `snapshot` commands race exit/re-entry.
+        let committed = registry
+            .commit_local_tofu(
+                &offer.session_id,
+                PairingCommandHeader::new(1, "commit-serial"),
+                host,
+                LocalTofuEnrollmentInput {
+                    pairing_session_id: offer.session_id.clone(),
+                    environment_id: "env_1".to_string(),
+                    device: dev_id,
+                    requested_scopes: vec!["sessions.read".to_string()],
+                    parent_scopes: vec!["sessions.read".to_string()],
+                    device_expires_at: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(committed, PairingActorOutcome::Applied(_)));
+
+        let max_observed_tasks = Arc::new(AtomicUsize::new(0));
+        let mut set = tokio::task::JoinSet::new();
+        for i in 0..32 {
+            let reg = Arc::clone(&registry);
+            let sid = offer.session_id.clone();
+            let max_tasks = Arc::clone(&max_observed_tasks);
+            set.spawn(async move {
+                if i % 3 == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let count = reg.live_task_count();
+                max_tasks.fetch_max(count, Ordering::AcqRel);
+                if i % 2 == 0 {
+                    let _ = reg.snapshot(&sid).await.unwrap();
+                } else {
+                    let _ = reg
+                        .mark_ready(
+                            &sid,
+                            PairingCommandHeader::new(1, format!("ready-{i}")),
+                            "dev_serial_1",
+                            &format!("csess_{i}"),
+                        )
+                        .await
+                        .unwrap();
+                }
+                let count_after = reg.live_task_count();
+                max_tasks.fetch_max(count_after, Ordering::AcqRel);
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            joined.unwrap();
+        }
+        assert!(
+            max_observed_tasks.load(Ordering::Acquire) <= 1,
+            "observed concurrent actors for a single pairing session: {}",
+            max_observed_tasks.load(Ordering::Acquire)
+        );
+        let snap = registry.snapshot(&offer.session_id).await.unwrap();
+        assert_eq!(snap.post_commit_stage, Some(PairingPostCommitStage::Ready));
         let remaining = registry.shutdown_and_drain(Duration::from_secs(1)).await;
         assert_eq!(remaining, 0);
         assert_eq!(registry.active_actor_count(), 0);

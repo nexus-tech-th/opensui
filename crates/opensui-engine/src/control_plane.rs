@@ -2686,6 +2686,44 @@ impl OrchestratorEngine {
         }))
     }
 
+    /// Advance a pairing session's generation epoch (e.g. on user retry) through the
+    /// per-session pairing actor, atomically superseding open prior-generation approvals.
+    pub async fn advance_connect_pairing_generation(
+        &self,
+        session_id: &str,
+        expected_generation: Option<u64>,
+        correlation_id: Option<&str>,
+    ) -> EngineResult<u64> {
+        if session_id.trim().is_empty() || session_id.len() > 128 {
+            return Err(EngineError::InvalidState(
+                "pairing session id must be 1..128 characters".into(),
+            ));
+        }
+        let corr = correlation_id
+            .map(str::to_string)
+            .unwrap_or_else(|| new_pairing_correlation_id("advance-gen"));
+        let header = PairingCommandHeader {
+            session_generation: expected_generation,
+            correlation_id: corr,
+        };
+        match self.pairing_actors.advance_generation(session_id, header).await? {
+            PairingActorOutcome::Applied(gen) => Ok(gen),
+            PairingActorOutcome::StaleGeneration {
+                expected_generation,
+                current_generation,
+            } => Err(EngineError::Conflict(format!(
+                "stale generation {expected_generation}; current pairing generation is {current_generation}"
+            ))),
+            PairingActorOutcome::StaleCorrelation { .. } => Err(EngineError::Conflict(
+                "stale pairing generation advance correlation".into(),
+            )),
+            PairingActorOutcome::AlreadyCommitted { .. }
+            | PairingActorOutcome::AlreadyTerminal { .. } => Err(EngineError::Conflict(
+                "pairing session already ended and cannot advance generation".into(),
+            )),
+        }
+    }
+
     /// Durably cancel a live pairing offer. Serialization through the per-session pairing actor
     /// guarantees stale-generation cancellations after retry/commit are deterministic no-ops, and
     /// committed enrollment is preserved honestly instead of being hidden or undone.
@@ -2723,9 +2761,17 @@ impl OrchestratorEngine {
             }
             hook.after_memory_enter.wait().await;
             hook.after_memory_resume.wait().await;
-            self.connect_repo
+            let outcome = self
+                .connect_repo
                 .cancel_pairing_session_for_generation(session_id, expected_generation, &corr)
-                .await?
+                .await?;
+            for item in &outcome.attention_items {
+                self.broadcast_ws(opensui_protocol::WsServerEvent::AttentionResolved {
+                    attention_id: item.id.clone(),
+                    item: Some(item.clone()),
+                });
+            }
+            outcome
         } else {
             let header = PairingCommandHeader {
                 session_generation: expected_generation,
@@ -2745,12 +2791,6 @@ impl OrchestratorEngine {
                 .cancel_session(session_id, header)
                 .await?
         };
-        for item in &outcome.attention_items {
-            self.broadcast_ws(opensui_protocol::WsServerEvent::AttentionResolved {
-                attention_id: item.id.clone(),
-                item: Some(item.clone()),
-            });
-        }
         drop(_ordering);
         let already_cancelled = !outcome.stale_generation
             && outcome.status == ConnectPairingCancellationStatus::AlreadyCancelled;

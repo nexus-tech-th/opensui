@@ -499,6 +499,7 @@ struct PairingSessionRecord {
     next_claim_generation: u64,
     remaining_uses: u32,
     attempt_count: u32,
+    in_flight_pre_auth: u32,
     consumed_at: Option<DateTime<Utc>>,
     cancelled_at: Option<DateTime<Utc>>,
     post_commit_stage: Option<PairingPostCommitStage>,
@@ -620,6 +621,7 @@ impl PairingEngine {
             next_claim_generation: 0,
             remaining_uses: 1,
             attempt_count: 0,
+            in_flight_pre_auth: 0,
             consumed_at: None,
             cancelled_at: None,
             post_commit_stage: None,
@@ -644,6 +646,13 @@ impl PairingEngine {
             expires_at,
             requires_approval: config.requires_approval,
         })
+    }
+
+    pub fn session_exists(&self, session_id: &str) -> bool {
+        self.sessions
+            .lock()
+            .expect("pairing sessions lock")
+            .contains_key(session_id)
     }
 
     pub fn session_expires_at(&self, session_id: &str) -> ConnectResult<DateTime<Utc>> {
@@ -711,6 +720,30 @@ impl PairingEngine {
             return true;
         }
         false
+    }
+
+    /// Ensure the in-memory session reflects at least `target_generation`, clearing stale
+    /// uncommitted approval claims from older epochs.
+    pub fn sync_or_advance_session_generation(
+        &self,
+        session_id: &str,
+        target_generation: u64,
+    ) -> ConnectResult<u64> {
+        let mut guard = self.sessions.lock().expect("pairing sessions lock");
+        let session = guard
+            .get_mut(session_id)
+            .ok_or(ConnectError::PairingNotFound)?;
+        ensure_attempt_allowed(session, Utc::now())?;
+        if session.committed_generation.is_some() || session.post_commit_stage.is_some() {
+            return Err(ConnectError::PairingConsumed);
+        }
+        if target_generation > session.session_generation {
+            session.session_generation = target_generation;
+            session.host_approved = false;
+            session.winning_attention_id = None;
+            session.winning_claim_generation = None;
+        }
+        Ok(session.session_generation)
     }
 
     /// Record the exact attention item that won the atomic pairing approval claim. The winner
@@ -808,11 +841,25 @@ impl PairingEngine {
     /// the session after the winning claim has already been recorded. Returns whether this drop
     /// was causal and therefore invalidated the session.
     pub fn invalidate_session_for_waiter_drop(&self, session_id: &str, attention_id: &str) -> bool {
+        self.invalidate_session_for_waiter_drop_for_generation(session_id, attention_id, None)
+    }
+
+    pub fn invalidate_session_for_waiter_drop_for_generation(
+        &self,
+        session_id: &str,
+        attention_id: &str,
+        expected_generation: Option<u64>,
+    ) -> bool {
         let mut guard = self.sessions.lock().expect("pairing sessions lock");
         let Some(session) = guard.get_mut(session_id) else {
             return false;
         };
-        if session.committed_generation.is_some() {
+        if let Some(expected) = expected_generation {
+            if session.session_generation != expected {
+                return false;
+            }
+        }
+        if session.committed_generation.is_some() || session.post_commit_stage.is_some() {
             return false;
         }
         let causal = match session.winning_attention_id.as_deref() {
@@ -851,15 +898,31 @@ impl PairingEngine {
     /// Invalidate a one-time pairing session when its approval is rejected, expires, or its
     /// handshake waiter disappears. A copied PSK is therefore worthless after the first outcome.
     pub fn invalidate_session(&self, session_id: &str) {
-        if let Some(session) = self
-            .sessions
-            .lock()
-            .expect("pairing sessions lock")
-            .get_mut(session_id)
-        {
-            session.consumed_at.get_or_insert_with(Utc::now);
-            session.remaining_uses = 0;
+        self.invalidate_session_for_generation(session_id, None);
+    }
+
+    /// Generation-qualified in-memory invalidation. When `expected_generation` is provided,
+    /// stale generations can never invalidate a newer active epoch or a committed enrollment.
+    pub fn invalidate_session_for_generation(
+        &self,
+        session_id: &str,
+        expected_generation: Option<u64>,
+    ) -> bool {
+        let mut guard = self.sessions.lock().expect("pairing sessions lock");
+        let Some(session) = guard.get_mut(session_id) else {
+            return false;
+        };
+        if let Some(expected) = expected_generation {
+            if session.session_generation != expected {
+                return false;
+            }
         }
+        if session.committed_generation.is_some() || session.post_commit_stage.is_some() {
+            return false;
+        }
+        session.consumed_at.get_or_insert_with(Utc::now);
+        session.remaining_uses = 0;
+        true
     }
 
     /// Cancel a live session through the same mutex that serializes approval claims and
@@ -1003,6 +1066,71 @@ impl PairingEngine {
         ensure_attempt_allowed(session, Utc::now())?;
         session.attempt_count += 1;
         Ok((session.attempt_count, session.session_generation))
+    }
+
+    /// Reserve an in-flight pre-authentication handshake slot while verifying the session is live
+    /// and under the bounded attempt cap, without burning an attempt or consuming the epoch until
+    /// pre-auth either fails or completes authentication.
+    pub fn begin_pre_auth_attempt(&self, session_id: &str) -> ConnectResult<(PairingPsk, u64)> {
+        let mut guard = self.sessions.lock().expect("pairing sessions lock");
+        let session = guard
+            .get_mut(session_id)
+            .ok_or(ConnectError::PairingNotFound)?;
+        ensure_attempt_allowed(session, Utc::now())?;
+        if session
+            .attempt_count
+            .saturating_add(session.in_flight_pre_auth)
+            >= MAX_PAIRING_ATTEMPTS
+        {
+            return Err(ConnectError::PairingAttemptLimitExceeded);
+        }
+        session.in_flight_pre_auth = session.in_flight_pre_auth.saturating_add(1);
+        Ok((session.psk.clone(), session.session_generation))
+    }
+
+    /// Release an in-flight pre-auth slot and record one failed scan attempt against the cap.
+    pub fn finish_pre_auth_attempt_failed(&self, session_id: &str) -> ConnectResult<(u32, u64)> {
+        let mut guard = self.sessions.lock().expect("pairing sessions lock");
+        let session = guard
+            .get_mut(session_id)
+            .ok_or(ConnectError::PairingNotFound)?;
+        session.in_flight_pre_auth = session.in_flight_pre_auth.saturating_sub(1);
+        if session.attempt_count < MAX_PAIRING_ATTEMPTS {
+            session.attempt_count += 1;
+        }
+        Ok((session.attempt_count, session.session_generation))
+    }
+
+    /// Release an in-flight pre-auth slot once Noise PSK and client-hello identity authentication
+    /// succeed, verifying the session is still active at `expected_generation`.
+    pub fn complete_pre_auth_attempt_authenticated(
+        &self,
+        session_id: &str,
+        expected_generation: Option<u64>,
+    ) -> ConnectResult<u64> {
+        let mut guard = self.sessions.lock().expect("pairing sessions lock");
+        let session = guard
+            .get_mut(session_id)
+            .ok_or(ConnectError::PairingNotFound)?;
+        session.in_flight_pre_auth = session.in_flight_pre_auth.saturating_sub(1);
+        if let Some(expected) = expected_generation {
+            if session.session_generation != expected {
+                return Err(ConnectError::PairingStaleGeneration {
+                    expected_generation: expected,
+                    current_generation: session.session_generation,
+                });
+            }
+        }
+        ensure_attempt_allowed(session, Utc::now())?;
+        Ok(session.session_generation)
+    }
+
+    /// Best-effort synchronous slot release if an unauthenticated stream task is aborted.
+    pub fn release_pre_auth_attempt(&self, session_id: &str) {
+        let mut guard = self.sessions.lock().expect("pairing sessions lock");
+        if let Some(session) = guard.get_mut(session_id) {
+            session.in_flight_pre_auth = session.in_flight_pre_auth.saturating_sub(1);
+        }
     }
 
     /// Complete enrollment from a real, already-finished Noise_XXpsk3 handshake.
@@ -1888,6 +2016,26 @@ mod tests {
         assert_eq!(
             engine.status(&offer.session_id).unwrap(),
             PairingSessionStatus::Cancelled
+        );
+    }
+
+    #[test]
+    fn stale_generation_invalidation_cannot_consume_newer_epoch() {
+        let engine = PairingEngine::new();
+        let offer = engine.create_session(config()).unwrap();
+        let gen2 = engine
+            .advance_session_generation(&offer.session_id)
+            .unwrap();
+        assert_eq!(gen2, 2);
+        assert!(!engine.invalidate_session_for_generation(&offer.session_id, Some(1)));
+        assert_eq!(
+            engine.status(&offer.session_id).unwrap(),
+            PairingSessionStatus::Pending
+        );
+        assert!(engine.invalidate_session_for_generation(&offer.session_id, Some(2)));
+        assert_eq!(
+            engine.status(&offer.session_id).unwrap(),
+            PairingSessionStatus::Consumed
         );
     }
 }

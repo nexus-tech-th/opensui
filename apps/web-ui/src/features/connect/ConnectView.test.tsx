@@ -664,6 +664,58 @@ describe('honest companion pairing', () => {
     expect(screen.getByText('Device paired')).toBeTruthy();
     expect(screen.getByText('ready')).toBeTruthy();
   });
+
+  it('sends session_generation on Stop pairing and keeps active pairing when daemon returns stale_generation', async () => {
+    daemon.on('POST /api/connect/pair', () => json({
+      session_id: 'sess_pair',
+      session_generation: 2,
+      qr_uri: 'opensui://pair?session=sess_pair&psk=PAIRING_SECRET',
+      short_code: '0123-4567-89AB',
+      sas_fingerprint: 'UNVERIFIED-PRE-HANDSHAKE',
+      sas_verified: false,
+      expires_at: new Date(Date.now() + 300_000).toISOString(),
+    }, 201));
+    const cancelBodies: unknown[] = [];
+    daemon.on('POST /api/connect/pairing/sess_pair/cancel', (call) => {
+      cancelBodies.push(call.body);
+      return json({
+        session_id: 'sess_pair',
+        session_generation: 3,
+        stale_generation: true,
+        cancelled: false,
+        status: 'stale_generation',
+        enrollment_committed: false,
+        device_id: null,
+        message: 'stale generation cancellation ignored',
+      });
+    });
+    const harness = await renderConnect();
+    vi.useFakeTimers();
+    await startPairing();
+    await flushTimers();
+    expect(harness.value().state.activePairing?.sessionGeneration).toBe(2);
+
+    const outcomesBefore = daemon.callsTo('GET', '/api/connect/pairing/sess_pair/outcome').length;
+    const devicesBefore = daemon.callsTo('GET', '/api/connect/devices').length;
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Stop pairing' }));
+      await flushMicrotasks();
+    });
+    await flushTimers();
+
+    expect(cancelBodies).toEqual([{ session_generation: 2 }]);
+    expect(harness.value().state.activePairing).not.toBeNull();
+    expect(harness.value().state.pairingEnd).toBeNull();
+    expect(screen.getByRole('img', { name: /pairing QR code/ })).toBeTruthy();
+    expect(screen.queryByText('Pairing cancelled')).toBeNull();
+    expect(daemon.callsTo('GET', '/api/connect/pairing/sess_pair/outcome').length).toBeGreaterThan(outcomesBefore);
+    expect(daemon.callsTo('GET', '/api/connect/devices').length).toBeGreaterThan(devicesBefore);
+    expect(
+      harness.value().state.notices.some(
+        (notice) => notice.tone === 'info' && notice.message === 'stale generation cancellation ignored',
+      ),
+    ).toBe(true);
+  });
 });
 
 describe('paired device revocation', () => {

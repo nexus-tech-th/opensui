@@ -1533,8 +1533,13 @@ export const api = {
   pairConnectDevice: (body: ConnectPairRequest) => post<ConnectPairingSessionDto>('/api/connect/pair', body),
   getConnectPairingOutcome: (sessionId: string) =>
     request<ConnectPairingOutcomeDto>(`/api/connect/pairing/${encodeId(sessionId)}/outcome`),
-  cancelConnectPairing: (sessionId: string) =>
-    post<ConnectPairingCancelDto>(`/api/connect/pairing/${encodeId(sessionId)}/cancel`, {}),
+  cancelConnectPairing: (sessionId: string, sessionGeneration?: number | null) =>
+    post<ConnectPairingCancelDto>(
+      `/api/connect/pairing/${encodeId(sessionId)}/cancel`,
+      typeof sessionGeneration === 'number' && Number.isFinite(sessionGeneration)
+        ? { session_generation: sessionGeneration }
+        : {},
+    ),
   listConnectDevices: (options: { background?: boolean } = {}) =>
     request<ConnectDeviceDto[]>('/api/connect/devices', undefined),
   revokeConnectDevice: (deviceId: string) =>

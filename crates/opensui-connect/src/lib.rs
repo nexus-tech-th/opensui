@@ -20,7 +20,8 @@ pub use pairing_actor::{
     new_pairing_correlation_id, PairingActorConfig, PairingActorEvent, PairingActorOutcome,
     PairingActorRegistry, PairingActorStateSnapshot, PairingCommandHeader, PairingDisconnectResult,
     PairingEventSink, PairingFailureResult, PairingScanAttemptResult, PersistedLocalTofuResult,
-    PersistedRemoteEnrollmentResult, RaisePairingAttentionParams, RegisterPairingActorSession,
+    PersistedRemoteEnrollmentResult, PreAuthAttemptReservation, RaisePairingAttentionParams,
+    RegisterPairingActorSession,
 };
 pub mod presence;
 pub mod push;

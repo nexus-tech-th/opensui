@@ -2,21 +2,31 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::{SinkExt, StreamExt};
 use opensui_connect::identity::{
     DeviceIdentityV1, DevicePlatform, IdentityKeypair, RevocationRecord,
 };
+use opensui_connect::noise::PairingPsk;
 use opensui_connect::pairing::{
     parse_pairing_qr_uri, PairingEngine, PairingPostCommitStage, PairingSessionConfig,
+    PairingSessionStatus, ScannedPairingOffer,
 };
+use opensui_connect::pairing_actor::PairingActorRegistry;
 use opensui_connect::relay_client::{
     BoxedConnectFuture, PairingApprovalDecision, PairingApprovalHandler, RelayClient,
     RelayClientConfig, RelayPeerClient, RelayRpcHandler,
 };
-use opensui_connect::repo::ConnectRepository;
+use opensui_connect::relay_frames::{
+    RelayCloseReason, RelayFrame, DEFAULT_MAX_CHUNK_BYTES, RELAY_FRAME_VERSION,
+};
+use opensui_connect::repo::{ConnectRepository, NewPairingSessionMetadata};
 use opensui_connect::ConnectError;
 use opensui_db::Database;
+use opensui_relay::control::{derive_mailbox_id, RelayControlMessage, RELAY_CONTROL_VERSION};
 use opensui_relay::{build_app, RelayState};
 use tokio::net::TcpListener;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
 
 async fn start_relay() -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let state = RelayState::new("epoch-live-client-e2e");
@@ -77,6 +87,23 @@ async fn relay_clients_complete_real_pairing_e2ee_rpc_and_reject_revoked_devices
     pairing_config.scopes = parent_scopes.clone();
     pairing_config.requires_approval = true;
     let offer = pairing_engine.create_session(pairing_config).unwrap();
+    repository
+        .insert_pairing_session_metadata_with_id(
+            &offer.session_id,
+            NewPairingSessionMetadata {
+                environment_id: environment_id.clone(),
+                code_hash: None,
+                lookup_key_hash: Some(offer.lookup_key_hash.clone()),
+                psk_secret_ref: format!("vault://test/{}", offer.session_id),
+                routes: serde_json::json!([]),
+                scopes: parent_scopes.clone(),
+                requires_approval: offer.requires_approval,
+                expires_at: offer.expires_at,
+            },
+            offer.session_generation,
+        )
+        .await
+        .unwrap();
     let scanned_offer = parse_pairing_qr_uri(&offer.qr_uri).unwrap();
     assert_eq!(
         scanned_offer.environment_noise_public_key.as_deref(),
@@ -366,6 +393,23 @@ async fn relay_disconnect_before_ack_preserves_enrollment_committed_floor_until_
     pairing_config.scopes = parent_scopes.clone();
     pairing_config.requires_approval = true;
     let offer = pairing_engine.create_session(pairing_config).unwrap();
+    repository
+        .insert_pairing_session_metadata_with_id(
+            &offer.session_id,
+            NewPairingSessionMetadata {
+                environment_id: environment_id.clone(),
+                code_hash: None,
+                lookup_key_hash: Some(offer.lookup_key_hash.clone()),
+                psk_secret_ref: format!("vault://test/{}", offer.session_id),
+                routes: serde_json::json!([]),
+                scopes: parent_scopes.clone(),
+                requires_approval: offer.requires_approval,
+                expires_at: offer.expires_at,
+            },
+            offer.session_generation,
+        )
+        .await
+        .unwrap();
     let scanned_offer = parse_pairing_qr_uri(&offer.qr_uri).unwrap();
 
     let host_client = RelayClient::new(RelayClientConfig {
@@ -466,6 +510,503 @@ async fn relay_disconnect_before_ack_preserves_enrollment_committed_floor_until_
     );
     assert!(ready_snap.ready);
 
+    host_task.abort();
+    relay_server.abort();
+}
+
+type TestWs =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn raw_connect_client(url: &str, client_instance_id: &str) -> TestWs {
+    let (mut ws, _) = connect_async(url).await.unwrap();
+    let hello = loop {
+        match ws.next().await.expect("relay hello").unwrap() {
+            Message::Text(text) => {
+                break serde_json::from_str::<RelayControlMessage>(&text).unwrap()
+            }
+            Message::Ping(_) | Message::Pong(_) => continue,
+            other => panic!("unexpected ws message before server hello: {other:?}"),
+        }
+    };
+    assert!(matches!(hello, RelayControlMessage::ServerHello { .. }));
+    let register = RelayControlMessage::RegisterClient {
+        v: RELAY_CONTROL_VERSION,
+        client_instance_id: client_instance_id.to_string(),
+    };
+    ws.send(Message::Text(
+        serde_json::to_string(&register).unwrap().into(),
+    ))
+    .await
+    .unwrap();
+    let ack = loop {
+        match ws.next().await.expect("relay register ack").unwrap() {
+            Message::Text(text) => {
+                break serde_json::from_str::<RelayControlMessage>(&text).unwrap()
+            }
+            Message::Ping(_) | Message::Pong(_) => continue,
+            other => panic!("unexpected ws message waiting for register ack: {other:?}"),
+        }
+    };
+    assert!(matches!(
+        ack,
+        RelayControlMessage::RegisterClientAck { accepted: true, .. }
+    ));
+    ws
+}
+
+async fn raw_read_frame(ws: &mut TestWs) -> Option<RelayFrame> {
+    loop {
+        match ws.next().await? {
+            Ok(Message::Binary(bytes)) => return Some(RelayFrame::decode(&bytes).unwrap()),
+            Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => continue,
+            Ok(Message::Close(_)) => return None,
+            Ok(other) => panic!("unexpected relay frame ws message: {other:?}"),
+            Err(_) => return None,
+        }
+    }
+}
+
+async fn insert_test_pairing_metadata(
+    repository: &ConnectRepository,
+    offer: &opensui_connect::PairingOffer,
+    environment_id: &str,
+    scopes: &[String],
+) {
+    repository
+        .insert_pairing_session_metadata_with_id(
+            &offer.session_id,
+            NewPairingSessionMetadata {
+                environment_id: environment_id.to_string(),
+                code_hash: None,
+                lookup_key_hash: Some(offer.lookup_key_hash.clone()),
+                psk_secret_ref: format!("vault://test/{}", offer.session_id),
+                routes: serde_json::json!([]),
+                scopes: scopes.to_vec(),
+                requires_approval: offer.requires_approval,
+                expires_at: offer.expires_at,
+            },
+            offer.session_generation,
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_relay_pre_auth_disconnect_and_wrong_psk_stay_bounded_until_attempt_cap() {
+    let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+    let (addr, relay_server) = start_relay().await;
+    let relay_url = format!("ws://{addr}/ws");
+
+    let database = Database::connect_in_memory().await.unwrap();
+    let repository = ConnectRepository::new(database);
+    let pairing_engine = Arc::new(PairingEngine::new());
+    let pairing_actors = Arc::new(PairingActorRegistry::new(
+        Arc::clone(&pairing_engine),
+        repository.clone(),
+    ));
+    let host_identity = IdentityKeypair::generate();
+    let environment_id = "env-adversarial-p1-1".to_string();
+    let parent_scopes = vec!["rpc:read".to_string()];
+
+    let mut pairing_config = PairingSessionConfig::new(
+        environment_id.clone(),
+        host_identity.noise_fingerprint(true),
+    )
+    .with_environment_noise_public_key(host_identity.noise_public_key_b64());
+    pairing_config.relay_url = Some(relay_url.clone());
+    pairing_config.scopes = parent_scopes.clone();
+    pairing_config.requires_approval = true;
+    let offer = pairing_engine.create_session(pairing_config).unwrap();
+    insert_test_pairing_metadata(&repository, &offer, &environment_id, &parent_scopes).await;
+    let scanned_offer = parse_pairing_qr_uri(&offer.qr_uri).unwrap();
+
+    let host_client = RelayClient::new(RelayClientConfig {
+        relay_url: relay_url.clone(),
+        environment_id: environment_id.clone(),
+        environment_label: "Adversarial P1-1 Host".to_string(),
+        identity: host_identity.clone(),
+        pairing_engine: Arc::clone(&pairing_engine),
+        pairing_actors: Some(Arc::clone(&pairing_actors)),
+        repository: repository.clone(),
+        parent_scopes: parent_scopes.clone(),
+        rpc_handler: Arc::new(|_, _| Box::pin(async { Ok(b"pong".to_vec()) })),
+        pairing_approver: Arc::new(|_| {
+            Box::pin(async {
+                Ok(PairingApprovalDecision {
+                    approved: true,
+                    attempt_id: None,
+                })
+            })
+        }),
+        pairing_enrollment_outcome: None,
+        initial_reconnect_delay: Duration::from_millis(10),
+        max_reconnect_delay: Duration::from_millis(50),
+        max_reconnect_attempts: Some(3),
+        max_streams: 8,
+    })
+    .unwrap();
+    let host_connection = host_client.connect().await.unwrap();
+    let host_task = tokio::spawn(host_connection.run());
+
+    let mailbox_id = derive_mailbox_id(
+        &host_identity.noise_public_key_b64(),
+        "epoch-live-client-e2e",
+    )
+    .unwrap();
+
+    // 1. Unauthenticated peer/relay opens streams targeting valid `pairing_session_id`
+    // and immediately closes before Noise/PSK (2 attempts). Must NOT burn or disconnect session.
+    let mut attacker_ws = raw_connect_client(&relay_url, "adversarial-relay-peer").await;
+    for stream_id in 1..=2u64 {
+        let open = RelayFrame::Open {
+            v: RELAY_FRAME_VERSION,
+            mailbox_id: mailbox_id.clone(),
+            stream_id,
+            client_instance_id: "adversarial-relay-peer".to_string(),
+            pairing_session_id: Some(offer.session_id.clone()),
+            max_chunk_bytes: DEFAULT_MAX_CHUNK_BYTES,
+        };
+        attacker_ws
+            .send(Message::Binary(open.encode().unwrap().into()))
+            .await
+            .unwrap();
+        let ack = raw_read_frame(&mut attacker_ws).await.unwrap();
+        assert!(matches!(
+            ack,
+            RelayFrame::OpenAck {
+                stream_id: ack_id,
+                accepted: true,
+                error: None
+            } if ack_id == stream_id
+        ));
+        let close = RelayFrame::Close {
+            stream_id,
+            reason: RelayCloseReason::Normal,
+        };
+        attacker_ws
+            .send(Message::Binary(close.encode().unwrap().into()))
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 2. Wrong-PSK Noise client makes 2 failed attempts (total 4 < 5 cap).
+    let wrong_psk_identity = IdentityKeypair::generate();
+    let wrong_psk_peer = RelayPeerClient::new(
+        relay_url.clone(),
+        "wrong-psk-peer",
+        wrong_psk_identity.clone(),
+    )
+    .unwrap();
+    let mut bad_offer: ScannedPairingOffer = scanned_offer.clone();
+    bad_offer.psk = PairingPsk::from_bytes([0x5au8; 32]);
+    for idx in 0..2 {
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            wrong_psk_peer.pair_with_offer(
+                &bad_offer,
+                device_identity(&wrong_psk_identity, &format!("wrong-psk-dev-{idx}")),
+                vec!["rpc:read".to_string()],
+                vec![],
+            ),
+        )
+        .await
+        .expect("wrong psk attempt timed out")
+        .err()
+        .expect("wrong psk attempt unexpectedly succeeded");
+        assert!(
+            matches!(
+                err,
+                ConnectError::RemoteStreamClosed
+                    | ConnectError::RemoteDeviceRejected
+                    | ConnectError::Noise(_)
+                    | ConnectError::RelayProtocol(_)
+            ),
+            "unexpected error on wrong psk attempt: {err:?}"
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Session MUST still be Pending, NEVER terminated with `"disconnected"`.
+    assert_eq!(
+        pairing_engine.status(&offer.session_id).unwrap(),
+        PairingSessionStatus::Pending
+    );
+    assert!(repository
+        .pairing_outcome_snapshot(&offer.session_id)
+        .await
+        .unwrap()
+        .is_none());
+
+    // 3. Legitimate companion with the real PSK (5th attempt) still pairs cleanly!
+    let companion_identity = IdentityKeypair::generate();
+    let companion = RelayPeerClient::new(
+        relay_url.clone(),
+        "legitimate-companion",
+        companion_identity.clone(),
+    )
+    .unwrap();
+    let exchange = tokio::time::timeout(
+        Duration::from_secs(8),
+        companion.pair_with_offer_observed(
+            &scanned_offer,
+            device_identity(&companion_identity, "dev-legit-after-preauth-noise"),
+            vec!["rpc:read".to_string()],
+            vec![],
+        ),
+    )
+    .await
+    .expect("legitimate pairing timed out")
+    .unwrap();
+    let mut session = exchange.session;
+    assert_eq!(session.rpc(b"ping".to_vec()).await.unwrap(), b"pong");
+
+    let _ = attacker_ws.close(None).await;
+    host_task.abort();
+    relay_server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_relay_pre_auth_disconnects_respect_bounded_five_attempt_cap() {
+    let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+    let (addr, relay_server) = start_relay().await;
+    let relay_url = format!("ws://{addr}/ws");
+
+    let database = Database::connect_in_memory().await.unwrap();
+    let repository = ConnectRepository::new(database);
+    let pairing_engine = Arc::new(PairingEngine::new());
+    let pairing_actors = Arc::new(PairingActorRegistry::new(
+        Arc::clone(&pairing_engine),
+        repository.clone(),
+    ));
+    let host_identity = IdentityKeypair::generate();
+    let environment_id = "env-adversarial-cap".to_string();
+    let parent_scopes = vec!["rpc:read".to_string()];
+
+    let mut pairing_config = PairingSessionConfig::new(
+        environment_id.clone(),
+        host_identity.noise_fingerprint(true),
+    )
+    .with_environment_noise_public_key(host_identity.noise_public_key_b64());
+    pairing_config.relay_url = Some(relay_url.clone());
+    pairing_config.scopes = parent_scopes.clone();
+    pairing_config.requires_approval = true;
+    let offer = pairing_engine.create_session(pairing_config).unwrap();
+    insert_test_pairing_metadata(&repository, &offer, &environment_id, &parent_scopes).await;
+    let scanned_offer = parse_pairing_qr_uri(&offer.qr_uri).unwrap();
+
+    let host_client = RelayClient::new(RelayClientConfig {
+        relay_url: relay_url.clone(),
+        environment_id: environment_id.clone(),
+        environment_label: "Cap Host".to_string(),
+        identity: host_identity.clone(),
+        pairing_engine: Arc::clone(&pairing_engine),
+        pairing_actors: Some(Arc::clone(&pairing_actors)),
+        repository: repository.clone(),
+        parent_scopes: parent_scopes.clone(),
+        rpc_handler: Arc::new(|_, _| Box::pin(async { Ok(b"pong".to_vec()) })),
+        pairing_approver: Arc::new(|_| {
+            Box::pin(async {
+                Ok(PairingApprovalDecision {
+                    approved: true,
+                    attempt_id: None,
+                })
+            })
+        }),
+        pairing_enrollment_outcome: None,
+        initial_reconnect_delay: Duration::from_millis(10),
+        max_reconnect_delay: Duration::from_millis(50),
+        max_reconnect_attempts: Some(3),
+        max_streams: 8,
+    })
+    .unwrap();
+    let host_connection = host_client.connect().await.unwrap();
+    let host_task = tokio::spawn(host_connection.run());
+
+    let mailbox_id = derive_mailbox_id(
+        &host_identity.noise_public_key_b64(),
+        "epoch-live-client-e2e",
+    )
+    .unwrap();
+    let mut attacker_ws = raw_connect_client(&relay_url, "cap-attacker").await;
+    for stream_id in 1..=5u64 {
+        let open = RelayFrame::Open {
+            v: RELAY_FRAME_VERSION,
+            mailbox_id: mailbox_id.clone(),
+            stream_id,
+            client_instance_id: "cap-attacker".to_string(),
+            pairing_session_id: Some(offer.session_id.clone()),
+            max_chunk_bytes: DEFAULT_MAX_CHUNK_BYTES,
+        };
+        attacker_ws
+            .send(Message::Binary(open.encode().unwrap().into()))
+            .await
+            .unwrap();
+        let ack = raw_read_frame(&mut attacker_ws).await.unwrap();
+        assert!(matches!(ack, RelayFrame::OpenAck { accepted: true, .. }));
+        let close = RelayFrame::Close {
+            stream_id,
+            reason: RelayCloseReason::Normal,
+        };
+        attacker_ws
+            .send(Message::Binary(close.encode().unwrap().into()))
+            .await
+            .unwrap();
+    }
+
+    // Wait for the 5th failed pre-auth attempt to exhaust the session via the actor.
+    let exhausted = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(Some(snap)) = repository.pairing_outcome_snapshot(&offer.session_id).await {
+                if snap.status == "failed" {
+                    return snap;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("session did not transition to failed after 5 pre-auth attempts");
+    assert_eq!(exhausted.status, "failed");
+    assert_ne!(exhausted.cause.as_deref(), Some("disconnected"));
+
+    // 6th legitimate attempt must fail closed.
+    let companion_identity = IdentityKeypair::generate();
+    let companion = RelayPeerClient::new(
+        relay_url.clone(),
+        "late-companion",
+        companion_identity.clone(),
+    )
+    .unwrap();
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        companion.pair_with_offer(
+            &scanned_offer,
+            device_identity(&companion_identity, "dev-after-cap-exhausted"),
+            vec!["rpc:read".to_string()],
+            vec![],
+        ),
+    )
+    .await
+    .expect("post-cap attempt timed out")
+    .err()
+    .expect("post-cap attempt unexpectedly succeeded");
+    assert!(
+        matches!(
+            err,
+            ConnectError::RemoteStreamClosed
+                | ConnectError::RemoteDeviceRejected
+                | ConnectError::RelayProtocol(_)
+                | ConnectError::Noise(_)
+        ),
+        "unexpected error after cap exhausted: {err:?}"
+    );
+
+    let _ = attacker_ws.close(None).await;
+    host_task.abort();
+    relay_server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_relay_unknown_pairing_session_spawns_zero_actors_and_zero_orphan_rows() {
+    let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+    let (addr, relay_server) = start_relay().await;
+    let relay_url = format!("ws://{addr}/ws");
+
+    let database = Database::connect_in_memory().await.unwrap();
+    let repository = ConnectRepository::new(database);
+    let pairing_engine = Arc::new(PairingEngine::new());
+    let pairing_actors = Arc::new(PairingActorRegistry::new(
+        Arc::clone(&pairing_engine),
+        repository.clone(),
+    ));
+    let host_identity = IdentityKeypair::generate();
+    let environment_id = "env-unknown-session-e2e".to_string();
+
+    let host_client = RelayClient::new(RelayClientConfig {
+        relay_url: relay_url.clone(),
+        environment_id,
+        environment_label: "Unknown Session Host".to_string(),
+        identity: host_identity.clone(),
+        pairing_engine: Arc::clone(&pairing_engine),
+        pairing_actors: Some(Arc::clone(&pairing_actors)),
+        repository: repository.clone(),
+        parent_scopes: vec!["rpc:read".to_string()],
+        rpc_handler: Arc::new(|_, _| Box::pin(async { Ok(b"pong".to_vec()) })),
+        pairing_approver: Arc::new(|_| {
+            Box::pin(async {
+                Ok(PairingApprovalDecision {
+                    approved: false,
+                    attempt_id: None,
+                })
+            })
+        }),
+        pairing_enrollment_outcome: None,
+        initial_reconnect_delay: Duration::from_millis(10),
+        max_reconnect_delay: Duration::from_millis(50),
+        max_reconnect_attempts: Some(3),
+        max_streams: 8,
+    })
+    .unwrap();
+    let host_connection = host_client.connect().await.unwrap();
+    let host_task = tokio::spawn(host_connection.run());
+
+    let mailbox_id = derive_mailbox_id(
+        &host_identity.noise_public_key_b64(),
+        "epoch-live-client-e2e",
+    )
+    .unwrap();
+    let mut attacker_ws = raw_connect_client(&relay_url, "unknown-session-attacker").await;
+    for idx in 1..=4u64 {
+        let bogus_session_id = format!("pair_nonexistent_relay_{idx}");
+        let open = RelayFrame::Open {
+            v: RELAY_FRAME_VERSION,
+            mailbox_id: mailbox_id.clone(),
+            stream_id: idx,
+            client_instance_id: "unknown-session-attacker".to_string(),
+            pairing_session_id: Some(bogus_session_id),
+            max_chunk_bytes: DEFAULT_MAX_CHUNK_BYTES,
+        };
+        attacker_ws
+            .send(Message::Binary(open.encode().unwrap().into()))
+            .await
+            .unwrap();
+        let ack = raw_read_frame(&mut attacker_ws).await.unwrap();
+        assert!(matches!(
+            ack,
+            RelayFrame::OpenAck {
+                stream_id,
+                accepted: true,
+                error: None
+            } if stream_id == idx
+        ));
+        let close = raw_read_frame(&mut attacker_ws).await.unwrap();
+        assert!(matches!(
+            close,
+            RelayFrame::Close {
+                stream_id,
+                reason: RelayCloseReason::ProtocolError
+            } if stream_id == idx
+        ));
+    }
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(pairing_actors.active_actor_count(), 0);
+    assert_eq!(pairing_actors.live_task_count(), 0);
+    for idx in 1..=4u64 {
+        let bogus_session_id = format!("pair_nonexistent_relay_{idx}");
+        assert!(!repository
+            .pairing_session_exists(&bogus_session_id)
+            .await
+            .unwrap());
+        assert!(repository
+            .pairing_outcome_snapshot(&bogus_session_id)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    let _ = attacker_ws.close(None).await;
     host_task.abort();
     relay_server.abort();
 }

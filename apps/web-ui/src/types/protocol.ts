@@ -993,7 +993,7 @@ export interface ConnectPairingCancelDto {
   stale_generation?: boolean | null;
   cancelled: boolean;
   already_cancelled?: boolean | null;
-  status: 'cancelled' | 'expired' | 'enrolled' | string;
+  status: 'cancelled' | 'expired' | 'enrolled' | 'rejected' | 'failed' | 'disconnected' | 'stale_generation' | string;
   enrollment_committed?: boolean | null;
   post_commit_stage?: PairingPostCommitStage | string | null;
   device_acknowledged?: boolean | null;

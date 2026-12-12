@@ -278,9 +278,9 @@ async fn phase2_stale_generation_cancel_cannot_invalidate_retried_session_over_h
     assert_eq!(status, StatusCode::CREATED);
     let session_id = started["session_id"].as_str().unwrap().to_string();
 
-    // Advance session epoch from generation 1 to generation 2 on retry.
-    let gen2 = ConnectRepository::new(engine.db().clone())
-        .advance_pairing_session_generation(&session_id, "retry-2")
+    // Advance session epoch from generation 1 to generation 2 through the per-session actor.
+    let gen2 = engine
+        .advance_connect_pairing_generation(&session_id, Some(1), Some("retry-2"))
         .await
         .unwrap();
     assert_eq!(gen2, 2);
@@ -324,6 +324,196 @@ async fn phase2_stale_generation_cancel_cannot_invalidate_retried_session_over_h
     assert_eq!(valid_cancel["stale_generation"], false);
     assert_eq!(valid_cancel["cancelled"], true);
     assert_eq!(valid_cancel["status"], "cancelled");
+
+    engine
+        .shutdown_background_workers(std::time::Duration::from_secs(1))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn phase2_gen1_attention_expiry_cannot_invalidate_gen2_and_enrollment_succeeds() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("opensui-phase2-gen1-expiry.db");
+    let (engine, router, token) = setup_test_router(&db_path).await;
+
+    let agent = engine
+        .db()
+        .create_agent(opensui_protocol::CreateAgentRequest {
+            name: "Phase2 Gen Expiry Agent".into(),
+            role_title: "Orchestrator".into(),
+            execution_role: opensui_protocol::ExecutionRole::Orchestrator,
+            workspace_path: tmp.path().to_string_lossy().into_owned(),
+            standing_instructions: String::new(),
+            droplet_config: opensui_protocol::SuiDropletConfig::default(),
+            primary_provider: "mock".into(),
+            primary_provider_instance_id: None,
+            primary_model: "mock-model".into(),
+            reasoning_effort: "medium".into(),
+            backup_models: vec![],
+            delegation_policy: opensui_protocol::DelegationPolicy::default(),
+            access_policy: opensui_protocol::AccessPolicy::AskFirst,
+            busy_message_mode: opensui_protocol::BusyMessageMode::Queue,
+            handoff_token_cap: 8_000,
+            auto_compact_threshold_pct: 75,
+        })
+        .await
+        .unwrap();
+
+    // 1. Start pairing at generation 1 and create an open gen-1 attention row.
+    let (status, started) = json_req(
+        &router,
+        "POST",
+        "/api/connect/pair",
+        &token,
+        Some(json!({"device_name": "Retry Phone"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let session_id = started["session_id"].as_str().unwrap().to_string();
+    let short_code = started["short_code"].as_str().unwrap().to_string();
+    assert_eq!(started["session_generation"], 1);
+
+    let gen1_item = engine
+        .db()
+        .create_device_pairing_attention_if_session_live(
+            &agent.id,
+            None,
+            None,
+            "Approve remote device pairing",
+            "Gen 1 scan approval",
+            &["Approve pairing".into(), "Reject pairing".into()],
+            json!({
+                "type": "device_pairing",
+                "pairing_session_id": session_id,
+                "session_generation": 1,
+                "device_id": "dev_gen1",
+                "device_label": "Retry Phone",
+                "platform": "ios",
+                "requested_scopes": ["read-only"],
+                "sas": "SAS-1",
+                "expires_at": (chrono::Utc::now() + chrono::Duration::seconds(60)).to_rfc3339(),
+            }),
+        )
+        .await
+        .unwrap()
+        .expect("gen1 attention item created");
+
+    // 2. Advance generation via the engine/actor production path -> gen-1 attention is superseded.
+    let gen2 = engine
+        .advance_connect_pairing_generation(&session_id, Some(1), Some("retry-2"))
+        .await
+        .unwrap();
+    assert_eq!(gen2, 2);
+    assert!(
+        engine
+            .db()
+            .get_attention_item(&gen1_item.id)
+            .await
+            .unwrap()
+            .resolved_at
+            .is_some(),
+        "advancing generation must atomically supersede open gen-1 pairing attention"
+    );
+
+    // 3. Simulate a delayed gen-1 attention expiry hitting `/api/attention/{id}/resolve`
+    // (waiter-gone path calls `expire_pairing_attention`).
+    let stale_gen1_item = engine
+        .db()
+        .create_attention_item_with_context(
+            &agent.id,
+            None,
+            None,
+            opensui_protocol::AttentionKind::DevicePairing,
+            "Approve remote device pairing",
+            "Late gen 1 approval",
+            &["Approve pairing".into(), "Reject pairing".into()],
+            Some(json!({
+                "type": "device_pairing",
+                "pairing_session_id": session_id,
+                "session_generation": 1,
+                "device_id": "dev_gen1_late",
+                "device_label": "Retry Phone",
+                "platform": "ios",
+                "requested_scopes": ["read-only"],
+                "sas": "SAS-1L",
+                "expires_at": (chrono::Utc::now() - chrono::Duration::seconds(5)).to_rfc3339(),
+            })),
+        )
+        .await
+        .unwrap();
+
+    let (resolve_status, _) = json_req(
+        &router,
+        "POST",
+        &format!("/api/attention/{}/resolve", stale_gen1_item.id),
+        &token,
+        Some(json!({"choice": "Approve pairing"})),
+    )
+    .await;
+    assert_eq!(resolve_status, StatusCode::CONFLICT);
+    let settled_gen1 = engine
+        .db()
+        .get_attention_item(&stale_gen1_item.id)
+        .await
+        .unwrap();
+    assert!(settled_gen1.resolved_at.is_some());
+    assert_eq!(settled_gen1.resolution_payload.unwrap()["superseded"], true);
+
+    // 4. Generation 2 remains pending and usable in BOTH memory and SQLite, and completes cleanly.
+    assert!(engine.pairing_session_is_usable_for_approval(&session_id));
+    let (status, mid_outcome) = json_req(
+        &router,
+        "GET",
+        &format!("/api/connect/pairing/{session_id}/outcome"),
+        &token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(mid_outcome["status"], "pending");
+    assert_eq!(mid_outcome["session_generation"], 2);
+
+    let phone_identity = IdentityKeypair::generate();
+    let device_identity = DeviceIdentityV1 {
+        device_id: "dev_gen2_success".into(),
+        label: "Retry Phone Gen 2".into(),
+        platform: DevicePlatform::Ios,
+        app_version: "2.0.0".into(),
+        noise_public_key: phone_identity.noise_public_key_b64(),
+        signing_public_key: phone_identity.signing_public_key_b64(),
+    };
+    let (status, completed) = json_req(
+        &router,
+        "POST",
+        "/api/connect/pair/complete",
+        &token,
+        Some(json!({
+            "session_id": session_id,
+            "short_code": short_code,
+            "mode": "local_tofu",
+            "local_tofu": {
+                "device": device_identity,
+                "requested_scopes": ["read-only"],
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "complete body: {completed}");
+    assert_eq!(completed["session_generation"], 2);
+    assert_eq!(completed["post_commit_stage"], "enrollment_committed");
+
+    let (status, final_outcome) = json_req(
+        &router,
+        "GET",
+        &format!("/api/connect/pairing/{session_id}/outcome"),
+        &token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(final_outcome["status"], "enrolled");
+    assert_eq!(final_outcome["session_generation"], 2);
 
     engine
         .shutdown_background_workers(std::time::Duration::from_secs(1))

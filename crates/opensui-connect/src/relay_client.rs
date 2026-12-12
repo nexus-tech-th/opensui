@@ -723,6 +723,27 @@ struct HostStreamIo {
     outbound_credit: u32,
 }
 
+struct PreAuthAttemptGuard {
+    pairing_engine: Arc<PairingEngine>,
+    session_id: String,
+    armed: bool,
+}
+
+impl PreAuthAttemptGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PreAuthAttemptGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.pairing_engine
+                .release_pre_auth_attempt(&self.session_id);
+        }
+    }
+}
+
 impl HostStreamIo {
     async fn send_frame(&self, frame: RelayFrame) -> ConnectResult<()> {
         send_relay_frame(&self.outbound, frame).await
@@ -741,6 +762,38 @@ impl HostStreamIo {
             payload: payload.into(),
         })
         .await
+    }
+
+    async fn recv_handshake_data(&mut self) -> ConnectResult<Bytes> {
+        tokio::time::timeout(RELAY_CONTROL_TIMEOUT, self.recv_data())
+            .await
+            .map_err(|_| ConnectError::RelayProtocol("pairing handshake timeout".to_string()))?
+    }
+
+    async fn wait_for_stream_close(&mut self) -> ConnectResult<()> {
+        loop {
+            let Some(frame) = self.rx.recv().await else {
+                return Err(ConnectError::RelayProtocol(
+                    "relay stream closed by websocket supervisor".to_string(),
+                ));
+            };
+            match frame {
+                RelayFrame::Credit { stream_id, bytes } if stream_id == self.stream_id => {
+                    self.outbound_credit = self
+                        .outbound_credit
+                        .saturating_add(bytes)
+                        .min(MAX_RELAY_FRAME_BYTES as u32);
+                }
+                RelayFrame::Close { .. } => {
+                    return Err(ConnectError::RemoteStreamClosed);
+                }
+                _ => {
+                    return Err(ConnectError::RelayProtocol(
+                        "unexpected frame while awaiting pairing approval".to_string(),
+                    ));
+                }
+            }
+        }
     }
 
     async fn recv_data(&mut self) -> ConnectResult<Bytes> {
@@ -832,16 +885,16 @@ async fn host_stream_task_inner(
         ))
     });
     let stream_correlation_id = new_pairing_correlation_id("relay");
-    let (pairing_session_id, pairing_psk, stream_generation) =
+    let (pairing_session_id, pairing_psk, stream_generation, mut pre_auth_guard) =
         if let Some(session_id) = &open.pairing_session_id {
             let attempt = pairing_actors
-                .record_scan_attempt(
+                .begin_pre_auth_attempt(
                     session_id,
                     PairingCommandHeader::current(&stream_correlation_id),
                 )
                 .await?;
-            let stream_generation = match attempt {
-                PairingActorOutcome::Applied(res) => res.session_generation,
+            let reservation = match attempt {
+                PairingActorOutcome::Applied(res) => res,
                 PairingActorOutcome::StaleGeneration {
                     expected_generation,
                     current_generation,
@@ -857,10 +910,19 @@ async fn host_stream_task_inner(
                     return Err(ConnectError::PairingConsumed);
                 }
             };
-            let psk = config.pairing_engine.noise_psk_for_session(session_id)?;
-            (Some(session_id.clone()), Some(psk), Some(stream_generation))
+            let guard = PreAuthAttemptGuard {
+                pairing_engine: Arc::clone(&config.pairing_engine),
+                session_id: session_id.clone(),
+                armed: true,
+            };
+            (
+                Some(session_id.clone()),
+                Some(reservation.psk),
+                Some(reservation.session_generation),
+                Some(guard),
+            )
         } else {
-            (None, None, None)
+            (None, None, None, None)
         };
     let resume_psk = paired_device_resume_psk();
     let psk: &[u8; 32] = pairing_psk
@@ -873,57 +935,110 @@ async fn host_stream_task_inner(
         PAIRED_DEVICE_NOISE_PURPOSE
     };
     let prologue = connect_prologue(&config.environment_id, purpose);
-    let mut responder = NoiseHandshake::new_responder(&config.identity, psk, &prologue)?;
 
-    let m1 = match io.recv_data().await {
-        Ok(m1) => m1,
-        Err(err) => {
-            if let (Some(sid), Some(gen)) = (&pairing_session_id, stream_generation) {
-                if matches!(err, ConnectError::RemoteStreamClosed) {
-                    let _ = pairing_actors
-                        .record_disconnect(
-                            sid,
-                            PairingCommandHeader::new(gen, &stream_correlation_id),
-                            None,
-                            None,
-                        )
-                        .await;
-                }
-            }
-            return Err(err);
+    let pre_auth_result = async {
+        let mut responder = NoiseHandshake::new_responder(&config.identity, psk, &prologue)?;
+        let m1 = io.recv_handshake_data().await?;
+        responder.read_message(&m1)?;
+        let m2 = responder.write_message(&[])?;
+        io.send_data(m2).await?;
+        let m3 = io.recv_handshake_data().await?;
+        let client_hello_bytes = responder.read_message(&m3)?;
+        if !responder.is_finished() {
+            return Err(ConnectError::HandshakeIncomplete);
         }
-    };
-    responder.read_message(&m1)?;
-    let m2 = responder.write_message(&[])?;
-    io.send_data(m2).await?;
-    let m3 = match io.recv_data().await {
-        Ok(m3) => m3,
-        Err(err) => {
-            if let (Some(sid), Some(gen)) = (&pairing_session_id, stream_generation) {
-                if matches!(err, ConnectError::RemoteStreamClosed) {
-                    let _ = pairing_actors
-                        .record_disconnect(
-                            sid,
-                            PairingCommandHeader::new(gen, &stream_correlation_id),
-                            None,
-                            None,
-                        )
-                        .await;
-                }
+        let transcript_hash = responder.transcript_hash();
+        let sas = crate::noise::sas_from_transcript_hash(&transcript_hash);
+        let transport = responder.into_transport()?;
+        let remote_static = *transport.remote_static_key();
+        let client_hello: SecureClientHelloV1 = serde_json::from_slice(&client_hello_bytes)?;
+
+        if let Some(expected_session_id) = &pairing_session_id {
+            let SecureClientHelloV1::Pairing {
+                hello: pairing_hello,
+            } = &client_hello
+            else {
+                return Err(ConnectError::RelayProtocol(
+                    "client hello type does not match stream authentication mode".to_string(),
+                ));
+            };
+            if pairing_hello.v != 1 || &pairing_hello.pairing_session_id != expected_session_id {
+                return Err(ConnectError::RelayProtocol(
+                    "pairing hello does not match relayed pairing session".to_string(),
+                ));
             }
-            return Err(err);
+            let remote_noise_key = decode_fixed_public_key(&pairing_hello.device.noise_public_key)?;
+            decode_fixed_public_key(&pairing_hello.device.signing_public_key)?;
+            let proof_message = device_pairing_proof_message(
+                &pairing_hello.pairing_session_id,
+                &pairing_hello.device.noise_public_key,
+                &pairing_hello.device.signing_public_key,
+                &pairing_hello.client_nonce,
+            );
+            verify_signed_message(
+                &pairing_hello.device.signing_public_key,
+                DEVICE_PAIRING_PROOF_DOMAIN,
+                &proof_message,
+                &pairing_hello.device_proof_signature,
+            )?;
+            if remote_noise_key != remote_static {
+                return Err(ConnectError::DeviceKeyMismatch);
+            }
         }
-    };
-    let client_hello_bytes = responder.read_message(&m3)?;
-    if !responder.is_finished() {
-        return Err(ConnectError::HandshakeIncomplete);
+
+        Ok((client_hello, transport, remote_static, transcript_hash, sas))
     }
-    let transcript_hash = responder.transcript_hash();
-    let sas = crate::noise::sas_from_transcript_hash(&transcript_hash);
-    let mut transport = responder.into_transport()?;
-    let remote_static = *transport.remote_static_key();
+    .await;
 
-    let client_hello: SecureClientHelloV1 = serde_json::from_slice(&client_hello_bytes)?;
+    let (client_hello, mut transport, remote_static, transcript_hash, sas) = match pre_auth_result {
+        Ok(ok) => ok,
+        Err(err) => {
+            if let Some(mut guard) = pre_auth_guard.take() {
+                guard.disarm();
+            }
+            if let (Some(sid), Some(gen)) = (&pairing_session_id, stream_generation) {
+                // Pre-authentication closes or Noise/identity failures count only toward the
+                // bounded failed scan-attempt cap and never emit a terminal `"disconnected"` outcome.
+                let _ = pairing_actors
+                    .record_failed_scan_attempt(
+                        sid,
+                        PairingCommandHeader::new(gen, &stream_correlation_id),
+                    )
+                    .await;
+            }
+            return Err(err);
+        }
+    };
+
+    if let Some(mut guard) = pre_auth_guard.take() {
+        guard.disarm();
+    }
+    if let (Some(sid), Some(gen)) = (&pairing_session_id, stream_generation) {
+        match pairing_actors
+            .mark_pairing_attempt_authenticated(
+                sid,
+                PairingCommandHeader::new(gen, &stream_correlation_id),
+            )
+            .await?
+        {
+            PairingActorOutcome::Applied(_) => {}
+            PairingActorOutcome::StaleGeneration {
+                expected_generation,
+                current_generation,
+            } => {
+                return Err(ConnectError::PairingStaleGeneration {
+                    expected_generation,
+                    current_generation,
+                });
+            }
+            PairingActorOutcome::StaleCorrelation { .. }
+            | PairingActorOutcome::AlreadyCommitted { .. }
+            | PairingActorOutcome::AlreadyTerminal { .. } => {
+                return Err(ConnectError::PairingConsumed);
+            }
+        }
+    }
+
     let mut authenticated = match (pairing_session_id, client_hello) {
         (
             Some(expected_session_id),
@@ -939,6 +1054,7 @@ async fn host_stream_task_inner(
             authenticate_pairing_device(
                 config,
                 &pairing_actors,
+                io,
                 open,
                 pairing_hello,
                 stream_generation.unwrap_or(1),
@@ -1098,6 +1214,7 @@ struct AuthenticatedDevice {
 async fn authenticate_pairing_device(
     config: &RelayClientConfig,
     pairing_actors: &PairingActorRegistry,
+    io: &mut HostStreamIo,
     open: &OpenStreamMetadata,
     hello: ProvenPairingClientHelloV1,
     stream_generation: u64,
@@ -1124,16 +1241,34 @@ async fn authenticate_pairing_device(
     if remote_noise_key != remote_static {
         return Err(ConnectError::DeviceKeyMismatch);
     }
-    let approval = (config.pairing_approver)(RemotePairingApprovalRequest {
-        pairing_session_id: hello.pairing_session_id.clone(),
-        environment_id: config.environment_id.clone(),
-        client_instance_id: open.client_instance_id.clone(),
-        device: hello.device.clone(),
-        requested_scopes: hello.requested_scopes.clone(),
-        sas: sas.clone(),
-        transcript_hash,
-    })
-    .await?;
+    let approval = {
+        let mut approver_fut = (config.pairing_approver)(RemotePairingApprovalRequest {
+            pairing_session_id: hello.pairing_session_id.clone(),
+            environment_id: config.environment_id.clone(),
+            client_instance_id: open.client_instance_id.clone(),
+            device: hello.device.clone(),
+            requested_scopes: hello.requested_scopes.clone(),
+            sas: sas.clone(),
+            transcript_hash,
+        });
+        tokio::select! {
+            biased;
+            res = &mut approver_fut => res?,
+            close_res = io.wait_for_stream_close() => {
+                if matches!(close_res, Err(ConnectError::RemoteStreamClosed)) {
+                    let _ = pairing_actors
+                        .record_disconnect(
+                            &hello.pairing_session_id,
+                            PairingCommandHeader::new(stream_generation, stream_correlation_id),
+                            None,
+                            Some("the phone disconnected before pairing finished"),
+                        )
+                        .await;
+                }
+                return Err(close_res.err().unwrap_or(ConnectError::RemoteStreamClosed));
+            }
+        }
+    };
     if !approval.approved {
         return Err(ConnectError::RemoteDeviceRejected);
     }

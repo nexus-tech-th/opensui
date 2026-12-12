@@ -1085,10 +1085,14 @@ export function createFakeDaemon() {
     const pairingCancelRoute = /^\/api\/connect\/pairing\/([^/]+)\/cancel$/.exec(path);
     if (pairingCancelRoute && call.method === 'POST') {
       const sessionId = decodeURIComponent(pairingCancelRoute[1]);
+      const body = typeof call.body === 'object' && call.body !== null ? call.body as Record<string, unknown> : null;
+      const sessionGeneration = typeof body?.session_generation === 'number' ? body.session_generation : 1;
       const already = cancelledPairingSessions.has(sessionId);
       cancelledPairingSessions.add(sessionId);
       return json({
         session_id: sessionId,
+        session_generation: sessionGeneration,
+        stale_generation: false,
         cancelled: true,
         already_cancelled: already,
         status: 'cancelled',
