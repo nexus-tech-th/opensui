@@ -291,11 +291,15 @@ Never expose `0.0.0.0:4310` directly on a public interface merely to make the po
 
 ## 4. Docker headless installation
 
-OpenSUI's multi-stage [Dockerfile](../Dockerfile) is verified end-to-end in CI by [scripts/ci/test-docker.sh](../scripts/ci/test-docker.sh) (running hardened `docker run` container smoke checks alongside `docker compose config --quiet` schema validation for [docker-compose.yml](../docker-compose.yml)). The container builds the embedded Web UI with Node.js 22 and the `opensui` binary with the pinned toolchain from `rust-toolchain.toml`, then runs as non-root `opensui` (`UID 10001`) on `debian:bookworm-slim` with `bubblewrap`, `git`, `ca-certificates`, `curl`, a `HEALTHCHECK` on `http://127.0.0.1:4310/health`, and durable state in `/data`.
+CI builds the [Dockerfile](../Dockerfile) on native `linux/amd64` and `linux/arm64` runners. The [smoke test](../scripts/ci/test-docker.sh) starts each image with both `docker run` and an isolated [Docker Compose](../docker-compose.yml) project. The container runs as the non-root `opensui` user (UID 10001), stores state in `/data` and checks its health at `http://127.0.0.1:4310/health`.
 
-### Pull the GHCR release image (`linux/amd64`)
+### Choose a GHCR image for your architecture
 
-Every `v*.*.*` release tag verified by `scripts/ci/test-docker.sh` publishes container images for `linux/amd64` to GitHub Container Registry tagged `v<version>`, `<version>`, and `latest` (omitting `latest` on prereleases), along with a signed GitHub build-provenance attestation:
+**The published v0.3.0 image supports `linux/amd64` only.** On ARM64, or if GHCR denies access, [build from a checkout with Docker Compose](#build-and-run-from-a-checkout-with-docker-compose).
+
+Releases built with the [new workflow](testing/docker-release.md) publish one image index for `linux/amd64` and `linux/arm64`. Docker selects the matching image automatically. The signed provenance covers the index. Each release gets `v<version>` and `<version>` tags. Only stable releases update `latest`.
+
+If you have package access, you can pull and verify the v0.3.0 image on Linux x86-64.
 
 ```bash
 docker pull ghcr.io/nexus-tech-th/opensui:v0.3.0
