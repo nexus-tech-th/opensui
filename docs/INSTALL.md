@@ -2,20 +2,21 @@
 
 OpenSUI ships as a single self-contained `opensui` binary with the Web UI PWA embedded in release builds. You do **not** need Rust, Node.js, or pnpm on the machine that runs a released binary.
 
+The latest release, [v0.3.0](https://github.com/nexus-tech-th/opensui/releases/tag/v0.3.0), includes five CLI archives, five [unsigned desktop installers](#desktop-app-installers) and `SHA256SUMS.txt`. For manual downloads, [verify the checksum and build provenance](releases/v0.3.0.md#verify-a-download).
+
 ## 1. One-command install matrix
 
 | Platform / use case | Command |
 | --- | --- |
 | macOS or Linux, automatic desktop/headless detection | `curl -fsSL https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.sh \| sh` |
 | Headless Linux server with systemd service | `curl -fsSL https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.sh \| sh -s -- --mode server --service` |
-| Windows PowerShell 5.1+ / pwsh 7+ (full CI Rust test suite verified; local stdio MCP requires Linux) | `irm https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.ps1 \| iex` |
-| Homebrew (pre-tap) | Tap files rendered per release (`homebrew-tap` artifact); tap repo not published yet — see [Homebrew Packaging Template](#6-homebrew-packaging-template-pre-tap) |
-| Docker headless server | Pull `ghcr.io/nexus-tech-th/opensui:v0.3.0` (`:latest`, published on `v*.*.*` releases) or run `docker compose up -d`; see [Docker headless installation](#4-docker-headless-installation) |
+| Windows x64, PowerShell 5.1+ / pwsh 7+ | `irm https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.ps1 \| iex` |
+| [Homebrew CLI](#6-homebrew) on macOS or Linux, ARM64 or x86-64 | `brew install --formula nexus-tech-th/tap/opensui` |
+| [Homebrew desktop app](#6-homebrew) on macOS, Apple Silicon or Intel | `brew install --cask nexus-tech-th/tap/opensui` |
+| Docker on Linux | Run `docker compose up -d --build --wait` from a [v0.3.0 checkout](#4-docker-headless-installation) |
 | From source | See [From source](#7-from-source) |
 
-The `@opensui/cli` npm package (`0.3.0`) is tested in CI and release-wired (gated behind `ENABLE_NPM_PUBLISH`), not yet published to the public npm registry for v0.3.0, so npm and npx installation remain upcoming options.
-
-After installation, verify the binary:
+After installing the CLI, open a new terminal or PowerShell window so it picks up any changes to `PATH`. Then check the binary and the host environment.
 
 ```bash
 opensui --version
@@ -32,9 +33,9 @@ When a source build has no embedded UI and no valid `OPENSUI_WEB_DIST` override,
 
 ## Desktop app installers
 
-Every `v*.*.*` release publishes unsigned alpha desktop installers alongside the CLI archives and `SHA256SUMS.txt`:
+Download an unsigned installer from [v0.3.0](https://github.com/nexus-tech-th/opensui/releases/tag/v0.3.0) or install the Mac app through [Homebrew](#6-homebrew).
 
-| Platform | Release artifact (e.g. `v0.3.0`) | Installation |
+| Platform | Release artifact | Installation |
 | --- | --- | --- |
 | macOS Apple Silicon | `opensui-desktop-v0.3.0-aarch64-apple-darwin.dmg` | Open the DMG and drag **OpenSUI** into Applications. |
 | macOS Intel | `opensui-desktop-v0.3.0-x86_64-apple-darwin.dmg` | Open the DMG and drag **OpenSUI** into Applications. |
@@ -55,7 +56,7 @@ By default on loopback endpoints (`127.0.0.1`, `localhost`, or `::1`), the deskt
 
 ## First browser sign-in
 
-Start OpenSUI, then run:
+On Windows or without a running service, start `opensui serve` and leave that terminal open. Use the sign-in link it prints. To get a fresh link from another terminal or connect to a running user service, run the following command.
 
 ```bash
 opensui link
@@ -291,18 +292,33 @@ Never expose `0.0.0.0:4310` directly on a public interface merely to make the po
 
 ## 4. Docker headless installation
 
-OpenSUI's multi-stage [Dockerfile](../Dockerfile) is verified end-to-end in CI by [scripts/ci/test-docker.sh](../scripts/ci/test-docker.sh) (running hardened `docker run` container smoke checks alongside `docker compose config --quiet` schema validation for [docker-compose.yml](../docker-compose.yml)). The container builds the embedded Web UI with Node.js 22 and the `opensui` binary with the pinned toolchain from `rust-toolchain.toml`, then runs as non-root `opensui` (`UID 10001`) on `debian:bookworm-slim` with `bubblewrap`, `git`, `ca-certificates`, `curl`, a `HEALTHCHECK` on `http://127.0.0.1:4310/health`, and durable state in `/data`.
+### Build and run from a checkout with Docker Compose
 
-### Pull the GHCR release image (`linux/amd64`)
+On a Linux host with Git, curl and Docker Compose, build the tagged release from source. This path needs no GitHub Container Registry (GHCR) access. The default [Compose configuration](../docker-compose.yml) uses host networking and listens on `127.0.0.1:4310`.
 
-Every `v*.*.*` release tag verified by `scripts/ci/test-docker.sh` publishes container images for `linux/amd64` to GitHub Container Registry tagged `v<version>`, `<version>`, and `latest` (omitting `latest` on prereleases), along with a signed GitHub build-provenance attestation:
+```bash
+git clone --branch v0.3.0 --depth 1 https://github.com/nexus-tech-th/opensui.git
+cd opensui
+docker compose up -d --build --wait
+curl -fsS http://127.0.0.1:4310/health
+docker exec opensui opensui link
+```
+
+Open the printed [sign-in link](#first-browser-sign-in) on the host or use [SSH forwarding](#34-ssh-port-forwarding-fallback) for a remote server.
+
+The [Dockerfile](../Dockerfile) builds the embedded Web UI and CLI, then runs OpenSUI as a non-root user (UID 10001). [CI](../scripts/ci/test-docker.sh) checks the Compose configuration and tests the image with the same hardening options.
+
+Hardening and networking notes:
+
+- **Default hardening:** `docker-compose.yml` uses `read_only: true`, `cap_drop: [ALL]`, `security_opt: [no-new-privileges:true]`, `init: true`, a `nosuid,nodev` `/tmp` `tmpfs`, and persistent named volumes `opensui-data` (`/data`, mode `0700`, `0600` `daemon.token`, SQLite WAL database) and `opensui-home` (`/home/opensui`).
+- **Reverse proxy, bridge network, or Docker Desktop (macOS/Windows):** `network_mode: host` is Linux-only. On non-Linux hosts or isolated bridge networks, follow the commented reverse-proxy example in [docker-compose.yml](../docker-compose.yml) to bind `--bind 0.0.0.0:4310 --allow-remote --allowed-host <exact-hostname>`, publish `127.0.0.1:4310:4310`, and place TLS termination and access control in front of OpenSUI.
+
+### GHCR image for Linux x64 (package access required)
+
+The `linux/amd64` image was published with build provenance. On December 12, 2026, anonymous manifest requests for both `v0.3.0` and `latest` returned `unauthorized`. Only use the following commands if you have access to the package. Otherwise, [build with Compose](#build-and-run-from-a-checkout-with-docker-compose).
 
 ```bash
 docker pull ghcr.io/nexus-tech-th/opensui:v0.3.0
-# Or track the latest stable release tag:
-# docker pull ghcr.io/nexus-tech-th/opensui:latest
-
-# Optional: verify the container image's GitHub build-provenance attestation
 gh attestation verify oci://ghcr.io/nexus-tech-th/opensui:v0.3.0 --owner nexus-tech-th
 ```
 
@@ -326,83 +342,46 @@ docker run -d \
   ghcr.io/nexus-tech-th/opensui:v0.3.0
 ```
 
-### Build and run from a checkout with Docker Compose
+## 5. npm
 
-To build and run directly from a repository checkout instead:
+`@opensui/cli` has not been published to npm. Use the [release installer](#1-one-command-install-matrix), [Homebrew](#6-homebrew) or a [source build](#7-from-source).
+
+## 6. Homebrew
+
+The public [`nexus-tech-th/tap`](https://github.com/nexus-tech-th/homebrew-tap) provides both the CLI formula and the macOS cask for v0.3.0.
+
+**CLI on macOS or Linux (ARM64 or x86-64)**
 
 ```bash
-git clone https://github.com/nexus-tech-th/opensui.git
-cd opensui
-docker compose up -d
+brew install --formula nexus-tech-th/tap/opensui
+opensui serve
 ```
 
-Then check container health and mint a one-click browser sign-in link:
+Open the sign-in link printed by `opensui serve`. To run in the background instead, stop the foreground daemon with Ctrl+C and use Homebrew services on a host with launchd or systemd.
 
 ```bash
-curl -fsS http://127.0.0.1:4310/health
-docker exec opensui opensui link
-```
-
-Hardening and networking notes:
-
-- **Default hardening:** `docker-compose.yml` uses `read_only: true`, `cap_drop: [ALL]`, `security_opt: [no-new-privileges:true]`, `init: true`, a `nosuid,nodev` `/tmp` `tmpfs`, and persistent named volumes `opensui-data` (`/data`, mode `0700`, `0600` `daemon.token`, SQLite WAL database) and `opensui-home` (`/home/opensui`).
-- **Reverse proxy, bridge network, or Docker Desktop (macOS/Windows):** `network_mode: host` is Linux-only. On non-Linux hosts or isolated bridge networks, follow the commented reverse-proxy example in [docker-compose.yml](../docker-compose.yml) to bind `--bind 0.0.0.0:4310 --allow-remote --allowed-host <exact-hostname>`, publish `127.0.0.1:4310:4310`, and place TLS termination and access control in front of OpenSUI.
-
-## 5. npm / npx installation (coming later)
-
-`@opensui/cli` (`0.3.0`) is tested in CI and wired for release publishing behind `ENABLE_NPM_PUBLISH`, but is not published to the public npm registry for v0.3.0 by default. These commands are planned once npm publishing is enabled rather than current install commands today:
-
-```bash
-npm i -g @opensui/cli
-npx @opensui/cli doctor
-```
-
-Use the release installer or the [from-source installation](#7-from-source) instead.
-
-## 6. Homebrew Packaging Template (Pre-Tap)
-
-The public `nexus-tech-th/tap` Homebrew tap is **not live yet**, so `brew install nexus-tech-th/tap/opensui` is not a published install command today. See [packaging/homebrew/README.md](../packaging/homebrew/README.md) for the full Homebrew packaging and tap usage guide.
-
-The repository maintains both tap templates:
-
-- [packaging/homebrew/opensui.rb](../packaging/homebrew/opensui.rb) — CLI Formula template (`Formula/opensui.rb` in the tap; macOS Apple Silicon, macOS Intel, Linux ARM64, and Linux x86_64).
-- [packaging/homebrew/Casks/opensui.rb](../packaging/homebrew/Casks/opensui.rb) — macOS Desktop App Cask template (`Casks/opensui.rb` in the tap; Apple Silicon and Intel DMGs, with full macOS `zap` cleanup paths).
-
-Both checked-in templates intentionally use zero-filled `sha256` placeholders that fail verification if copied unchanged. Do not edit checksums by hand; render real tap files deterministically from a release's verified `SHA256SUMS.txt` using [scripts/release/render_homebrew.py](../scripts/release/render_homebrew.py):
-
-```bash
-python3 scripts/release/render_homebrew.py \
-  --version <version> \
-  --checksums path/to/SHA256SUMS.txt \
-  --out-dir dist/homebrew
-```
-
-Every `.github/workflows/release.yml` run (`render-homebrew` job) automatically runs `scripts/release/render_homebrew.py` against the verified `SHA256SUMS.txt` (`--include-cask` when desktop DMGs are built, `--no-include-cask` otherwise), verifies every generated `.rb` file with `ruby -c`, and uploads the `homebrew-tap` workflow artifact (30-day retention) containing `Formula/opensui.rb` and (when desktop builds are included) `Casks/opensui.rb`.
-
-Once `nexus-tech-th/tap` is published, the intended user flow will be:
-
-```bash
-# CLI Formula (macOS & Linux)
-brew install nexus-tech-th/tap/opensui
 brew services start opensui
+opensui link --wait 30
+```
 
-# Optional: macOS Desktop App Cask (unsigned alpha; connects to local daemon)
+**Desktop app on macOS (Apple Silicon or Intel)**
+
+```bash
 brew install --cask nexus-tech-th/tap/opensui
 ```
 
-Or use OpenSUI's own service commands for the same loopback-first configuration:
+Open **OpenSUI** from Applications. The [unsigned desktop app](#desktop-app-installers) includes a daemon and can also connect to one you already run.
 
-```bash
-opensui service install --start
-opensui service status
-```
+The [Homebrew packaging guide](../packaging/homebrew/README.md) explains service management and how maintainers generate the tap files. The templates in this repository contain placeholder checksums and cannot be installed directly.
 
 ## 7. From source
 
 Use this path when developing OpenSUI itself or when you prefer to build rather than download a release archive. You need Rust **1.97 or newer**, Git, Node.js **20 or newer**, and pnpm. With rustup, the checkout's `rust-toolchain.toml` automatically selects the pinned Rust 1.97.1 toolchain.
 
+To build the release, clone the tag as shown below. For development, omit `--branch v0.3.0`.
+
 ```bash
-git clone https://github.com/nexus-tech-th/opensui.git
+git clone --branch v0.3.0 https://github.com/nexus-tech-th/opensui.git
 cd opensui
 
 # Build apps/web-ui and the release binary with the embedded PWA.
@@ -427,7 +406,9 @@ The universal installer can also attempt this path when given `--from-source`. R
 
 ## 8. Upgrading
 
-Check whether a newer verified release exists:
+For Homebrew installations, use `brew upgrade --formula opensui` for the CLI or `brew upgrade --cask opensui` for the Mac app. Restart a Homebrew-managed daemon with `brew services restart opensui`.
+
+For a standalone CLI, check whether a newer verified release exists.
 
 ```bash
 opensui update --check
@@ -464,7 +445,9 @@ sudo opensui service status --system
 
 ## 9. Uninstalling
 
-Stop the service and remove the installed binary:
+For Homebrew installations, stop any Homebrew-managed daemon with `brew services stop opensui`. Remove the CLI with `brew uninstall --formula opensui` or the Mac app with `brew uninstall --cask opensui`.
+
+For a standalone CLI, use the built-in command to stop the service and remove the binary.
 
 ```bash
 opensui uninstall
@@ -482,7 +465,7 @@ By design this preserves `~/.opensui`, including SQLite state, worktrees, Connec
 opensui uninstall --yes --purge-data
 ```
 
-`--purge-data` is destructive and irreversible. If OpenSUI was started through Homebrew services, also run `brew services stop opensui` before removing the package.
+`--purge-data` is destructive and irreversible.
 
 ## 10. Security model
 
