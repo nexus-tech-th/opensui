@@ -4,7 +4,11 @@ OpenSUI (水) — the open control plane for persistent autonomous software orga
 
 This npm package is a zero-runtime-dependency launcher for the native `opensui` Rust binary. It behaves like the Codex CLI wrapper: install the small JavaScript shim once, and it resolves the correct verified native binary for your platform.
 
-## Quickstart
+## Installation
+
+Check the [installation guide](https://github.com/nexus-tech-th/opensui/blob/main/docs/INSTALL.md#5-npm) for registry availability. The v0.3.0 launch included verified downloads and a [Homebrew tap](https://github.com/nexus-tech-th/homebrew-tap). Use either if the package is unavailable on npm.
+
+Once the package is published, you can install it globally.
 
 ```sh
 npm install -g @opensui/cli
@@ -12,7 +16,7 @@ opensui init
 opensui serve
 ```
 
-Or run without a global install:
+You can also run the published package without installing it globally.
 
 ```sh
 npx @opensui/cli --help

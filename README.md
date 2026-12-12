@@ -50,7 +50,7 @@
 </p>
 
 <p align="center">
-  <sub><a href="#live-demo">Live Demo</a> · <a href="#what-opensui-does">Features</a> · <a href="#capabilities">Capabilities</a> · <a href="#your-rules">Security</a> · <a href="#under-the-hood">Architecture</a> · <a href="#straight-answers">FAQ</a> · <a href="#get-opensui">Install</a></sub>
+  <sub><a href="https://nexus-tech-th.github.io/opensui/">Website</a> · <a href="#live-demo">Live Demo</a> · <a href="#what-opensui-does">Features</a> · <a href="#capabilities">Capabilities</a> · <a href="#your-rules">Security</a> · <a href="#under-the-hood">Architecture</a> · <a href="#straight-answers">FAQ</a> · <a href="#get-opensui">Install</a></sub>
 </p>
 
 <br />
@@ -366,7 +366,7 @@ Local stdio MCP commands run on the daemon host and currently require Linux with
 <summary><strong>What about Windows, npm, Homebrew, and Docker?</strong></summary>
 <br />
 
-Windows x64 (`scripts/install.ps1` and the NSIS desktop installer) compiles and passes the full workspace Rust test suite in CI alongside PowerShell 5.1/7 installer proofs, though desktop installers are unsigned alpha builds and local stdio MCP sandboxing requires Linux. Container images (`ghcr.io/nexus-tech-th/opensui:v0.3.0` / `:latest`) are verified end-to-end in CI with hardened `docker run` smoke checks alongside `docker compose config --quiet` validation for `docker-compose.yml`. [packaging/homebrew/opensui.rb](packaging/homebrew/opensui.rb) and [packaging/homebrew/Casks/opensui.rb](packaging/homebrew/Casks/opensui.rb) are rendered into the `homebrew-tap` release artifact on every release, and `@opensui/cli` (`0.3.0`) is tested in CI, though publishing to the external `nexus-tech-th/tap` repo and public npm registry requires maintainer publish steps.
+Windows x64 supports the [PowerShell installer](scripts/install.ps1) and the unsigned [desktop app](docs/INSTALL.md#desktop-app-installers). Local stdio MCP tools require Linux. Use [Homebrew](docs/INSTALL.md#6-homebrew) on macOS (CLI or app) or Linux (CLI). `@opensui/cli` has not been published to npm. For Docker, [build from source with Compose](docs/INSTALL.md#4-docker-headless-installation) or use the Linux x64 image if you have GHCR package access.
 
 </details>
 
@@ -384,7 +384,7 @@ Windows x64 (`scripts/install.ps1` and the NSIS desktop installer) compiles and 
   </a>
 </p>
 
-<p align="center">Release builds are single self-contained <code>opensui</code> binaries with the Web UI embedded.<br />Rust and Node.js are <strong>not</strong> required on the machine that runs them.</p>
+<p align="center">The latest release, <a href="https://github.com/nexus-tech-th/opensui/releases/tag/v0.3.0">v0.3.0</a>, includes five CLI archives, five desktop installers and <code>SHA256SUMS.txt</code>.<br />The <code>opensui</code> binary includes the Web UI and runs without Rust or Node.js.</p>
 
 ```bash
 # macOS / Linux — auto-detect headless server vs desktop
@@ -395,15 +395,19 @@ curl -fsSL https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/
 ```
 
 ```powershell
-# Windows PowerShell (PowerShell 5.1+ / pwsh 7+)
+# Windows x64 (PowerShell 5.1+ / pwsh 7+)
 irm https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.ps1 | iex
 ```
 
-The installer detects headless servers, containers, WSL, SSH sessions, and GUI desktops; `--mode auto|server|desktop|cli` can override it. On supported non-CI, non-container desktop and headless hosts with `systemd` or `launchd`, it installs and starts the operating-system service automatically; pass `--no-service` to opt out. Re-running the installer is the upgrade path: after it replaces the binary for an active service, run `opensui service restart` and `opensui link` for a user service, or `sudo opensui service restart --system` and `sudo opensui --data-dir /var/lib/opensui link` for a `--system` service. After installation use the printed one-click sign-in link, then manage the lifecycle with `opensui service status`, `opensui update`, and `opensui uninstall`. Read the full matrix, headless server playbook, Tailscale/Connect access patterns, security model, and fallback source build in [docs/INSTALL.md](docs/INSTALL.md).
+The shell installer detects headless servers, containers, WSL, SSH sessions and desktops. Override detection with `--mode auto|server|desktop|cli`. On supported hosts with systemd or launchd outside CI and containers, it starts a service and provides a sign-in link. Pass `--no-service` to opt out.
+
+On Windows or without a service, run `opensui serve` in a new terminal and leave it running. Open the printed sign-in link or run `opensui link` in another terminal for a fresh one.
+
+To upgrade, rerun the installer. For an active user service, run `opensui service restart` and `opensui link`. For a `--system` service, use `sudo opensui service restart --system` and `sudo opensui --data-dir /var/lib/opensui link`. See the [installation guide](docs/INSTALL.md) for service management, remote access and uninstall instructions.
 
 #### Desktop app installers
 
-Native desktop installers are published with the CLI archives on [GitHub Releases](https://github.com/nexus-tech-th/opensui/releases/latest):
+Choose the installer for your platform from [GitHub Releases](https://github.com/nexus-tech-th/opensui/releases/tag/v0.3.0).
 
 - **macOS Apple Silicon:** `.dmg`
 - **macOS Intel:** `.dmg`
@@ -412,11 +416,27 @@ Native desktop installers are published with the CLI archives on [GitHub Release
 
 These are unsigned alpha artifacts, so macOS Gatekeeper or Windows SmartScreen may require an explicit first-launch confirmation after you verify the release checksum and provenance. Release desktop installers bundle the `opensui` CLI sidecar and default to smart loopback attach-or-autostart (reusing a healthy local daemon or supervising the bundled sidecar automatically; set `OPENSUI_AUTOSTART_DAEMON=false` for attach-only mode); installation details are in [docs/INSTALL.md](docs/INSTALL.md#desktop-app-installers).
 
-Other channels:
+#### Homebrew
 
-- **Docker (verified):** pull `ghcr.io/nexus-tech-th/opensui:v0.3.0` (`:latest`) or run `docker compose up -d` from a checkout; see [docs/INSTALL.md](docs/INSTALL.md#4-docker-headless-installation).
-- **Homebrew (`homebrew-tap` release artifact):** each release renders verified `Formula/opensui.rb` and `Casks/opensui.rb` into the `homebrew-tap` artifact from [packaging/homebrew/opensui.rb](packaging/homebrew/opensui.rb) and [packaging/homebrew/Casks/opensui.rb](packaging/homebrew/Casks/opensui.rb); until `nexus-tech-th/tap` is published externally, use the universal installer or render locally with `scripts/release/render_homebrew.py`.
-- **npm (`@opensui/cli` `0.3.0`, release-gated):** tested in CI, with npm publishing gated behind `ENABLE_NPM_PUBLISH`; until published on npm, use the universal installer or see [docs/INSTALL.md](docs/INSTALL.md#5-npm--npx-installation-coming-later).
+Install the CLI from the public [`nexus-tech-th/tap`](https://github.com/nexus-tech-th/homebrew-tap) on macOS or Linux (ARM64 or x86-64).
+
+```bash
+brew install --formula nexus-tech-th/tap/opensui
+opensui serve
+```
+
+For the unsigned Mac app (Apple Silicon or Intel), install the cask and open **OpenSUI** from Applications. It includes its own daemon.
+
+```bash
+brew install --cask nexus-tech-th/tap/opensui
+```
+
+See [Homebrew setup](docs/INSTALL.md#6-homebrew) to run the CLI as a background service.
+
+#### Docker and npm
+
+- **Docker on Linux** — From a [v0.3.0 checkout](docs/INSTALL.md#4-docker-headless-installation), run `docker compose up -d --build --wait`. The published `linux/amd64` image requires GHCR package access.
+- **[npm](docs/INSTALL.md#5-npm)** — `@opensui/cli` is unpublished. Use the installer, Homebrew or a [source build](docs/INSTALL.md#7-from-source).
 
 <a name="quick-start"></a>
 
