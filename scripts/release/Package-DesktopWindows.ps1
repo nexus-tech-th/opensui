@@ -87,8 +87,12 @@ if ($setups.Count -ne 1) {
 $assetName = "opensui-desktop-v$Version-$Target-setup.exe"
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 $destination = Join-Path (Resolve-Path -LiteralPath $DistDir).Path $assetName
+$setupHash = (Get-FileHash -LiteralPath $setups[0].FullName -Algorithm SHA256).Hash
 Copy-Item -LiteralPath $setups[0].FullName -Destination $destination -Force
 if (-not (Test-Path -LiteralPath $destination -PathType Leaf) -or (Get-Item -LiteralPath $destination).Length -eq 0) {
     throw "packaged Windows desktop artifact is missing or empty: $destination"
+}
+if ((Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash -ne $setupHash) {
+    throw 'Packaged Windows installer differs from the verified NSIS setup executable'
 }
 Write-Output "package-desktop-windows: verified opensui.exe sidecar and packaged $($setups[0].FullName) as $destination"

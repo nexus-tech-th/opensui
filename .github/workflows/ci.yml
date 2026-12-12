@@ -299,6 +299,15 @@ jobs:
       - name: Test MCP stdio provisioning script
         run: scripts/test-provision-mcp-stdio.sh
 
+      - name: Set up pnpm for disposable updater signature tests
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10.13.1
+          run_install: false
+
+      - name: Install the pinned Tauri CLI for release tests
+        run: pnpm --dir apps/desktop install --frozen-lockfile --ignore-scripts
+
       - name: Test release asset validator
         run: python3 -m unittest discover -s scripts/release -p 'test_*.py' -v
 

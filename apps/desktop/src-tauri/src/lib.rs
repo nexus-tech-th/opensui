@@ -4,6 +4,7 @@ pub mod external_open;
 pub mod loopback_http;
 pub mod ssh_deploy;
 pub mod tray;
+mod updater;
 
 use config::{
     DaemonConnectionInfo, DeskPetMood, DeskPetState, DesktopConfig, DESKTOP_VERSION,
@@ -355,10 +356,13 @@ fn list_ssh_hosts() -> Result<Vec<SshHostEntry>, String> {
 }
 
 #[tauri::command]
-async fn probe_ssh_host(target: String) -> Result<SshHostProbeResult, String> {
-    tauri::async_runtime::spawn_blocking(move || ssh_deploy::probe_ssh_host(&target))
-        .await
-        .map_err(|error| format!("SSH probe worker failed: {error}"))
+async fn probe_ssh_host(app: AppHandle, target: String) -> Result<SshHostProbeResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _job = updater::begin_ssh_job(&app)?;
+        Ok(ssh_deploy::probe_ssh_host(&target))
+    })
+    .await
+    .map_err(|error| format!("SSH probe worker failed: {error}"))?
 }
 
 #[tauri::command]
@@ -367,6 +371,7 @@ async fn install_opensui_over_ssh(
     request: SshInstallRequest,
 ) -> Result<SshInstallResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _job = updater::begin_ssh_job(&app)?;
         let target = request.target.clone();
         ssh_deploy::install_opensui_over_ssh(&request, move |stream, line| {
             let event = SshInstallLogEvent {
@@ -385,6 +390,7 @@ async fn install_opensui_over_ssh(
 
 #[tauri::command]
 async fn start_ssh_tunnel(
+    app: AppHandle,
     state: tauri::State<'_, DesktopState>,
     target: String,
     local_port: Option<u16>,
@@ -392,6 +398,7 @@ async fn start_ssh_tunnel(
 ) -> Result<SshTunnelInfo, String> {
     let tunnels = state.ssh_tunnels_arc();
     tauri::async_runtime::spawn_blocking(move || {
+        let _job = updater::begin_ssh_job(&app)?;
         tunnels.start_tunnel(&target, local_port, remote_port)
     })
     .await
@@ -400,13 +407,17 @@ async fn start_ssh_tunnel(
 
 #[tauri::command]
 async fn stop_ssh_tunnel(
+    app: AppHandle,
     state: tauri::State<'_, DesktopState>,
     target: String,
 ) -> Result<bool, String> {
     let tunnels = state.ssh_tunnels_arc();
-    tauri::async_runtime::spawn_blocking(move || tunnels.stop_tunnel(&target))
-        .await
-        .map_err(|error| format!("SSH tunnel stop worker failed: {error}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        let _job = updater::begin_ssh_job(&app)?;
+        tunnels.stop_tunnel(&target)
+    })
+    .await
+    .map_err(|error| format!("SSH tunnel stop worker failed: {error}"))?
 }
 
 #[tauri::command]
@@ -484,18 +495,28 @@ fn handle_tray_action(app: &AppHandle, action: TrayAction) {
                 }
             }
             TrayEffect::PauseAllAgents => spawn_pause_all_agents_request(app),
+            TrayEffect::OpenDesktopUpdates => {
+                let _ = app.emit_to(
+                    MAIN_WINDOW_LABEL,
+                    EVENT_OPEN_ROUTE,
+                    "#/settings/general/desktop-updates",
+                );
+            }
             TrayEffect::QuitApplication => app.exit(0),
         }
     }
 }
 
 #[cfg(desktop)]
-fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
+fn setup_tray(app: &mut tauri::App, updates: bool) -> tauri::Result<()> {
     use tauri::menu::{Menu, MenuItem};
     use tauri::tray::TrayIconBuilder;
 
     let menu = Menu::new(app)?;
     for spec in tray::tray_menu() {
+        if !updates && spec.id == tray::TrayMenuItemId::DesktopUpdates {
+            continue;
+        }
         let item = MenuItem::with_id(
             app,
             spec.id.as_str(),
@@ -525,7 +546,7 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
 }
 
 #[cfg(not(desktop))]
-fn setup_tray(_app: &mut tauri::App) -> tauri::Result<()> {
+fn setup_tray(_app: &mut tauri::App, _updates: bool) -> tauri::Result<()> {
     Ok(())
 }
 
@@ -708,7 +729,8 @@ fn shutdown_ssh_tunnels(app: &AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let app = tauri::Builder::default()
+    let mut context = tauri::generate_context!();
+    let app = updater::configure(tauri::Builder::default(), &mut context)
         .manage(DesktopState::from_environment())
         .invoke_handler(tauri::generate_handler![
             toggle_desk_pet,
@@ -716,6 +738,7 @@ pub fn run() {
             get_daemon_endpoint,
             get_daemon_connection,
             get_desktop_status,
+            updater::desktop_update,
             open_main_window,
             open_external_url,
             list_ssh_hosts,
@@ -726,14 +749,18 @@ pub fn run() {
             list_ssh_tunnels,
         ])
         .setup(|app| {
-            setup_tray(app)?;
+            let updates = updater::setup(app.handle());
+            setup_tray(app, updates)?;
             setup_daemon(app)?;
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building the OpenSUI desktop application");
 
     app.run(|app_handle, event| match event {
+        tauri::RunEvent::ExitRequested { api, .. } if updater::installing(app_handle) => {
+            api.prevent_exit();
+        }
         tauri::RunEvent::ExitRequested { .. } => {
             shutdown_ssh_tunnels(app_handle);
         }
