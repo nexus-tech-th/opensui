@@ -858,6 +858,7 @@ struct ActorRuntimeState {
     expires_at: Option<DateTime<Utc>>,
     post_commit_deadline: Option<Instant>,
     seen_correlations: VecDeque<(u64, String)>,
+    recorded_pre_auth_failures: std::collections::HashSet<String>,
 }
 
 impl ActorRuntimeState {
@@ -1096,7 +1097,17 @@ impl PairingSessionActor {
             }
             ActorCommand::BeginPreAuthAttempt { header, reply } => {
                 let res = self.handle_begin_pre_auth_attempt(&header).await;
-                let _ = reply.send(res);
+                if let Err(Ok(PairingActorOutcome::Applied(reservation))) = reply.send(res) {
+                    // Caller dropped/aborted while awaiting reservation; immediately settle
+                    // the in-flight slot as a failed pre-auth attempt so it can never leak
+                    // or bypass the five-attempt cap.
+                    let _ = self
+                        .handle_record_failed_scan_attempt(&PairingCommandHeader::new(
+                            reservation.session_generation,
+                            &header.correlation_id,
+                        ))
+                        .await;
+                }
             }
             ActorCommand::RecordFailedScanAttempt { header, reply } => {
                 let res = self.handle_record_failed_scan_attempt(&header).await;
@@ -1333,7 +1344,7 @@ impl PairingSessionActor {
             return Ok(rej);
         }
         let gen = self.state.session_generation.max(1);
-        let (attempt_count, mem_gen, newly_counted) = self
+        let (attempt_count, mem_gen, _newly_counted) = self
             .pairing_engine
             .finish_pre_auth_attempt_failed(&self.session_id, &header.correlation_id)?;
         if mem_gen != gen {
@@ -1342,7 +1353,11 @@ impl PairingSessionActor {
                 current_generation: gen,
             });
         }
-        if newly_counted {
+        if self
+            .state
+            .recorded_pre_auth_failures
+            .insert(header.correlation_id.clone())
+        {
             match self.repo.record_pairing_attempt(&self.session_id).await {
                 Ok(_) | Err(ConnectError::PairingNotFound) => {}
                 Err(err) => return Err(err),
@@ -1382,9 +1397,15 @@ impl PairingSessionActor {
             return Ok(rej);
         }
         let gen = self.state.session_generation.max(1);
-        match self.repo.record_pairing_attempt(&self.session_id).await {
-            Ok(_) | Err(ConnectError::PairingNotFound) => {}
-            Err(err) => return Err(err),
+        if self
+            .state
+            .recorded_pre_auth_failures
+            .insert(header.correlation_id.clone())
+        {
+            match self.repo.record_pairing_attempt(&self.session_id).await {
+                Ok(_) | Err(ConnectError::PairingNotFound) => {}
+                Err(err) => return Err(err),
+            }
         }
         if attempt_count >= MAX_PAIRING_ATTEMPTS && self.state.active_attempt_correlation.is_none()
         {
@@ -3021,5 +3042,132 @@ mod tests {
         assert_eq!(remaining, 0);
         assert_eq!(registry.active_actor_count(), 0);
         assert_eq!(registry.live_task_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn fifth_aborted_pre_auth_records_exact_once_durable_attempt_count() {
+        let engine = Arc::new(PairingEngine::new());
+        let repo = test_repo().await;
+        let registry = PairingActorRegistry::new(Arc::clone(&engine), repo.clone());
+        let (_host, offer) =
+            create_registered_session(&registry, "env_1", Duration::from_secs(60)).await;
+
+        // First 4 normal failed pre-auth attempts.
+        for idx in 1..=4u32 {
+            let corr = format!("pre-auth-{idx}");
+            let res = registry
+                .begin_pre_auth_attempt(&offer.session_id, PairingCommandHeader::current(&corr))
+                .await
+                .unwrap();
+            assert!(matches!(res, PairingActorOutcome::Applied(_)));
+            let failed = registry
+                .record_failed_scan_attempt(&offer.session_id, PairingCommandHeader::new(1, &corr))
+                .await
+                .unwrap();
+            assert!(matches!(failed, PairingActorOutcome::Applied(_)));
+        }
+
+        // 5th attempt: begins normally, then the Drop abort fallback runs BEFORE the already-queued
+        // RecordFailedScanAttempt runs, followed by sync_aborted_pre_auth_attempt.
+        let corr5 = "pre-auth-5";
+        let res5 = registry
+            .begin_pre_auth_attempt(&offer.session_id, PairingCommandHeader::current(corr5))
+            .await
+            .unwrap();
+        assert!(matches!(res5, PairingActorOutcome::Applied(_)));
+
+        let settled = engine.abort_pre_auth_attempt(&offer.session_id, Some(1), corr5);
+        assert_eq!(settled, Some((5, 1)));
+
+        let failed5 = registry
+            .record_failed_scan_attempt(&offer.session_id, PairingCommandHeader::new(1, corr5))
+            .await
+            .unwrap();
+        assert!(matches!(failed5, PairingActorOutcome::Applied(_)));
+
+        let sync5 = registry
+            .sync_aborted_pre_auth_attempt(
+                &offer.session_id,
+                PairingCommandHeader::new(1, corr5),
+                5,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(sync5, PairingActorOutcome::AlreadyTerminal { .. }));
+
+        // Durable SQLite attempt_count must be exact-once 5 (neither 4 nor 6).
+        assert_eq!(
+            repo.pairing_session_attempt_count(&offer.session_id)
+                .await
+                .unwrap(),
+            Some(5)
+        );
+        let snap = repo
+            .pairing_outcome_snapshot(&offer.session_id)
+            .await
+            .unwrap()
+            .expect("terminal failed outcome");
+        assert_eq!(snap.status, "failed");
+
+        let remaining = registry.shutdown_and_drain(Duration::from_secs(1)).await;
+        assert_eq!(remaining, 0);
+    }
+
+    #[tokio::test]
+    async fn dropped_begin_pre_auth_reply_immediately_settles_without_slot_leak() {
+        let engine = Arc::new(PairingEngine::new());
+        let repo = test_repo().await;
+        let registry = PairingActorRegistry::new(Arc::clone(&engine), repo.clone());
+        let (_host, offer) =
+            create_registered_session(&registry, "env_1", Duration::from_secs(60)).await;
+
+        // Send a raw BeginPreAuthAttempt whose reply receiver is dropped before the actor
+        // replies, reproducing a stream task aborted mid-begin_pre_auth_attempt.await.
+        let handle = {
+            let guard = registry.actors.lock().expect("actors lock");
+            match guard.get(&offer.session_id) {
+                Some(ActorSlot::Running(h)) => h.tx.clone(),
+                _ => panic!("expected running actor slot"),
+            }
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        drop(reply_rx);
+        handle
+            .send(ActorCommand::BeginPreAuthAttempt {
+                header: PairingCommandHeader::current("dropped-begin-1"),
+                reply: reply_tx,
+            })
+            .await
+            .unwrap();
+
+        // Next 4 normal failed attempts must exhaust the 5-attempt cap (proving the dropped
+        // BeginPreAuthAttempt did not leak an in-flight slot AND counted toward the 5-cap).
+        for idx in 2..=5u32 {
+            let corr = format!("after-drop-{idx}");
+            let res = registry
+                .begin_pre_auth_attempt(&offer.session_id, PairingCommandHeader::current(&corr))
+                .await
+                .unwrap();
+            assert!(matches!(res, PairingActorOutcome::Applied(_)));
+            let failed = registry
+                .record_failed_scan_attempt(&offer.session_id, PairingCommandHeader::new(1, &corr))
+                .await
+                .unwrap();
+            assert!(matches!(failed, PairingActorOutcome::Applied(_)));
+        }
+
+        assert_eq!(
+            repo.pairing_session_attempt_count(&offer.session_id)
+                .await
+                .unwrap(),
+            Some(5)
+        );
+        assert!(matches!(
+            engine.begin_pre_auth_attempt(&offer.session_id, "after-drop-6"),
+            Err(ConnectError::PairingAttemptLimitExceeded)
+        ));
+
+        let remaining = registry.shutdown_and_drain(Duration::from_secs(1)).await;
+        assert_eq!(remaining, 0);
     }
 }

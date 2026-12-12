@@ -1227,6 +1227,13 @@ async fn live_relay_host_websocket_drop_mid_pre_auth_enforces_five_attempt_cap()
     .expect("session did not transition to durable failed after 5 mid-handshake WS drops");
     assert_eq!(exhausted.status, "failed");
     assert_ne!(exhausted.cause.as_deref(), Some("disconnected"));
+    assert_eq!(
+        repository
+            .pairing_session_attempt_count(&offer.session_id)
+            .await
+            .unwrap(),
+        Some(5)
+    );
     assert!(matches!(
         pairing_engine.begin_pre_auth_attempt(&offer.session_id, "corr-after-ws-drops"),
         Err(ConnectError::PairingAttemptLimitExceeded)

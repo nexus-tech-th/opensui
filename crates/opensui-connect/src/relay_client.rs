@@ -742,7 +742,7 @@ struct PreAuthAttemptGuard {
     pairing_engine: Arc<PairingEngine>,
     pairing_actors: Arc<PairingActorRegistry>,
     session_id: String,
-    session_generation: u64,
+    session_generation: Option<u64>,
     correlation_id: String,
     armed: bool,
 }
@@ -756,9 +756,10 @@ impl PreAuthAttemptGuard {
 impl Drop for PreAuthAttemptGuard {
     fn drop(&mut self) {
         if self.armed {
-            // An armed pre-auth task that is dropped/aborted mid-handshake must still consume
-            // one attempt synchronously in memory and asynchronously persist durable attempt
-            // accounting so websocket drops/aborts can never reset the five-attempt cap.
+            // An armed pre-auth task that is dropped/aborted mid-handshake (or even right as
+            // `begin_pre_auth_attempt` replies) must still consume one attempt synchronously
+            // in memory and asynchronously persist durable attempt accounting so websocket
+            // drops/aborts can never leak a slot or reset the five-attempt cap.
             if let Some((attempt_count, generation)) = self.pairing_engine.abort_pre_auth_attempt(
                 &self.session_id,
                 self.session_generation,
@@ -926,18 +927,37 @@ async fn host_stream_task_inner(
     let stream_correlation_id = new_pairing_correlation_id("relay");
     let (pairing_session_id, pairing_psk, stream_generation, mut pre_auth_guard) =
         if let Some(session_id) = &open.pairing_session_id {
-            let attempt = pairing_actors
+            // Arm the guard BEFORE awaiting `begin_pre_auth_attempt` so even if this stream
+            // task is aborted right as the actor replies with a reservation, `Drop` settles
+            // the reservation synchronously without leaking an in-flight slot.
+            let mut guard = PreAuthAttemptGuard {
+                pairing_engine: Arc::clone(&config.pairing_engine),
+                pairing_actors: Arc::clone(&pairing_actors),
+                session_id: session_id.clone(),
+                session_generation: None,
+                correlation_id: stream_correlation_id.clone(),
+                armed: true,
+            };
+            let attempt = match pairing_actors
                 .begin_pre_auth_attempt(
                     session_id,
                     PairingCommandHeader::current(&stream_correlation_id),
                 )
-                .await?;
+                .await
+            {
+                Ok(attempt) => attempt,
+                Err(err) => {
+                    guard.disarm();
+                    return Err(err);
+                }
+            };
             let reservation = match attempt {
                 PairingActorOutcome::Applied(res) => res,
                 PairingActorOutcome::StaleGeneration {
                     expected_generation,
                     current_generation,
                 } => {
+                    guard.disarm();
                     return Err(ConnectError::PairingStaleGeneration {
                         expected_generation,
                         current_generation,
@@ -946,17 +966,11 @@ async fn host_stream_task_inner(
                 PairingActorOutcome::StaleCorrelation { .. }
                 | PairingActorOutcome::AlreadyCommitted { .. }
                 | PairingActorOutcome::AlreadyTerminal { .. } => {
+                    guard.disarm();
                     return Err(ConnectError::PairingConsumed);
                 }
             };
-            let guard = PreAuthAttemptGuard {
-                pairing_engine: Arc::clone(&config.pairing_engine),
-                pairing_actors: Arc::clone(&pairing_actors),
-                session_id: session_id.clone(),
-                session_generation: reservation.session_generation,
-                correlation_id: stream_correlation_id.clone(),
-                armed: true,
-            };
+            guard.session_generation = Some(reservation.session_generation);
             (
                 Some(session_id.clone()),
                 Some(reservation.psk),

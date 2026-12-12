@@ -720,6 +720,18 @@ impl ConnectRepository {
         Ok(next as u32)
     }
 
+    pub async fn pairing_session_attempt_count(
+        &self,
+        pairing_session_id: &str,
+    ) -> ConnectResult<Option<u32>> {
+        let count: Option<i64> =
+            sqlx::query_scalar("SELECT attempt_count FROM connect_pairing_sessions WHERE id = ?")
+                .bind(pairing_session_id)
+                .fetch_optional(self.db.pool())
+                .await?;
+        Ok(count.map(|value| value.max(0) as u32))
+    }
+
     pub async fn consume_pairing_session(&self, pairing_session_id: &str) -> ConnectResult<()> {
         let now = sqlite_now();
         let result = sqlx::query(

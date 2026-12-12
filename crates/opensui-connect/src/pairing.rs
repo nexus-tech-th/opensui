@@ -1123,14 +1123,16 @@ impl PairingEngine {
     pub fn abort_pre_auth_attempt(
         &self,
         session_id: &str,
-        expected_generation: u64,
+        expected_generation: Option<u64>,
         correlation_id: &str,
     ) -> Option<(u32, u64)> {
         let mut guard = self.sessions.lock().expect("pairing sessions lock");
         let session = guard.get_mut(session_id)?;
-        if session.session_generation != expected_generation {
-            session.in_flight_pre_auth_ids.remove(correlation_id);
-            return None;
+        if let Some(expected) = expected_generation {
+            if session.session_generation != expected {
+                session.in_flight_pre_auth_ids.remove(correlation_id);
+                return None;
+            }
         }
         if !session.in_flight_pre_auth_ids.remove(correlation_id) {
             return None;
@@ -2094,13 +2096,13 @@ mod tests {
             assert_eq!(gen, 1);
 
             // First abort counts the attempt exactly once.
-            let settled = engine.abort_pre_auth_attempt(&offer.session_id, gen, &corr);
+            let settled = engine.abort_pre_auth_attempt(&offer.session_id, Some(gen), &corr);
             assert_eq!(settled, Some((idx, 1)));
 
             // Duplicate abort or late finish_pre_auth_attempt_failed for the same correlation_id
             // must be a deterministic no-op without double-counting.
             assert_eq!(
-                engine.abort_pre_auth_attempt(&offer.session_id, gen, &corr),
+                engine.abort_pre_auth_attempt(&offer.session_id, Some(gen), &corr),
                 None
             );
             let (count, mem_gen, newly_counted) = engine
