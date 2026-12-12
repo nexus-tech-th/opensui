@@ -1,0 +1,348 @@
+<!doctype html>
+<html lang="en" data-type="software" data-radius="soft" data-buttons="tonal">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="page-type" content="software">
+  <meta name="site-kind" content="software">
+  <meta name="theme-color" content="#f9fcff">
+  <title>OpenSUI · AI coding agents on your machine</title>
+  <meta name="description" content="Run AI coding agents in separate Git worktrees, keep their threads across restarts and review pull requests with OpenSUI, an MIT-licensed Rust app.">
+  <link rel="canonical" href="https://nexus-tech-th.github.io/opensui/">
+  <link rel="icon" href="assets/icon.svg" type="image/svg+xml">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="OpenSUI">
+  <meta property="og:url" content="https://nexus-tech-th.github.io/opensui/">
+  <meta property="og:title" content="OpenSUI · AI coding agents on your machine">
+  <meta property="og:description" content="Keep your Git checkout free while agents work. Bring your own providers and review their changes in a local workspace.">
+  <meta property="og:image" content="https://nexus-tech-th.github.io/opensui/assets/social-preview.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta property="og:image:alt" content="OpenSUI and Mizu, a blue Sui Droplet, with a pull request waiting for review in Needs You.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="OpenSUI · AI coding agents on your machine">
+  <meta name="twitter:description" content="An MIT-licensed Rust workspace for coding agents, Git worktrees and pull request reviews.">
+  <meta name="twitter:image" content="https://nexus-tech-th.github.io/opensui/assets/social-preview.png">
+  <meta name="twitter:image:alt" content="Mizu, the blue Sui Droplet, and the OpenSUI pull request review panel.">
+  <link rel="preload" href="assets/host-grotesk-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="assets/moments/marquee-row/moment.css">
+  <link rel="stylesheet" href="site.css">
+  <script type="module" src="site.js"></script>
+</head>
+<body>
+  <header class="nav nav--centre">
+    <div class="wrap">
+      <a class="skip-link" href="#top">Skip to content</a>
+      <a class="brand" href="#top"><img src="assets/icon.svg" width="44" height="44" alt="">OpenSUI</a>
+      <nav aria-label="Main navigation" id="navigation">
+        <a class="nav__install" href="#install">Install OpenSUI</a>
+        <a href="#demo">Demo</a>
+        <a href="#alpha">Alpha notes</a>
+        <a href="https://github.com/nexus-tech-th/opensui/blob/main/docs/INSTALL.md">Docs</a>
+        <a href="https://github.com/nexus-tech-th/opensui">GitHub
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M6 6h12v12"/></svg>
+        </a>
+      </nav>
+      <a class="btn btn--primary" href="#install">Install OpenSUI</a>
+      <button class="nav__toggle" type="button" aria-controls="navigation" aria-expanded="false" aria-label="Menu" hidden>
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h18M3 17h18"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <main id="top" tabindex="-1">
+    <section class="hero hero--collage" data-enter aria-labelledby="hero-title">
+      <div class="wrap">
+        <div class="hero-text">
+          <div class="intro">
+            <p class="release">Active alpha</p>
+            <h1 id="hero-title">AI coding agents <span>on your machine.</span></h1>
+            <p class="hero__lead">Run Claude Code and Codex in separate Git worktrees. OpenSUI keeps your threads and test results across restarts.</p>
+            <div class="btn-row">
+              <a class="btn btn--primary" href="#install">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>
+                Install OpenSUI
+              </a>
+              <a class="btn btn--secondary" id="watch" href="#demo">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M6 4v16l13-8z"/></svg>
+                Watch 35s demo
+              </a>
+            </div>
+            <p class="byline">Built in Rust · <a class="link" href="https://github.com/nexus-tech-th/opensui/blob/main/LICENSE">MIT license</a></p>
+          </div>
+
+          <div class="scene hero__art" data-visual>
+            <svg class="droplets" role="img" aria-label="Mizu, a blue Sui Droplet, and two smaller agents floating above ripples of water" viewBox="0 0 660 605">
+              <defs>
+                <radialGradient id="aqua" cx=".39" cy=".28" r=".78">
+                  <stop stop-color="#d3ffff"/><stop offset=".36" stop-color="#7ae3ff"/>
+                  <stop offset=".72" stop-color="#2eb1f7"/><stop offset=".94" stop-color="#1478dd"/>
+                  <stop offset="1" stop-color="#56c6ff"/>
+                </radialGradient>
+                <radialGradient id="mint" cx=".4" cy=".32" r=".75">
+                  <stop stop-color="#e4fff4"/><stop offset=".54" stop-color="#8cfad3"/>
+                  <stop offset=".9" stop-color="#1abf9f"/><stop offset="1" stop-color="#8ef4e0"/>
+                </radialGradient>
+                <radialGradient id="peach" cx=".35" cy=".3" r=".76">
+                  <stop stop-color="#fff9da"/><stop offset=".57" stop-color="#ffd28e"/>
+                  <stop offset=".93" stop-color="#ff946c"/><stop offset="1" stop-color="#ffde93"/>
+                </radialGradient>
+                <radialGradient id="glow">
+                  <stop stop-color="white"/><stop offset=".4" stop-color="#c7ffff" stop-opacity=".85"/>
+                  <stop offset="1" stop-color="#89faff" stop-opacity="0"/>
+                </radialGradient>
+                <radialGradient id="shadow">
+                  <stop stop-color="#0266b6" stop-opacity=".48"/><stop offset="1" stop-color="#008acc" stop-opacity="0"/>
+                </radialGradient>
+                <linearGradient id="rim" x2=".2" y2="1">
+                  <stop stop-color="#fff"/><stop offset=".74" stop-color="#a5edff" stop-opacity=".35"/>
+                  <stop offset="1" stop-color="#43baff"/>
+                </linearGradient>
+                <linearGradient id="shine" x2=".3" y2="1">
+                  <stop stop-color="white"/><stop offset="1" stop-color="white" stop-opacity=".18"/>
+                </linearGradient>
+                <linearGradient id="eye" x2=".3" y2="1">
+                  <stop stop-color="#245582"/><stop offset=".35" stop-color="#0a233f"/><stop offset="1" stop-color="#031224"/>
+                </linearGradient>
+                <radialGradient id="bubble" cx=".37" cy=".34" r=".64">
+                  <stop stop-color="#fff"/><stop offset=".3" stop-color="#fff" stop-opacity=".3"/>
+                  <stop offset=".72" stop-color="#72d7ff" stop-opacity=".28"/><stop offset=".92" stop-color="#52bcfa" stop-opacity=".6"/>
+                  <stop offset="1" stop-color="white"/>
+                </radialGradient>
+                <g id="bead">
+                  <circle r="19" fill="url(#bubble)" stroke="#fff"/>
+                  <ellipse cx="-7" cy="-9" rx="5" ry="3" fill="white" transform="rotate(-25 -7 -9)"/>
+                </g>
+                <path id="spark" d="M0-17Q1-2 14 0Q1 2 0 17Q-1 2-14 0Q-1-2 0-17Z"/>
+                <g id="iris">
+                  <rect x="-17" y="-24" width="34" height="48" rx="17" fill="url(#eye)"/>
+                  <ellipse cx="-5" cy="-13" rx="5" ry="6" fill="white" opacity=".9"/>
+                  <circle cx="7" cy="11" r="2.5" fill="#83deff"/>
+                </g>
+                <g id="pair"><use href="#iris" x="-52"/><use href="#iris" x="52"/></g>
+                <path id="tear" d="M0-172C-19-172-31-141-65-85C-99-28-138 11-138 72C-138 142-82 177 0 177S138 142 138 72C138 11 99-28 65-85C31-141 19-172 0-172Z"/>
+              </defs>
+              <g transform="translate(334 403)">
+                <ellipse rx="293" ry="77" fill="url(#glow)" opacity=".8"/>
+                <g fill="none" stroke-width="2.5">
+                  <ellipse rx="300" ry="75" stroke="url(#rim)" opacity=".45"/>
+                  <ellipse rx="244" ry="59" stroke="white"/>
+                  <ellipse rx="239" ry="57" stroke="#4cb8df" opacity=".25"/>
+                  <ellipse rx="167" ry="39" stroke="white" stroke-width="5"/>
+                  <ellipse rx="162" ry="36" stroke="#47baf5" opacity=".38"/>
+                </g>
+                <ellipse class="shadow" rx="148" ry="32" fill="url(#shadow)"/>
+              </g>
+              <g fill="#ffffff">
+                <use href="#spark" x="152" y="178"/><use href="#spark" x="495" y="310"/>
+                <use href="#spark" x="260" y="51" fill="#ffc169"/><use href="#spark" x="586" y="146" fill="#5fc6f9"/>
+                <use href="#spark" x="63" y="321" fill="#ffae84"/>
+              </g>
+              <g class="bubbles">
+                <use href="#bead" x="201" y="106"/><use href="#bead" transform="translate(174 90) scale(.44)"/>
+                <use href="#bead" transform="translate(535 263) scale(1.42)"/>
+                <use href="#bead" transform="translate(579 289) scale(.58)"/>
+                <use href="#bead" transform="translate(107 200) scale(.5)"/>
+                <use href="#bead" transform="translate(149 373) scale(.6)"/>
+                <use href="#bead" transform="translate(436 104) scale(.45)"/>
+              </g>
+              <g transform="translate(332 202)">
+                <g class="mizu">
+                  <use href="#tear" fill="url(#aqua)" stroke="url(#rim)" stroke-width="3"/>
+                  <ellipse cy="127" rx="114" ry="48" fill="url(#glow)"/>
+                  <path d="M-131 68Q-114 166-1 167Q115 165 132 59C135 139 63 173-1 173S-129 140-131 68Z" fill="url(#shine)" opacity=".5"/>
+                  <path d="M-12-157C-47-92-126-7-110 45C-83 4-27-86-12-157Z" fill="url(#shine)"/>
+                  <ellipse cx="-69" cy="-47" rx="11" ry="36" transform="rotate(31 -69 -47)" fill="white" opacity=".93"/>
+                  <circle cx="-96" cy="3" r="7" fill="white" opacity=".85"/>
+                  <path d="M6-164C48-114 95 12 125 27C105-40 48-93 26-143Q14-163 6-164Z" fill="url(#shine)" opacity=".48"/>
+                  <path d="M101 133Q136 97 122 44" fill="none" stroke="url(#shine)" stroke-width="7" stroke-linecap="round"/>
+                  <g transform="translate(-6 63)">
+                    <g class="gaze"><use class="blink" href="#pair"/></g>
+                  </g>
+                </g>
+              </g>
+              <g transform="translate(115 259)">
+                <g class="sora">
+                  <path d="M-56 12C-56-11-32-36-3-38S56-9 56 12C56 39 33 45 0 45S-56 39-56 12Z" fill="url(#mint)" stroke="url(#rim)" stroke-width="2"/>
+                  <ellipse cy="33" rx="39" ry="10" fill="url(#glow)"/>
+                  <ellipse cx="-32" cy="-10" rx="5" ry="11" fill="white" transform="rotate(38 -32 -10)"/>
+                  <use href="#pair" transform="translate(6 10) scale(.37)"/>
+                  <path d="M-7-35q6-25 25-18" fill="none" stroke="#209c70" stroke-width="4" stroke-linecap="round"/>
+                  <path d="M-36-30Q-17-55 13-38L-2-33L22-34Q8-15-36-30Z" fill="#36c386"/>
+                </g>
+              </g>
+              <g transform="translate(531 136) scale(.34)">
+                <g class="helper">
+                  <use href="#tear" fill="url(#peach)" stroke="#fff" stroke-width="4"/>
+                  <ellipse cy="127" rx="113" ry="44" fill="url(#glow)" opacity=".6"/>
+                  <ellipse cx="-67" cy="-39" rx="13" ry="44" transform="rotate(32 -67 -39)" fill="white" opacity=".87"/>
+                  <use href="#pair" transform="translate(-16 61)"/>
+                </g>
+              </g>
+            </svg>
+            <div class="review" role="group" aria-label="Pull request from the demo">
+              <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="5" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M5 8v8m14 0V9q0-4-4-4h-4m3-3-3 3 3 3"/></svg>
+              <div><strong>acme-api <span>#142</span></strong><code>feat/session-rotation</code></div>
+              <span class="state">Needs You</span>
+            </div>
+            <button type="button" class="motion" aria-label="Pause animation" hidden>
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path class="pause" d="M8 5v14m8-14v14"/><path class="play" d="M6 4v16l13-8z"/></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="demo" aria-labelledby="demo-title">
+      <div class="wrap">
+        <div class="demo-head">
+          <h2 id="demo-title">OpenSUI demo</h2>
+          <p id="recording">A test repository with scripted replies.</p>
+        </div>
+        <div class="tour">
+          <div class="app-frame">
+            <video id="walkthrough" controls playsinline preload="none" poster="assets/workspace.webp" width="1280" height="720"
+                   aria-label="OpenSUI workspace walkthrough, 35 seconds, silent" aria-describedby="recording scenes" src="assets/demo.mp4">
+              <a href="assets/demo.mp4">Download the demo</a>
+            </video>
+          </div>
+          <ol class="chapters" aria-label="Demo scenes" id="scenes">
+            <li><button type="button" data-time="0" disabled>
+              <span>0:00</span><strong>Meet Mizu</strong>
+              <span>Choose a Sui Droplet for each agent.</span>
+            </button></li>
+            <li><button type="button" data-time="8" disabled>
+              <span>0:08</span><strong>Steer a thread</strong>
+              <span>Ask Mizu to check for secrets.</span>
+            </button></li>
+            <li><button type="button" data-time="20" disabled>
+              <span>0:20</span><strong>Review a pull request</strong>
+              <span>Check PR #142 in Needs You.</span>
+            </button></li>
+            <li><button type="button" data-time="28" disabled>
+              <span>0:28</span><strong>Check your quota</strong>
+              <span>Reserve 20% for your chats.</span>
+            </button></li>
+          </ol>
+        </div>
+        <div class="providers" role="group" aria-label="Provider list" data-moment="marquee-row">
+          <ul class="mo-mq__track" aria-label="Supported providers and local runtimes">
+            <li>Claude Code</li><li>Codex</li><li>Gemini CLI</li><li>Devin</li><li>OpenCode</li><li>Ollama</li><li>vLLM</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section id="install" aria-labelledby="install-title">
+      <div class="wrap">
+        <h2 id="install-title">Install OpenSUI</h2>
+        <p class="lead">One Rust binary includes the web app. Bring your own model.</p>
+        <div class="setup">
+          <div class="quickstart">
+            <fieldset>
+              <legend>Choose your platform</legend>
+              <div class="platforms">
+                <label><input type="radio" name="platform" value="unix" checked>macOS / Linux</label>
+                <label><input type="radio" name="platform" value="windows">Windows</label>
+                <label><input type="radio" name="platform" value="server">Linux server</label>
+              </div>
+            </fieldset>
+            <div class="terminal">
+              <div class="toolbar">
+                <span class="unix">Shell · x64 or ARM64</span>
+                <span class="windows">PowerShell · x64</span>
+                <span class="server">Shell · systemd</span>
+                <button id="copy" type="button" hidden>
+                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="3"/><path d="M4 16q-1-1-1-3V6q0-3 3-3h7q2 0 3 1"/></svg>
+                  Copy
+                </button>
+              </div>
+              <pre><code class="unix">curl -fsSL https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.sh | sh</code><code class="windows">irm https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.ps1 | iex</code><code class="server">curl -fsSL https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.sh | sh -s -- --mode server --service</code></pre>
+              <div class="result">
+                <a class="link shell" href="https://github.com/nexus-tech-th/opensui/blob/main/scripts/install.sh">Read install.sh</a>
+                <a class="link windows" href="https://github.com/nexus-tech-th/opensui/blob/main/scripts/install.ps1">Read install.ps1</a>
+                <span role="status"></span>
+              </div>
+            </div>
+            <div class="next">
+              <h3>Start OpenSUI</h3>
+              <p class="unix">Run <code>opensui doctor</code> in a new terminal. Start the daemon with <code>opensui serve</code> if needed. Get a sign-in link with <code>opensui link</code>.</p>
+              <p class="windows">Run <code>opensui doctor</code>, then <code>opensui serve</code> in a new PowerShell window. Leave it open and run <code>opensui link</code> in another window. Windows has no native service yet.</p>
+              <p class="server">The installer starts a systemd user service. Run <code>opensui doctor</code>, then <code>opensui link</code>. For remote access, use Tailscale or an SSH tunnel.</p>
+            </div>
+          </div>
+          <aside aria-label="Desktop installers">
+            <button class="btn btn--secondary" type="button" popovertarget="downloads" hidden>Desktop downloads</button>
+            <div id="downloads" role="group" aria-labelledby="downloads-title">
+              <div class="downloads-head">
+                <h3 id="downloads-title">Desktop downloads</h3>
+                <button class="close" type="button" aria-label="Close downloads" popovertarget="downloads" popovertargetaction="hide" autofocus hidden>
+                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M6 18 18 6"/></svg>
+                </button>
+              </div>
+              <p>The app starts a local daemon or connects to yours.</p>
+              <dl class="formats">
+                <div><dt>macOS</dt><dd>Apple silicon or Intel · DMG</dd></div>
+                <div><dt>Windows</dt><dd>x64 · EXE</dd></div>
+                <div><dt>Linux</dt><dd>x64 · DEB or AppImage</dd></div>
+              </dl>
+              <p>Desktop installers are unsigned. Verify the SHA-256 checksum and build provenance before installing. The macOS CLI also lacks notarization.</p>
+              <a class="btn btn--secondary" href="https://github.com/nexus-tech-th/opensui/releases/latest">Download desktop app
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M6 6h12v12"/></svg>
+              </a>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="closing" id="alpha" aria-labelledby="alpha-title">
+    <div class="wrap">
+      <div class="closing__cta">
+        <h2 id="alpha-title">Alpha notes for v0.3.0</h2>
+        <p class="lead">Interfaces can change. Start with a repository you trust.</p>
+        <dl class="notes">
+          <div>
+            <dt>What stays on my machine?</dt>
+            <dd>Threads stay in SQLite and edits in Git. Your model provider receives task context.</dd>
+          </div>
+          <div>
+            <dt>Which features need Linux?</dt>
+            <dd>Local stdio MCP tools and systemd require Linux. The container targets Linux x64.</dd>
+          </div>
+          <div>
+            <dt>Can I use a package manager?</dt>
+            <dd>The npm package and Homebrew tap are unpublished. Use an installer or <a class="link" href="https://github.com/nexus-tech-th/opensui/blob/main/docs/INSTALL.md#7-from-source">build from source</a>.</dd>
+          </div>
+        </dl>
+        <a class="btn btn--primary btn--xl" href="#install">Install OpenSUI
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>
+        </a>
+      </div>
+      <div class="directory">
+        <div>
+          <a class="brand" href="#top"><img src="assets/icon.svg" width="44" height="44" alt="" loading="lazy">OpenSUI</a>
+          <p>© 2026 OpenSUI Contributors</p>
+        </div>
+        <div>
+          <h3>Setup</h3>
+          <a href="https://github.com/nexus-tech-th/opensui/blob/main/docs/INSTALL.md">Installation guide</a>
+          <a href="https://github.com/nexus-tech-th/opensui/blob/main/docs/INSTALL.md#4-docker-headless-installation">Docker</a>
+        </div>
+        <div>
+          <h3>Project</h3>
+          <a href="https://github.com/nexus-tech-th/opensui">GitHub</a>
+          <a href="https://github.com/nexus-tech-th/opensui/releases">Releases</a>
+        </div>
+        <div>
+          <h3>Community</h3>
+          <a href="https://github.com/nexus-tech-th/opensui/blob/main/CONTRIBUTING.md">Contributing</a>
+          <a href="https://github.com/nexus-tech-th/opensui/blob/main/SECURITY.md">Security policy</a>
+        </div>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>
