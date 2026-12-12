@@ -1,9 +1,10 @@
 //! Verify the registered XML, including fields the singular COM Principal
 //! property cannot represent. COM separately resolves names to SIDs and checks
-//! the actual Exec action. Never compare serialized XML or echo it in errors.
+//! the actual Exec action. Never echo XML in errors.
 use anyhow::{bail, ensure, Context, Result};
 use roxmltree::{Document, Node};
 use std::collections::HashSet;
+use uuid::Uuid;
 
 const NS: &str = "http://schemas.microsoft.com/windows/2004/02/mit/task";
 
@@ -25,9 +26,11 @@ fn zero_duration(value: &str) -> bool {
     )
 }
 
-pub(super) fn verify(xml: &str) -> Result<()> {
-    let doc = Document::parse(xml).map_err(|_| anyhow::anyhow!("invalid registered task XML"))?;
-    let root = doc.root_element();
+fn parse(xml: &str) -> Result<Document<'_>> {
+    Document::parse(xml).map_err(|_| anyhow::anyhow!("invalid registered task XML"))
+}
+
+fn verify_identity<'a, 'input>(root: Node<'a, 'input>) -> Result<Node<'a, 'input>> {
     ensure!(root.has_tag_name((NS, "Task")), "unexpected task schema");
     let principals = one(root, "Principals")?;
     let principal = one(principals, "Principal")?;
@@ -43,14 +46,54 @@ pub(super) fn verify(xml: &str) -> Result<()> {
         "unexpected task principal or action context"
     );
 
-    // The scheduler has separate task and trigger limits. An omitted limit
-    // can default to 72 hours, so explicitly require unlimited in both.
     let triggers = one(root, "Triggers")?;
     ensure!(
         triggers.children().filter(Node::is_element).count() == 1,
         "unexpected task triggers"
     );
-    let logon = one(triggers, "LogonTrigger")?;
+    one(triggers, "LogonTrigger")
+}
+
+// Bind an install attempt to the scheduler's own read-back. Only the task's
+// Enabled flag may change during activation. Never compare the submitted XML
+// with Windows' serialization, which can contain normalized values and defaults.
+pub(super) fn registration_body(xml: &str, attempt: Uuid, enabled: bool) -> Result<String> {
+    let doc = parse(xml)?;
+    let root = doc.root_element();
+    verify_identity(root)?;
+    let marker = one(one(root, "RegistrationInfo")?, "Documentation")?;
+    ensure!(
+        marker.children().count() == 1 && marker.text() == Some(attempt.to_string().as_str()),
+        "unexpected task registration marker"
+    );
+    let settings = one(root, "Settings")?;
+    if enabled && !settings.children().any(|n| n.has_tag_name((NS, "Enabled"))) {
+        return Ok(xml.to_owned()); // enabled by default
+    }
+    let field = one(settings, "Enabled")?;
+    ensure!(
+        field.attributes().next().is_none()
+            && field.children().count() == 1
+            && matches!(
+                (enabled, field.text()),
+                (true, Some("true" | "1")) | (false, Some("false" | "0"))
+            ),
+        "unexpected logon task setting (Enabled)"
+    );
+    let range = field.range();
+    Ok(format!(
+        "{}{}",
+        xml[..range.start].trim_end(),
+        &xml[range.end..]
+    ))
+}
+
+pub(super) fn verify(xml: &str) -> Result<()> {
+    let doc = parse(xml)?;
+    let root = doc.root_element();
+    let logon = verify_identity(root)?;
+    // The scheduler has separate task and trigger limits. An omitted limit
+    // can default to 72 hours, so explicitly require unlimited in both.
     let settings = one(root, "Settings")?;
     for (node, scope) in [(logon, "trigger"), (settings, "task")] {
         ensure!(

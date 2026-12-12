@@ -70,6 +70,8 @@ fn success(output: Output) -> String {
             "unexpected Windows task access rights",
             "expected a protected Windows ACL",
             "register the per-user Windows logon task",
+            "new registration was rolled back",
+            "automatic cleanup could not be confirmed",
             "foreign or modified",
             "startup failed",
         ]

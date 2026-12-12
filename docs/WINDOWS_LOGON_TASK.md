@@ -114,11 +114,18 @@ opensui service uninstall
   not capture the daemon's console output there and `--lines` has no effect.
   For application diagnostics, stop the task and run `opensui serve` in a
   terminal with the same data directory and daemon options.
+- OpenSUI creates a new task disabled and verifies it before enabling it.
+  If verification fails, OpenSUI only removes an inactive task it can still
+  match to that install attempt. If it cannot confirm cleanup, use
+  `opensui service logs` to locate the task in Task Scheduler. Check the
+  owner, action and installation path. Only remove the task manually if
+  you recognize it and it is stopped. Then retry the install.
 - If registration is denied by policy, the CLI reports it. For interactive use
-  you can run `opensui serve` yourself. A failed `--start` can leave a valid
-  registration. Inspect the status and use `opensui service uninstall` to
-  remove it. The CLI checks the account, action context, trigger, launch
-  settings, executable, arguments and ownership marker. It also checks that
+  you can run `opensui serve` yourself. If `--start` fails after verification,
+  the valid registration stays in place. Inspect the status and use
+  `opensui service uninstall` to remove it.
+- The CLI checks the account, action context, trigger, launch settings,
+  executable, arguments and ownership marker. It also checks that
   your account owns the task and only your account and SYSTEM have full
   access, with inheritance disabled. It refuses to manage a modified task,
   including one with a disabled trigger. Inspect the named task in Task
@@ -142,15 +149,17 @@ Windows also checks the token ACL, linked-file refusal, print-only CLI,
 installer opt-in plans and unsupported switches. Hosted Windows CI runs the
 real Task Scheduler lifecycle with a temporary executable and data directory,
 a loopback port, Tailscale off and cleanup scoped to that exact test
-registration. The test verifies daemon health, restart, shutdown, full
-uninstall from a Unicode path, preserved
-credentials and refusal to manage registrations with altered settings or
-permissions. On an isolated signed-in Windows test machine, opt in
-explicitly to that mutating test with the following command sequence.
+registration. A separate disposable task checks rollback on failed verification
+and refusal to delete a replacement. The lifecycle test verifies daemon health,
+restart, shutdown, full uninstall from a Unicode path, preserved credentials
+and refusal to manage registrations with altered settings or permissions.
+On an isolated signed-in Windows test machine, opt in explicitly to these
+mutating tests with the following command sequence.
 
 ```powershell
 $env:OPENSUI_TEST_WINDOWS_LOGON_TASK = '1'
 try {
+    cargo test -p opensui-cli --lib --locked real_scheduler_rolls_back_only_the_failed_create
     cargo test -p opensui-cli --test windows_logon_task --locked
 } finally {
     Remove-Item Env:\OPENSUI_TEST_WINDOWS_LOGON_TASK

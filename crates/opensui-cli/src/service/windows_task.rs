@@ -6,6 +6,7 @@ use super::{
 use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::path::Path;
+use uuid::Uuid;
 
 mod definition;
 #[cfg(windows)]
@@ -104,16 +105,29 @@ impl Task {
     }
 
     fn xml(&self, arguments: &str) -> String {
+        self.render_xml(arguments, None)
+    }
+
+    // Only a real create gets a unique registration marker and starts disabled.
+    // The deterministic preview describes the enabled task, including its stable Source.
+    fn render_xml(&self, arguments: &str, attempt: Option<Uuid>) -> String {
         let Self { name, sid, exe } = self;
         let source = self.source(arguments);
         let exe = xml_escape(exe);
         let arguments = xml_escape(arguments);
+        let (marker, disabled) = match attempt {
+            Some(id) => (
+                format!("\n    <Documentation>{id}</Documentation>"),
+                "\n    <Enabled>false</Enabled>",
+            ),
+            None => (String::new(), ""),
+        };
         format!(
             r#"<Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
     <URI>\{name}</URI>
     <Source>{source}</Source>
-    <Description>OpenSUI per-user daemon at sign-in</Description>
+    <Description>OpenSUI per-user daemon at sign-in</Description>{marker}
   </RegistrationInfo>
   <Triggers><LogonTrigger>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
@@ -125,7 +139,7 @@ impl Task {
     <RunLevel>LeastPrivilege</RunLevel>
   </Principal></Principals>
   <Settings>
-    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>{disabled}
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
@@ -263,6 +277,56 @@ mod tests {
             .replace("</LogonTrigger>", "<Delay>PT0M</Delay></LogonTrigger>")
             .replace("PT0S", "PT0H0M0S");
         definition::verify(&normalized).unwrap();
+    }
+
+    #[test]
+    fn staged_registration_binds_one_attempt_without_weakening_normal_verification() {
+        let cfg = config();
+        let task = Task::new(SID.into(), &cfg.executable_path).unwrap();
+        let args = task.arguments(&cfg).unwrap();
+        let id = Uuid::from_u128(1);
+        let staged = task.render_xml(&args, Some(id));
+        let preview = task.xml(&args);
+        assert!(!preview.contains("Documentation") && !preview.contains("<Enabled>"));
+        assert!(definition::verify(&staged).is_err());
+        assert!(definition::registration_body(&preview, id, true).is_err());
+        assert!(definition::registration_body(&staged, Uuid::from_u128(2), false).is_err());
+        assert!(definition::registration_body(&staged, id, true).is_err());
+        let body = definition::registration_body(&staged, id, false).unwrap();
+        definition::verify(&body).unwrap();
+        for value in ["1", "true"] {
+            let enabled = staged.replace("<Enabled>false", &format!("<Enabled>{value}"));
+            assert!(definition::registration_body(&enabled, id, true).unwrap() == body);
+            assert!(definition::registration_body(&enabled, id, false).is_err());
+            definition::verify(&enabled).unwrap();
+        }
+        assert!(definition::registration_body(&body, id, true).unwrap() == body);
+        assert!(definition::registration_body(&body, id, false).is_err());
+
+        // A policy mismatch is still a failed install. A later edit, even one
+        // keeping the random marker, must no longer match the original snapshot.
+        let different = staged.replace("IgnoreNew", "Parallel");
+        let rejected = definition::registration_body(&different, id, false).unwrap();
+        assert!(definition::verify(&rejected).is_err());
+        assert!(rejected != body);
+        for (before, after) in [
+            ("<Settings>", "<Settings><Enabled>false</Enabled>"),
+            ("<Enabled>false", "<Enabled>false<nested/>"),
+            ("<Enabled>false", "<Enabled>unknown"),
+            (
+                "<Documentation>",
+                "<Documentation>canary</Documentation><Documentation>",
+            ),
+            ("<Documentation>", "<Documentation>canary"),
+            ("<Principals>", r#"<Principals><Principal id="Other"/>"#),
+            ("<Triggers>", "<Triggers><BootTrigger/>"),
+        ] {
+            let edited = staged.replace(before, after);
+            let Err(error) = definition::registration_body(&edited, id, false) else {
+                panic!("invalid registration accepted");
+            };
+            assert!(!format!("{error:#}").contains("canary"));
+        }
     }
 
     #[test]

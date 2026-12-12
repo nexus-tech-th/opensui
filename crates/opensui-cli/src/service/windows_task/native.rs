@@ -15,11 +15,12 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::TaskScheduler::{
     IExecAction, ILogonTrigger, IRegisteredTask, ITaskFolder, ITaskService, TaskScheduler,
-    TASK_CREATE, TASK_DONT_ADD_PRINCIPAL_ACE, TASK_LOGON_INTERACTIVE_TOKEN, TASK_RUNLEVEL_LUA,
-    TASK_STATE_DISABLED, TASK_STATE_QUEUED, TASK_STATE_READY, TASK_STATE_RUNNING,
+    TASK_LOGON_INTERACTIVE_TOKEN, TASK_RUNLEVEL_LUA, TASK_STATE_DISABLED, TASK_STATE_QUEUED,
+    TASK_STATE_READY, TASK_STATE_RUNNING,
 };
 use windows::Win32::System::Variant::VARIANT;
 
+mod registration;
 mod signals;
 pub use signals::LogonSession;
 
@@ -94,6 +95,15 @@ impl Task {
     }
 
     fn verify(&self, task: &IRegisteredTask) -> Result<String> {
+        // SAFETY: task is local to this COM apartment.
+        unsafe {
+            definition::verify(&String::try_from(task.Xml()?)?)?;
+            ensure!(task.Enabled()?.as_bool(), "Windows logon task is disabled");
+        }
+        self.verify_identity(task)
+    }
+
+    fn verify_identity(&self, task: &IRegisteredTask) -> Result<String> {
         // SAFETY: all COM output parameters point to initialized values, and
         // cast() uses QueryInterface to require the specific action/trigger.
         unsafe {
@@ -103,8 +113,6 @@ impl Task {
                 &String::try_from(task.GetSecurityDescriptor(security)?)?,
                 &self.sid,
             )?;
-            definition::verify(&String::try_from(task.Xml()?)?)?;
-            ensure!(task.Enabled()?.as_bool(), "Windows logon task is disabled");
             let definition = task.Definition()?;
             let principal = definition.Principal()?;
             let mut id = BSTR::new();
@@ -236,9 +244,8 @@ pub(crate) async fn install(
 ) -> Result<Vec<String>> {
     let task = current(config.system)?;
     let arguments = task.arguments(config)?;
-    let xml = task.xml(&arguments);
     if print {
-        return Ok(vec![xml]);
+        return Ok(vec![task.xml(&arguments)]);
     }
     let command =
         std::fs::symlink_metadata(&task.exe).context("inspect Windows task executable")?;
@@ -260,35 +267,7 @@ pub(crate) async fn install(
         );
     }
     with_scheduler(task, move |task, root| {
-        let registration = if let Some(existing) = task.find(root)? {
-            ensure!(
-                task.verify(&existing)? == arguments,
-                "Windows logon task already has different options. Run `opensui service uninstall` first"
-            );
-            existing
-        } else {
-            // TASK_CREATE cannot replace a task created since lookup. The
-            // scheduler needs SYSTEM access, the daemon itself does not.
-            let acl = format!("O:{0}D:P(A;;FA;;;SY)(A;;FA;;;{0})", task.sid);
-            // SAFETY: local folder, validated XML, no credentials or runtime arguments.
-            let registered = unsafe {
-                root.RegisterTask(
-                    &BSTR::from(&task.name),
-                    &BSTR::from(xml),
-                    TASK_CREATE.0 | TASK_DONT_ADD_PRINCIPAL_ACE.0,
-                    &VARIANT::default(),
-                    &VARIANT::default(),
-                    TASK_LOGON_INTERACTIVE_TOKEN,
-                    &VARIANT::from(acl.as_str()),
-                )
-            }
-            .context("register the per-user Windows logon task. Check Task Scheduler policy and permissions")?;
-            ensure!(
-                task.verify(&registered)? == arguments,
-                "scheduler returned a different logon action"
-            );
-            registered
-        };
+        let registration = task.install_registration(root, &arguments)?;
         let hint = if start {
             task.start(&registration)
                 .context("logon task is installed, but startup failed")?;
@@ -297,7 +276,10 @@ pub(crate) async fn install(
             "Starts at sign-in. To run now use `opensui service start`."
         };
         Ok(vec![
-            format!("Installed Windows Task Scheduler per-user logon task ({})", task.name),
+            format!(
+                "Installed Windows Task Scheduler per-user logon task ({})",
+                task.name
+            ),
             hint.to_owned(),
         ])
     })
