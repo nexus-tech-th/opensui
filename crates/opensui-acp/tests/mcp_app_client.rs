@@ -1,4 +1,4 @@
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "../src/test_support.rs"]
 mod test_support;
 
@@ -994,7 +994,7 @@ done
         .contains(&shared_namespace));
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn write_posix_fake_server(secret: &str) -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("fake-mcp.sh");
@@ -1025,7 +1025,7 @@ done
     (dir, script)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn stdio_probe_and_tool_call_inject_env_and_redact_secret_echoes() {
     let secret = "stdio-secret-1234567890";
@@ -1066,7 +1066,7 @@ async fn stdio_probe_and_tool_call_inject_env_and_redact_secret_echoes() {
     assert!(call_json.contains("[REDACTED_SECRET]"));
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn write_executable_script(
     dir: &tempfile::TempDir,
     name: &str,
@@ -1077,7 +1077,7 @@ fn write_executable_script(
     path
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn stdio_march_batches_calls_notifications_and_responses_with_grouped_control_replies() {
     let dir = tempfile::tempdir().unwrap();
@@ -1117,7 +1117,7 @@ done
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn stdio_june_negotiation_rejects_batch_responses() {
     let dir = tempfile::tempdir().unwrap();
@@ -1146,7 +1146,7 @@ done
     assert!(err.contains("batching is illegal"), "{err}");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn stdio_paginated_whitespace_counts_against_cumulative_raw_ingress_budget() {
     let dir = tempfile::tempdir().unwrap();
@@ -1154,20 +1154,19 @@ async fn stdio_paginated_whitespace_counts_against_cumulative_raw_ingress_budget
         &dir,
         "padded-pages-mcp.sh",
         r#"#!/bin/sh
-pad=$(printf '%200000s' '')
 while IFS= read -r line; do
   case "$line" in
     *'"method":"initialize"'*)
       printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"stdio-pages"},"capabilities":{}}}'
       ;;
     *'"cursor":"two"'*)
-      printf '%s%s\n' "$pad" '{"jsonrpc":"2.0","id":3,"result":{"tools":[],"nextCursor":"three"}}'
+      printf '%200000s%s\n' '' '{"jsonrpc":"2.0","id":3,"result":{"tools":[],"nextCursor":"three"}}'
       ;;
     *'"cursor":"three"'*)
-      printf '%s%s\n' "$pad" '{"jsonrpc":"2.0","id":4,"result":{"tools":[]}}'
+      printf '%200000s%s\n' '' '{"jsonrpc":"2.0","id":4,"result":{"tools":[]}}'
       ;;
     *'"method":"tools/list"'*)
-      printf '%s%s\n' "$pad" '{"jsonrpc":"2.0","id":2,"result":{"tools":[],"nextCursor":"two"}}'
+      printf '%200000s%s\n' '' '{"jsonrpc":"2.0","id":2,"result":{"tools":[],"nextCursor":"two"}}'
       ;;
   esac
 done
@@ -1182,7 +1181,7 @@ done
     assert!(err.contains("bounded discovery limits"), "{err}");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn stdio_framing_line_allocation_is_bounded() {
     let dir = tempfile::tempdir().unwrap();
@@ -1211,7 +1210,7 @@ done
     assert!(err.contains("stdio framing line exceeded"), "{err}");
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[tokio::test]
 async fn stdio_without_a_supported_sandbox_returns_a_configuration_error() {
     let app = stdio_app("local-mcp", "APP_TOKEN");
@@ -1219,7 +1218,7 @@ async fn stdio_without_a_supported_sandbox_returns_a_configuration_error() {
     let error = probe_mcp_application(&app, &credentials).await.unwrap_err();
     assert!(error
         .to_string()
-        .contains("require the Linux Bubblewrap sandbox"));
+        .contains("No supported sandbox is available"));
 }
 
 #[tokio::test]
@@ -1241,4 +1240,92 @@ async fn denied_stdio_env_keys_are_rejected_before_spawning() {
             "{key}: {err}"
         );
     }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_seatbelt_denies_host_access_and_fork_and_requires_tcp_consent() {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("fixture.c");
+    let server = dir.path().join(r#"server") (allow default) ;"#);
+    std::fs::write(&source, include_str!("fixtures/seatbelt_mcp.c")).unwrap();
+    let status = std::process::Command::new("/usr/bin/cc")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("TMPDIR", dir.path())
+        .arg(&source)
+        .arg("-o")
+        .arg(&server)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let sentinel = dir.path().join("host-data");
+    let link = dir.path().join("indirect");
+    let output = dir.path().join("outside");
+    std::fs::write(&sentinel, "synthetic host data").unwrap();
+    symlink(&sentinel, &link).unwrap();
+    let file = std::fs::File::open(&sentinel).unwrap();
+    // Deliberately create an inheritable descriptor for this synthetic file.
+    let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 128) };
+    assert!(fd >= 128);
+    let inherited = unsafe { OwnedFd::from_raw_fd(fd) };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut app = stdio_app(server.to_str().unwrap(), "FIXTURE_TOKEN");
+    app.args = vec![
+        sentinel.to_str().unwrap().into(),
+        link.to_str().unwrap().into(),
+        output.to_str().unwrap().into(),
+        listener.local_addr().unwrap().port().to_string(),
+        inherited.as_raw_fd().to_string(),
+    ];
+    let credentials = BTreeMap::from([(
+        "FIXTURE_TOKEN".into(),
+        r"literal $(exit 88) ' = \ token".into(),
+    )]);
+    for allow in [false, true] {
+        app.allow_stdio_network = allow;
+        let probe = probe_mcp_application(&app, &credentials).await.unwrap();
+        assert_eq!(
+            probe.tools[0].description.as_deref().unwrap(),
+            format!(
+                "env=1 files=1 limits=1 closed=1 nofork=1 tcp={}",
+                u8::from(allow)
+            )
+        );
+        if allow {
+            assert!(listener.accept().is_ok());
+        } else {
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(&sentinel).unwrap(),
+            "synthetic host data"
+        );
+        assert!(!output.exists());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_unsupported_interpreter_and_credential_records_fail_before_execution() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_executable_script(&dir, "unsupported", "#!/usr/bin/env bash\nexit 0\n");
+    let app = stdio_app(script.to_str().unwrap(), "MCP_TOKEN");
+    let error = probe_mcp_application(&app, &BTreeMap::new())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("standalone Mach-O"));
+    let credentials = BTreeMap::from([("MCP_TOKEN".into(), "fixture-value\nPATH=bad".into())]);
+    let error = probe_mcp_application(&app, &credentials).await.unwrap_err();
+    assert!(matches!(error, opensui_acp::McpAppError::InvalidConfig(_)));
+    assert!(!error.to_string().contains("fixture-value"));
 }

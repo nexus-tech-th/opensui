@@ -16,6 +16,8 @@ use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
 
 use crate::mcp_process_group::ProcessGroupSupervisor;
 use crate::mcp_stdio_sandbox::build_stdio_sandbox_plan;
+#[cfg(target_os = "macos")]
+use crate::mcp_stdio_sandbox::macos;
 #[cfg(target_os = "linux")]
 use crate::mcp_stdio_sandbox::STDIO_RLIMIT_NOFILE;
 use crate::providers::{pinned_endpoint_client, validate_endpoint_destination};
@@ -1598,6 +1600,8 @@ impl StdioMcpSession {
         for key in injection.env.keys() {
             validate_env_key(key).map_err(invalid_config)?;
         }
+        #[cfg(target_os = "macos")]
+        macos::validate_credentials(&injection.env).map_err(invalid_config)?;
         let command = command.to_owned();
         let args = args.to_vec();
         let allow_network = app.allow_stdio_network;
@@ -1644,16 +1648,40 @@ impl StdioMcpSession {
         unsafe {
             process.pre_exec(apply_stdio_process_limits);
         }
+        #[cfg(target_os = "macos")]
+        macos::restrict_child(&mut process).map_err(|_| {
+            transport_error(
+                redaction,
+                "unable to enforce macOS stdio MCP resource limits",
+            )
+        })?;
         deadline.remaining()?;
         let spawned = ProcessGroupSupervisor::spawn(&mut process);
         #[cfg(target_os = "linux")]
         drop(credential_fd);
         let mut process_group = spawned.map_err(|err| {
+            #[cfg(target_os = "linux")]
+            let hint = "verify Bubblewrap user namespaces are permitted";
+            #[cfg(target_os = "macos")]
+            let hint = "verify system Seatbelt and process limits are available";
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let hint = "unsupported sandbox";
             transport_error(
                 redaction,
-                format!(
-                    "failed to spawn sandboxed stdio MCP application; verify Bubblewrap user namespaces are permitted: {err}"
-                ),
+                format!("failed to spawn sandboxed stdio MCP application; {hint}: {err}"),
+            )
+        })?;
+        #[cfg(target_os = "macos")]
+        tokio::time::timeout(
+            deadline.remaining()?,
+            macos::pass_app_environment(process_group.child_mut(), &injection.env),
+        )
+        .await
+        .map_err(|_| timeout_error("timed out starting the macOS stdio MCP sandbox"))?
+        .map_err(|_| {
+            transport_error(
+                redaction,
+                "macOS Seatbelt bootstrap failed. Execution refused.",
             )
         })?;
         let stdin =
@@ -1664,12 +1692,19 @@ impl StdioMcpSession {
             process_group.child_mut().stdout.take().ok_or_else(|| {
                 transport_error(redaction, "stdio child stdout pipe was unavailable")
             })?;
-        let stderr =
+        let mut stderr =
             process_group.child_mut().stderr.take().ok_or_else(|| {
                 transport_error(redaction, "stdio child stderr pipe was unavailable")
             })?;
         let stderr_tail = Arc::new(Mutex::new(String::new()));
-        let stderr_task = tokio::spawn(read_stdio_stderr(stderr, Arc::clone(&stderr_tail)));
+        let stderr_task = if cfg!(target_os = "macos") && !injection.env.is_empty() {
+            // A tail cut mid-credential can defeat exact-value redaction.
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+            })
+        } else {
+            tokio::spawn(read_stdio_stderr(stderr, Arc::clone(&stderr_tail)))
+        };
         Ok(Self {
             process_group,
             stdin: Some(stdin),
@@ -2125,7 +2160,7 @@ mod tests {
         assert!(parse_jsonrpc_envelope(oversized, true).is_err());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn deadline_test_stdio_app(command: &str) -> InstalledApplication {
         let now = chrono::Utc::now();
         InstalledApplication {
@@ -2155,7 +2190,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn stdio_public_deadline_includes_response_wait_and_process_cleanup() {
         let dir = tempfile::tempdir().unwrap();
@@ -2186,6 +2221,53 @@ mod tests {
             "deadline cleanup blocked beyond the public operation budget: {:?}",
             start.elapsed()
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_stdio_reaps_a_running_server_on_shutdown_and_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("busy-mcp.sh");
+        crate::test_support::write_executable_file(
+            &script,
+            "#!/bin/bash\nprintf '%s\\n' \"$$\"\nwhile :; do :; done\n",
+            0o700,
+        )
+        .unwrap();
+        let app = deadline_test_stdio_app(script.to_str().unwrap());
+        let injection = partition_credentials(&app, &BTreeMap::new()).unwrap();
+        for cancel in [false, true] {
+            let deadline = Deadline::new(Duration::from_secs(5));
+            let mut session =
+                StdioMcpSession::spawn(&app, &injection, &RedactionRegistry::new(), &deadline)
+                    .await
+                    .unwrap();
+            let mut line = String::new();
+            tokio::time::timeout(
+                deadline.remaining().unwrap(),
+                session.stdout.read_line(&mut line),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let pid: i32 = line.trim().parse().unwrap();
+            assert_eq!(Some(pid as u32), session.process_group.child_mut().id());
+            if !cancel {
+                session.shutdown(&deadline).await;
+            }
+            drop(session);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while unsafe { libc::kill(pid, 0) } == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ESRCH)
+                );
+            })
+            .await
+            .expect("server still alive after session teardown");
+        }
     }
 
     #[cfg(target_os = "linux")]
