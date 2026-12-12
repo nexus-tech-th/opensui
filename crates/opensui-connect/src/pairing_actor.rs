@@ -210,6 +210,11 @@ enum ActorCommand {
         header: PairingCommandHeader,
         reply: oneshot::Sender<ConnectResult<PairingActorOutcome<PairingScanAttemptResult>>>,
     },
+    RecordAbortedPreAuthAttempt {
+        header: PairingCommandHeader,
+        attempt_count: u32,
+        reply: oneshot::Sender<ConnectResult<PairingActorOutcome<PairingScanAttemptResult>>>,
+    },
     MarkAttemptAuthenticated {
         header: PairingCommandHeader,
         reply: oneshot::Sender<ConnectResult<PairingActorOutcome<u64>>>,
@@ -597,6 +602,22 @@ impl PairingActorRegistry {
         self.call(session_id, move |reply| {
             ActorCommand::RecordFailedScanAttempt {
                 header: header.clone(),
+                reply,
+            }
+        })
+        .await
+    }
+
+    pub async fn sync_aborted_pre_auth_attempt(
+        &self,
+        session_id: &str,
+        header: PairingCommandHeader,
+        attempt_count: u32,
+    ) -> ConnectResult<PairingActorOutcome<PairingScanAttemptResult>> {
+        self.call(session_id, move |reply| {
+            ActorCommand::RecordAbortedPreAuthAttempt {
+                header: header.clone(),
+                attempt_count,
                 reply,
             }
         })
@@ -1081,6 +1102,16 @@ impl PairingSessionActor {
                 let res = self.handle_record_failed_scan_attempt(&header).await;
                 let _ = reply.send(res);
             }
+            ActorCommand::RecordAbortedPreAuthAttempt {
+                header,
+                attempt_count,
+                reply,
+            } => {
+                let res = self
+                    .handle_record_aborted_pre_auth_attempt(&header, attempt_count)
+                    .await;
+                let _ = reply.send(res);
+            }
             ActorCommand::MarkAttemptAuthenticated { header, reply } => {
                 let res = self.handle_mark_attempt_authenticated(&header).await;
                 let _ = reply.send(res);
@@ -1275,10 +1306,10 @@ impl PairingSessionActor {
         let gen = self.state.session_generation.max(1);
         let (psk, mem_gen) = self
             .pairing_engine
-            .begin_pre_auth_attempt(&self.session_id)?;
+            .begin_pre_auth_attempt(&self.session_id, &header.correlation_id)?;
         if mem_gen != gen {
             self.pairing_engine
-                .release_pre_auth_attempt(&self.session_id);
+                .release_pre_auth_attempt(&self.session_id, &header.correlation_id);
             return Ok(PairingActorOutcome::StaleGeneration {
                 expected_generation: mem_gen,
                 current_generation: gen,
@@ -1298,19 +1329,59 @@ impl PairingSessionActor {
         self.ensure_hydrated().await?;
         if let Some(rej) = self.check_pre_commit_live(header) {
             self.pairing_engine
-                .release_pre_auth_attempt(&self.session_id);
+                .release_pre_auth_attempt(&self.session_id, &header.correlation_id);
             return Ok(rej);
         }
         let gen = self.state.session_generation.max(1);
-        let (attempt_count, mem_gen) = self
+        let (attempt_count, mem_gen, newly_counted) = self
             .pairing_engine
-            .finish_pre_auth_attempt_failed(&self.session_id)?;
+            .finish_pre_auth_attempt_failed(&self.session_id, &header.correlation_id)?;
         if mem_gen != gen {
             return Ok(PairingActorOutcome::StaleGeneration {
                 expected_generation: mem_gen,
                 current_generation: gen,
             });
         }
+        if newly_counted {
+            match self.repo.record_pairing_attempt(&self.session_id).await {
+                Ok(_) | Err(ConnectError::PairingNotFound) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        if attempt_count >= MAX_PAIRING_ATTEMPTS && self.state.active_attempt_correlation.is_none()
+        {
+            let _ = self
+                .record_lifecycle_outcome_allowing_in_memory(
+                    gen,
+                    &header.correlation_id,
+                    None,
+                    None,
+                    "failed",
+                    Some("pairing attempt limit exceeded"),
+                    Some("failed"),
+                    Some(Utc::now()),
+                )
+                .await?;
+            self.state.terminal_status = Some("failed".to_string());
+        }
+        self.state.record_correlation(gen, &header.correlation_id);
+        Ok(PairingActorOutcome::Applied(PairingScanAttemptResult {
+            attempt_count,
+            session_generation: gen,
+            correlation_id: header.correlation_id.clone(),
+        }))
+    }
+
+    async fn handle_record_aborted_pre_auth_attempt(
+        &mut self,
+        header: &PairingCommandHeader,
+        attempt_count: u32,
+    ) -> ConnectResult<PairingActorOutcome<PairingScanAttemptResult>> {
+        self.ensure_hydrated().await?;
+        if let Some(rej) = self.check_pre_commit_live(header) {
+            return Ok(rej);
+        }
+        let gen = self.state.session_generation.max(1);
         match self.repo.record_pairing_attempt(&self.session_id).await {
             Ok(_) | Err(ConnectError::PairingNotFound) => {}
             Err(err) => return Err(err),
@@ -1346,13 +1417,17 @@ impl PairingSessionActor {
         self.ensure_hydrated().await?;
         if let Some(rej) = self.check_pre_commit_live(header) {
             self.pairing_engine
-                .release_pre_auth_attempt(&self.session_id);
+                .release_pre_auth_attempt(&self.session_id, &header.correlation_id);
             return Ok(rej);
         }
         let gen = self.state.session_generation.max(1);
         let verified_gen = self
             .pairing_engine
-            .complete_pre_auth_attempt_authenticated(&self.session_id, Some(gen))?;
+            .complete_pre_auth_attempt_authenticated(
+                &self.session_id,
+                Some(gen),
+                &header.correlation_id,
+            )?;
         self.state.active_attempt_correlation = Some(header.correlation_id.clone());
         self.state
             .record_correlation(verified_gen, &header.correlation_id);

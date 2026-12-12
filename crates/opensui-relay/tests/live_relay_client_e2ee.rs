@@ -1010,3 +1010,225 @@ async fn live_relay_unknown_pairing_session_spawns_zero_actors_and_zero_orphan_r
     host_task.abort();
     relay_server.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_relay_host_websocket_drop_mid_pre_auth_enforces_five_attempt_cap() {
+    let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let relay_url = format!("ws://{addr}/ws");
+
+    let database = Database::connect_in_memory().await.unwrap();
+    let repository = ConnectRepository::new(database);
+    let pairing_engine = Arc::new(PairingEngine::new());
+    let pairing_actors = Arc::new(PairingActorRegistry::new(
+        Arc::clone(&pairing_engine),
+        repository.clone(),
+    ));
+    let host_identity = IdentityKeypair::generate();
+    let environment_id = "env-ws-drop-cap-e2e".to_string();
+    let parent_scopes = vec!["rpc:read".to_string()];
+
+    let mut pairing_config = PairingSessionConfig::new(
+        environment_id.clone(),
+        host_identity.noise_fingerprint(true),
+    )
+    .with_environment_noise_public_key(host_identity.noise_public_key_b64());
+    pairing_config.relay_url = Some(relay_url.clone());
+    pairing_config.scopes = parent_scopes.clone();
+    pairing_config.requires_approval = true;
+    let offer = pairing_engine.create_session(pairing_config).unwrap();
+    insert_test_pairing_metadata(&repository, &offer, &environment_id, &parent_scopes).await;
+
+    let session_id = offer.session_id.clone();
+    let env_for_relay = environment_id.clone();
+    let psk_bytes = *offer.psk.as_bytes();
+    let malicious_relay = tokio::spawn(async move {
+        async fn read_server_frame(
+            ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        ) -> Option<RelayFrame> {
+            while let Some(msg) = ws.next().await {
+                match msg.ok()? {
+                    Message::Binary(bin) => {
+                        let frame = RelayFrame::decode(&bin).unwrap();
+                        if matches!(frame, RelayFrame::Credit { .. }) {
+                            continue;
+                        }
+                        return Some(frame);
+                    }
+                    Message::Ping(_) | Message::Pong(_) => continue,
+                    Message::Close(_) => return None,
+                    other => panic!("unexpected ws message: {other:?}"),
+                }
+            }
+            None
+        }
+
+        let mut sixth_rejected = false;
+        for attempt in 1..=6u64 {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+
+            // Complete host registration control handshake.
+            let hello = RelayControlMessage::server_hello(
+                format!("nonce-malicious-{attempt}"),
+                "epoch-malicious-relay",
+            );
+            ws.send(Message::Text(hello.to_json_text().unwrap().into()))
+                .await
+                .unwrap();
+
+            let reg_msg = ws.next().await.unwrap().unwrap();
+            let reg_text = match reg_msg {
+                Message::Text(text) => text,
+                other => panic!("expected RegisterHost text frame, got {other:?}"),
+            };
+            let reg = RelayControlMessage::from_json_text(&reg_text).unwrap();
+            let mailbox_id = match reg {
+                RelayControlMessage::RegisterHost { mailbox_id, .. } => mailbox_id,
+                other => panic!("expected RegisterHost, got {other:?}"),
+            };
+            let ack = RelayControlMessage::RegisterHostAck {
+                accepted: true,
+                error: None,
+            };
+            ws.send(Message::Text(ack.to_json_text().unwrap().into()))
+                .await
+                .unwrap();
+
+            // Inject an unauthenticated pairing stream Open directly from the malicious relay.
+            let open = RelayFrame::Open {
+                v: RELAY_FRAME_VERSION,
+                mailbox_id,
+                stream_id: attempt,
+                client_instance_id: format!("malicious-relay-{attempt}"),
+                pairing_session_id: Some(session_id.clone()),
+                max_chunk_bytes: DEFAULT_MAX_CHUNK_BYTES,
+            };
+            ws.send(Message::Binary(open.encode().unwrap().into()))
+                .await
+                .unwrap();
+
+            let open_ack = read_server_frame(&mut ws).await.unwrap();
+            assert!(matches!(
+                open_ack,
+                RelayFrame::OpenAck {
+                    stream_id,
+                    accepted: true,
+                    error: None
+                } if stream_id == attempt
+            ));
+
+            if attempt <= 5 {
+                // Send Noise m1 and wait for host Noise m2 so the host stream task is actively
+                // mid-handshake holding an armed PreAuthAttemptGuard, then abruptly drop the host
+                // websocket WITHOUT sending m3 or a per-stream Close frame.
+                let client_id = IdentityKeypair::generate();
+                let prologue = opensui_connect::noise::connect_prologue(
+                    &env_for_relay,
+                    opensui_connect::relay_client::PAIRING_NOISE_PURPOSE,
+                );
+                let mut initiator = opensui_connect::noise::NoiseHandshake::new_initiator(
+                    &client_id, &psk_bytes, &prologue,
+                )
+                .unwrap();
+                let m1 = initiator.write_message(&[]).unwrap();
+                let data = RelayFrame::Data {
+                    stream_id: attempt,
+                    payload: m1.into(),
+                };
+                ws.send(Message::Binary(data.encode().unwrap().into()))
+                    .await
+                    .unwrap();
+
+                let m2_frame = read_server_frame(&mut ws).await.unwrap();
+                assert!(
+                    matches!(m2_frame, RelayFrame::Data { stream_id, .. } if stream_id == attempt),
+                    "expected host Noise m2 on attempt {attempt}, got {m2_frame:?}"
+                );
+
+                // Abruptly terminate the host websocket mid-handshake.
+                let _ = ws.close(None).await;
+                drop(ws);
+            } else {
+                // 6th attempt after 5 mid-handshake host websocket drops must be rejected.
+                let close = read_server_frame(&mut ws).await.unwrap();
+                assert!(
+                    matches!(
+                        close,
+                        RelayFrame::Close {
+                            stream_id: 6,
+                            reason: RelayCloseReason::ProtocolError
+                        }
+                    ),
+                    "expected 6th attempt to fail closed, got {close:?}"
+                );
+                sixth_rejected = true;
+                let _ = ws.close(None).await;
+            }
+        }
+        sixth_rejected
+    });
+
+    let host_client = RelayClient::new(RelayClientConfig {
+        relay_url: relay_url.clone(),
+        environment_id,
+        environment_label: "WS Drop Cap Host".to_string(),
+        identity: host_identity,
+        pairing_engine: Arc::clone(&pairing_engine),
+        pairing_actors: Some(Arc::clone(&pairing_actors)),
+        repository: repository.clone(),
+        parent_scopes,
+        rpc_handler: Arc::new(|_, _| Box::pin(async { Ok(b"pong".to_vec()) })),
+        pairing_approver: Arc::new(|_| {
+            Box::pin(async {
+                Ok(PairingApprovalDecision {
+                    approved: false,
+                    attempt_id: None,
+                })
+            })
+        }),
+        pairing_enrollment_outcome: None,
+        initial_reconnect_delay: Duration::from_millis(10),
+        max_reconnect_delay: Duration::from_millis(50),
+        max_reconnect_attempts: Some(3),
+        max_streams: 8,
+    })
+    .unwrap();
+
+    // Reconnect 6 times against the malicious relay that drops the host websocket mid-handshake.
+    for _ in 1..=6 {
+        let host_conn = host_client.connect().await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(5), host_conn.run())
+            .await
+            .expect("host connection should exit promptly when relay drops websocket");
+    }
+
+    let sixth_rejected = tokio::time::timeout(Duration::from_secs(5), malicious_relay)
+        .await
+        .expect("malicious relay task timed out")
+        .unwrap();
+    assert!(
+        sixth_rejected,
+        "6th attempt after 5 WS drops must be rejected"
+    );
+
+    let exhausted = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(Some(snap)) = repository.pairing_outcome_snapshot(&offer.session_id).await {
+                if snap.status == "failed" {
+                    return snap;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("session did not transition to durable failed after 5 mid-handshake WS drops");
+    assert_eq!(exhausted.status, "failed");
+    assert_ne!(exhausted.cause.as_deref(), Some("disconnected"));
+    assert!(matches!(
+        pairing_engine.begin_pre_auth_attempt(&offer.session_id, "corr-after-ws-drops"),
+        Err(ConnectError::PairingAttemptLimitExceeded)
+    ));
+}

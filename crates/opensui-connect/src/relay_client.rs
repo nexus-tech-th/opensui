@@ -653,8 +653,23 @@ where
         }
     }
 
-    for (_, (_, task)) in streams.drain() {
-        task.abort();
+    // Close stream receivers first so in-flight stream tasks (including pre-auth Noise
+    // handshakes) wake up and settle their bounded attempt accounting gracefully before
+    // any straggler task is aborted.
+    let mut pending_tasks = Vec::with_capacity(streams.len());
+    for (_, (tx, task)) in streams.drain() {
+        drop(tx);
+        pending_tasks.push(task);
+    }
+    if !pending_tasks.is_empty() {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(250),
+            futures_util::future::join_all(pending_tasks.iter_mut()),
+        )
+        .await;
+        for task in pending_tasks {
+            task.abort();
+        }
     }
     drop(outbound_tx);
     (result, shutting_down)
@@ -725,7 +740,10 @@ struct HostStreamIo {
 
 struct PreAuthAttemptGuard {
     pairing_engine: Arc<PairingEngine>,
+    pairing_actors: Arc<PairingActorRegistry>,
     session_id: String,
+    session_generation: u64,
+    correlation_id: String,
     armed: bool,
 }
 
@@ -738,8 +756,29 @@ impl PreAuthAttemptGuard {
 impl Drop for PreAuthAttemptGuard {
     fn drop(&mut self) {
         if self.armed {
-            self.pairing_engine
-                .release_pre_auth_attempt(&self.session_id);
+            // An armed pre-auth task that is dropped/aborted mid-handshake must still consume
+            // one attempt synchronously in memory and asynchronously persist durable attempt
+            // accounting so websocket drops/aborts can never reset the five-attempt cap.
+            if let Some((attempt_count, generation)) = self.pairing_engine.abort_pre_auth_attempt(
+                &self.session_id,
+                self.session_generation,
+                &self.correlation_id,
+            ) {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let actors = Arc::clone(&self.pairing_actors);
+                    let session_id = self.session_id.clone();
+                    let correlation_id = self.correlation_id.clone();
+                    handle.spawn(async move {
+                        let _ = actors
+                            .sync_aborted_pre_auth_attempt(
+                                &session_id,
+                                PairingCommandHeader::new(generation, &correlation_id),
+                                attempt_count,
+                            )
+                            .await;
+                    });
+                }
+            }
         }
     }
 }
@@ -912,7 +951,10 @@ async fn host_stream_task_inner(
             };
             let guard = PreAuthAttemptGuard {
                 pairing_engine: Arc::clone(&config.pairing_engine),
+                pairing_actors: Arc::clone(&pairing_actors),
                 session_id: session_id.clone(),
+                session_generation: reservation.session_generation,
+                correlation_id: stream_correlation_id.clone(),
                 armed: true,
             };
             (
@@ -993,12 +1035,12 @@ async fn host_stream_task_inner(
     let (client_hello, mut transport, remote_static, transcript_hash, sas) = match pre_auth_result {
         Ok(ok) => ok,
         Err(err) => {
-            if let Some(mut guard) = pre_auth_guard.take() {
-                guard.disarm();
-            }
             if let (Some(sid), Some(gen)) = (&pairing_session_id, stream_generation) {
                 // Pre-authentication closes or Noise/identity failures count only toward the
                 // bounded failed scan-attempt cap and never emit a terminal `"disconnected"` outcome.
+                // Keep `pre_auth_guard` armed across this await: `in_flight_pre_auth_ids` is
+                // keyed by `stream_correlation_id`, so normal settlement is exact-once and an
+                // abort during the await still settles synchronously via `Drop`.
                 let _ = pairing_actors
                     .record_failed_scan_attempt(
                         sid,
@@ -1006,21 +1048,24 @@ async fn host_stream_task_inner(
                     )
                     .await;
             }
+            if let Some(mut guard) = pre_auth_guard.take() {
+                guard.disarm();
+            }
             return Err(err);
         }
     };
 
-    if let Some(mut guard) = pre_auth_guard.take() {
-        guard.disarm();
-    }
     if let (Some(sid), Some(gen)) = (&pairing_session_id, stream_generation) {
-        match pairing_actors
+        let auth_outcome = pairing_actors
             .mark_pairing_attempt_authenticated(
                 sid,
                 PairingCommandHeader::new(gen, &stream_correlation_id),
             )
-            .await?
-        {
+            .await;
+        if let Some(mut guard) = pre_auth_guard.take() {
+            guard.disarm();
+        }
+        match auth_outcome? {
             PairingActorOutcome::Applied(_) => {}
             PairingActorOutcome::StaleGeneration {
                 expected_generation,

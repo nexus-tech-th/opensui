@@ -3730,6 +3730,62 @@ impl OrchestratorEngine {
         count
     }
 
+    async fn commit_single_pairing_attention_outcome(
+        &self,
+        attention_id: &str,
+        enrolled: bool,
+        reason: &str,
+    ) {
+        let mut enrolled = enrolled;
+        let mut reason = reason.to_string();
+        if !enrolled {
+            if let Ok(item) = self.db.get_attention_item(attention_id).await {
+                let device_id = item
+                    .context
+                    .as_ref()
+                    .and_then(|c| c.get("device_id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let committed = self
+                    .connect_repo
+                    .device_by_id(device_id)
+                    .await
+                    .ok()
+                    .is_some_and(|device| {
+                        device.trust_state == "trusted"
+                            && device.revoked_at.is_none()
+                            && device
+                                .expires_at
+                                .map(|expires| expires > Utc::now())
+                                .unwrap_or(true)
+                    });
+                if committed {
+                    enrolled = true;
+                    reason = "device enrollment committed".to_string();
+                }
+            }
+        }
+        match self
+            .db
+            .commit_device_pairing_enrollment_outcome(attention_id, enrolled, &reason)
+            .await
+        {
+            Ok(Some(item)) => {
+                self.finish_pairing_enrollment_compensation(attention_id);
+                self.emit_ws(WsServerEvent::AttentionResolved {
+                    attention_id: item.id.clone(),
+                    item: Some(item),
+                });
+            }
+            Ok(None) => {
+                self.finish_pairing_enrollment_compensation(attention_id);
+            }
+            Err(err) => {
+                tracing::warn!(attention_id, error = %self.redaction().redact_text(&err.to_string()), "failed to commit single pairing attention outcome");
+            }
+        }
+    }
+
     /// Record a failed post-approval enrollment and end the single-use session honestly.
     /// Generation-guarded and serialized through the per-session pairing actor so an older
     /// failed attempt cannot overwrite a newer or committed epoch.
@@ -3761,13 +3817,21 @@ impl OrchestratorEngine {
             .record_failure(session_id, header, attempt_id, reason)
             .await
         {
+            Ok(opensui_connect::PairingActorOutcome::Applied(res)) if res.recorded => {
+                if let Some(attention_id) = attempt_id {
+                    self.finish_pairing_enrollment_compensation(attention_id);
+                }
+            }
             Ok(opensui_connect::PairingActorOutcome::Applied(_))
             | Ok(opensui_connect::PairingActorOutcome::StaleGeneration { .. })
             | Ok(opensui_connect::PairingActorOutcome::StaleCorrelation { .. })
             | Ok(opensui_connect::PairingActorOutcome::AlreadyCommitted { .. })
             | Ok(opensui_connect::PairingActorOutcome::AlreadyTerminal { .. }) => {
                 if let Some(attention_id) = attempt_id {
-                    self.finish_pairing_enrollment_compensation(attention_id);
+                    // Settle only this exact failed attempt's attention row without touching
+                    // any sibling rows that may belong to another generation or winner.
+                    self.commit_single_pairing_attention_outcome(attention_id, false, reason)
+                        .await;
                 }
             }
             Err(opensui_connect::ConnectError::PairingNotFound) => {

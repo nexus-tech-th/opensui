@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -499,7 +499,7 @@ struct PairingSessionRecord {
     next_claim_generation: u64,
     remaining_uses: u32,
     attempt_count: u32,
-    in_flight_pre_auth: u32,
+    in_flight_pre_auth_ids: HashSet<String>,
     consumed_at: Option<DateTime<Utc>>,
     cancelled_at: Option<DateTime<Utc>>,
     post_commit_stage: Option<PairingPostCommitStage>,
@@ -621,7 +621,7 @@ impl PairingEngine {
             next_claim_generation: 0,
             remaining_uses: 1,
             attempt_count: 0,
-            in_flight_pre_auth: 0,
+            in_flight_pre_auth_ids: HashSet::new(),
             consumed_at: None,
             cancelled_at: None,
             post_commit_stage: None,
@@ -703,6 +703,7 @@ impl PairingEngine {
         session.host_approved = false;
         session.winning_attention_id = None;
         session.winning_claim_generation = None;
+        session.in_flight_pre_auth_ids.clear();
         Ok(session.session_generation)
     }
 
@@ -717,6 +718,7 @@ impl PairingEngine {
             session.host_approved = false;
             session.winning_attention_id = None;
             session.winning_claim_generation = None;
+            session.in_flight_pre_auth_ids.clear();
             return true;
         }
         false
@@ -742,6 +744,7 @@ impl PairingEngine {
             session.host_approved = false;
             session.winning_attention_id = None;
             session.winning_claim_generation = None;
+            session.in_flight_pre_auth_ids.clear();
         }
         Ok(session.session_generation)
     }
@@ -1068,37 +1071,74 @@ impl PairingEngine {
         Ok((session.attempt_count, session.session_generation))
     }
 
-    /// Reserve an in-flight pre-authentication handshake slot while verifying the session is live
-    /// and under the bounded attempt cap, without burning an attempt or consuming the epoch until
-    /// pre-auth either fails or completes authentication.
-    pub fn begin_pre_auth_attempt(&self, session_id: &str) -> ConnectResult<(PairingPsk, u64)> {
+    /// Reserve an in-flight pre-authentication handshake slot keyed by `correlation_id` while
+    /// verifying the session is live and under the bounded attempt cap, without burning an
+    /// attempt or consuming the epoch until pre-auth fails, aborts, or completes authentication.
+    pub fn begin_pre_auth_attempt(
+        &self,
+        session_id: &str,
+        correlation_id: &str,
+    ) -> ConnectResult<(PairingPsk, u64)> {
         let mut guard = self.sessions.lock().expect("pairing sessions lock");
         let session = guard
             .get_mut(session_id)
             .ok_or(ConnectError::PairingNotFound)?;
         ensure_attempt_allowed(session, Utc::now())?;
-        if session
-            .attempt_count
-            .saturating_add(session.in_flight_pre_auth)
-            >= MAX_PAIRING_ATTEMPTS
+        if (session.attempt_count as usize).saturating_add(session.in_flight_pre_auth_ids.len())
+            >= MAX_PAIRING_ATTEMPTS as usize
         {
             return Err(ConnectError::PairingAttemptLimitExceeded);
         }
-        session.in_flight_pre_auth = session.in_flight_pre_auth.saturating_add(1);
+        session
+            .in_flight_pre_auth_ids
+            .insert(correlation_id.to_string());
         Ok((session.psk.clone(), session.session_generation))
     }
 
-    /// Release an in-flight pre-auth slot and record one failed scan attempt against the cap.
-    pub fn finish_pre_auth_attempt_failed(&self, session_id: &str) -> ConnectResult<(u32, u64)> {
+    /// Release an in-flight pre-auth slot and record one failed scan attempt against the cap
+    /// exactly once per `correlation_id`. Returns `(attempt_count, session_generation, newly_counted)`.
+    pub fn finish_pre_auth_attempt_failed(
+        &self,
+        session_id: &str,
+        correlation_id: &str,
+    ) -> ConnectResult<(u32, u64, bool)> {
         let mut guard = self.sessions.lock().expect("pairing sessions lock");
         let session = guard
             .get_mut(session_id)
             .ok_or(ConnectError::PairingNotFound)?;
-        session.in_flight_pre_auth = session.in_flight_pre_auth.saturating_sub(1);
+        let newly_counted = session.in_flight_pre_auth_ids.remove(correlation_id);
+        if newly_counted && session.attempt_count < MAX_PAIRING_ATTEMPTS {
+            session.attempt_count += 1;
+        }
+        Ok((
+            session.attempt_count,
+            session.session_generation,
+            newly_counted,
+        ))
+    }
+
+    /// Synchronously settle an aborted/cancelled pre-auth attempt in memory so dropping or
+    /// aborting a stream task mid-handshake consumes one attempt exactly once and can never
+    /// reset the bounded five-attempt cap across host websocket reconnects.
+    pub fn abort_pre_auth_attempt(
+        &self,
+        session_id: &str,
+        expected_generation: u64,
+        correlation_id: &str,
+    ) -> Option<(u32, u64)> {
+        let mut guard = self.sessions.lock().expect("pairing sessions lock");
+        let session = guard.get_mut(session_id)?;
+        if session.session_generation != expected_generation {
+            session.in_flight_pre_auth_ids.remove(correlation_id);
+            return None;
+        }
+        if !session.in_flight_pre_auth_ids.remove(correlation_id) {
+            return None;
+        }
         if session.attempt_count < MAX_PAIRING_ATTEMPTS {
             session.attempt_count += 1;
         }
-        Ok((session.attempt_count, session.session_generation))
+        Some((session.attempt_count, session.session_generation))
     }
 
     /// Release an in-flight pre-auth slot once Noise PSK and client-hello identity authentication
@@ -1107,12 +1147,13 @@ impl PairingEngine {
         &self,
         session_id: &str,
         expected_generation: Option<u64>,
+        correlation_id: &str,
     ) -> ConnectResult<u64> {
         let mut guard = self.sessions.lock().expect("pairing sessions lock");
         let session = guard
             .get_mut(session_id)
             .ok_or(ConnectError::PairingNotFound)?;
-        session.in_flight_pre_auth = session.in_flight_pre_auth.saturating_sub(1);
+        session.in_flight_pre_auth_ids.remove(correlation_id);
         if let Some(expected) = expected_generation {
             if session.session_generation != expected {
                 return Err(ConnectError::PairingStaleGeneration {
@@ -1125,11 +1166,12 @@ impl PairingEngine {
         Ok(session.session_generation)
     }
 
-    /// Best-effort synchronous slot release if an unauthenticated stream task is aborted.
-    pub fn release_pre_auth_attempt(&self, session_id: &str) {
+    /// Internal slot release used only when a pre-auth reservation is rejected before use or
+    /// invalidated by an already-terminal/stale epoch check.
+    pub fn release_pre_auth_attempt(&self, session_id: &str, correlation_id: &str) {
         let mut guard = self.sessions.lock().expect("pairing sessions lock");
         if let Some(session) = guard.get_mut(session_id) {
-            session.in_flight_pre_auth = session.in_flight_pre_auth.saturating_sub(1);
+            session.in_flight_pre_auth_ids.remove(correlation_id);
         }
     }
 
@@ -2037,5 +2079,40 @@ mod tests {
             engine.status(&offer.session_id).unwrap(),
             PairingSessionStatus::Consumed
         );
+    }
+
+    #[test]
+    fn aborted_pre_auth_attempt_consumes_cap_exact_once_without_double_counting() {
+        let engine = PairingEngine::new();
+        let offer = engine.create_session(config()).unwrap();
+
+        for idx in 1..=MAX_PAIRING_ATTEMPTS {
+            let corr = format!("corr-abort-{idx}");
+            let (_psk, gen) = engine
+                .begin_pre_auth_attempt(&offer.session_id, &corr)
+                .unwrap();
+            assert_eq!(gen, 1);
+
+            // First abort counts the attempt exactly once.
+            let settled = engine.abort_pre_auth_attempt(&offer.session_id, gen, &corr);
+            assert_eq!(settled, Some((idx, 1)));
+
+            // Duplicate abort or late finish_pre_auth_attempt_failed for the same correlation_id
+            // must be a deterministic no-op without double-counting.
+            assert_eq!(
+                engine.abort_pre_auth_attempt(&offer.session_id, gen, &corr),
+                None
+            );
+            let (count, mem_gen, newly_counted) = engine
+                .finish_pre_auth_attempt_failed(&offer.session_id, &corr)
+                .unwrap();
+            assert_eq!((count, mem_gen, newly_counted), (idx, 1, false));
+        }
+
+        // 6th pre-auth reservation must fail closed once the 5-attempt cap is exhausted.
+        let err = engine
+            .begin_pre_auth_attempt(&offer.session_id, "corr-abort-6")
+            .unwrap_err();
+        assert!(matches!(err, ConnectError::PairingAttemptLimitExceeded));
     }
 }
