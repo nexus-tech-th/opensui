@@ -997,26 +997,60 @@ mod tests {
     }
 
     #[cfg(windows)]
+    #[test]
+    fn windows_orphan_spawner_helper() {
+        use std::os::windows::process::CommandExt;
+        use std::path::PathBuf;
+
+        let Ok(pid_file) = std::env::var("OPENSUI_TEST_SPAWN_ORPHAN_PID_FILE") else {
+            return;
+        };
+        let ping = std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("WINDIR"))
+            .map(PathBuf::from)
+            .map(|root| root.join("System32").join("ping.exe"))
+            .filter(|candidate| candidate.is_file())
+            .unwrap_or_else(|| PathBuf::from("ping.exe"));
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let grandchild = std::process::Command::new(ping)
+            .args(["-n", "30", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn orphan ping.exe grandchild");
+        std::fs::write(&pid_file, grandchild.id().to_string())
+            .expect("write orphan grandchild pid");
+        println!("parent-exited");
+        // Intentionally drop `grandchild` without waiting or killing it so both this
+        // intermediate child (`C`) and its parent shell (`P`) exit while `ping.exe` (`G`)
+        // remains alive until the Job Object closes.
+    }
+
+    #[cfg(windows)]
     #[tokio::test]
     async fn windows_job_kills_orphaned_grandchild_after_parent_exits() {
         let tmp = tempfile::tempdir().unwrap();
         let pid_file = tmp.path().join("orphan-grandchild.pid");
-        let ps_path = pid_file.display().to_string().replace('\'', "''");
+        let current_exe = std::env::current_exe().expect("current test executable path");
         let cmd = format!(
-            "powershell -NoProfile -NonInteractive -InputFormat None -Command \"$psi = New-Object System.Diagnostics.ProcessStartInfo 'ping.exe', '-n 30 127.0.0.1'; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $p = [System.Diagnostics.Process]::Start($psi); [System.IO.File]::WriteAllText('{ps_path}', $p.Id.ToString()); [Console]::Out.WriteLine('parent-exited')\" < NUL"
+            "\"{}\" --exact process::tests::windows_orphan_spawner_helper --nocapture",
+            current_exe.display()
         );
         let invocation = host_shell_invocation(&cmd).unwrap();
-        let output = run_process_invocation(
-            &invocation,
-            tmp.path(),
-            &safe_inherited_env(),
-            Duration::from_secs(15),
-            4096,
-        )
-        .await
-        .unwrap();
+        let mut env = safe_inherited_env();
+        env.insert(
+            "OPENSUI_TEST_SPAWN_ORPHAN_PID_FILE".to_string(),
+            pid_file.display().to_string(),
+        );
+        let output =
+            run_process_invocation(&invocation, tmp.path(), &env, Duration::from_secs(15), 4096)
+                .await
+                .unwrap();
         assert!(
             !output.timed_out
+                && output.exit_code == Some(0)
                 && String::from_utf8_lossy(&output.stdout.bytes).contains("parent-exited"),
             "unexpected result: timed_out={}, exit_code={:?}, stdout={:?}, stderr={:?}",
             output.timed_out,
