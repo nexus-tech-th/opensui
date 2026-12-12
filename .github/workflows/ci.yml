@@ -392,11 +392,19 @@ jobs:
           "$RUNNER_TEMP/zizmor-venv/bin/zizmor" --offline --config .github/zizmor.yml .github/workflows
 
   docker:
-    name: Docker build & smoke
-    runs-on: ubuntu-24.04
+    name: Docker build & smoke (linux/${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            os: ubuntu-24.04
+          - arch: arm64
+            os: ubuntu-24.04-arm
     steps:
       - name: Free disk space
         shell: bash
@@ -426,14 +434,19 @@ jobs:
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
+          platforms: linux/${{ matrix.arch }}
           load: true
           tags: opensui:ci-smoke
-          cache-from: type=gha
-          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork == false) && 'type=gha,mode=max,ignore-error=true' || '' }}
+          cache-from: type=gha,scope=opensui-docker-${{ matrix.arch }}
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork == false) && format('type=gha,scope=opensui-docker-{0},mode=max,ignore-error=true', matrix.arch) || '' }}
 
-      - name: Run hardened Docker runtime smoke test
+      - name: Check platform and run Docker and Compose smoke tests
         timeout-minutes: 10
-        run: scripts/ci/test-docker.sh --image opensui:ci-smoke
+        env:
+          PLATFORM: linux/${{ matrix.arch }}
+        run: |
+          test "$(docker image inspect -f '{{.Os}}/{{.Architecture}}' opensui:ci-smoke)" = "$PLATFORM"
+          scripts/ci/test-docker.sh --image opensui:ci-smoke
 
   cross-platform:
     name: Cross-platform build (${{ matrix.os }})
