@@ -5,11 +5,16 @@ Both channels are off by default. Configure the repository variables in
 published installer checks. Running **Release** manually never publishes.
 Keep the release tag rules and environment approvals in place.
 
+Every tag run and manual **Release** rehearsal checks `packages/cli/package.json`
+before any channel can publish, even when npm is disabled. Set the launcher
+version and all five native `optionalDependencies` to the exact Cargo release
+version, without a leading `v` or version ranges. Packing checks the tagged
+manifest again. Neither check rewrites it.
+
 ## Homebrew
 
-1. Initialize the public `nexus-tech-th/homebrew-tap` repository with a `main`
-   branch. A README is enough. Allow the publishing identity to commit to
-   `main` under the tap's branch rules.
+1. Confirm that the publishing identity can commit to `main` under the branch
+   rules of the [public Homebrew tap](https://github.com/nexus-tech-th/homebrew-tap).
 2. In the OpenSUI `homebrew` environment, restrict deployments to release
    tags and store `HOMEBREW_TAP_TOKEN`. Use an expiring fine-grained token for
    **only** `nexus-tech-th/homebrew-tap` with **Contents: read and write**.
@@ -116,13 +121,18 @@ runs also require the exact manifest digest recorded during Homebrew rendering.
 Set `ENABLE_NPM_PUBLISH=true` to enable future tag releases and permit manual
 publishing. For an existing release, repeat the manual run with **publish**
 checked. Review the verification results before approving the `npm` deployment.
+
 The job rechecks the tag and every published filename and asset ID after
 approval. Removing the updater files, replacing an asset or swapping names
 blocks publication. The job validates all six SHA-512 digests and public
 registry entries before publishing.
-Native packages go first and the launcher goes last. Tag prereleases use
-`next`. Manual npm provenance identifies the workflow on `main`, while the
-binary attestations identify the original release commit.
+
+Native packages go first and the launcher goes last. Stable versions advance
+`latest` and tag prereleases advance `next`. For each pending package the
+version must outrank both the current dist-tag and earlier versions in that
+channel under SemVer. A newer version in the other channel alone does not
+block publication. Manual npm provenance identifies the workflow on `main`,
+while the binary attestations identify the original release commit.
 
 A retry skips only byte-identical npm versions. A conflict stops the run
 before any publish. Inspect failures before retrying and never replace a

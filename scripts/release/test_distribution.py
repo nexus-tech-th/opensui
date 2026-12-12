@@ -221,6 +221,40 @@ class DistributionTests(DistributionFixture):
 class NpmTests(DistributionFixture):
     version = json.loads((REPO / "packages/cli/package.json").read_text())["version"]
 
+    def test_resolve_release_checks_launcher_even_when_npm_is_disabled(self):
+        # Ensure resolution reads the supplied release tree, not the tooling checkout.
+        version = "1.2.3-rc.2"
+        tag = f"v{version}"
+        (self.root / "Cargo.toml").write_text(f'[workspace.package]\nversion = "{version}"\n')
+        notes = self.root / f"docs/releases/{tag}.md"
+        notes.parent.mkdir(parents=True)
+        notes.touch()
+        manifest = self.root / "packages/cli/package.json"
+        manifest.parent.mkdir(parents=True)
+        launcher = json.loads((REPO / "packages/cli/package.json").read_text())
+        pins = {name: version for name in launcher["optionalDependencies"]}
+        launcher.update(version=version, optionalDependencies=pins)
+        for event, ref, name in (("push", f"refs/tags/{tag}", tag), ("workflow_dispatch", "refs/heads/main", "main")):
+            command = [REPO / "scripts/release/resolve-release.sh", event, ref, name, self.root]
+            env = {"PATH": os.environ["PATH"], "ENABLE_NPM_PUBLISH": "false"}
+            manifest.write_text(json.dumps(launcher))
+            self.assertIn(f"version={version}\n", subprocess.check_output(command, env=env, text=True))
+            for changes in [
+                {"version": "1.2.3"},
+                {"optionalDependencies": {**pins, "@opensui/cli-darwin-arm64": "1.2.3-rc.1"}},
+                {"optionalDependencies": {**pins, "@opensui/cli-win32-x64": f"^{version}"}},
+                {"optionalDependencies": {k: v for k, v in pins.items() if k != "@opensui/cli-linux-x64"}},
+                {"optionalDependencies": {**pins, "@opensui/unexpected": version}},
+            ]:
+                with self.subTest(event=event, changes=changes):
+                    original = json.dumps({**launcher, **changes})
+                    manifest.write_text(original)
+                    result = subprocess.run(command, env=env, capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("wrong release version" if "version" in changes else "launcher must pin", result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertEqual(manifest.read_text(), original)
+
     def test_workflow_limits_oidc_to_opted_in_publication(self):
         workflows = REPO / ".github/workflows"
         release = (workflows / "release.yml").read_text()
@@ -345,8 +379,10 @@ echo "$*" >> "$root/calls"
             const name = decodeURIComponent(new URL(url).pathname.slice(1));
             if (name === process.env.MISSING) return { status: 404, ok: false };
             const integrity = JSON.parse(process.env.EXISTING)[name];
-            const versions = integrity ? { [process.env.RELEASE_TAG.slice(1)]: { dist: { integrity } } } : {};
-            return { status: 200, ok: true, json: async () => ({name, versions}) };
+            const metadata = JSON.parse(process.env.REGISTRY ?? "{}")[name] ?? {};
+            const versions = metadata.versions ?? {};
+            if (integrity) versions[process.env.RELEASE_TAG.slice(1)] = { dist: { integrity } };
+            return { status: 200, ok: true, json: async () => ({name, ...metadata, versions}) };
           };
         """)
         repo = "nexus-tech-th/opensui"
@@ -393,10 +429,9 @@ echo "$*" >> "$root/calls"
         self.npm_version.write_text("11.5.0\n")
         self.rejected(b"requires npm >= 11.5.1")
 
-    def test_prerelease_is_tag_only_and_uses_next(self):
-        tag = "v0.3.0-rc.1"
+    def mock_tarballs(self, tag):
         packed = self.root / "dist/packed"
-        packed.mkdir(parents=True)
+        packed.mkdir(parents=True, exist_ok=True)
         names = [*json.loads((REPO / "packages/cli/package.json").read_text())["optionalDependencies"], "@opensui/cli"]
         integrity = {}
         for name in names:
@@ -404,11 +439,56 @@ echo "$*" >> "$root/calls"
             file.write_bytes(name.encode())
             integrity[name] = "sha512-" + base64.b64encode(hashlib.sha512(file.read_bytes()).digest()).decode()
         self.mock_publisher(tag, integrity)
+        return integrity
+
+    def test_prerelease_is_tag_only_and_uses_next(self):
+        self.mock_tarballs("v0.3.0-rc.1")
         self.rejected(b"ref or event", GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF="refs/heads/main")
         subprocess.run(self.publish, cwd=self.root, env=self.publish_env, check=True)
         calls = self.log.read_text().splitlines()
         self.assertEqual(len(calls), 6)
         self.assertTrue(all("--tag next " in args for args in calls))
+
+    def test_newer_versions_on_last_package_stop_all_publication(self):
+        for candidate, newer in [
+            ("0.3.0", "0.10.0"),
+            ("0.3.0-rc.2", "0.4.0-rc.1"),
+            ("0.3.0-rc.2", "0.3.0-rc.10"),
+            ("0.3.0-rc.2", "0.3.0-rc.2.0"),
+            ("0.3.0-rc.2", "0.3.0-rc.A"),
+            ("0.3.0-rc.Z", "0.3.0-rc.a"),
+            ("0.3.0-rc10", "0.3.0-rc2"),
+        ]:
+            with self.subTest(candidate=candidate, newer=newer):
+                self.mock_tarballs("v" + candidate)
+                self.rejected(b"refusing to downgrade",
+                              REGISTRY=json.dumps({"@opensui/cli": {"versions": {newer: {}}}}))
+
+    def test_active_dist_tag_protects_against_stale_version_lists(self):
+        self.mock_tarballs("v0.3.0-rc.2")
+        for newer in ("0.3.0-rc.10", "0.3.0"):
+            with self.subTest(newer=newer):
+                self.rejected(b"refusing to downgrade",
+                              REGISTRY=json.dumps({"@opensui/cli": {"dist-tags": {"next": newer}}}))
+        for tags in ({"next": "unknown"}, {"next": "0.3.0-rc.02"}, None):
+            with self.subTest(tags=tags):
+                self.rejected(b"invalid", REGISTRY=json.dumps({"@opensui/cli": {"dist-tags": tags}}))
+
+    def test_channels_advance_independently_and_identical_retries_do_nothing(self):
+        for candidate, latest, next_version in [
+            ("0.3.0-rc.10", "1.0.0", "0.3.0-rc.2"),
+            ("0.3.0", "0.2.0", "1.0.0-rc.1"),
+        ]:
+            with self.subTest(candidate=candidate):
+                integrity = self.mock_tarballs("v" + candidate)
+                metadata = {"dist-tags": {"latest": latest, "next": next_version},
+                            "versions": {latest: {}, next_version: {}}}
+                env = {**self.publish_env, "REGISTRY": json.dumps({"@opensui/cli": metadata})}
+                subprocess.run(self.publish, cwd=self.root, env=env, check=True)
+                self.assertEqual(len(self.log.read_text().splitlines()), 6)
+                self.log.unlink()
+                subprocess.run(self.publish, cwd=self.root, env={**env, "EXISTING": json.dumps(integrity)}, check=True)
+                self.assertFalse(self.log.exists())
 
     def check_mock_publication(self, integrity):
         self.mock_publisher(self.tag, integrity)

@@ -62,6 +62,10 @@ if [[ "$version" != "$workspace_version" ]]; then
     fail "release version '$version' does not match [workspace.package].version '$workspace_version' in Cargo.toml; refusing to publish divergent artifacts"
 fi
 
+# Check the release checkout before emitting metadata for any channel, even
+# during rehearsals and when npm publication is disabled.
+RELEASE_TAG="$tag" node "$(dirname "$0")/npm_packages.mjs" verify-launcher "$repo_root/packages/cli/package.json"
+
 notes_file="$repo_root/docs/releases/$tag.md"
 if [[ ! -f "$notes_file" ]]; then
     if [[ $mode == publish ]]; then

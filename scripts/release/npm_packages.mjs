@@ -11,6 +11,9 @@ import { GITHUB_REPO, PLATFORM_MATRIX, bareReleaseVersion } from "../../packages
 
 const registry = "https://registry.npmjs.org/";
 const version = bareReleaseVersion(process.env.RELEASE_TAG);
+assert.ok(!version.includes("+"), "release versions must not contain build metadata");
+const release = parseSemVer(version);
+const channel = release.prerelease ? "next" : "latest";
 const platforms = Object.values(PLATFORM_MATRIX);
 const packed = path.resolve("dist/packed");
 const packages = platforms.map(({ packageName, binaryName }) => ({
@@ -28,18 +31,25 @@ function tarball(name) {
   return path.join(packed, `${name.slice(1).replace("/", "-")}-${version}.tgz`);
 }
 
+function readVersionedManifest(name, file) {
+  const manifest = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.equal(manifest.name, name);
+  assert.equal(manifest.version, version, `wrong release version for ${name}`);
+  if (name === "@opensui/cli") {
+    const pins = Object.fromEntries(platforms.map(({ packageName }) => [packageName, version]));
+    assert.deepEqual(manifest.optionalDependencies, pins, "launcher must pin all five native packages");
+  }
+  return manifest;
+}
+
 function pack() {
   for (const { name, directory, executable } of packages) {
-    const manifest = JSON.parse(fs.readFileSync(path.join(directory, "package.json"), "utf8"));
-    assert.equal(manifest.name, name);
-    assert.equal(manifest.version, version, `wrong release version for ${name}`);
+    const manifest = readVersionedManifest(name, path.join(directory, "package.json"));
     assert.equal(manifest.repository?.url, `https://github.com/${GITHUB_REPO}.git`, `wrong repository for ${name}`);
     assert.ok(!manifest.private, `private package: ${name}`);
     assert.deepEqual(manifest.publishConfig, { access: "public" });
     if (name === "@opensui/cli") {
       assert.equal(manifest.bin.opensui, `./${executable}`);
-      const pins = Object.fromEntries(platforms.map(({ packageName }) => [packageName, version]));
-      assert.deepEqual(manifest.optionalDependencies, pins, "launcher must pin all five native packages");
     }
   }
 
@@ -69,6 +79,49 @@ function pack() {
   fs.appendFileSync(process.env.GITHUB_OUTPUT, `integrity=${JSON.stringify(integrity)}\n`);
 }
 
+// SemVer precedence ignores build metadata. Numeric identifiers have no size
+// limit and sort before non-numeric identifiers, which compare in ASCII order.
+function parseSemVer(value) {
+  const match = typeof value === "string" &&
+    /^(\d+\.\d+\.\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(value);
+  assert.ok(match, `invalid SemVer: ${value}`);
+  const identifiers = (part) => part.split(".").map((id) => {
+    assert.ok(!/^0\d+$/.test(id), `invalid SemVer: ${value}`);
+    return /^\d+$/.test(id) ? BigInt(id) : id;
+  });
+  return { core: identifiers(match[1]), prerelease: match[2] && identifiers(match[2]) };
+}
+
+function compareIdentifiers(a, b) {
+  for (let i = 0; i < Math.min(a.length, b.length); i++) {
+    if (a[i] === b[i]) continue;
+    if (typeof a[i] !== typeof b[i]) return typeof a[i] === "bigint" ? -1 : 1;
+    return a[i] < b[i] ? -1 : 1;
+  }
+  return a.length - b.length;
+}
+
+function compareSemVer(a, b) {
+  const core = compareIdentifiers(a.core, b.core);
+  if (core) return core;
+  if (a.prerelease && b.prerelease) return compareIdentifiers(a.prerelease, b.prerelease);
+  return a.prerelease ? -1 : b.prerelease ? 1 : 0;
+}
+
+function checkChannel(name, versions, current) {
+  // Keep stable and prerelease histories separate, but always protect the
+  // selected dist-tag even if it points outside that history or versions is stale.
+  const published = new Set(Object.keys(versions));
+  if (current !== undefined) published.add(current);
+  for (const value of published) {
+    const previous = parseSemVer(value);
+    if (value === current || Boolean(previous.prerelease) === Boolean(release.prerelease)) {
+      assert.ok(compareSemVer(release, previous) > 0,
+        `refusing to downgrade ${name}@${channel} from ${value} to ${version}`);
+    }
+  }
+}
+
 async function pendingPackages() {
   const integrity = JSON.parse(process.env.PACKAGE_INTEGRITY);
   const pending = [];
@@ -82,24 +135,24 @@ async function pendingPackages() {
     assert.ok(response.ok, `registry lookup failed for ${name} (HTTP ${response.status})`);
     const metadata = await response.json();
     assert.equal(metadata.name, name);
-    const existing = metadata.versions[version];
+    const { versions, "dist-tags": tags = {} } = metadata;
+    for (const fields of [versions, tags]) {
+      assert.ok(fields && typeof fields === "object" && !Array.isArray(fields), `invalid registry metadata for ${name}`);
+    }
+    const existing = versions[version];
     if (existing) {
       assert.equal(existing.dist.integrity, integrity[name], `conflicting publication of ${name}`);
       console.log(`Already published ${name}@${version} with matching integrity`);
       continue;
     }
-    if (!version.includes("-")) {
-      const newer = Object.keys(metadata.versions).some((v) =>
-        /^\d+\.\d+\.\d+$/.test(v) && v.localeCompare(version, "en", { numeric: true }) > 0);
-      assert.ok(!newer, `refusing to downgrade ${name}`);
-    }
+    checkChannel(name, versions, tags[channel]);
     pending.push(name);
   }
   return pending;
 }
 
 function requireVersion(tool, actual, minimum) {
-  assert.ok(/^\d+\.\d+\.\d+$/.test(actual) && actual.localeCompare(minimum, "en", { numeric: true }) >= 0,
+  assert.ok(/^\d+\.\d+\.\d+$/.test(actual) && compareSemVer(parseSemVer(actual), parseSemVer(minimum)) >= 0,
     `npm Trusted Publishing requires ${tool} >= ${minimum}`);
 }
 
@@ -112,7 +165,7 @@ async function publish() {
     env.GITHUB_REPOSITORY === GITHUB_REPO && env.ACTIONS_ID_TOKEN_REQUEST_URL && env.ACTIONS_ID_TOKEN_REQUEST_TOKEN,
     "npm publication requires GitHub-hosted Actions with id-token: write");
   assert.ok((env.GITHUB_EVENT_NAME === "push" && env.GITHUB_REF === `refs/tags/v${version}`) ||
-    (env.GITHUB_EVENT_NAME === "workflow_dispatch" && env.GITHUB_REF === "refs/heads/main" && !version.includes("-")),
+    (env.GITHUB_EVENT_NAME === "workflow_dispatch" && env.GITHUB_REF === "refs/heads/main" && !release.prerelease),
     "unexpected npm publication ref or event");
   requireVersion("Node.js", process.versions.node, "22.14.0");
 
@@ -135,7 +188,7 @@ async function publish() {
     for (const name of await pendingPackages()) {
       npm("publish", [
         "--ignore-scripts", "--provenance", "--access", "public", "--registry", registry,
-        ...(version.includes("-") ? ["--tag", "next"] : []), tarball(name),
+        ...(release.prerelease ? ["--tag", channel] : []), tarball(name),
       ], "inherit");
     }
   } finally {
@@ -143,7 +196,12 @@ async function publish() {
   }
 }
 
-assert.equal(process.argv.length, 3, "expected only pack or publish");
-if (process.argv[2] === "pack") pack();
-else if (process.argv[2] === "publish") await publish();
-else throw new Error("expected pack or publish");
+if (process.argv[2] === "verify-launcher") {
+  assert.equal(process.argv.length, 4, "expected verify-launcher <package.json>");
+  readVersionedManifest("@opensui/cli", process.argv[3]);
+} else {
+  assert.equal(process.argv.length, 3, "expected only pack or publish");
+  if (process.argv[2] === "pack") pack();
+  else if (process.argv[2] === "publish") await publish();
+  else throw new Error("expected verify-launcher, pack or publish");
+}
