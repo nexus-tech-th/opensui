@@ -1,3 +1,4 @@
+#[cfg(target_os = "linux")]
 #[path = "../src/test_support.rs"]
 mod test_support;
 

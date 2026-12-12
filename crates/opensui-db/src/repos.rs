@@ -348,14 +348,19 @@ impl Database {
         let now = Utc::now();
         let now_s = now.to_rfc3339();
         let id = format!("thr_{}", Uuid::new_v4().simple());
+        let default_sandbox_tier = SandboxTier::default_for_host() as i64;
 
         sqlx::query(
             r#"
             INSERT INTO threads (
                 id, agent_id, parent_thread_id, relationship_to_parent, title, work_state,
-                runtime_instructions_profile, permission_ceiling, provider, provider_instance_id,
+                runtime_instructions_profile, permission_ceiling, sandbox_tier, provider, provider_instance_id,
                 model, reasoning_effort, repo_path, worktree_path, worktree_branch, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (
+                ?, ?, ?, ?, ?, 'idle', ?, ?,
+                COALESCE((SELECT sandbox_tier FROM threads WHERE id = ?), ?),
+                ?, ?, ?, ?, ?, ?, ?, ?, ?
+            )
             "#,
         )
         .bind(&id)
@@ -365,6 +370,8 @@ impl Database {
         .bind(title)
         .bind(profile.as_str())
         .bind(permission_ceiling.as_str())
+        .bind(parent_thread_id)
+        .bind(default_sandbox_tier)
         .bind(provider)
         .bind(None::<String>)
         .bind(model)
@@ -402,13 +409,18 @@ impl Database {
     ) -> DbResult<String> {
         let now_s = Utc::now().to_rfc3339();
         let id = thread_id.to_string();
+        let default_sandbox_tier = SandboxTier::default_for_host() as i64;
         sqlx::query(
             r#"
             INSERT INTO threads (
                 id, agent_id, parent_thread_id, relationship_to_parent, title, work_state,
-                runtime_instructions_profile, permission_ceiling, provider, provider_instance_id,
+                runtime_instructions_profile, permission_ceiling, sandbox_tier, provider, provider_instance_id,
                 model, reasoning_effort, repo_path, worktree_path, worktree_branch, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (
+                ?, ?, ?, ?, ?, 'idle', ?, ?,
+                COALESCE((SELECT sandbox_tier FROM threads WHERE id = ?), ?),
+                ?, ?, ?, ?, ?, ?, ?, ?, ?
+            )
             "#,
         )
         .bind(&id)
@@ -418,6 +430,8 @@ impl Database {
         .bind(title)
         .bind(profile.as_str())
         .bind(permission_ceiling.as_str())
+        .bind(parent_thread_id)
+        .bind(default_sandbox_tier)
         .bind(provider)
         .bind(None::<String>)
         .bind(model)

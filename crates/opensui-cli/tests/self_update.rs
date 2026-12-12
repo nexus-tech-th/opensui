@@ -10,8 +10,8 @@ use axum::routing::get;
 use axum::Router;
 use opensui_cli::env_detect::target_triple_for;
 use opensui_cli::self_update::{
-    archive_file_name, extract_release_binary, perform_self_update, sha256_hex, ArchiveKind,
-    SelfUpdateOptions, DEFAULT_RELEASE_REPOSITORY,
+    archive_file_name, archive_kind_for_triple, extract_release_binary, perform_self_update,
+    sha256_hex, ArchiveKind, SelfUpdateOptions, DEFAULT_RELEASE_REPOSITORY,
 };
 use tokio::task::JoinHandle;
 
@@ -104,6 +104,18 @@ fn make_tar_gz_with_symlink(binary: &[u8]) -> Vec<u8> {
     encoder.finish().unwrap()
 }
 
+fn make_zip_with_binary(binary: &[u8]) -> Vec<u8> {
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    writer
+        .start_file(
+            "opensui.exe",
+            zip::write::SimpleFileOptions::default().unix_permissions(0o755),
+        )
+        .unwrap();
+    writer.write_all(binary).unwrap();
+    writer.finish().unwrap().into_inner()
+}
+
 fn make_zip_with_path_traversal() -> Vec<u8> {
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
     writer
@@ -135,15 +147,34 @@ fn update_options(
 
 fn release_archive_and_manifest(binary: &[u8]) -> (String, Vec<u8>, Vec<u8>) {
     let archive_name = archive_file_name("v0.2.0", target_triple());
-    let archive = make_tar_gz_with_binary(binary);
+    let kind = archive_kind_for_triple(target_triple());
+    let archive = match kind {
+        ArchiveKind::TarGz => make_tar_gz_with_binary(binary),
+        ArchiveKind::Zip => make_zip_with_binary(binary),
+    };
     let manifest = format!("{}  {}\n", sha256_hex(&archive), archive_name).into_bytes();
     (archive_name, archive, manifest)
 }
 
-#[cfg(unix)]
+fn update_target_path(temp: &tempfile::TempDir) -> std::path::PathBuf {
+    if cfg!(windows) {
+        temp.path().join("opensui.exe")
+    } else {
+        temp.path().join("opensui")
+    }
+}
+
+fn updated_binary_payload() -> &'static [u8] {
+    if cfg!(windows) {
+        b"opensui-test-v2-windows-binary"
+    } else {
+        b"#!/bin/sh\necho opensui-test-v2\n"
+    }
+}
+
 #[tokio::test]
 async fn loopback_release_update_verifies_extracts_and_installs_executable_atomically() {
-    let new_binary = b"#!/bin/sh\necho opensui-test-v2\n";
+    let new_binary = updated_binary_payload();
     let (archive_name, archive, manifest) = release_archive_and_manifest(new_binary);
     let tag = "v0.2.0";
     let files = HashMap::from([
@@ -152,8 +183,8 @@ async fn loopback_release_update_verifies_extracts_and_installs_executable_atomi
     ]);
     let server = spawn_release_server(files).await;
     let temp = tempfile::tempdir().unwrap();
-    let target = temp.path().join("opensui");
-    std::fs::write(&target, b"#!/bin/sh\necho opensui-test-v1\n").unwrap();
+    let target = update_target_path(&temp);
+    std::fs::write(&target, b"opensui-test-v1").unwrap();
 
     let options = update_options(&server, target.clone(), Some(tag.to_string()), false);
     let outcome = perform_self_update(&options).await.unwrap();
@@ -162,18 +193,21 @@ async fn loopback_release_update_verifies_extracts_and_installs_executable_atomi
     assert_eq!(outcome.installed_bytes, new_binary.len());
     assert_eq!(std::fs::read(&target).unwrap(), new_binary);
 
-    let output = std::process::Command::new(&target).output().unwrap();
-    assert!(output.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
-        "opensui-test-v2"
-    );
+    #[cfg(unix)]
+    {
+        let output = std::process::Command::new(&target).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "opensui-test-v2"
+        );
 
-    use std::os::unix::fs::PermissionsExt;
-    assert_eq!(
-        std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
-        0o755
-    );
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
     assert!(!std::fs::read_dir(temp.path()).unwrap().any(|entry| entry
         .unwrap()
         .file_name()
@@ -185,10 +219,9 @@ async fn loopback_release_update_verifies_extracts_and_installs_executable_atomi
     assert!(requests.contains(&format!("/{tag}/{archive_name}")));
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn tampered_archive_fails_closed_and_leaves_original_binary_untouched() {
-    let valid_binary = b"#!/bin/sh\necho valid\n";
+    let valid_binary = b"valid-binary-payload";
     let (archive_name, mut archive, manifest) = release_archive_and_manifest(valid_binary);
     archive.push(0x42);
     let tag = "v0.2.0";
@@ -198,8 +231,8 @@ async fn tampered_archive_fails_closed_and_leaves_original_binary_untouched() {
     ]);
     let server = spawn_release_server(files).await;
     let temp = tempfile::tempdir().unwrap();
-    let target = temp.path().join("opensui");
-    let original = b"#!/bin/sh\necho original\n";
+    let target = update_target_path(&temp);
+    let original = b"original-binary-payload";
     std::fs::write(&target, original).unwrap();
 
     let options = update_options(&server, target.clone(), Some(tag.to_string()), false);
@@ -211,10 +244,9 @@ async fn tampered_archive_fails_closed_and_leaves_original_binary_untouched() {
     assert_eq!(std::fs::read(&target).unwrap(), original);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn missing_checksum_entry_fails_before_replacing_binary() {
-    let valid_binary = b"#!/bin/sh\necho valid\n";
+    let valid_binary = b"valid-binary-payload";
     let (archive_name, archive, _) = release_archive_and_manifest(valid_binary);
     let tag = "v0.2.0";
     let files = HashMap::from([
@@ -226,7 +258,7 @@ async fn missing_checksum_entry_fails_before_replacing_binary() {
     ]);
     let server = spawn_release_server(files).await;
     let temp = tempfile::tempdir().unwrap();
-    let target = temp.path().join("opensui");
+    let target = update_target_path(&temp);
     std::fs::write(&target, b"original").unwrap();
 
     let options = update_options(&server, target.clone(), Some(tag.to_string()), false);
@@ -246,7 +278,7 @@ async fn check_only_uses_loopback_latest_metadata_without_downloading_assets() {
     )]);
     let server = spawn_release_server(files).await;
     let temp = tempfile::tempdir().unwrap();
-    let target = temp.path().join("opensui");
+    let target = update_target_path(&temp);
     std::fs::write(&target, b"original").unwrap();
 
     let options = update_options(&server, target.clone(), None, true);
@@ -304,7 +336,7 @@ async fn newer_dev_build_is_not_offered_a_downgrade_but_explicit_version_allows_
     )]);
     let server = spawn_release_server(files).await;
     let temp = tempfile::tempdir().unwrap();
-    let target = temp.path().join("opensui");
+    let target = update_target_path(&temp);
     std::fs::write(&target, b"original").unwrap();
 
     let mut options = update_options(&server, target.clone(), None, true);
@@ -326,7 +358,7 @@ async fn build_metadata_does_not_make_the_same_release_look_like_an_update() {
     )]);
     let server = spawn_release_server(files).await;
     let temp = tempfile::tempdir().unwrap();
-    let target = temp.path().join("opensui");
+    let target = update_target_path(&temp);
     std::fs::write(&target, b"original").unwrap();
 
     let mut options = update_options(&server, target, None, true);

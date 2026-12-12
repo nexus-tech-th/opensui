@@ -258,7 +258,7 @@ fn claude_projects_root(environment: &BTreeMap<String, String>) -> Option<PathBu
             },
         );
     }
-    util::env_value(environment, &["HOME"])
+    util::env_value(environment, &["HOME", "USERPROFILE"])
         .map(|home| PathBuf::from(home).join(".claude").join("projects"))
 }
 
@@ -278,7 +278,7 @@ fn codex_sessions_root(environment: &BTreeMap<String, String>) -> Option<PathBuf
             },
         );
     }
-    util::env_value(environment, &["HOME"])
+    util::env_value(environment, &["HOME", "USERPROFILE"])
         .map(|home| PathBuf::from(home).join(".codex").join("sessions"))
 }
 

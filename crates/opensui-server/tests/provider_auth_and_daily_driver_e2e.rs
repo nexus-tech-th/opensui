@@ -16,6 +16,7 @@ use opensui_vault::{RedactionRegistry, SecretBroker};
 use serde_json::{json, Value};
 use sqlx::Row;
 use tempfile::TempDir;
+#[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tower::ServiceExt;
 
@@ -212,6 +213,24 @@ macro_rules! api {
     }};
 }
 
+impl Fixture {
+    fn repo_path_string(&self) -> String {
+        let repo_dir = self.tmp.path().join("repo");
+        let canon = repo_dir.canonicalize().unwrap_or(repo_dir);
+        #[cfg(windows)]
+        {
+            let raw = canon.to_string_lossy();
+            if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+                return format!(r"\\{rest}");
+            }
+            if let Some(rest) = raw.strip_prefix(r"\\?\") {
+                return rest.to_string();
+            }
+        }
+        canon.to_string_lossy().to_string()
+    }
+}
+
 fn agent_request(repo_path: &str) -> CreateAgentRequest {
     CreateAgentRequest {
         name: "Mizu".into(),
@@ -234,12 +253,7 @@ fn agent_request(repo_path: &str) -> CreateAgentRequest {
 }
 
 async fn create_agent(fixture: &Fixture) -> Value {
-    let repo = fixture
-        .tmp
-        .path()
-        .join("repo")
-        .to_string_lossy()
-        .to_string();
+    let repo = fixture.repo_path_string();
     api!(
         &fixture.router,
         Method::POST,
@@ -663,12 +677,7 @@ async fn failover_strips_primary_instance_secret_and_injects_backup_instance_sec
             }),
         )));
 
-    let repo = fixture
-        .tmp
-        .path()
-        .join("repo")
-        .to_string_lossy()
-        .to_string();
+    let repo = fixture.repo_path_string();
     let mut agent_body = serde_json::to_value(agent_request(&repo)).unwrap();
     agent_body["backup_models"] =
         json!([{ "provider": "codex", "model": "codex-mock-model", "reasoning_effort": "medium" }]);
@@ -750,6 +759,7 @@ async fn failover_strips_primary_instance_secret_and_injects_backup_instance_sec
     assert!(turns[3].env.is_empty());
 }
 
+#[cfg(unix)]
 async fn spawn_loopback_listener() -> (u16, tokio::sync::oneshot::Receiver<String>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -769,6 +779,7 @@ async fn spawn_loopback_listener() -> (u16, tokio::sync::oneshot::Receiver<Strin
 }
 
 /// Install test executables atomically so a parallel fork cannot exec a still-open writer (ETXTBSY).
+#[cfg(unix)]
 fn write_executable_file(path: &Path, contents: &str, mode: u32) -> std::io::Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -807,6 +818,7 @@ fn write_executable_file(path: &Path, contents: &str, mode: u32) -> std::io::Res
     result
 }
 
+#[cfg(unix)]
 fn write_fake_claude_cli(path: &Path, callback_port: u16, home_log: &Path) {
     let home_log = home_log.to_string_lossy();
     let script = format!(
@@ -845,6 +857,7 @@ exit 64
     write_executable_file(path, &script, 0o755).unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn interactive_fake_cli_login_uses_tunnel_manual_secret_probe_and_logout() {
     let fixture = fixture().await;
@@ -1010,6 +1023,7 @@ async fn interactive_fake_cli_login_uses_tunnel_manual_secret_probe_and_logout()
     assert!(!credential_root.exists());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn hosted_probe_finishes_before_logout_or_delete_removes_its_home() {
     use std::time::Duration;
@@ -1099,12 +1113,7 @@ async fn hosted_probe_finishes_before_logout_or_delete_removes_its_home() {
 #[tokio::test]
 async fn project_threads_and_execution_patch_derive_repo_reset_session_and_conflict() {
     let fixture = fixture().await;
-    let repo = fixture
-        .tmp
-        .path()
-        .join("repo")
-        .to_string_lossy()
-        .to_string();
+    let repo = fixture.repo_path_string();
     let project = api!(
         &fixture.router,
         Method::POST,
@@ -1236,12 +1245,7 @@ async fn project_threads_and_execution_patch_derive_repo_reset_session_and_confl
 #[tokio::test]
 async fn agent_patch_archive_force_include_archived_and_restore_round_trip() {
     let fixture = fixture().await;
-    let repo = fixture
-        .tmp
-        .path()
-        .join("repo")
-        .to_string_lossy()
-        .to_string();
+    let repo = fixture.repo_path_string();
     let agent = create_agent(&fixture).await;
     let agent_id = agent["id"].as_str().unwrap().to_string();
     let patched = api!(
@@ -1396,12 +1400,7 @@ async fn acp_uninstall_config_and_validate_dir_cover_real_git_and_missing_paths(
         .unwrap();
     assert_eq!(demo["installed"], false);
 
-    let repo = fixture
-        .tmp
-        .path()
-        .join("repo")
-        .to_string_lossy()
-        .to_string();
+    let repo = fixture.repo_path_string();
     let valid = api!(
         &fixture.router,
         Method::POST,
@@ -1524,23 +1523,39 @@ async fn validate_dir_kills_a_hung_git_and_keeps_the_structural_answer() {
         elapsed < std::time::Duration::from_secs(4),
         "hung git was not cut off: {elapsed:?}"
     );
-    // The killed git must not linger as a child of the daemon.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    loop {
-        let children = direct_child_processes();
-        if children.is_empty() {
-            break;
+    // The killed git must not linger as a child of the Linux process.
+    #[cfg(target_os = "linux")]
+    {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let children = direct_child_processes(fixture.tmp.path());
+            if children.is_empty() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "validate-dir left child processes behind: {children:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "validate-dir left child processes behind: {children:?}"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 }
 
-#[cfg(unix)]
-fn direct_child_processes() -> Vec<String> {
+#[cfg(target_os = "linux")]
+/// Direct children of this test process whose cmdline references `fixture_dir`.
+/// Tests in one integration binary run as threads of a single process, so an
+/// unfiltered /proc scan would count children spawned by concurrent sibling
+/// tests (such as the intentionally hung git or the probe CLI) and race with
+/// their reaping. validate-dir children always carry the repository path in
+/// their argv, so filtering by the test's own fixture directory (both raw and
+/// canonicalized) preserves the leak-detection invariant while excluding
+/// unrelated sibling noise.
+fn direct_child_processes(fixture_dir: &std::path::Path) -> Vec<String> {
+    let raw_needle = fixture_dir.to_string_lossy().to_string();
+    let canonical_needle = fixture_dir
+        .canonicalize()
+        .ok()
+        .map(|p| p.to_string_lossy().to_string());
     let pid = std::process::id().to_string();
     let mut children = Vec::new();
     for entry in std::fs::read_dir("/proc").unwrap() {
@@ -1562,6 +1577,13 @@ fn direct_child_processes() -> Vec<String> {
             let cmdline = std::fs::read_to_string(entry.path().join("cmdline"))
                 .unwrap_or_default()
                 .replace('\0', " ");
+            let matches_raw = raw_needle.is_empty() || cmdline.contains(&raw_needle);
+            let matches_canonical = canonical_needle
+                .as_ref()
+                .is_some_and(|canon| cmdline.contains(canon));
+            if !matches_raw && !matches_canonical {
+                continue;
+            }
             children.push(format!("{proc_pid}:{}", cmdline.trim()));
         }
     }
@@ -1597,8 +1619,9 @@ async fn validate_dir_fifo_head_is_prompt_and_leaves_no_child_processes() {
         elapsed < std::time::Duration::from_secs(1),
         "FIFO validation took {elapsed:?}: {response}"
     );
+    #[cfg(target_os = "linux")]
     assert_eq!(
-        direct_child_processes(),
+        direct_child_processes(fixture.tmp.path()),
         Vec::<String>::new(),
         "validate-dir left child processes behind"
     );

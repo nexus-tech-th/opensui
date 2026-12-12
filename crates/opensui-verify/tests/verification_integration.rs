@@ -37,7 +37,7 @@ async fn control_plane_verification_end_to_end_with_real_process_sqlite_and_arti
     let dyn_backend: Arc<dyn SandboxBackend> = backend;
     let runner = VerificationRunner::new(dyn_backend, artifact_store, db.pool().clone());
 
-    let mut request = CommandSuiteRequest::new(lease, vec!["printf 'integration-ok'".to_string()]);
+    let mut request = CommandSuiteRequest::new(lease, vec!["echo integration-ok".to_string()]);
     request.environment_fingerprint = Some(format!("blake3:{}", "f".repeat(64)));
     request.mission_id = Some("mis_integration".to_string());
     request.mission_item_id = Some("mi_integration".to_string());

@@ -4274,7 +4274,7 @@ mod tests {
                 },
                 "verify": {
                     "id": "verify",
-                    "kind": { "type": "closed_loop_verify", "config": { "commands": ["true"] } },
+                    "kind": { "type": "closed_loop_verify", "config": { "commands": ["echo ok"] } },
                     "input_ports": [{ "name": "decision", "port_type": "json" }],
                     "output_ports": [{ "name": "evidence", "port_type": "report" }]
                 }

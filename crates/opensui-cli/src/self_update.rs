@@ -872,10 +872,19 @@ fn windows_delete_helper_command(renamed: &Path) -> Result<String> {
     Ok(format!("ping 127.0.0.1 -n 2 >NUL & del /F /Q \"{path}\""))
 }
 
+#[cfg(any(windows, test))]
+fn format_windows_delete_helper_raw_arg(helper_command: &str) -> Result<String> {
+    if helper_command.contains(['\0', '\r', '\n']) {
+        bail!("Windows delete-helper command must not contain NUL, CR, or LF characters");
+    }
+    Ok(format!("\"{helper_command}\""))
+}
+
 #[cfg(windows)]
 fn remove_binary_with_windows_delete_helper(target: &Path) -> Result<bool> {
     let renamed = windows_delete_temp_path(target)?;
     let helper_command = windows_delete_helper_command(&renamed)?;
+    let raw_helper_arg = format_windows_delete_helper_raw_arg(&helper_command)?;
     std::fs::rename(target, &renamed).with_context(|| {
         format!(
             "rename running Windows executable {} aside to {}",
@@ -886,8 +895,10 @@ fn remove_binary_with_windows_delete_helper(target: &Path) -> Result<bool> {
     let spawn_result = {
         use std::os::windows::process::CommandExt;
         std::process::Command::new("cmd.exe")
+            .arg("/D")
+            .arg("/S")
             .arg("/C")
-            .arg(&helper_command)
+            .raw_arg(raw_helper_arg)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -958,8 +969,27 @@ pub fn purge_data_dir(data_dir: &Path) -> Result<bool> {
             canonical.display()
         );
     }
-    if let Ok(home) = std::env::var("HOME") {
-        if let Ok(home_canonical) = std::fs::canonicalize(home) {
+    // Windows has no HOME in native sessions; the user's profile lives in
+    // USERPROFILE (with HOMEDRIVE+HOMEPATH as the legacy fallback). The purge
+    // guard must cover every spelling of the user's home on every platform.
+    let home_vars: Vec<std::ffi::OsString> = ["HOME", "USERPROFILE"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .collect();
+    let home_vars = if home_vars.is_empty() {
+        match (std::env::var_os("HOMEDRIVE"), std::env::var_os("HOMEPATH")) {
+            (Some(drive), Some(path)) => {
+                let mut combined = drive;
+                combined.push(path);
+                vec![combined]
+            }
+            _ => Vec::new(),
+        }
+    } else {
+        home_vars
+    };
+    for home in home_vars {
+        if let Ok(home_canonical) = std::fs::canonicalize(&home) {
             if canonical == home_canonical {
                 bail!("refusing to purge the user's home directory");
             }
@@ -1155,5 +1185,10 @@ mod tests {
         assert!(windows_delete_helper_command(&renamed).is_ok());
         assert!(windows_delete_helper_command(Path::new("C:\\evil%path%\\opensui.old")).is_err());
         assert!(windows_delete_helper_command(Path::new("C:\\evil&del\\opensui.old")).is_err());
+        let raw = format_windows_delete_helper_raw_arg(&command).unwrap();
+        assert!(raw.starts_with('"') && raw.ends_with('"'));
+        assert!(format_windows_delete_helper_raw_arg("ping\necho evil").is_err());
+        assert!(format_windows_delete_helper_raw_arg("ping\recho evil").is_err());
+        assert!(format_windows_delete_helper_raw_arg("ping\0evil").is_err());
     }
 }

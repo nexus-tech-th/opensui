@@ -1,4 +1,5 @@
-use std::ffi::OsStr;
+#[cfg(windows)]
+use std::ffi::OsString;
 use std::path::Path;
 
 use async_trait::async_trait;
@@ -8,17 +9,34 @@ use opensui_worktree::SharedToolchainCachePool;
 
 use crate::backend::{
     cache_pool_for_lease, enforce_risk_decision, exec_result_from_raw, execution_environment,
-    resolve_cwd, resolve_workspace_path, write_file_no_follow, ExecResult, ExecSpec,
-    SandboxBackend, SandboxBackendKind, SandboxCapabilities, SandboxLease, SandboxSpec,
+    host_shell_invocation, resolve_cwd, resolve_workspace_path, write_file_no_follow, ExecResult,
+    ExecSpec, SandboxBackend, SandboxBackendKind, SandboxCapabilities, SandboxLease, SandboxSpec,
+    ShellCommandInvocation,
 };
 use crate::error::{SandboxError, SandboxResult};
-use crate::process::{run_process, run_process_streaming, SandboxStream};
+use crate::process::{run_process_invocation, run_process_streaming_invocation, SandboxStream};
 
 /// Tier 0 local process backend. This is intentionally honest: it is a policy-brokered
 /// trusted process runner, not a security sandbox or secure mode.
 pub struct Tier0LocalBackend {
     cache_pool: SharedToolchainCachePool,
     redaction: RedactionRegistry,
+}
+
+fn tier0_invocation(spec: &ExecSpec) -> SandboxResult<ShellCommandInvocation> {
+    #[cfg(windows)]
+    if let Some(argv) = &spec.direct_argv {
+        if let Some((program, args)) = argv.split_first() {
+            if !program.trim().is_empty() {
+                return Ok(ShellCommandInvocation {
+                    program: std::path::PathBuf::from(program),
+                    args: args.iter().map(OsString::from).collect(),
+                    raw_windows_arg: None,
+                });
+            }
+        }
+    }
+    host_shell_invocation(&spec.command)
 }
 
 impl Tier0LocalBackend {
@@ -59,9 +77,9 @@ impl Tier0LocalBackend {
         let max_output = spec
             .max_output_bytes
             .unwrap_or(lease.resource_limits.max_output_bytes);
-        let raw = run_process_streaming(
-            Path::new("/bin/sh"),
-            [OsStr::new("-c"), OsStr::new(spec.command.as_str())],
+        let invocation = tier0_invocation(&spec)?;
+        let raw = run_process_streaming_invocation(
+            &invocation,
             &cwd,
             &env,
             spec.timeout,
@@ -146,15 +164,8 @@ impl SandboxBackend for Tier0LocalBackend {
         let max_output = spec
             .max_output_bytes
             .unwrap_or(lease.resource_limits.max_output_bytes);
-        let raw = run_process(
-            Path::new("/bin/sh"),
-            [OsStr::new("-c"), OsStr::new(spec.command.as_str())],
-            &cwd,
-            &env,
-            spec.timeout,
-            max_output,
-        )
-        .await?;
+        let invocation = tier0_invocation(&spec)?;
+        let raw = run_process_invocation(&invocation, &cwd, &env, spec.timeout, max_output).await?;
 
         Ok(exec_result_from_raw(decision, raw, &self.redaction))
     }
@@ -194,6 +205,22 @@ mod tests {
         spec
     }
 
+    fn print_cargo_home_command() -> &'static str {
+        if cfg!(windows) {
+            "echo %CARGO_HOME%"
+        } else {
+            "printf '%s' \"$CARGO_HOME\""
+        }
+    }
+
+    fn long_running_command() -> &'static str {
+        if cfg!(windows) {
+            "ping -n 5 127.0.0.1 >NUL"
+        } else {
+            "sleep 3"
+        }
+    }
+
     #[tokio::test]
     async fn executes_command_and_injects_shared_cache_environment() {
         let tmp = tempfile::tempdir().unwrap();
@@ -206,13 +233,13 @@ mod tests {
             .unwrap();
 
         let result = backend
-            .exec(&lease, ExecSpec::new("printf '%s' \"$CARGO_HOME\""))
+            .exec(&lease, ExecSpec::new(print_cargo_home_command()))
             .await
             .unwrap();
         assert!(result.success);
         assert_eq!(
-            result.stdout,
-            tmp.path().join("caches/cargo").to_string_lossy()
+            result.stdout.trim_end(),
+            tmp.path().join("caches").join("cargo").to_string_lossy()
         );
     }
 
@@ -291,7 +318,7 @@ mod tests {
             .prepare(unrestricted_spec(&workspace))
             .await
             .unwrap();
-        let mut spec = ExecSpec::new("sleep 3");
+        let mut spec = ExecSpec::new(long_running_command());
         spec.timeout = Duration::from_millis(50);
 
         let result = backend.exec(&lease, spec).await.unwrap();

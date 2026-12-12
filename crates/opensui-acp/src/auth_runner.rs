@@ -321,6 +321,12 @@ impl ProviderAuthManager {
         }
         #[cfg(unix)]
         command.process_group(0);
+        #[cfg(windows)]
+        let (mut child, windows_job) = opensui_sandbox::spawn_in_windows_job(&mut command)
+            .map_err(|err| {
+                ProviderAuthError::StartFailed(format!("failed to spawn {program}: {err}"))
+            })?;
+        #[cfg(not(windows))]
         let mut child = command.spawn().map_err(|err| {
             ProviderAuthError::StartFailed(format!("failed to spawn {program}: {err}"))
         })?;
@@ -387,6 +393,8 @@ impl ProviderAuthManager {
         tokio::spawn(monitor_login_child(
             child,
             child_pgid,
+            #[cfg(windows)]
+            windows_job,
             cancel_rx,
             done_tx,
             expires_at,
@@ -1099,6 +1107,10 @@ async fn run_bounded_command_with_home(
     }
     #[cfg(unix)]
     command.process_group(0);
+    #[cfg(windows)]
+    let (mut child, windows_job) = opensui_sandbox::spawn_in_windows_job(&mut command)
+        .map_err(|err| format!("spawn failed: {err}"))?;
+    #[cfg(not(windows))]
     let mut child = command
         .spawn()
         .map_err(|err| format!("spawn failed: {err}"))?;
@@ -1132,7 +1144,15 @@ async fn run_bounded_command_with_home(
             return Err(format!("command wait failed: {err}"));
         }
         Err(_) => {
-            kill_process_group(child.id().unwrap_or(0));
+            #[cfg(windows)]
+            {
+                let _ =
+                    opensui_sandbox::terminate_windows_child_tree(Some(&windows_job), child.id());
+            }
+            #[cfg(not(windows))]
+            {
+                kill_process_group(child.id().unwrap_or(0));
+            }
             let _ = child.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
             let _ = finish_capped_reader(stdout_task, stdout_buffer).await;
@@ -1266,6 +1286,7 @@ async fn append_output_line(state: &Arc<AsyncMutex<AuthSessionState>>, line: &st
 async fn monitor_login_child(
     mut child: Child,
     child_pgid: u32,
+    #[cfg(windows)] windows_job: opensui_sandbox::WindowsJobGuard,
     cancel_rx: oneshot::Receiver<ProviderAuthSessionStatus>,
     done_tx: watch::Sender<bool>,
     expires_at: DateTime<Utc>,
@@ -1293,7 +1314,17 @@ async fn monitor_login_child(
         Ended::Forced(status) => {
             // Forced termination: child.wait() has NOT returned yet, so the child's PID
             // cannot be reused by the OS until wait() completes below.
-            kill_process_group(child_pgid);
+            #[cfg(windows)]
+            {
+                let _ = opensui_sandbox::terminate_windows_child_tree(
+                    Some(&windows_job),
+                    child.id().or((child_pgid != 0).then_some(child_pgid)),
+                );
+            }
+            #[cfg(not(windows))]
+            {
+                kill_process_group(child_pgid);
+            }
             let _ = child.start_kill();
             let result = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
             (Some(status), result.ok())
@@ -1338,14 +1369,17 @@ async fn monitor_login_child(
     let _ = done_tx.send(true);
 }
 
+#[cfg(unix)]
 fn kill_process_group(pid: u32) {
-    #[cfg(unix)]
     if pid > 0 && pid <= i32::MAX as u32 {
         unsafe {
             libc::kill(-(pid as i32), libc::SIGKILL);
         }
     }
 }
+
+#[cfg(all(not(unix), not(windows)))]
+fn kill_process_group(_pid: u32) {}
 
 fn canonical_provider_key(provider_id: &str) -> &str {
     if provider_id == "acp:devin" {
@@ -1697,6 +1731,7 @@ mod tests {
         assert_eq!(guard.public.output_tail, vec!["short line".to_string()]);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn terminal_completion_zeroes_stdin_secrets_and_clears_reused_pid_token() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1743,6 +1778,7 @@ mod tests {
         assert_eq!(guard.redaction.redact_text(secret), secret);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn concurrent_login_starts_never_exceed_active_session_cap() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1822,6 +1858,7 @@ mod tests {
         manager.sweep_expired_sessions().await;
         assert_eq!(manager.inner.sessions.lock().unwrap().len(), 0);
     }
+    #[cfg(unix)]
     #[tokio::test]
     async fn managed_login_probe_and_logout_use_scrubbed_instance_home_environment() {
         let tmp = tempfile::tempdir().unwrap();

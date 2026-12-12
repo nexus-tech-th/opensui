@@ -500,11 +500,8 @@ async fn status_mission_and_quota_commands_use_live_daemon_api() {
     );
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn init_creates_owner_only_data_dir_database_and_token_with_migrations() {
-    use std::os::unix::fs::PermissionsExt;
-
     let temp = tempfile::tempdir().expect("tempdir");
     let data_dir = temp.path().join("opensui-data");
     let report = initialize_data_dir(&data_dir, false)
@@ -514,26 +511,30 @@ async fn init_creates_owner_only_data_dir_database_and_token_with_migrations() {
     assert!(report.migration_count >= 11);
     assert!(report.db_path.is_file());
     assert!(report.token_path.is_file());
-    assert_eq!(
-        std::fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777,
-        0o700
-    );
-    assert_eq!(
-        std::fs::metadata(&report.db_path)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
-    assert_eq!(
-        std::fs::metadata(&report.token_path)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&report.db_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&report.token_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
 }
 
 fn write_test_token(data_dir: &Path) {

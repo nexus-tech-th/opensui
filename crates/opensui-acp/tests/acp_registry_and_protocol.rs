@@ -259,6 +259,16 @@ fn tar_gz_with_entries(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
 }
 
 fn registry_document(server: &str, version: &str, archive_path: &str, sha: &str) -> String {
+    let mut binary = serde_json::Map::new();
+    binary.insert(
+        opensui_acp::acp_registry::host_target_key().to_string(),
+        json!({
+            "archive": format!("{server}{archive_path}"),
+            "sha256": sha,
+            "cmd": "./demo-agent",
+            "args": ["--acp"]
+        }),
+    );
     json!({
         "version": "1.0.0",
         "agents": [{
@@ -272,14 +282,7 @@ fn registry_document(server: &str, version: &str, archive_path: &str, sha: &str)
             "license_url": "https://example.invalid/license",
             "icon": "https://example.invalid/icon.svg",
             "distribution": {
-                "binary": {
-                    "linux-x86_64": {
-                        "archive": format!("{server}{archive_path}"),
-                        "sha256": sha,
-                        "cmd": "./demo-agent",
-                        "args": ["--acp"]
-                    }
-                },
+                "binary": binary,
                 "npx": {"package": "demo-agent-npx@1.0.0", "args": ["--acp"]},
                 "uvx": {"package": "demo-agent-uvx", "args": ["--acp"]}
             }
@@ -402,18 +405,23 @@ async fn registry_syncs_with_etag_installs_updates_rolls_back_and_honors_overrid
     let rolled_back = manager.rollback_agent("demo-agent").unwrap();
     assert_eq!(rolled_back.version, "1.0.0");
 
+    let override_command = if cfg!(windows) {
+        r"C:\Windows\System32\cmd.exe"
+    } else {
+        "/bin/echo"
+    };
     std::fs::write(
         tmp.path().join("data/acp-registry/overrides.json"),
         json!({"agents": {"demo-agent": {
             "pinned_version": "1.0.0",
-            "command": "/bin/echo",
+            "command": override_command,
             "args": ["custom-override"]
         }}})
         .to_string(),
     )
     .unwrap();
     let overridden = manager.install_or_update_agent("demo-agent").await.unwrap();
-    assert_eq!(overridden.program, "/bin/echo");
+    assert_eq!(overridden.program, override_command);
     assert_eq!(overridden.args, vec!["custom-override"]);
     assert_eq!(overridden.version, "1.0.0");
     let report = manager.auto_update_installed().await.unwrap();
@@ -522,21 +530,27 @@ async fn npx_and_uvx_distributions_resolve_pinned_package_launches() {
     let tmp = tempfile::tempdir().unwrap();
     let bin = tmp.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    write_executable(
-        &bin.join("npx"),
-        "#!/bin/sh
-exit 0
-",
-    );
-    write_executable(
-        &bin.join("uvx"),
-        "#!/bin/sh
-exit 0
-",
-    );
+    let (npx_name, uvx_name, executable_contents) = if cfg!(windows) {
+        ("npx.cmd", "uvx.cmd", "@echo off\r\nexit /b 0\r\n")
+    } else {
+        ("npx", "uvx", "#!/bin/sh\nexit 0\n")
+    };
+    write_executable(&bin.join(npx_name), executable_contents);
+    write_executable(&bin.join(uvx_name), executable_contents);
     let old_path = std::env::var_os("PATH");
-    let mut paths = vec![bin];
-    if let Some(old) = &old_path {
+    struct RestorePath(Option<std::ffi::OsString>);
+    impl Drop for RestorePath {
+        fn drop(&mut self) {
+            if let Some(old) = self.0.take() {
+                std::env::set_var("PATH", old);
+            } else {
+                std::env::remove_var("PATH");
+            }
+        }
+    }
+    let _restore_path = RestorePath(old_path);
+    let mut paths = vec![bin.clone()];
+    if let Some(old) = &_restore_path.0 {
         paths.extend(std::env::split_paths(old));
     }
     std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
@@ -556,7 +570,15 @@ exit 0
     .allow_insecure_loopback_for_tests();
     manager.sync_registry().await.unwrap();
     let launch = manager.install_or_update_agent("demo-agent").await.unwrap();
-    assert_eq!(launch.program, "npx");
+    let expected_npx = bin.join(npx_name);
+    assert_eq!(PathBuf::from(&launch.program), expected_npx);
+    #[cfg(windows)]
+    assert!(launch.program.to_ascii_lowercase().ends_with(".cmd"));
+    let spawned = std::process::Command::new(&launch.program)
+        .args(&launch.args)
+        .status()
+        .unwrap();
+    assert!(spawned.success());
     assert_eq!(launch.args[0], "demo-acp@2.3.4");
     assert_eq!(launch.args[1], "--acp");
     assert_eq!(launch.env.get("DEMO_PIN").map(String::as_str), Some("yes"));
@@ -575,14 +597,16 @@ exit 0
     .allow_insecure_loopback_for_tests();
     manager.sync_registry().await.unwrap();
     let launch = manager.install_or_update_agent("demo-agent").await.unwrap();
-    assert_eq!(launch.program, "uvx");
+    let expected_uvx = bin.join(uvx_name);
+    assert_eq!(PathBuf::from(&launch.program), expected_uvx);
+    #[cfg(windows)]
+    assert!(launch.program.to_ascii_lowercase().ends_with(".cmd"));
+    let spawned = std::process::Command::new(&launch.program)
+        .args(&launch.args)
+        .status()
+        .unwrap();
+    assert!(spawned.success());
     assert_eq!(launch.args[0], "demo-acp==2.3.4");
-
-    if let Some(old) = old_path {
-        std::env::set_var("PATH", old);
-    } else {
-        std::env::remove_var("PATH");
-    }
 }
 
 async fn assert_archive_installs(archive_path: &str, archive: Vec<u8>) {
@@ -667,6 +691,10 @@ fn write_fake_acp_agent(dir: &Path) -> PathBuf {
     let path = dir.join("fake-acp-agent.py");
     let script = r##"#!/usr/bin/env python3
 import json, os, sys
+
+if len(sys.argv) > 1 and sys.argv[1] == 'terminal-print':
+    sys.stdout.write('terminal-ok')
+    sys.exit(0)
 
 log_path = os.environ.get('FAKE_ACP_LOG')
 state_path = os.environ.get('FAKE_ACP_STATE')
@@ -778,7 +806,7 @@ for line in sys.stdin:
             continue
         if 'terminal-mode' in text:
             pending_prompt = mid
-            send({'jsonrpc':'2.0','id':'term-create','method':'terminal/create','params':{'sessionId':'fake-session-1','command':'/bin/sh','args':['-c','printf terminal-ok'],'cwd':os.environ.get('FAKE_ACP_WORKSPACE'),'env':[],'outputByteLimit':4096}})
+            send({'jsonrpc':'2.0','id':'term-create','method':'terminal/create','params':{'sessionId':'fake-session-1','command':sys.executable,'args':[os.path.abspath(__file__),'terminal-print'],'cwd':os.environ.get('FAKE_ACP_WORKSPACE'),'env':[],'outputByteLimit':4096}})
             continue
         if 'write-mode' in text:
             pending_prompt = mid
@@ -878,9 +906,16 @@ fn fake_protocol_fixture() -> (tempfile::TempDir, PathBuf, PathBuf, AcpCommandSp
     std::fs::create_dir_all(&workspace).unwrap();
     let script = write_fake_acp_agent(tmp.path());
     let log = tmp.path().join("fake-acp-log.jsonl");
+    #[cfg(unix)]
+    let (program, args) = (script.to_string_lossy().to_string(), Vec::new());
+    #[cfg(windows)]
+    let (program, args) = (
+        "python".to_string(),
+        vec![script.to_string_lossy().to_string()],
+    );
     let spec = AcpCommandSpec {
-        program: script.to_string_lossy().to_string(),
-        args: vec![],
+        program,
+        args,
         env: [
             (
                 "FAKE_ACP_LOG".to_string(),
@@ -1025,7 +1060,16 @@ async fn fake_acp_stdio_agent_completes_lifecycle_permissions_deltas_and_native_
         .unwrap();
     assert_eq!(read_outcome["value"]["optionId"], "allow-read");
     let fs_read = log.iter().find_map(|v| v.get("fsReadResponse")).unwrap();
+    #[cfg(unix)]
     assert_eq!(fs_read["result"]["content"], "workspace-file");
+    #[cfg(not(unix))]
+    assert!(
+        fs_read["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("descriptor-relative filesystem mediation is unavailable"),
+        "non-Unix fs mediation must fail closed honestly: {fs_read:?}"
+    );
 
     let mut resume_req = protocol_request(workspace, AccessPolicy::WorkspaceOnly);
     resume_req.prompt = "second turn".into();
@@ -1050,9 +1094,17 @@ async fn fs_write_is_workspace_contained_and_policy_enforced() {
         .execute_turn(&spec, req)
         .await
         .unwrap();
-    assert_eq!(
-        std::fs::read_to_string(workspace.join("written.txt")).unwrap(),
-        "updated"
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("written.txt")).unwrap(),
+            "updated"
+        );
+    }
+    #[cfg(not(unix))]
+    assert!(
+        !workspace.join("written.txt").exists(),
+        "non-Unix fs mediation must fail closed before writing"
     );
     assert!(!workspace.parent().unwrap().join("outside.txt").exists());
     let log = read_jsonl(&log_path);
@@ -1060,7 +1112,16 @@ async fn fs_write_is_workspace_contained_and_policy_enforced() {
         .iter()
         .find_map(|v| v.get("insideWriteResponse"))
         .unwrap();
+    #[cfg(unix)]
     assert_eq!(inside["result"], json!({}));
+    #[cfg(not(unix))]
+    assert!(
+        inside["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("descriptor-relative filesystem mediation is unavailable"),
+        "non-Unix fs mediation must fail closed honestly: {inside:?}"
+    );
     let outside = log
         .iter()
         .find_map(|v| v.get("outsideWriteResponse"))
@@ -1107,12 +1168,12 @@ async fn terminal_methods_execute_sandboxed_commands_and_return_bounded_output()
         .unwrap();
     assert!(created["result"]["terminalId"]
         .as_str()
-        .unwrap()
+        .unwrap_or_else(|| panic!("terminal create failed: {created:?}"))
         .starts_with("term_"));
     let waited = log
         .iter()
         .find_map(|v| v.get("terminalWaitResponse"))
-        .unwrap();
+        .unwrap_or_else(|| panic!("missing terminal wait response: {log:?}"));
     assert_eq!(waited["result"]["exitCode"], 0);
     let output = log
         .iter()
@@ -1127,6 +1188,7 @@ async fn terminal_methods_execute_sandboxed_commands_and_return_bounded_output()
     assert_eq!(released["result"], json!({}));
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn acp_stdio_agent_runs_interactively_inside_tier1_bwrap_when_available() {
     if std::process::Command::new("bwrap")
@@ -1192,6 +1254,7 @@ async fn acp_stdio_agent_runs_interactively_inside_tier1_bwrap_when_available() 
     assert!(log_path.exists());
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn acp_stdio_agent_tier1_workspace_only_enforces_readonly_workspace() {
     if std::process::Command::new("bwrap")
@@ -1279,6 +1342,7 @@ async fn acp_stdio_agent_tier1_workspace_only_enforces_readonly_workspace() {
     assert!(!workspace.join("written.txt").exists());
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn registry_installed_binary_is_immutably_executable_inside_tier1() {
     if std::process::Command::new("bwrap")

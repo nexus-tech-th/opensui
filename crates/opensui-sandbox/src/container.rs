@@ -416,18 +416,71 @@ pub fn container_cwd(host_workspace: &Path, host_cwd: &Path) -> SandboxResult<Pa
             host_workspace.display()
         ))
     })?;
-    let mut container = PathBuf::from(CONTAINER_WORKSPACE_ROOT);
-    if !relative.as_os_str().is_empty() {
-        container.push(relative);
+    // Container targets are always POSIX paths inside the Linux OCI container,
+    // regardless of host OS path separators.
+    let mut container = String::from(CONTAINER_WORKSPACE_ROOT);
+    for component in relative.components() {
+        if let std::path::Component::Normal(part) = component {
+            container.push('/');
+            container.push_str(&part.to_string_lossy());
+        }
     }
-    Ok(container)
+    Ok(PathBuf::from(container))
 }
 
-/// Reject dangerous mount roots. Explicit cache subdirectories under `$HOME`
-/// (for example `~/.opensui/caches/cargo`) are allowed; `$HOME` itself or an
-/// ancestor of `$HOME` is not.
+fn strip_verbatim_for_guard(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn host_paths_match(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    } else {
+        a == b
+    }
+}
+
+fn host_path_is_ancestor_or_equal(ancestor: &Path, descendant: &Path) -> bool {
+    if host_paths_match(ancestor, descendant) {
+        return true;
+    }
+    if cfg!(windows) {
+        let mut d_comps = descendant.components();
+        for a_comp in ancestor.components() {
+            let Some(d_comp) = d_comps.next() else {
+                return false;
+            };
+            let matches = a_comp
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&d_comp.as_os_str().to_string_lossy());
+            if !matches {
+                return false;
+            }
+        }
+        true
+    } else {
+        descendant.starts_with(ancestor)
+    }
+}
+
+/// Reject dangerous mount roots. Explicit cache subdirectories under `$HOME` / `%USERPROFILE%`
+/// (for example `~/.opensui/caches/cargo`) are allowed; `$HOME` / `%USERPROFILE%`, an
+/// ancestor of the user profile, filesystem/drive roots, OS system roots, or Docker sockets are not.
 pub fn validate_cache_mount_root(root: &Path) -> SandboxResult<()> {
-    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let canonical_root =
+        strip_verbatim_for_guard(&root.canonicalize().unwrap_or_else(|_| root.to_path_buf()));
     if canonical_root == Path::new("/var/run/docker.sock")
         || canonical_root == Path::new("/run/docker.sock")
     {
@@ -436,16 +489,58 @@ pub fn validate_cache_mount_root(root: &Path) -> SandboxResult<()> {
         ));
     }
 
-    if let Ok(home) = std::env::var("HOME") {
-        let home_path = PathBuf::from(home);
-        let canonical_home = home_path.canonicalize().unwrap_or(home_path);
-        if canonical_root == canonical_home || canonical_home.starts_with(&canonical_root) {
+    if canonical_root.as_os_str().is_empty() || canonical_root.parent().is_none() {
+        return Err(SandboxError::InvalidSpec(format!(
+            "refusing container mount of filesystem root: {}",
+            canonical_root.display()
+        )));
+    }
+
+    let mut protected_roots: Vec<PathBuf> = Vec::new();
+    for env_key in ["HOME", "USERPROFILE"] {
+        if let Some(val) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(val);
+            protected_roots.push(strip_verbatim_for_guard(&p.canonicalize().unwrap_or(p)));
+        }
+    }
+    if let (Some(drive), Some(path)) = (std::env::var_os("HOMEDRIVE"), std::env::var_os("HOMEPATH"))
+    {
+        let mut combined = PathBuf::from(drive);
+        combined.push(path);
+        if combined.is_absolute() {
+            protected_roots.push(strip_verbatim_for_guard(
+                &combined.canonicalize().unwrap_or(combined),
+            ));
+        }
+    }
+    for home in protected_roots {
+        if host_path_is_ancestor_or_equal(&canonical_root, &home) {
             return Err(SandboxError::InvalidSpec(format!(
-                "refusing container mount that exposes $HOME or an ancestor: {}",
+                "refusing container mount that exposes home directory or an ancestor: {}",
                 canonical_root.display()
             )));
         }
     }
+
+    for system_env in [
+        "SystemRoot",
+        "WINDIR",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+    ] {
+        if let Some(val) = std::env::var_os(system_env).filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(val);
+            let sys = strip_verbatim_for_guard(&p.canonicalize().unwrap_or(p));
+            if host_path_is_ancestor_or_equal(&canonical_root, &sys) {
+                return Err(SandboxError::InvalidSpec(format!(
+                    "refusing container mount that exposes Windows system root: {}",
+                    canonical_root.display()
+                )));
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -952,9 +1047,18 @@ mod tests {
 
     #[test]
     fn home_or_home_ancestor_mount_root_is_rejected() {
-        let home = std::env::var("HOME").unwrap();
-        assert!(validate_cache_mount_root(Path::new(&home)).is_err());
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .expect("HOME or USERPROFILE should be set");
+        let home_path = PathBuf::from(&home);
+        assert!(validate_cache_mount_root(&home_path).is_err());
+        if let Some(parent) = home_path.parent() {
+            assert!(validate_cache_mount_root(parent).is_err());
+        }
         assert!(validate_cache_mount_root(Path::new("/")).is_err());
+        if let Some(sys_root) = std::env::var_os("SystemRoot") {
+            assert!(validate_cache_mount_root(Path::new(&sys_root)).is_err());
+        }
     }
 
     #[tokio::test]

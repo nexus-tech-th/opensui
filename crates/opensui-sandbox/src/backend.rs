@@ -16,6 +16,62 @@ use crate::error::{SandboxError, SandboxResult};
 use crate::process::{safe_inherited_env, RawProcessOutput};
 use crate::trust::RepoTrustState;
 
+/// Resolve the host shell used by the explicitly trusted Tier 0 backend. Unix keeps
+/// POSIX `/bin/sh -c` semantics unchanged; Windows uses the host `ComSpec` command
+/// processor with `/D /S /C` so Tier 0 remains functional without pretending that
+/// either shell is a security boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShellCommandInvocation {
+    pub(crate) program: PathBuf,
+    pub(crate) args: Vec<OsString>,
+    /// Pre-quoted trailing argument passed via `CommandExt::raw_arg` on Windows `cmd.exe /D /S /C`.
+    pub(crate) raw_windows_arg: Option<String>,
+}
+
+/// Validate and wrap a Windows `cmd.exe /D /S /C` command line in outer double quotes
+/// without MSVC `CommandLineToArgvW` backslash-escaping inner quotes.
+pub fn format_windows_cmd_raw_arg(command: &str) -> SandboxResult<String> {
+    if command.contains(['\0', '\r', '\n']) {
+        return Err(SandboxError::InvalidSpec(
+            "Windows cmd.exe shell command must not contain NUL, CR, or LF characters".to_string(),
+        ));
+    }
+    Ok(format!("\"{command}\""))
+}
+
+pub(crate) fn host_shell_invocation(command: &str) -> SandboxResult<ShellCommandInvocation> {
+    #[cfg(unix)]
+    {
+        if command.contains('\0') {
+            return Err(SandboxError::InvalidSpec(
+                "shell command must not contain NUL bytes".to_string(),
+            ));
+        }
+        Ok(ShellCommandInvocation {
+            program: PathBuf::from("/bin/sh"),
+            args: vec![OsString::from("-c"), OsString::from(command)],
+            raw_windows_arg: None,
+        })
+    }
+    #[cfg(windows)]
+    {
+        let program = std::env::var_os("ComSpec")
+            .or_else(|| std::env::var_os("COMSPEC"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+        let raw_arg = format_windows_cmd_raw_arg(command)?;
+        Ok(ShellCommandInvocation {
+            program,
+            args: vec![
+                OsString::from("/D"),
+                OsString::from("/S"),
+                OsString::from("/C"),
+            ],
+            raw_windows_arg: Some(raw_arg),
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SandboxBackendKind {
@@ -239,8 +295,22 @@ fn locate_binary(program: &str, path_override: Option<&OsStr>) -> Option<PathBuf
         .or_else(|| std::env::var_os("PATH"))?;
     for dir in std::env::split_paths(&path_value) {
         let candidate = dir.join(program);
-        if candidate.is_file() {
+        let exact_candidate_is_executable_name =
+            !cfg!(windows) || Path::new(program).extension().is_some();
+        if exact_candidate_is_executable_name && candidate.is_file() {
             return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            let path_exts =
+                std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+            for ext in path_exts.split(';').filter(|ext| !ext.trim().is_empty()) {
+                let ext = ext.trim_start_matches('.');
+                let candidate = dir.join(format!("{program}.{ext}"));
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
         }
     }
     None
@@ -395,6 +465,11 @@ pub struct ExecSpec {
     pub timeout: Duration,
     pub max_output_bytes: Option<usize>,
     pub approval_id: Option<String>,
+    /// Optional structured argv form of `command`. Tier 0 Windows uses this to avoid
+    /// lossy cmd.exe quoting for provider CLI arguments; Unix shell behavior is unchanged.
+    /// The shell-command string remains the policy classification and evidence representation.
+    #[serde(default)]
+    pub direct_argv: Option<Vec<String>>,
     /// Optional stdin bytes supplied to the child process. Keeping prompts here
     /// avoids shell-expanding attacker-controlled prompt text as part of `command`.
     pub stdin_text: Option<String>,
@@ -409,6 +484,7 @@ impl ExecSpec {
             timeout: Duration::from_secs(10 * 60),
             max_output_bytes: None,
             approval_id: None,
+            direct_argv: None,
             stdin_text: None,
         }
     }
@@ -590,10 +666,14 @@ pub(crate) async fn execution_environment(
     env.extend(cache_pool.prepare_env().await?);
     env.extend(spec.env.clone());
     // Caller-supplied spec entries must not reintroduce host container control-plane
-    // sockets into Tier 1/2 child environments. They are exclusively re-added to the
-    // outer trusted docker/podman launcher process in container_launcher_env().
-    env.remove("DOCKER_HOST");
-    env.remove("CONTAINER_HOST");
+    // sockets into Tier 1/2 child environments. Compare case-insensitively because
+    // Windows environment variable lookup ignores ASCII case (`docker_host`).
+    env.retain(|key, _| {
+        !matches!(
+            key.to_ascii_uppercase().as_str(),
+            "DOCKER_HOST" | "CONTAINER_HOST"
+        )
+    });
     Ok(env)
 }
 
@@ -821,8 +901,17 @@ mod tests {
     }
 
     fn fake_binary(dir: &Path, name: &str, output: &str) {
-        let path = dir.join(name);
-        write_executable_file(&path, &format!("#!/bin/sh\necho '{output}'\n"), 0o755).unwrap();
+        #[cfg(unix)]
+        {
+            let path = dir.join(name);
+            write_executable_file(&path, &format!("#!/bin/sh\necho '{output}'\n"), 0o755).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let path = dir.join(format!("{name}.cmd"));
+            write_executable_file(&path, &format!("@echo off\r\necho {output}\r\n"), 0o755)
+                .unwrap();
+        }
     }
 
     #[tokio::test]
@@ -878,9 +967,46 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let outside = tmp.path().join("secret.txt");
         fs::write(&outside, "secret").unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, root.join("link.txt")).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&outside, root.join("link.txt")).unwrap();
 
         let err = resolve_workspace_path(&root, Path::new("link.txt"), false).unwrap_err();
         assert!(err.to_string().contains("escapes workspace"));
+    }
+
+    #[test]
+    fn windows_cmd_raw_arg_preserves_quotes_and_rejects_control_separators() {
+        let quoted = format_windows_cmd_raw_arg(r#"findstr "^" & echo "hello world""#).unwrap();
+        assert_eq!(quoted, r#""findstr "^" & echo "hello world"""#);
+
+        for bad in ["echo a\necho b", "echo a\recho b", "echo a\0b"] {
+            assert!(
+                format_windows_cmd_raw_arg(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn execution_environment_scrubs_container_host_case_insensitively() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = SharedToolchainCachePool::new(tmp.path().join("cache"));
+        let mut spec = ExecSpec::new("echo ok");
+        spec.env.insert(
+            "docker_host".to_string(),
+            "unix:///var/run/docker.sock".to_string(),
+        );
+        spec.env.insert(
+            "Container_Host".to_string(),
+            "tcp://127.0.0.1:2375".to_string(),
+        );
+        spec.env.insert("SAFE_VAR".to_string(), "kept".to_string());
+
+        let env = execution_environment(&cache, &spec).await.unwrap();
+        assert!(!env.keys().any(|k| k.eq_ignore_ascii_case("DOCKER_HOST")));
+        assert!(!env.keys().any(|k| k.eq_ignore_ascii_case("CONTAINER_HOST")));
+        assert_eq!(env.get("SAFE_VAR").map(String::as_str), Some("kept"));
     }
 }

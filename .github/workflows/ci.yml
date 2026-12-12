@@ -441,7 +441,6 @@ jobs:
     if: ${{ !inputs.skip-cross-platform }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
-    continue-on-error: true
     permissions:
       contents: read
     strategy:
@@ -450,10 +449,10 @@ jobs:
         include:
           - os: macos-15
             scope: all-targets
-          # The test suite does not compile on Windows yet (some tests use Unix-only
-          # APIs), so Windows checks only the code that ships: libraries and binaries.
+          # Windows typechecks every target and runs the full workspace test suite;
+          # failures fail the job directly rather than being hidden behind continue-on-error.
           - os: windows-2022
-            scope: shipped
+            scope: all-targets
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -485,6 +484,19 @@ jobs:
             cargo check --workspace --locked
           fi
 
+      - name: Configure git identity for worktree tests
+        if: matrix.os == 'windows-2022'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global user.name "OpenSUI CI"
+          git config --global user.email "opensui-ci@example.invalid"
+
+      - name: Run workspace tests on Windows
+        if: matrix.os == 'windows-2022'
+        shell: bash
+        run: cargo test --workspace --locked --no-fail-fast
+
       - name: Check desktop Rust host
         shell: bash
         run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml --locked
@@ -504,6 +516,7 @@ jobs:
       - deps
       - workflow-lint
       - docker
+      - cross-platform
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -518,10 +531,12 @@ jobs:
         shell: bash
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
+          SKIP_CROSS_PLATFORM: ${{ inputs.skip-cross-platform == true }}
         run: |
           set -euo pipefail
           printf '%s\n' "$NEEDS_JSON" | jq .
-          if printf '%s\n' "$NEEDS_JSON" | jq -e 'to_entries | all(.value.result == "success")' >/dev/null; then
+          if printf '%s\n' "$NEEDS_JSON" | jq -e --arg skip_cross "$SKIP_CROSS_PLATFORM" \
+            'to_entries | all(.value.result == "success" or ($skip_cross == "true" and .key == "cross-platform" and .value.result == "skipped"))' >/dev/null; then
             echo 'All required CI jobs succeeded.'
           else
             echo 'One or more required CI jobs did not succeed.' >&2

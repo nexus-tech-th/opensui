@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 #[path = "../src/test_support.rs"]
 mod test_support;
 

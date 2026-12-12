@@ -16,7 +16,11 @@ impl SharedToolchainCachePool {
     }
 
     pub fn default_home() -> Self {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        let home = std::env::var("HOME")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| std::env::var("USERPROFILE").ok())
+            .unwrap_or_else(|| ".".to_string());
         Self::new(PathBuf::from(home).join(".opensui").join("caches"))
     }
 

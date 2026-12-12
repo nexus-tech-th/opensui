@@ -13004,6 +13004,7 @@ mod turn_guard_tests {
         );
     }
 
+    #[cfg(unix)]
     async fn wait_agent_status(
         rx: &mut broadcast::Receiver<WsServerEvent>,
         agent_id: &str,

@@ -123,19 +123,55 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-fn resolve_executable_on_path(program: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_executable_on_path(program: &str) -> Option<PathBuf> {
     let direct = Path::new(program);
     if direct.components().count() > 1 {
-        return is_executable_file(direct).then(|| direct.to_path_buf());
+        return is_executable_file(direct).then(|| exact_disk_path_casing(direct));
     }
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(program);
-        if is_executable_file(&candidate) {
-            return Some(candidate);
+        let exact_candidate_is_executable_name =
+            !cfg!(windows) || Path::new(program).extension().is_some();
+        if exact_candidate_is_executable_name && is_executable_file(&candidate) {
+            return Some(exact_disk_path_casing(&candidate));
+        }
+        #[cfg(windows)]
+        {
+            let path_exts =
+                std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+            for ext in path_exts.split(';').filter(|ext| !ext.trim().is_empty()) {
+                let ext = ext.trim();
+                let candidate = if ext.starts_with('.') {
+                    dir.join(format!("{program}{ext}"))
+                } else {
+                    dir.join(format!("{program}.{ext}"))
+                };
+                if is_executable_file(&candidate) {
+                    return Some(exact_disk_path_casing(&candidate));
+                }
+            }
         }
     }
     None
+}
+
+fn exact_disk_path_casing(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) {
+            let target = file_name.to_string_lossy();
+            if let Ok(entries) = std::fs::read_dir(parent) {
+                for entry in entries.flatten() {
+                    let disk_name = entry.file_name();
+                    if disk_name.to_string_lossy().eq_ignore_ascii_case(&target) {
+                        return parent.join(disk_name);
+                    }
+                }
+            }
+        }
+    }
+    path.to_path_buf()
 }
 
 pub(crate) fn binary_exists(bin: &str) -> bool {
@@ -266,12 +302,40 @@ fn path_covered_by_base_mounts(path: &Path, canonical_workspace: Option<&Path>) 
     false
 }
 
+fn host_home_dir() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        return Some(home);
+    }
+    #[cfg(windows)]
+    {
+        if let Some(profile) = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            return Some(profile);
+        }
+        if let (Some(drive), Some(path)) =
+            (std::env::var_os("HOMEDRIVE"), std::env::var_os("HOMEPATH"))
+        {
+            let mut combined = PathBuf::from(drive);
+            combined.push(path);
+            if combined.is_absolute() {
+                return Some(combined);
+            }
+        }
+    }
+    None
+}
+
 /// Detect whether a canonical user-installed binary lives inside a self-contained tool
 /// package tree (e.g. `~/.local/share/claude`, `~/.codex/packages`, `~/.opencode`,
 /// `~/.nvm`, `~/.fnm`, `~/.volta`, `~/.bun`, `~/.mise`, `~/.asdf`, `~/.npm-global`) so
 /// companion libraries/assets next to the executable are also mounted read-only.
 fn tool_package_root(canonical_binary: &Path) -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let home = host_home_dir()?;
     let home_canonical = home.canonicalize().unwrap_or(home);
     let rel = canonical_binary.strip_prefix(&home_canonical).ok()?;
     let components: Vec<_> = rel
@@ -627,10 +691,7 @@ pub(crate) fn host_cli_auth_file(rel: &str) -> Option<PathBuf> {
             }
         }
     }
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .map(|home| home.join(path))
+    host_home_dir().map(|home| home.join(path))
 }
 
 /// Copy a single allowlisted host auth file into the ephemeral per-turn sandbox HOME.
@@ -707,11 +768,18 @@ fn copy_sanitized_claude_json(src: &Path, dst: &Path, redaction: &RedactionRegis
 }
 
 fn sandbox_home_base_dir() -> PathBuf {
-    if Path::new("/tmp").is_dir() {
-        PathBuf::from("/tmp")
-    } else {
-        std::env::temp_dir()
+    // Unix keeps the historical shared `/tmp` root (the sweep protocol and the
+    // 0700 owner-only sandbox homes are designed for its sticky-bit shared
+    // namespace). Windows has no such shared namespace; `%TEMP%` is already
+    // per-user, and `/tmp` there would silently mean `\tmp` on the current
+    // drive, so always use the OS per-user temp directory instead.
+    #[cfg(unix)]
+    {
+        if Path::new("/tmp").is_dir() {
+            return PathBuf::from("/tmp");
+        }
     }
+    std::env::temp_dir()
 }
 
 /// Sweep orphaned `/tmp/opensui-sbx-home-*` directories left behind by SIGKILLed or
@@ -760,7 +828,11 @@ fn sweep_stale_pid_dirs_in(base: &Path, prefix: &str) -> usize {
                         rc == -1
                             && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
                     }
-                    #[cfg(not(unix))]
+                    #[cfg(windows)]
+                    {
+                        windows_pid_is_dead(pid)
+                    }
+                    #[cfg(all(not(unix), not(windows)))]
                     {
                         false
                     }
@@ -783,6 +855,48 @@ fn sweep_stale_pid_dirs_in(base: &Path, prefix: &str) -> usize {
 
 fn sweep_stale_sandbox_homes_in(base: &Path) -> usize {
     sweep_stale_pid_dirs_in(base, SANDBOX_HOME_PREFIX)
+}
+
+#[cfg(windows)]
+fn windows_pid_is_dead(pid: u32) -> bool {
+    use std::ffi::c_void;
+
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> *mut c_void;
+        fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    // SAFETY: `PROCESS_QUERY_LIMITED_INFORMATION` safely opens an existing process for exit-code
+    // inspection without requiring debug privileges or synchronization rights.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return match std::io::Error::last_os_error().raw_os_error() {
+            // Another user's/elevated live process -> preserve rather than deleting its dir.
+            Some(ERROR_ACCESS_DENIED) => false,
+            // PID is absent from the kernel process table -> dead.
+            Some(ERROR_INVALID_PARAMETER) => true,
+            _ => false,
+        };
+    }
+    let mut exit_code: u32 = 0;
+    // SAFETY: `handle` is valid and `exit_code` is a valid writable `u32`.
+    let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+    // SAFETY: always release the kernel process handle.
+    unsafe {
+        CloseHandle(handle);
+    }
+    ok != 0 && exit_code != STILL_ACTIVE
 }
 
 /// Ephemeral per-turn sandbox HOME directory (`0700`, removed on drop).
@@ -815,7 +929,10 @@ impl EphemeralSandboxHome {
             std::process::id(),
             Uuid::new_v4().simple()
         ));
+        #[cfg(unix)]
         let mut builder = std::fs::DirBuilder::new();
+        #[cfg(not(unix))]
+        let builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
@@ -849,7 +966,7 @@ impl EphemeralSandboxHome {
 
 // HOME and XDG locations must refer to the same per-turn directory for each CLI.
 pub(crate) fn provider_home_env(root: &Path) -> BTreeMap<String, String> {
-    [
+    let base: Vec<(String, String)> = [
         ("HOME", root.to_path_buf()),
         ("XDG_CONFIG_HOME", root.join(".config")),
         ("XDG_DATA_HOME", root.join(".local/share")),
@@ -864,7 +981,21 @@ pub(crate) fn provider_home_env(root: &Path) -> BTreeMap<String, String> {
     ]
     .into_iter()
     .map(|(key, path)| (key.to_string(), path.to_string_lossy().into_owned()))
-    .collect()
+    .collect();
+    #[cfg(windows)]
+    let windows_overrides: Vec<(String, String)> = [
+        ("USERPROFILE", root.to_path_buf()),
+        ("APPDATA", root.join("AppData/Roaming")),
+        ("LOCALAPPDATA", root.join("AppData/Local")),
+        ("TEMP", root.to_path_buf()),
+        ("TMP", root.to_path_buf()),
+    ]
+    .into_iter()
+    .map(|(key, path)| (key.to_string(), path.to_string_lossy().into_owned()))
+    .collect();
+    #[cfg(not(windows))]
+    let windows_overrides: Vec<(String, String)> = Vec::new();
+    base.into_iter().chain(windows_overrides).collect()
 }
 
 /// Build the minimal, fail-closed set of Tier-1 Bubblewrap extra mounts required so real
@@ -1081,6 +1212,17 @@ where
     );
 
     let mut exec = ExecSpec::new(command_string(program, &args));
+    #[cfg(windows)]
+    {
+        let resolved_program = resolve_executable_on_path(program)
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|| program.to_string());
+        exec.direct_argv = Some(
+            std::iter::once(resolved_program)
+                .chain(args.iter().cloned())
+                .collect(),
+        );
+    }
     exec.timeout = cli_timeout();
     exec.stdin_text = stdin_text;
     // Inject the selected credential HOME + thread-scoped vault secrets into the scrubbed child
@@ -1465,7 +1607,10 @@ impl IsolatedDevinPromptDir {
             std::process::id(),
             Uuid::new_v4().simple()
         ));
+        #[cfg(unix)]
         let mut builder = std::fs::DirBuilder::new();
+        #[cfg(not(unix))]
+        let builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
@@ -3428,15 +3573,17 @@ mod tests {
             .path()
             .join(format!("{SANDBOX_HOME_PREFIX}{}-live", std::process::id()));
         let target_dir = tmp.path().join("unrelated-target");
-        let symlink_entry = tmp
-            .path()
-            .join(format!("{SANDBOX_HOME_PREFIX}99999999-symlink"));
         std::fs::create_dir_all(&dead_dir).unwrap();
         std::fs::write(dead_dir.join("cred.json"), "secret").unwrap();
         std::fs::create_dir_all(&live_dir).unwrap();
         std::fs::create_dir_all(&target_dir).unwrap();
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&target_dir, &symlink_entry).unwrap();
+        {
+            let symlink_entry = tmp
+                .path()
+                .join(format!("{SANDBOX_HOME_PREFIX}99999999-symlink"));
+            std::os::unix::fs::symlink(&target_dir, &symlink_entry).unwrap();
+        }
 
         let removed = sweep_stale_sandbox_homes_in(tmp.path());
         assert_eq!(removed, 1);
@@ -3529,15 +3676,17 @@ mod tests {
             std::process::id()
         ));
         let target = tmp.path().join("target");
-        let symlink = tmp
-            .path()
-            .join(format!("{DEVIN_PROMPT_DIR_PREFIX}99999999-link"));
         std::fs::create_dir_all(&dead).unwrap();
         std::fs::write(dead.join("prompt.txt"), "secret").unwrap();
         std::fs::create_dir_all(&live).unwrap();
         std::fs::create_dir_all(&target).unwrap();
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&target, &symlink).unwrap();
+        {
+            let symlink = tmp
+                .path()
+                .join(format!("{DEVIN_PROMPT_DIR_PREFIX}99999999-link"));
+            std::os::unix::fs::symlink(&target, &symlink).unwrap();
+        }
         assert_eq!(
             sweep_stale_pid_dirs_in(tmp.path(), DEVIN_PROMPT_DIR_PREFIX),
             1

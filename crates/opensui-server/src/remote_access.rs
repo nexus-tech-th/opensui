@@ -788,18 +788,46 @@ fn binary_on_path(name: &str) -> Option<PathBuf> {
             continue;
         }
         let candidate = dir.join(name);
-        if candidate.is_absolute() && is_executable_file(&candidate) {
-            return Some(candidate);
+        let exact_candidate_is_executable_name =
+            !cfg!(windows) || Path::new(name).extension().is_some();
+        if exact_candidate_is_executable_name
+            && candidate.is_absolute()
+            && is_executable_file(&candidate)
+        {
+            return Some(exact_disk_path_casing(&candidate));
         }
         #[cfg(windows)]
         {
-            let exe = dir.join(format!("{name}.exe"));
-            if exe.is_absolute() && is_executable_file(&exe) {
-                return Some(exe);
+            let path_exts =
+                std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+            for ext in path_exts.split(';').filter(|ext| !ext.trim().is_empty()) {
+                let ext = ext.trim_start_matches('.');
+                let exe = dir.join(format!("{name}.{ext}"));
+                if exe.is_absolute() && is_executable_file(&exe) {
+                    return Some(exact_disk_path_casing(&exe));
+                }
             }
         }
     }
     None
+}
+
+fn exact_disk_path_casing(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) {
+            let target = file_name.to_string_lossy();
+            if let Ok(entries) = std::fs::read_dir(parent) {
+                for entry in entries.flatten() {
+                    let disk_name = entry.file_name();
+                    if disk_name.to_string_lossy().eq_ignore_ascii_case(&target) {
+                        return parent.join(disk_name);
+                    }
+                }
+            }
+        }
+    }
+    path.to_path_buf()
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -907,6 +935,9 @@ async fn run_tailscale_command(
     for key in [
         "USERPROFILE",
         "SystemRoot",
+        "ComSpec",
+        "COMSPEC",
+        "PATHEXT",
         "ProgramData",
         "LOCALAPPDATA",
         "APPDATA",
@@ -1137,6 +1168,7 @@ mod tests {
         std::env::remove_var("OPENSUI_TAILSCALE_BIN");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn command_timeout_kills_a_sleeping_stub() {
         let _guard = ENV_LOCK.lock().await;
@@ -1323,8 +1355,18 @@ mod tests {
         let _guard = ENV_LOCK.blocking_lock();
         let original = std::env::var_os("PATH");
         let dir = tempfile::tempdir().unwrap();
-        let executable = dir.path().join("tailscale-test-binary");
-        write_executable(&executable, "#!/bin/sh\nexit 0\n");
+        let executable_name = if cfg!(windows) {
+            "tailscale-test-binary.exe"
+        } else {
+            "tailscale-test-binary"
+        };
+        let executable = dir.path().join(executable_name);
+        let contents = if cfg!(windows) {
+            "@echo off\r\nexit /b 0\r\n"
+        } else {
+            "#!/bin/sh\nexit 0\n"
+        };
+        write_executable(&executable, contents);
 
         std::env::set_var("PATH", dir.path());
         assert_eq!(
@@ -1335,8 +1377,18 @@ mod tests {
             .unwrap()
             .is_absolute());
 
-        for value in [".", ":/x", "relative/dir"] {
-            std::env::set_var("PATH", value);
+        let separator = if cfg!(windows) { ";" } else { ":" };
+        let missing_absolute = if cfg!(windows) {
+            r"C:\opensui-missing"
+        } else {
+            "/x"
+        };
+        for value in [
+            ".".to_string(),
+            format!("{separator}{missing_absolute}"),
+            "relative/dir".to_string(),
+        ] {
+            std::env::set_var("PATH", &value);
             assert_eq!(
                 binary_on_path("tailscale-test-binary"),
                 None,
@@ -1344,7 +1396,7 @@ mod tests {
             );
         }
 
-        std::env::set_var("PATH", format!(":{}", dir.path().display()));
+        std::env::set_var("PATH", format!("{separator}{}", dir.path().display()));
         assert_eq!(binary_on_path("tailscale-test-binary"), Some(executable));
         match original {
             Some(value) => std::env::set_var("PATH", value),
@@ -1443,6 +1495,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn ipv6_listener_v6only_is_read_from_the_real_socket() {
         let listener = tokio::net::TcpListener::bind("[::]:0").await.unwrap();

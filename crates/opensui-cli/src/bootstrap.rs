@@ -169,13 +169,16 @@ pub fn load_or_create_daemon_token(data_dir: &Path) -> Result<DaemonTokenFile> {
     })
 }
 
+#[cfg(unix)]
 fn secure_token_file(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("secure daemon token permissions on {}", path.display()))?;
-    }
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("secure daemon token permissions on {}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn secure_token_file(_path: &Path) -> Result<()> {
     Ok(())
 }
 
@@ -280,8 +283,23 @@ pub fn binary_available(binary: &str) -> bool {
     };
     std::env::split_paths(&paths).any(|dir| {
         let candidate = dir.join(binary);
-        is_executable(&candidate)
-            || (cfg!(windows) && is_executable(&dir.join(format!("{binary}.exe"))))
+        let exact_candidate_is_executable_name =
+            !cfg!(windows) || Path::new(binary).extension().is_some();
+        if exact_candidate_is_executable_name && is_executable(&candidate) {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            let path_exts =
+                std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+            for ext in path_exts.split(';').filter(|ext| !ext.trim().is_empty()) {
+                let ext = ext.trim_start_matches('.');
+                if is_executable(&dir.join(format!("{binary}.{ext}"))) {
+                    return true;
+                }
+            }
+        }
+        false
     })
 }
 
@@ -315,6 +333,7 @@ pub fn git_available() -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
 
     #[cfg(unix)]

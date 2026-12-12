@@ -200,6 +200,22 @@ async fn fixture() -> Fixture {
     tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
+    let canonical_repo = {
+        let canon = repo.canonicalize().unwrap_or_else(|_| repo.clone());
+        #[cfg(windows)]
+        {
+            let raw = canon.to_string_lossy();
+            if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+                std::path::PathBuf::from(format!(r"\\{rest}"))
+            } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+                std::path::PathBuf::from(rest)
+            } else {
+                canon
+            }
+        }
+        #[cfg(not(windows))]
+        canon
+    };
     Fixture {
         _tmp: tmp,
         engine,
@@ -207,7 +223,7 @@ async fn fixture() -> Fixture {
         base_url: format!("http://{addr}"),
         http: reqwest::Client::new(),
         captured_line,
-        repo_path: repo.to_string_lossy().to_string(),
+        repo_path: canonical_repo.to_string_lossy().to_string(),
     }
 }
 

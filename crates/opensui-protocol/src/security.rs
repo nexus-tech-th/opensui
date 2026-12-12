@@ -34,6 +34,18 @@ impl SandboxTier {
             Self::Tier3MicroVm => "tier3",
         }
     }
+
+    /// Default execution tier for newly created threads on this host OS.
+    /// Linux uses Bubblewrap Tier 1 isolation by default; platforms without
+    /// Linux namespaces default honestly to Tier 0 while failing closed if a
+    /// higher tier is explicitly requested.
+    pub fn default_for_host() -> Self {
+        if cfg!(target_os = "linux") {
+            Self::Tier1OsSandbox
+        } else {
+            Self::Tier0LocalTrusted
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
