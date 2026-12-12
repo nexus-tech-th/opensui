@@ -264,8 +264,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+          scripts/ci/install-ubuntu-packages.sh \
             libwebkit2gtk-4.1-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev \
@@ -1065,8 +1064,7 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse 'HEAD^{commit}')" = "$RELEASE_COMMIT"
           if ! command -v skopeo >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends skopeo
+            scripts/ci/install-ubuntu-packages.sh skopeo
           fi
           digest=$(python3 scripts/release/docker_release.py assemble "$RUNNER_TEMP/images" "$RUNNER_TEMP/release")
           echo "digest=$digest" >> "$GITHUB_OUTPUT"

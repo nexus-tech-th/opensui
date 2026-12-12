@@ -90,8 +90,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+          scripts/ci/install-ubuntu-packages.sh \
             libwebkit2gtk-4.1-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev \
@@ -154,8 +153,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends bubblewrap
+          scripts/ci/install-ubuntu-packages.sh bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Run workspace tests
@@ -298,6 +296,9 @@ jobs:
 
       - name: Test MCP stdio provisioning script
         run: scripts/test-provision-mcp-stdio.sh
+
+      - name: Test Ubuntu package source selection
+        run: scripts/ci/test-install-ubuntu-packages.sh
 
       - name: Set up pnpm for disposable updater signature tests
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
