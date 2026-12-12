@@ -340,12 +340,12 @@ function ApplicationsPanel() {
   const { state, notify } = useWorkspace();
   const applicationsData = useApplicationsData();
   const { applications, catalog, loading, error, unsupported } = applicationsData;
-  const [tab, setTab] = useState<ApplicationTab>('installed');
+  const [chosenTab, setTab] = useState<ApplicationTab | null>(null);
+  const tab = chosenTab ?? 'installed';
   const [query, setQuery] = useState('');
   const [category, setCategory] = useState<(typeof CATEGORY_FILTERS)[number]['value']>('all');
   const [editor, setEditor] = useState<ApplicationEditorTarget | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
-  const defaultTabChosen = useRef(false);
   const tabListRef = useRef<HTMLDivElement>(null);
   const categoryStripRef = useRef<HTMLDivElement>(null);
   const active = useRef(true);
@@ -359,11 +359,11 @@ function ApplicationsPanel() {
   }, []);
 
   useEffect(() => {
-    if (defaultTabChosen.current || loading) return;
+    if (chosenTab !== null || loading) return;
     if (applications.length === 0 && catalog.length === 0 && !unsupported && !error) return;
-    defaultTabChosen.current = true;
-    setTab(applications.length > 0 ? 'installed' : 'directory');
-  }, [applications.length, catalog.length, error, loading, unsupported]);
+    // A user can select a tab before the initial load effect runs.
+    setTab((current) => current ?? (applications.length > 0 ? 'installed' : 'directory'));
+  }, [applications.length, catalog.length, chosenTab, error, loading, unsupported]);
 
   const entriesBySlug = useMemo(() => new Map(catalog.map((entry) => [entry.slug, entry])), [catalog]);
   const installedSlugs = useMemo(() => new Set(applications.map((application) => application.slug).filter(Boolean)), [applications]);
