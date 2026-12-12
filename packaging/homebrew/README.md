@@ -43,7 +43,7 @@ brew install --cask opensui
 Notes for macOS Desktop users:
 
 - The desktop `.dmg` builds are **unsigned alpha releases**. On first launch, macOS Gatekeeper may require right-clicking **OpenSUI.app** and choosing **Open** (after confirming the release checksum / provenance attestation).
-- The desktop app embeds the Web UI and connects to `http://127.0.0.1:4310` by default; install and start the `opensui` CLI daemon first (`brew install nexus-tech-th/tap/opensui && brew services start opensui`).
+- The desktop app bundles the `opensui` sidecar and defaults to smart loopback attach-or-autostart on `http://127.0.0.1:4310`: it reuses a healthy local daemon if one is already running, or automatically starts and supervises the bundled sidecar. If you prefer a separately managed background CLI daemon that stays running when the desktop app closes, you can optionally install and start it with `brew install nexus-tech-th/tap/opensui && brew services start opensui`.
 - To uninstall and zap desktop app state (`~/Library/Application Support/dev.opensui.desktop`, `~/Library/Caches/dev.opensui.desktop`, `~/Library/HTTPStorages/dev.opensui.desktop`, `~/Library/Preferences/dev.opensui.desktop.plist`, `~/Library/Saved Application State/dev.opensui.desktop.savedState`, and `~/Library/WebKit/dev.opensui.desktop`):
 
 ```sh
@@ -58,7 +58,7 @@ Generate deterministic, syntax-valid tap files directly from a release's `SHA256
 
 ```sh
 python3 scripts/release/render_homebrew.py \
-  --version 0.2.1 \
+  --version 0.3.0 \
   --checksums path/to/SHA256SUMS.txt \
   --out-dir dist/homebrew
 ```

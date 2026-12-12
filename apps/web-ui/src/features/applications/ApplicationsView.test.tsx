@@ -74,6 +74,28 @@ describe('Applications Hub', () => {
     open.mockRestore();
   });
 
+  it('defaults to the directory when no apps are installed', async () => {
+    daemon.data.applications = [];
+    await renderApplications();
+    expect(screen.getByRole('tab', { name: /App directory/, selected: true })).toBeTruthy();
+  });
+
+  it('keeps the directory open when the initial list of installed apps arrives', async () => {
+    let releaseList!: () => void;
+    const pendingList = new Promise<void>((resolve) => { releaseList = resolve; });
+    daemon.on('GET /api/applications', async (call) => {
+      await pendingList;
+      return daemon.builtIn(call);
+    });
+    renderWithWorkspace(<ApplicationsView />);
+    await screen.findByText('Loading applications…');
+    openDirectory();
+    expect(screen.getByText('Loading the app directory…')).toBeTruthy();
+
+    await act(async () => { releaseList(); });
+    expect(within(catalogCard('linear')).getByRole('button', { name: 'Install' })).toBeTruthy();
+  });
+
   it('moves application tabs to the edges with Home and End', async () => {
     await renderApplications();
     const tablist = screen.getByRole('tablist', { name: 'Application sections' });
@@ -201,14 +223,15 @@ describe('Applications Hub', () => {
     daemon.setOffline(true);
     const harness = renderWithWorkspace(<ApplicationsView />);
     await harness.ready('demo');
-    await screen.findByText('GitHub');
     openDirectory();
-    fireEvent.click(within(catalogCard('linear')).getByRole('button', { name: /Install/ }));
+    const linear = await waitFor(() => catalogCard('linear'));
+    fireEvent.click(within(linear).getByRole('button', { name: 'Install' }));
     const dialog = within(await screen.findByRole('dialog', { name: 'Install Linear' }));
     fireEvent.change(dialog.getByLabelText(/^Access token/), { target: { value: 'demo-token' } });
     fireEvent.click(dialog.getByRole('button', { name: /Save and test/ }));
     expect(await dialog.findByText(/Linear connected/)).toBeTruthy();
     fireEvent.click(dialog.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     fireEvent.click(screen.getByRole('tab', { name: /Installed/ }));
     const installed = within(await screen.findByRole('tabpanel', { name: /Installed apps/ }));
     expect(installed.getAllByText('Linear')).toHaveLength(1);

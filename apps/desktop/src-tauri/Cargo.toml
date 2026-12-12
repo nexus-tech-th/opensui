@@ -1,6 +1,6 @@
 [package]
 name = "opensui-desktop"
-version = "0.2.1"
+version = "0.3.0"
 description = "OpenSUI Tauri desktop shell and floating Sui Droplet desk pet"
 license = "MIT"
 edition = "2021"

@@ -38,7 +38,7 @@
 </p>
 
 <p align="center">
-  <sub>Linux · macOS · Headless Ubuntu (systemd) · Windows (experimental) · Mobile PWA</sub>
+  <sub>Linux · macOS · Headless Ubuntu (systemd) · Windows · Docker · Mobile PWA</sub>
 </p>
 
 <p align="center">
@@ -235,7 +235,7 @@ The current daily-driver slice already includes:
 </table>
 
 <p align="center">
-  <a href="#verification">Verification commands</a> · <a href="docs/testing/playbook-secret-guard-vectors.json">Secret-guard vectors</a> · <a href="docs/releases/v0.2.1.md">v0.2.1 release notes</a>
+  <a href="#verification">Verification commands</a> · <a href="docs/testing/playbook-secret-guard-vectors.json">Secret-guard vectors</a> · <a href="docs/releases/v0.3.0.md">v0.3.0 release notes</a>
 </p>
 
 <br />
@@ -366,7 +366,7 @@ Local stdio MCP commands run on the daemon host and currently require Linux with
 <summary><strong>What about Windows, npm, Homebrew, and Docker?</strong></summary>
 <br />
 
-Windows PowerShell install is experimental in v0.2.1, and the full Rust test suite does not compile on Windows yet. The npm package is not published for v0.2.1. [packaging/homebrew/opensui.rb](packaging/homebrew/opensui.rb) is a maintainer formula template for a future tap, not a published Homebrew installation command. A checkout-based Docker Compose file exists but is not verified for v0.2.1; use a release installer or source build instead.
+Windows x64 (`scripts/install.ps1` and the NSIS desktop installer) compiles and passes the full workspace Rust test suite in CI alongside PowerShell 5.1/7 installer proofs, though desktop installers are unsigned alpha builds and local stdio MCP sandboxing requires Linux. Container images (`ghcr.io/nexus-tech-th/opensui:v0.3.0` / `:latest`) are verified end-to-end in CI with hardened `docker run` smoke checks alongside `docker compose config --quiet` validation for `docker-compose.yml`. [packaging/homebrew/opensui.rb](packaging/homebrew/opensui.rb) and [packaging/homebrew/Casks/opensui.rb](packaging/homebrew/Casks/opensui.rb) are rendered into the `homebrew-tap` release artifact on every release, and `@opensui/cli` (`0.3.0`) is tested in CI, though publishing to the external `nexus-tech-th/tap` repo and public npm registry requires maintainer publish steps.
 
 </details>
 
@@ -395,7 +395,7 @@ curl -fsSL https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/
 ```
 
 ```powershell
-# Windows PowerShell — experimental in v0.2.1; the full Rust test suite does not compile on Windows yet
+# Windows PowerShell (PowerShell 5.1+ / pwsh 7+)
 irm https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.ps1 | iex
 ```
 
@@ -410,13 +410,13 @@ Native desktop installers are published with the CLI archives on [GitHub Release
 - **Windows x64:** `-setup.exe`
 - **Linux x64:** `.deb` / `.AppImage`
 
-These are unsigned alpha artifacts, so macOS Gatekeeper or Windows SmartScreen may require an explicit first-launch confirmation after you verify the release checksum and provenance. The desktop shell connects to the local OpenSUI daemon, or can supervise it when autostart is enabled; installation details are in [docs/INSTALL.md](docs/INSTALL.md#desktop-app-installers).
+These are unsigned alpha artifacts, so macOS Gatekeeper or Windows SmartScreen may require an explicit first-launch confirmation after you verify the release checksum and provenance. Release desktop installers bundle the `opensui` CLI sidecar and default to smart loopback attach-or-autostart (reusing a healthy local daemon or supervising the bundled sidecar automatically; set `OPENSUI_AUTOSTART_DAEMON=false` for attach-only mode); installation details are in [docs/INSTALL.md](docs/INSTALL.md#desktop-app-installers).
 
 Other channels:
 
-- **npm (coming later):** `npm i -g @opensui/cli` and `npx @opensui/cli doctor` are not available because the package is not published for v0.2.1.
-- **Docker:** a checkout-based compose file exists, but it is **not verified for v0.2.1**. Use a release installer or the source build instead; see [docs/INSTALL.md](docs/INSTALL.md#4-docker-headless-installation).
-- **Homebrew (pre-tap):** [packaging/homebrew/opensui.rb](packaging/homebrew/opensui.rb) is a maintainer formula template prepared for future publication. It is not a published tap yet, so `brew install nexus-tech-th/tap/opensui` is not a current one-line install command.
+- **Docker (verified):** pull `ghcr.io/nexus-tech-th/opensui:v0.3.0` (`:latest`) or run `docker compose up -d` from a checkout; see [docs/INSTALL.md](docs/INSTALL.md#4-docker-headless-installation).
+- **Homebrew (`homebrew-tap` release artifact):** each release renders verified `Formula/opensui.rb` and `Casks/opensui.rb` into the `homebrew-tap` artifact from [packaging/homebrew/opensui.rb](packaging/homebrew/opensui.rb) and [packaging/homebrew/Casks/opensui.rb](packaging/homebrew/Casks/opensui.rb); until `nexus-tech-th/tap` is published externally, use the universal installer or render locally with `scripts/release/render_homebrew.py`.
+- **npm (`@opensui/cli` `0.3.0`, release-gated):** tested in CI, with npm publishing gated behind `ENABLE_NPM_PUBLISH`; until published on npm, use the universal installer or see [docs/INSTALL.md](docs/INSTALL.md#5-npm--npx-installation-coming-later).
 
 <a name="quick-start"></a>
 
@@ -486,13 +486,12 @@ pnpm --dir apps/desktop install
 pnpm --dir apps/desktop dev
 ```
 
-`pnpm dev` validates the Tauri configuration, starts the Vite development server, and opens the native shell. The desktop host expects the daemon at `http://127.0.0.1:4310` by default.
+`pnpm dev` validates the Tauri configuration, starts the Vite development server, and opens the native shell. The desktop host defaults to smart loopback attach-or-autostart at `http://127.0.0.1:4310` (reusing a healthy local daemon or spawning `opensui` when available on `PATH`, `OPENSUI_CLI_PATH`, or workspace `target/{debug,release}`).
 
-If the `opensui` binary is installed on `PATH`, the desktop shell can alternatively supervise the daemon itself:
+To strictly disable local spawning and connect only to a manually run daemon:
 
 ```bash
-cargo install --path crates/opensui-cli --locked
-OPENSUI_AUTOSTART_DAEMON=true pnpm --dir apps/desktop dev
+OPENSUI_AUTOSTART_DAEMON=false pnpm --dir apps/desktop dev
 ```
 
 Manual `cargo run -p opensui-cli -- serve ...` remains the simplest development mode because it does not depend on install PATH setup.
