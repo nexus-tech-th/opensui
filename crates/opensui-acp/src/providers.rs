@@ -123,10 +123,10 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-fn resolve_executable_on_path(program: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_executable_on_path(program: &str) -> Option<PathBuf> {
     let direct = Path::new(program);
     if direct.components().count() > 1 {
-        return is_executable_file(direct).then(|| direct.to_path_buf());
+        return is_executable_file(direct).then(|| exact_disk_path_casing(direct));
     }
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
@@ -134,7 +134,7 @@ fn resolve_executable_on_path(program: &str) -> Option<PathBuf> {
         let exact_candidate_is_executable_name =
             !cfg!(windows) || Path::new(program).extension().is_some();
         if exact_candidate_is_executable_name && is_executable_file(&candidate) {
-            return Some(candidate);
+            return Some(exact_disk_path_casing(&candidate));
         }
         #[cfg(windows)]
         {
@@ -148,12 +148,30 @@ fn resolve_executable_on_path(program: &str) -> Option<PathBuf> {
                     dir.join(format!("{program}.{ext}"))
                 };
                 if is_executable_file(&candidate) {
-                    return Some(candidate);
+                    return Some(exact_disk_path_casing(&candidate));
                 }
             }
         }
     }
     None
+}
+
+fn exact_disk_path_casing(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) {
+            let target = file_name.to_string_lossy();
+            if let Ok(entries) = std::fs::read_dir(parent) {
+                for entry in entries.flatten() {
+                    let disk_name = entry.file_name();
+                    if disk_name.to_string_lossy().eq_ignore_ascii_case(&target) {
+                        return parent.join(disk_name);
+                    }
+                }
+            }
+        }
+    }
+    path.to_path_buf()
 }
 
 pub(crate) fn binary_exists(bin: &str) -> bool {
@@ -284,12 +302,40 @@ fn path_covered_by_base_mounts(path: &Path, canonical_workspace: Option<&Path>) 
     false
 }
 
+fn host_home_dir() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        return Some(home);
+    }
+    #[cfg(windows)]
+    {
+        if let Some(profile) = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            return Some(profile);
+        }
+        if let (Some(drive), Some(path)) =
+            (std::env::var_os("HOMEDRIVE"), std::env::var_os("HOMEPATH"))
+        {
+            let mut combined = PathBuf::from(drive);
+            combined.push(path);
+            if combined.is_absolute() {
+                return Some(combined);
+            }
+        }
+    }
+    None
+}
+
 /// Detect whether a canonical user-installed binary lives inside a self-contained tool
 /// package tree (e.g. `~/.local/share/claude`, `~/.codex/packages`, `~/.opencode`,
 /// `~/.nvm`, `~/.fnm`, `~/.volta`, `~/.bun`, `~/.mise`, `~/.asdf`, `~/.npm-global`) so
 /// companion libraries/assets next to the executable are also mounted read-only.
 fn tool_package_root(canonical_binary: &Path) -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let home = host_home_dir()?;
     let home_canonical = home.canonicalize().unwrap_or(home);
     let rel = canonical_binary.strip_prefix(&home_canonical).ok()?;
     let components: Vec<_> = rel
@@ -645,10 +691,7 @@ pub(crate) fn host_cli_auth_file(rel: &str) -> Option<PathBuf> {
             }
         }
     }
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .map(|home| home.join(path))
+    host_home_dir().map(|home| home.join(path))
 }
 
 /// Copy a single allowlisted host auth file into the ephemeral per-turn sandbox HOME.
@@ -785,7 +828,11 @@ fn sweep_stale_pid_dirs_in(base: &Path, prefix: &str) -> usize {
                         rc == -1
                             && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
                     }
-                    #[cfg(not(unix))]
+                    #[cfg(windows)]
+                    {
+                        windows_pid_is_dead(pid)
+                    }
+                    #[cfg(all(not(unix), not(windows)))]
                     {
                         false
                     }
@@ -808,6 +855,48 @@ fn sweep_stale_pid_dirs_in(base: &Path, prefix: &str) -> usize {
 
 fn sweep_stale_sandbox_homes_in(base: &Path) -> usize {
     sweep_stale_pid_dirs_in(base, SANDBOX_HOME_PREFIX)
+}
+
+#[cfg(windows)]
+fn windows_pid_is_dead(pid: u32) -> bool {
+    use std::ffi::c_void;
+
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> *mut c_void;
+        fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    // SAFETY: `PROCESS_QUERY_LIMITED_INFORMATION` safely opens an existing process for exit-code
+    // inspection without requiring debug privileges or synchronization rights.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return match std::io::Error::last_os_error().raw_os_error() {
+            // Another user's/elevated live process -> preserve rather than deleting its dir.
+            Some(ERROR_ACCESS_DENIED) => false,
+            // PID is absent from the kernel process table -> dead.
+            Some(ERROR_INVALID_PARAMETER) => true,
+            _ => false,
+        };
+    }
+    let mut exit_code: u32 = 0;
+    // SAFETY: `handle` is valid and `exit_code` is a valid writable `u32`.
+    let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+    // SAFETY: always release the kernel process handle.
+    unsafe {
+        CloseHandle(handle);
+    }
+    ok != 0 && exit_code != STILL_ACTIVE
 }
 
 /// Ephemeral per-turn sandbox HOME directory (`0700`, removed on drop).

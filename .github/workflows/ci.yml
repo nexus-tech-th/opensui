@@ -441,7 +441,6 @@ jobs:
     if: ${{ !inputs.skip-cross-platform }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
-    continue-on-error: true
     permissions:
       contents: read
     strategy:
@@ -450,9 +449,8 @@ jobs:
         include:
           - os: macos-15
             scope: all-targets
-          # Windows now typechecks every target and runs the workspace tests. The job
-          # remains informational during the first rollout because the cross-platform
-          # lane is not part of the required aggregate Check gate.
+          # Windows typechecks every target and runs the full workspace test suite;
+          # failures fail the job directly rather than being hidden behind continue-on-error.
           - os: windows-2022
             scope: all-targets
     steps:

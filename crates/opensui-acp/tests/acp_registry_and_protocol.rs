@@ -538,8 +538,19 @@ async fn npx_and_uvx_distributions_resolve_pinned_package_launches() {
     write_executable(&bin.join(npx_name), executable_contents);
     write_executable(&bin.join(uvx_name), executable_contents);
     let old_path = std::env::var_os("PATH");
-    let mut paths = vec![bin];
-    if let Some(old) = &old_path {
+    struct RestorePath(Option<std::ffi::OsString>);
+    impl Drop for RestorePath {
+        fn drop(&mut self) {
+            if let Some(old) = self.0.take() {
+                std::env::set_var("PATH", old);
+            } else {
+                std::env::remove_var("PATH");
+            }
+        }
+    }
+    let _restore_path = RestorePath(old_path);
+    let mut paths = vec![bin.clone()];
+    if let Some(old) = &_restore_path.0 {
         paths.extend(std::env::split_paths(old));
     }
     std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
@@ -559,7 +570,15 @@ async fn npx_and_uvx_distributions_resolve_pinned_package_launches() {
     .allow_insecure_loopback_for_tests();
     manager.sync_registry().await.unwrap();
     let launch = manager.install_or_update_agent("demo-agent").await.unwrap();
-    assert_eq!(launch.program, "npx");
+    let expected_npx = bin.join(npx_name);
+    assert_eq!(PathBuf::from(&launch.program), expected_npx);
+    #[cfg(windows)]
+    assert!(launch.program.to_ascii_lowercase().ends_with(".cmd"));
+    let spawned = std::process::Command::new(&launch.program)
+        .args(&launch.args)
+        .status()
+        .unwrap();
+    assert!(spawned.success());
     assert_eq!(launch.args[0], "demo-acp@2.3.4");
     assert_eq!(launch.args[1], "--acp");
     assert_eq!(launch.env.get("DEMO_PIN").map(String::as_str), Some("yes"));
@@ -578,14 +597,16 @@ async fn npx_and_uvx_distributions_resolve_pinned_package_launches() {
     .allow_insecure_loopback_for_tests();
     manager.sync_registry().await.unwrap();
     let launch = manager.install_or_update_agent("demo-agent").await.unwrap();
-    assert_eq!(launch.program, "uvx");
+    let expected_uvx = bin.join(uvx_name);
+    assert_eq!(PathBuf::from(&launch.program), expected_uvx);
+    #[cfg(windows)]
+    assert!(launch.program.to_ascii_lowercase().ends_with(".cmd"));
+    let spawned = std::process::Command::new(&launch.program)
+        .args(&launch.args)
+        .status()
+        .unwrap();
+    assert!(spawned.success());
     assert_eq!(launch.args[0], "demo-acp==2.3.4");
-
-    if let Some(old) = old_path {
-        std::env::set_var("PATH", old);
-    } else {
-        std::env::remove_var("PATH");
-    }
 }
 
 async fn assert_archive_installs(archive_path: &str, archive: Vec<u8>) {

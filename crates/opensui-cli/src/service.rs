@@ -223,6 +223,18 @@ pub fn render_systemd_unit(config: &ServiceInstallConfig) -> Result<String> {
     ))
 }
 
+fn join_posix_log_path(log_dir: &Path, filename: &str) -> Result<String> {
+    let dir = log_dir
+        .to_str()
+        .ok_or_else(|| anyhow!("launchd log directory path must be valid UTF-8"))?;
+    let trimmed = dir.trim_end_matches('/');
+    if trimmed.is_empty() {
+        Ok(format!("/{filename}"))
+    } else {
+        Ok(format!("{trimmed}/{filename}"))
+    }
+}
+
 pub fn render_launchd_plist(config: &ServiceInstallConfig, log_dir: &Path) -> Result<String> {
     validate_service_install_config(config)?;
     validate_service_path(log_dir, "launchd log directory")?;
@@ -232,18 +244,8 @@ pub fn render_launchd_plist(config: &ServiceInstallConfig, log_dir: &Path) -> Re
         .map(|arg| format!("        <string>{}</string>", xml_escape(arg)))
         .collect::<Vec<_>>()
         .join("\n");
-    let stdout = xml_escape(
-        log_dir
-            .join("opensui.stdout.log")
-            .to_str()
-            .ok_or_else(|| anyhow!("launchd stdout path must be valid UTF-8"))?,
-    );
-    let stderr = xml_escape(
-        log_dir
-            .join("opensui.stderr.log")
-            .to_str()
-            .ok_or_else(|| anyhow!("launchd stderr path must be valid UTF-8"))?,
-    );
+    let stdout = xml_escape(&join_posix_log_path(log_dir, "opensui.stdout.log")?);
+    let stderr = xml_escape(&join_posix_log_path(log_dir, "opensui.stderr.log")?);
     Ok(format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n  <dict>\n    <key>Label</key>\n    <string>{LAUNCHD_LABEL}</string>\n    <key>ProgramArguments</key>\n    <array>\n{program_arguments}\n    </array>\n    <key>RunAtLoad</key>\n    <true/>\n    <key>KeepAlive</key>\n    <true/>\n    <key>StandardOutPath</key>\n    <string>{stdout}</string>\n    <key>StandardErrorPath</key>\n    <string>{stderr}</string>\n  </dict>\n</plist>\n"
     ))

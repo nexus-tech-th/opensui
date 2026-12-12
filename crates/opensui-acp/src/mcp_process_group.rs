@@ -7,13 +7,25 @@ use tokio::process::Child;
 /// sent to the numeric PID/PGID again, avoiding PID-reuse accidents.
 pub(crate) struct ProcessGroupSupervisor {
     child: Option<Child>,
+    #[cfg(windows)]
+    windows_job: Option<opensui_sandbox::WindowsJobGuard>,
     reaped: bool,
 }
 
 impl ProcessGroupSupervisor {
     pub(crate) fn new(child: Child) -> Self {
+        #[cfg(windows)]
+        let windows_job = {
+            let job = opensui_sandbox::WindowsJobGuard::create_kill_on_close();
+            if let Some(guard) = job.as_ref() {
+                let _ = guard.assign_child(&child);
+            }
+            job
+        };
         Self {
             child: Some(child),
+            #[cfg(windows)]
+            windows_job,
             reaped: false,
         }
     }
@@ -56,6 +68,18 @@ impl ProcessGroupSupervisor {
             if pid > 1 && pid <= i32::MAX as u32 {
                 unsafe {
                     libc::kill(-(pid as i32), libc::SIGKILL);
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            let job_killed = self
+                .windows_job
+                .as_ref()
+                .is_some_and(|job| job.terminate(1));
+            if !job_killed {
+                if let Some(pid) = self.child.as_ref().and_then(Child::id) {
+                    let _ = opensui_sandbox::terminate_windows_process_tree(pid);
                 }
             }
         }

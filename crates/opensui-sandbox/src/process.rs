@@ -3,13 +3,163 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
+use crate::backend::ShellCommandInvocation;
 use crate::error::SandboxResult;
+
+const POST_KILL_WAIT_TIMEOUT: Duration = Duration::from_millis(500);
+const POST_KILL_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+
+#[cfg(windows)]
+mod windows_job {
+    use std::ffi::c_void;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::path::PathBuf;
+    use std::process::Stdio;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    #[allow(dead_code)]
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[allow(dead_code)]
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[allow(dead_code)]
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(lp_job_attributes: *const c_void, lp_name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            h_job: *mut c_void,
+            job_object_information_class: u32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
+        fn TerminateJobObject(h_job: *mut c_void, exit_code: u32) -> i32;
+    }
+
+    /// Windows Job Object guard configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
+    /// so every descendant spawned by a child process is terminated on timeout,
+    /// cancellation, or handle drop.
+    pub struct WindowsJobGuard {
+        handle: OwnedHandle,
+    }
+
+    impl WindowsJobGuard {
+        pub fn create_kill_on_close() -> Option<Self> {
+            // SAFETY: null security attributes and null name create a private, unnamed Job Object.
+            let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if raw.is_null() {
+                return None;
+            }
+            // SAFETY: `CreateJobObjectW` returned a non-null owned kernel handle.
+            let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let info_len =
+                u32::try_from(std::mem::size_of::<JobObjectExtendedLimitInformation>()).ok()?;
+            // SAFETY: `handle` is valid and `info` is a properly aligned
+            // `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` struct of size `info_len`.
+            let configured = unsafe {
+                SetInformationJobObject(
+                    handle.as_raw_handle(),
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&info as *const JobObjectExtendedLimitInformation).cast(),
+                    info_len,
+                )
+            };
+            if configured == 0 {
+                return None;
+            }
+            Some(Self { handle })
+        }
+
+        pub fn assign_child(&self, child: &tokio::process::Child) -> bool {
+            let Some(raw_process_handle) = child.raw_handle() else {
+                return false;
+            };
+            // SAFETY: `self.handle` is a valid Job Object handle and `child.raw_handle()` is a
+            // live borrowed process handle owned by `child` during this call.
+            unsafe {
+                AssignProcessToJobObject(self.handle.as_raw_handle(), raw_process_handle) != 0
+            }
+        }
+
+        pub fn terminate(&self, exit_code: u32) -> bool {
+            // SAFETY: `self.handle` is a valid Job Object handle.
+            unsafe { TerminateJobObject(self.handle.as_raw_handle(), exit_code) != 0 }
+        }
+    }
+
+    /// Terminate a Windows process tree using `taskkill /PID <pid> /T /F` from
+    /// `%SystemRoot%\System32` without flashing a console window.
+    pub fn terminate_windows_process_tree(pid: u32) -> bool {
+        use std::os::windows::process::CommandExt;
+
+        if pid == 0 {
+            return false;
+        }
+        let taskkill = std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("WINDIR"))
+            .map(PathBuf::from)
+            .map(|root| root.join("System32").join("taskkill.exe"))
+            .filter(|candidate| candidate.is_file())
+            .unwrap_or_else(|| PathBuf::from("taskkill.exe"));
+
+        std::process::Command::new(taskkill)
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+}
+
+#[cfg(windows)]
+pub use windows_job::{terminate_windows_process_tree, WindowsJobGuard};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SandboxStream {
@@ -103,9 +253,31 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    run_process_streaming(
+    run_process_streaming_inner(
         program,
         args,
+        None,
+        cwd,
+        env,
+        timeout_duration,
+        max_output_bytes,
+        None,
+        |_, _| {},
+    )
+    .await
+}
+
+pub(crate) async fn run_process_invocation(
+    invocation: &ShellCommandInvocation,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    timeout_duration: Duration,
+    max_output_bytes: usize,
+) -> SandboxResult<RawProcessOutput> {
+    run_process_streaming_inner(
+        &invocation.program,
+        &invocation.args,
+        invocation.raw_windows_arg.as_deref(),
         cwd,
         env,
         timeout_duration,
@@ -135,21 +307,97 @@ where
     S: AsRef<OsStr>,
     F: Fn(SandboxStream, &[u8]) + Send + Sync + 'static,
 {
+    run_process_streaming_inner(
+        program,
+        args,
+        None,
+        cwd,
+        env,
+        timeout_duration,
+        max_output_bytes,
+        stdin_bytes,
+        on_output,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_process_streaming_invocation<F>(
+    invocation: &ShellCommandInvocation,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    timeout_duration: Duration,
+    max_output_bytes: usize,
+    stdin_bytes: Option<Vec<u8>>,
+    on_output: F,
+) -> SandboxResult<RawProcessOutput>
+where
+    F: Fn(SandboxStream, &[u8]) + Send + Sync + 'static,
+{
+    run_process_streaming_inner(
+        &invocation.program,
+        &invocation.args,
+        invocation.raw_windows_arg.as_deref(),
+        cwd,
+        env,
+        timeout_duration,
+        max_output_bytes,
+        stdin_bytes,
+        on_output,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_process_streaming_inner<I, S, F>(
+    program: &Path,
+    args: I,
+    raw_windows_arg: Option<&str>,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    timeout_duration: Duration,
+    max_output_bytes: usize,
+    stdin_bytes: Option<Vec<u8>>,
+    on_output: F,
+) -> SandboxResult<RawProcessOutput>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+    F: Fn(SandboxStream, &[u8]) + Send + Sync + 'static,
+{
     let started = Instant::now();
-    let mut command = Command::new(program);
-    command
+    let mut std_command = std::process::Command::new(program);
+    std_command
         .args(args)
         .current_dir(cwd)
         .env_clear()
         .envs(env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if let Some(raw_arg) = raw_windows_arg {
+            std_command.raw_arg(raw_arg);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = raw_windows_arg;
+
+    let mut command = Command::from(std_command);
+    command.kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
 
     let mut child = command.spawn()?;
+    #[cfg(windows)]
+    let (windows_job, windows_job_assigned) = {
+        let job = WindowsJobGuard::create_kill_on_close();
+        let assigned = job.as_ref().is_some_and(|guard| guard.assign_child(&child));
+        (job, assigned)
+    };
+
     let stdout = child.stdout.take().ok_or_else(|| {
         io::Error::new(io::ErrorKind::BrokenPipe, "child stdout pipe unavailable")
     })?;
@@ -157,17 +405,21 @@ where
         io::Error::new(io::ErrorKind::BrokenPipe, "child stderr pipe unavailable")
     })?;
 
+    let stdout_captured = Arc::new(Mutex::new(CapturedOutput::default()));
+    let stderr_captured = Arc::new(Mutex::new(CapturedOutput::default()));
     let on_output = Arc::new(on_output);
     let stdout_task = tokio::spawn(read_bounded_streaming(
         stdout,
         max_output_bytes,
         SandboxStream::Stdout,
+        Arc::clone(&stdout_captured),
         Arc::clone(&on_output),
     ));
     let stderr_task = tokio::spawn(read_bounded_streaming(
         stderr,
         max_output_bytes,
         SandboxStream::Stderr,
+        Arc::clone(&stderr_captured),
         on_output,
     ));
 
@@ -199,28 +451,55 @@ where
                         && std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
                 }
             }
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            let process_group_needs_fallback = {
+                let job_killed = windows_job_assigned
+                    && windows_job.as_ref().is_some_and(|job| job.terminate(1));
+                if !job_killed {
+                    let tree_killed = child.id().is_some_and(terminate_windows_process_tree);
+                    !tree_killed
+                } else {
+                    false
+                }
+            };
+            #[cfg(all(not(unix), not(windows)))]
             let process_group_needs_fallback = true;
             if process_group_needs_fallback {
                 child.start_kill().ok();
             }
-            let _ = child.wait().await;
+            let _ = tokio::time::timeout(POST_KILL_WAIT_TIMEOUT, child.wait()).await;
             (None, true)
         }
     };
 
-    let stdout = join_capture(stdout_task).await?;
-    let stderr = join_capture(stderr_task).await?;
-    if let Some(task) = stdin_task {
-        match task.await {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) if err.kind() == io::ErrorKind::BrokenPipe => {}
-            Ok(Err(err)) => return Err(err.into()),
-            Err(err) => {
-                return Err(io::Error::other(format!("stdin writer task failed: {err}")).into())
+    let drain_limit = timed_out.then_some(POST_KILL_DRAIN_TIMEOUT);
+    let stdout = join_capture(stdout_task, stdout_captured, drain_limit).await?;
+    let stderr = join_capture(stderr_task, stderr_captured, drain_limit).await?;
+    if let Some(mut task) = stdin_task {
+        let stdin_join = match drain_limit {
+            Some(limit) => match tokio::time::timeout(limit, &mut task).await {
+                Ok(res) => Some(res),
+                Err(_) => {
+                    task.abort();
+                    None
+                }
+            },
+            None => Some(task.await),
+        };
+        if let Some(result) = stdin_join {
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) if err.kind() == io::ErrorKind::BrokenPipe => {}
+                Ok(Err(err)) => return Err(err.into()),
+                Err(err) => {
+                    return Err(io::Error::other(format!("stdin writer task failed: {err}")).into())
+                }
             }
         }
     }
+
+    #[cfg(windows)]
+    drop(windows_job);
 
     Ok(RawProcessOutput {
         exit_code,
@@ -235,13 +514,13 @@ async fn read_bounded_streaming<R, F>(
     mut reader: R,
     max_bytes: usize,
     stream: SandboxStream,
+    captured: Arc<Mutex<CapturedOutput>>,
     on_output: Arc<F>,
-) -> io::Result<CapturedOutput>
+) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
     F: Fn(SandboxStream, &[u8]) + Send + Sync + 'static,
 {
-    let mut captured = CapturedOutput::default();
     let mut buf = [0_u8; 8192];
     loop {
         let read = reader.read(&mut buf).await?;
@@ -249,24 +528,43 @@ where
             break;
         }
         on_output(stream, &buf[..read]);
-        let remaining = max_bytes.saturating_sub(captured.bytes.len());
+        let mut guard = captured.lock().unwrap_or_else(|err| err.into_inner());
+        let remaining = max_bytes.saturating_sub(guard.bytes.len());
         if remaining > 0 {
             let keep = remaining.min(read);
-            captured.bytes.extend_from_slice(&buf[..keep]);
+            guard.bytes.extend_from_slice(&buf[..keep]);
         }
         if read > remaining {
-            captured.truncated = true;
+            guard.truncated = true;
         }
     }
-    Ok(captured)
+    Ok(())
 }
 
 async fn join_capture(
-    task: tokio::task::JoinHandle<io::Result<CapturedOutput>>,
+    mut task: tokio::task::JoinHandle<io::Result<()>>,
+    captured: Arc<Mutex<CapturedOutput>>,
+    drain_limit: Option<Duration>,
 ) -> io::Result<CapturedOutput> {
-    match task.await {
-        Ok(result) => result,
-        Err(err) => Err(io::Error::other(format!("capture task failed: {err}"))),
+    let join_result = match drain_limit {
+        Some(limit) => match tokio::time::timeout(limit, &mut task).await {
+            Ok(result) => Some(result),
+            Err(_) => {
+                task.abort();
+                None
+            }
+        },
+        None => Some(task.await),
+    };
+    let take_captured = || {
+        let mut guard = captured.lock().unwrap_or_else(|err| err.into_inner());
+        std::mem::take(&mut *guard)
+    };
+    match join_result {
+        None => Ok(take_captured()),
+        Some(Ok(Ok(()))) => Ok(take_captured()),
+        Some(Ok(Err(err))) => Err(err),
+        Some(Err(err)) => Err(io::Error::other(format!("capture task failed: {err}"))),
     }
 }
 
@@ -286,12 +584,11 @@ mod tests {
     #[tokio::test]
     async fn captures_bounded_output_without_blocking_process() {
         let tmp = tempfile::tempdir().unwrap();
-        let (shell, args) = host_shell_invocation("echo abcdefghijklmnopqrstuvwxyz");
-        let output = run_process(
-            &shell,
-            args,
+        let invocation = host_shell_invocation("echo abcdefghijklmnopqrstuvwxyz").unwrap();
+        let output = run_process_invocation(
+            &invocation,
             tmp.path(),
-            &BTreeMap::new(),
+            &safe_inherited_env(),
             Duration::from_secs(5),
             8,
         )
@@ -306,12 +603,11 @@ mod tests {
     #[tokio::test]
     async fn timeout_kills_child_process() {
         let tmp = tempfile::tempdir().unwrap();
-        let (shell, args) = host_shell_invocation(long_running_command());
-        let output = run_process(
-            &shell,
-            args,
+        let invocation = host_shell_invocation(long_running_command()).unwrap();
+        let output = run_process_invocation(
+            &invocation,
             tmp.path(),
-            &BTreeMap::new(),
+            &safe_inherited_env(),
             Duration::from_millis(50),
             1024,
         )
@@ -378,12 +674,11 @@ mod tests {
         } else {
             "cat; printf done"
         };
-        let (shell, args) = host_shell_invocation(script);
-        let output = run_process_streaming(
-            &shell,
-            args,
+        let invocation = host_shell_invocation(script).unwrap();
+        let output = run_process_streaming_invocation(
+            &invocation,
             tmp.path(),
-            &BTreeMap::new(),
+            &safe_inherited_env(),
             Duration::from_secs(5),
             1024,
             Some(b"stdin-payload\n".to_vec()),
@@ -402,5 +697,43 @@ mod tests {
         assert_eq!(output.exit_code, Some(0));
         assert!(String::from_utf8_lossy(&output.stdout.bytes).contains("stdin-payload"));
         assert!(seen.lock().unwrap().join("").contains("stdin-payload"));
+    }
+
+    #[tokio::test]
+    async fn post_kill_capture_drain_is_bounded_and_preserves_partial_bytes() {
+        let captured = Arc::new(Mutex::new(CapturedOutput {
+            bytes: b"partial-output".to_vec(),
+            truncated: false,
+        }));
+        let hung_task = tokio::spawn(async { std::future::pending::<io::Result<()>>().await });
+        let started = Instant::now();
+        let drained = join_capture(hung_task, captured, Some(Duration::from_millis(40)))
+            .await
+            .unwrap();
+        assert_eq!(drained.bytes, b"partial-output");
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_timeout_kills_cmd_grandchild_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let invocation =
+            host_shell_invocation("cmd /c ping -n 20 127.0.0.1 >NUL & echo done").unwrap();
+        let output = run_process_invocation(
+            &invocation,
+            tmp.path(),
+            &safe_inherited_env(),
+            Duration::from_millis(100),
+            1024,
+        )
+        .await
+        .unwrap();
+        assert!(output.timed_out);
+        assert!(
+            output.duration_ms < 2_000,
+            "Windows grandchild tree delayed timeout return to {}ms",
+            output.duration_ms
+        );
     }
 }

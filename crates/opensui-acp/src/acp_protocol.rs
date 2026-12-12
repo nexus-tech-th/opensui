@@ -184,6 +184,8 @@ impl AcpProtocolClient {
                 message,
             })?;
         let child = spawned.child;
+        #[cfg(windows)]
+        let windows_job = spawned.windows_job;
 
         let mut handler = ClientRequestHandler::new(
             workspace.clone(),
@@ -196,6 +198,8 @@ impl AcpProtocolClient {
         let handler = Arc::new(handler);
         let mut connection = AcpConnection::spawn(
             child,
+            #[cfg(windows)]
+            windows_job,
             Arc::clone(&handler),
             spawned.env_file,
             spawned.container_cleanup,
@@ -731,8 +735,27 @@ pub(crate) fn kill_child_process_group(child: &Child) {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub(crate) fn kill_child_process_group(child: &Child) {
+    if let Some(pid) = child.id() {
+        let _ = opensui_sandbox::terminate_windows_process_tree(pid);
+    }
+}
+
+#[cfg(all(not(unix), not(windows)))]
 pub(crate) fn kill_child_process_group(_child: &Child) {}
+
+fn terminate_child_process_tree(
+    child: &Child,
+    #[cfg(windows)] windows_job: Option<&opensui_sandbox::WindowsJobGuard>,
+) -> bool {
+    #[cfg(windows)]
+    if windows_job.is_some_and(|job| job.terminate(1)) {
+        return true;
+    }
+    kill_child_process_group(child);
+    cfg!(windows) && child.id().is_some()
+}
 
 async fn remove_named_container(cleanup: Option<ContainerCleanup>) {
     let Some(cleanup) = cleanup else {
@@ -761,6 +784,8 @@ enum AcpWriterMessage {
 
 struct AcpConnection {
     child: Child,
+    #[cfg(windows)]
+    windows_job: Option<opensui_sandbox::WindowsJobGuard>,
     _env_file: Option<EnvFileGuard>,
     container_cleanup: Option<ContainerCleanup>,
     handler: Arc<ClientRequestHandler>,
@@ -777,6 +802,7 @@ struct AcpConnection {
 impl AcpConnection {
     fn spawn(
         mut child: Child,
+        #[cfg(windows)] windows_job: Option<opensui_sandbox::WindowsJobGuard>,
         handler: Arc<ClientRequestHandler>,
         env_file: Option<EnvFileGuard>,
         container_cleanup: Option<ContainerCleanup>,
@@ -825,6 +851,8 @@ impl AcpConnection {
 
         Self {
             child,
+            #[cfg(windows)]
+            windows_job,
             _env_file: env_file,
             container_cleanup,
             handler,
@@ -913,7 +941,11 @@ impl AcpConnection {
         // survives a completed/aborted OpenSUI turn.
         let exited = tokio::time::timeout(Duration::from_millis(500), self.child.wait()).await;
         if exited.is_err() {
-            kill_child_process_group(&self.child);
+            terminate_child_process_tree(
+                &self.child,
+                #[cfg(windows)]
+                self.windows_job.as_ref(),
+            );
             let _ = self.child.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
         }
@@ -1113,6 +1145,8 @@ struct SpawnPlan {
 
 struct SpawnedProcess {
     child: Child,
+    #[cfg(windows)]
+    windows_job: Option<opensui_sandbox::WindowsJobGuard>,
     env_file: Option<EnvFileGuard>,
     container_cleanup: Option<ContainerCleanup>,
 }
@@ -1141,8 +1175,18 @@ async fn spawn_sandboxed_command(
             command.program
         )
     })?;
+    #[cfg(windows)]
+    let windows_job = {
+        let job = opensui_sandbox::WindowsJobGuard::create_kill_on_close();
+        if let Some(guard) = job.as_ref() {
+            let _ = guard.assign_child(&child);
+        }
+        job
+    };
     Ok(SpawnedProcess {
         child,
+        #[cfg(windows)]
+        windows_job,
         env_file: plan.env_file,
         container_cleanup: plan.container_cleanup,
     })
@@ -1223,14 +1267,21 @@ async fn build_spawn_plan(
     full_env.extend(command.env.clone());
 
     match context.sandbox_tier {
-        SandboxTier::Tier0LocalTrusted => Ok(SpawnPlan {
-            program: PathBuf::from(&command.program),
-            args: command.args.iter().map(OsString::from).collect(),
-            cwd: execution_cwd.clone(),
-            env: full_env,
-            env_file: None,
-            container_cleanup: None,
-        }),
+        SandboxTier::Tier0LocalTrusted => {
+            #[cfg(windows)]
+            let program = crate::providers::resolve_executable_on_path(&command.program)
+                .unwrap_or_else(|| PathBuf::from(&command.program));
+            #[cfg(not(windows))]
+            let program = PathBuf::from(&command.program);
+            Ok(SpawnPlan {
+                program,
+                args: command.args.iter().map(OsString::from).collect(),
+                cwd: execution_cwd.clone(),
+                env: full_env,
+                env_file: None,
+                container_cleanup: None,
+            })
+        }
         SandboxTier::Tier1OsSandbox => {
             build_tier1_plan(
                 command,
@@ -1519,11 +1570,60 @@ fn insert_container_read_only_mount(
     Ok(())
 }
 
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn canonicalize_clean(path: &Path) -> std::io::Result<PathBuf> {
+    path.canonicalize().map(|p| strip_verbatim_prefix(&p))
+}
+
+fn path_starts_with_root(path: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let mut path_components = path.components();
+        for root_comp in root.components() {
+            let Some(path_comp) = path_components.next() else {
+                return false;
+            };
+            let matches = match (root_comp, path_comp) {
+                (Component::RootDir, Component::RootDir) => true,
+                (Component::Prefix(a), Component::Prefix(b)) => a
+                    .as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy()),
+                (Component::Normal(a), Component::Normal(b)) => a
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&b.to_string_lossy()),
+                _ => root_comp == path_comp,
+            };
+            if !matches {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(root)
+    }
+}
+
 fn canonical_workspace(path: &Path) -> Result<PathBuf, String> {
     if !path.is_dir() {
         return Err(format!("workspace {} is not a directory", path.display()));
     }
-    path.canonicalize().map_err(|err| {
+    canonicalize_clean(path).map_err(|err| {
         format!(
             "workspace {} cannot be canonicalized: {err}",
             path.display()
@@ -1609,6 +1709,16 @@ fn executable_basename(command: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn executable_stem(command: &str) -> String {
+    let base = executable_basename(command);
+    for ext in [".exe", ".cmd", ".bat", ".com", ".ps1"] {
+        if let Some(stem) = base.strip_suffix(ext) {
+            return stem.to_string();
+        }
+    }
+    base
+}
+
 fn risk_rank(level: RiskLevel) -> u8 {
     match level {
         RiskLevel::Allow => 0,
@@ -1619,8 +1729,149 @@ fn risk_rank(level: RiskLevel) -> u8 {
     }
 }
 
-fn shell_payload(command: &str, args: &[String]) -> Result<Option<String>, String> {
-    let shell = executable_basename(command);
+struct ShellPayload {
+    script: String,
+    is_windows_shell: bool,
+    is_cmd: bool,
+}
+
+fn is_powershell_flag_prefix(flag: &str, full: &str, min_prefix_len: usize) -> bool {
+    flag == full || (flag.starts_with('-') && flag.len() > min_prefix_len && full.starts_with(flag))
+}
+
+fn shell_payload(command: &str, args: &[String]) -> Result<Option<ShellPayload>, String> {
+    let shell = executable_stem(command);
+    if shell == "cmd" {
+        let mut index = 0usize;
+        while index < args.len() {
+            let arg = &args[index];
+            let lower = arg.to_ascii_lowercase();
+            if lower == "/c" || lower == "/k" {
+                let tail = args[index + 1..].join(" ");
+                if tail.trim().is_empty() {
+                    return Err("cmd /c invocation does not expose a script payload".into());
+                }
+                return Ok(Some(ShellPayload {
+                    script: tail,
+                    is_windows_shell: true,
+                    is_cmd: true,
+                }));
+            }
+            if arg.len() > 2 && (lower.starts_with("/c") || lower.starts_with("/k")) {
+                let mut parts = vec![arg[2..].to_string()];
+                parts.extend(args[index + 1..].iter().cloned());
+                let tail = parts.join(" ");
+                if tail.trim().is_empty() {
+                    return Err("cmd /c invocation does not expose a script payload".into());
+                }
+                return Ok(Some(ShellPayload {
+                    script: tail,
+                    is_windows_shell: true,
+                    is_cmd: true,
+                }));
+            }
+            if matches!(
+                lower.as_str(),
+                "/d" | "/s"
+                    | "/q"
+                    | "/a"
+                    | "/u"
+                    | "/e:on"
+                    | "/e:off"
+                    | "/f:on"
+                    | "/f:off"
+                    | "/v:on"
+                    | "/v:off"
+            ) || lower.starts_with("/t:")
+            {
+                index += 1;
+                continue;
+            }
+            return Err(format!(
+                "cmd invocation has unsupported option or operand '{arg}' before /c"
+            ));
+        }
+        return Err("cmd was invoked without a machine-checkable /c or /k payload".into());
+    }
+    if matches!(shell.as_str(), "powershell" | "pwsh") {
+        let mut index = 0usize;
+        while index < args.len() {
+            let arg = &args[index];
+            let lower = arg.to_ascii_lowercase();
+            if matches!(lower.as_str(), "-e" | "-ec" | "-enc")
+                || is_powershell_flag_prefix(&lower, "-encodedcommand", 3)
+            {
+                return Err(
+                    "encoded PowerShell commands (-EncodedCommand) are blocked by policy".into(),
+                );
+            }
+            if lower == "-f" || is_powershell_flag_prefix(&lower, "-file", 2) {
+                return Err("PowerShell -File execution is not machine-checkable".into());
+            }
+            if matches!(lower.as_str(), "-c" | "-cmd")
+                || is_powershell_flag_prefix(&lower, "-command", 2)
+            {
+                let tail = args[index + 1..].join(" ");
+                if tail.trim().is_empty() {
+                    return Err(
+                        "PowerShell -Command invocation does not expose a script payload".into(),
+                    );
+                }
+                return Ok(Some(ShellPayload {
+                    script: tail,
+                    is_windows_shell: true,
+                    is_cmd: false,
+                }));
+            }
+            if matches!(
+                lower.as_str(),
+                "-nologo"
+                    | "-noexit"
+                    | "-noninteractive"
+                    | "-noprofile"
+                    | "-nop"
+                    | "-sta"
+                    | "-mta"
+                    | "-l"
+                    | "-login"
+            ) {
+                index += 1;
+                continue;
+            }
+            if matches!(
+                lower.as_str(),
+                "-executionpolicy"
+                    | "-ep"
+                    | "-inputformat"
+                    | "-if"
+                    | "-outputformat"
+                    | "-of"
+                    | "-windowstyle"
+                    | "-w"
+                    | "-workingdirectory"
+                    | "-wd"
+                    | "-settingsfile"
+                    | "-configurationname"
+            ) {
+                if args.get(index + 1).is_none() {
+                    return Err(format!("PowerShell option '{arg}' is missing its value"));
+                }
+                index += 2;
+                continue;
+            }
+            if arg.starts_with('-') {
+                return Err(format!("unknown PowerShell option '{arg}'"));
+            }
+            return Ok(Some(ShellPayload {
+                script: args[index..].join(" "),
+                is_windows_shell: true,
+                is_cmd: false,
+            }));
+        }
+        return Err(format!(
+            "shell '{shell}' was invoked without a machine-checkable -Command payload"
+        ));
+    }
     if !matches!(
         shell.as_str(),
         "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" | "fish"
@@ -1639,7 +1890,11 @@ fn shell_payload(command: &str, args: &[String]) -> Result<Option<String>, Strin
             let Some(payload) = args.get(index + 1) else {
                 return Err("shell -c invocation does not expose a script payload".into());
             };
-            return Ok(Some(payload.clone()));
+            return Ok(Some(ShellPayload {
+                script: payload.clone(),
+                is_windows_shell: false,
+                is_cmd: false,
+            }));
         }
         if let Some(short) = arg.strip_prefix('-').filter(|_| !arg.starts_with("--")) {
             if short.is_empty() {
@@ -1659,7 +1914,11 @@ fn shell_payload(command: &str, args: &[String]) -> Result<Option<String>, Strin
                 let Some(payload) = args.get(index + 1) else {
                     return Err("shell -c invocation does not expose a script payload".into());
                 };
-                return Ok(Some(payload.clone()));
+                return Ok(Some(ShellPayload {
+                    script: payload.clone(),
+                    is_windows_shell: false,
+                    is_cmd: false,
+                }));
             }
             index += 1;
             continue;
@@ -1687,7 +1946,11 @@ fn finish_shell_word(
     }
 }
 
-fn shell_script_commands(script: &str) -> Result<Vec<Vec<String>>, String> {
+fn shell_script_commands(
+    script: &str,
+    is_windows_shell: bool,
+    is_cmd: bool,
+) -> Result<Vec<Vec<String>>, String> {
     if script.len() > 1024 * 1024 {
         return Err("shell payload exceeds the machine-analysis size cap".into());
     }
@@ -1716,7 +1979,7 @@ fn shell_script_commands(script: &str) -> Result<Vec<Vec<String>>, String> {
         if let Some(active_quote) = quote {
             if ch == active_quote {
                 quote = None;
-            } else if ch == '\\' && active_quote == '"' {
+            } else if ch == '\\' && active_quote == '"' && !is_windows_shell {
                 escaped = true;
             } else {
                 word.push(ch);
@@ -1730,8 +1993,15 @@ fn shell_script_commands(script: &str) -> Result<Vec<Vec<String>>, String> {
                 has_word = true;
             }
             '\\' => {
-                escaped = true;
+                if is_windows_shell {
+                    word.push('\\');
+                } else {
+                    escaped = true;
+                }
                 has_word = true;
+            }
+            '^' if is_cmd => {
+                return Err("cmd caret obfuscation (^) is not machine-checkable".into());
             }
             c if c.is_whitespace() => {
                 let end_command = c == '\n';
@@ -1760,7 +2030,7 @@ fn shell_script_commands(script: &str) -> Result<Vec<Vec<String>>, String> {
             }
         }
     }
-    if quote.is_some() || escaped {
+    if quote.is_some() || (!is_windows_shell && escaped) {
         return Err("shell payload has an unclosed quote or dangling escape".into());
     }
     finish_shell_word(&mut commands, &mut command, &mut word, &mut has_word, true);
@@ -1905,7 +2175,7 @@ fn validate_shell_command_segment(words: &[String]) -> Result<(), String> {
         return Err("shell glob metacharacters are not allowed in command position".into());
     }
     if matches!(
-        executable_basename(first).as_str(),
+        executable_stem(first).as_str(),
         "eval"
             | "builtin"
             | "source"
@@ -1924,6 +2194,11 @@ fn validate_shell_command_segment(words: &[String]) -> Result<(), String> {
             | "unset"
             | "readonly"
             | "local"
+            | "call"
+            | "iex"
+            | "invoke-expression"
+            | "invoke-command"
+            | "icm"
     ) {
         return Err("shell indirection/meta builtins are not machine-checkable".into());
     }
@@ -1939,7 +2214,19 @@ fn semantic_invocations(
         return Err("wrapper command nesting is too deep to analyze".into());
     }
     let base = executable_basename(command);
-    if matches!(base.as_str(), "eval" | "builtin" | "source" | "." | "xargs") {
+    if matches!(
+        executable_stem(command).as_str(),
+        "eval"
+            | "builtin"
+            | "source"
+            | "."
+            | "xargs"
+            | "call"
+            | "iex"
+            | "invoke-expression"
+            | "invoke-command"
+            | "icm"
+    ) {
         return Err(format!(
             "'{base}' command indirection is not machine-checkable"
         ));
@@ -1965,7 +2252,8 @@ fn semantic_invocations(
     ];
 
     if let Some(payload) = shell_payload(command, args)? {
-        let script_commands = shell_script_commands(&payload)?;
+        let script_commands =
+            shell_script_commands(&payload.script, payload.is_windows_shell, payload.is_cmd)?;
         if script_commands.is_empty() {
             return Err("shell payload does not expose a command".into());
         }
@@ -1974,7 +2262,7 @@ fn semantic_invocations(
             let Some((inner, inner_args)) = words.split_first() else {
                 continue;
             };
-            if inner.contains('$') {
+            if inner.contains('$') || inner.contains('%') {
                 return Err("shell command position uses an uninspectable expansion".into());
             }
             if matches!(
@@ -2140,6 +2428,8 @@ impl ClientRequestHandler {
         container_image: Option<String>,
         redaction: RedactionRegistry,
     ) -> Self {
+        let workspace_root = canonicalize_clean(&workspace_root)
+            .unwrap_or_else(|_| strip_verbatim_prefix(&workspace_root));
         #[cfg(unix)]
         let workspace_fd = open_workspace_root(&workspace_root).map_err(|(_, message)| message);
         #[cfg(not(unix))]
@@ -2415,6 +2705,7 @@ impl ClientRequestHandler {
             .max(1) as usize;
         let limit = params.get("limit").and_then(Value::as_u64);
         let workspace = self.workspace_root.clone();
+        #[cfg_attr(not(unix), allow(clippy::let_unit_value))]
         let pinned_root = self.pinned_workspace_fd()?;
         let content = tokio::task::spawn_blocking(move || {
             read_workspace_file_pinned(&workspace, &path, pinned_root)
@@ -2465,13 +2756,16 @@ impl ClientRequestHandler {
                 format!("file write exceeds {MAX_FILE_WRITE_BYTES} bytes"),
             ));
         }
+        #[cfg(unix)]
         let normalized = lexical_normalize(&path).ok_or_else(|| {
             (
                 -32602,
                 "path escapes filesystem root or is malformed".to_string(),
             )
         })?;
-        if !normalized.starts_with(&self.workspace_root) {
+        #[cfg(not(unix))]
+        let normalized = resolve_nearest_existing_ancestor(&path)?;
+        if !path_starts_with_root(&normalized, &self.workspace_root) {
             return Err((
                 -32001,
                 "path is outside the pinned canonical workspace".into(),
@@ -2485,6 +2779,7 @@ impl ClientRequestHandler {
         }
         let bytes = content.as_bytes().to_vec();
         let workspace = self.workspace_root.clone();
+        #[cfg_attr(not(unix), allow(clippy::let_unit_value))]
         let pinned_root = self.pinned_workspace_fd()?;
         tokio::task::spawn_blocking(move || {
             write_workspace_file_pinned(&workspace, &path, &bytes, pinned_root)
@@ -2953,28 +3248,20 @@ fn workspace_path_contained(workspace: &Path, path: &Path) -> bool {
     if !path.is_absolute() {
         return false;
     }
-    let Ok(root) = workspace.canonicalize() else {
+    let Ok(root) = canonicalize_clean(workspace) else {
         return false;
     };
     if path.exists() {
-        return path
-            .canonicalize()
-            .map(|resolved| resolved.starts_with(&root))
+        return canonicalize_clean(path)
+            .map(|resolved| path_starts_with_root(&resolved, &root))
             .unwrap_or(false);
     }
-    lexical_normalize(path)
-        .map(|normalized| normalized.starts_with(&root))
+    resolve_nearest_existing_ancestor(path)
+        .map(|resolved| path_starts_with_root(&resolved, &root))
         .unwrap_or(false)
 }
 
-fn resolve_workspace_path(
-    workspace: &Path,
-    input: &Path,
-    for_write: bool,
-) -> Result<PathBuf, (i64, String)> {
-    let root = workspace
-        .canonicalize()
-        .map_err(|err| (-32000, format!("workspace cannot be canonicalized: {err}")))?;
+fn resolve_nearest_existing_ancestor(input: &Path) -> Result<PathBuf, (i64, String)> {
     let normalized = lexical_normalize(input).ok_or_else(|| {
         (
             -32602,
@@ -2982,19 +3269,10 @@ fn resolve_workspace_path(
         )
     })?;
     if normalized.exists() {
-        let canonical = normalized
-            .canonicalize()
-            .map_err(|err| (-32000, format!("path cannot be canonicalized: {err}")))?;
-        if !canonical.starts_with(&root) {
-            return Err((-32001, "path escapes canonical workspace".into()));
-        }
-        return Ok(canonical);
+        return canonicalize_clean(&normalized)
+            .map_err(|err| (-32000, format!("path cannot be canonicalized: {err}")));
     }
-    if !for_write {
-        return Err((-32000, "path does not exist".into()));
-    }
-
-    let mut ancestor = normalized.clone();
+    let mut ancestor = normalized;
     let mut missing_components = Vec::new();
     loop {
         if ancestor.exists() {
@@ -3008,21 +3286,47 @@ fn resolve_workspace_path(
             return Err((-32602, "path has no parent".into()));
         }
     }
-    let canonical_ancestor = ancestor.canonicalize().map_err(|err| {
+    let canonical_ancestor = canonicalize_clean(&ancestor).map_err(|err| {
         (
             -32000,
             format!("workspace ancestor cannot be canonicalized: {err}"),
         )
     })?;
-    if !canonical_ancestor.starts_with(&root) {
-        return Err((-32001, "path escapes canonical workspace".into()));
-    }
     missing_components.reverse();
     let mut resolved = canonical_ancestor;
     for component in missing_components {
         resolved.push(component);
     }
-    if !resolved.starts_with(&root) {
+    Ok(resolved)
+}
+
+fn resolve_workspace_path(
+    workspace: &Path,
+    input: &Path,
+    for_write: bool,
+) -> Result<PathBuf, (i64, String)> {
+    let root = canonicalize_clean(workspace)
+        .map_err(|err| (-32000, format!("workspace cannot be canonicalized: {err}")))?;
+    let normalized = lexical_normalize(input).ok_or_else(|| {
+        (
+            -32602,
+            "path escapes filesystem root or is malformed".to_string(),
+        )
+    })?;
+    if normalized.exists() {
+        let canonical = canonicalize_clean(&normalized)
+            .map_err(|err| (-32000, format!("path cannot be canonicalized: {err}")))?;
+        if !path_starts_with_root(&canonical, &root) {
+            return Err((-32001, "path escapes canonical workspace".into()));
+        }
+        return Ok(canonical);
+    }
+    if !for_write {
+        return Err((-32000, "path does not exist".into()));
+    }
+
+    let resolved = resolve_nearest_existing_ancestor(&normalized)?;
+    if !path_starts_with_root(&resolved, &root) {
         return Err((-32001, "path escapes canonical workspace".into()));
     }
     Ok(resolved)
@@ -3032,17 +3336,26 @@ fn lexical_normalize(path: &Path) -> Option<PathBuf> {
     if !path.is_absolute() {
         return None;
     }
-    let mut out = PathBuf::from(path.components().next()?.as_os_str());
-    for component in path.components().skip(1) {
+    let stripped = strip_verbatim_prefix(path);
+    let mut out = PathBuf::new();
+    let mut min_components = 0usize;
+    for component in stripped.components() {
         match component {
+            Component::Prefix(prefix) => {
+                out.push(prefix.as_os_str());
+                min_components = out.components().count();
+            }
+            Component::RootDir => {
+                out.push(component.as_os_str());
+                min_components = out.components().count();
+            }
             Component::Normal(part) => out.push(part),
             Component::CurDir => {}
             Component::ParentDir => {
-                if !out.pop() {
+                if out.components().count() <= min_components || !out.pop() {
                     return None;
                 }
             }
-            Component::RootDir | Component::Prefix(_) => {}
         }
     }
     Some(out)
@@ -3067,13 +3380,18 @@ fn split_lines_inclusive(content: &str) -> Vec<String> {
 }
 
 fn is_execution_control_path(workspace: &Path, path: &Path) -> bool {
-    let Ok(relative) = path.strip_prefix(workspace) else {
+    if !path_starts_with_root(path, workspace) {
         return true;
-    };
-    let components: Vec<String> = relative
+    }
+    let rel_count = path
         .components()
+        .count()
+        .saturating_sub(workspace.components().count());
+    let components: Vec<String> = path
+        .components()
+        .skip(path.components().count().saturating_sub(rel_count))
         .filter_map(|component| match component {
-            Component::Normal(part) => Some(part.to_string_lossy().to_string()),
+            Component::Normal(part) => Some(part.to_string_lossy().to_ascii_lowercase()),
             _ => None,
         })
         .collect();
@@ -3191,6 +3509,8 @@ impl TerminalManager {
             terminal_id.clone(),
             TerminalProcess {
                 child,
+                #[cfg(windows)]
+                windows_job: spawned.windows_job,
                 _env_file: spawned.env_file,
                 container_cleanup: spawned.container_cleanup,
                 _permit: terminal_permit,
@@ -3241,11 +3561,16 @@ impl TerminalManager {
         let process = processes
             .get_mut(&terminal_id)
             .ok_or_else(|| (-32002, "unknown terminal".to_string()))?;
-        kill_child_process_group(&process.child);
-        process
-            .child
-            .start_kill()
-            .map_err(|err| (-32000, format!("terminal kill failed: {err}")))?;
+        let tree_killed = terminate_child_process_tree(
+            &process.child,
+            #[cfg(windows)]
+            process.windows_job.as_ref(),
+        );
+        if let Err(err) = process.child.start_kill() {
+            if !tree_killed && process.child.try_wait().ok().flatten().is_none() {
+                return Err((-32000, format!("terminal kill failed: {err}")));
+            }
+        }
         Ok(json!({}))
     }
 
@@ -3261,8 +3586,12 @@ impl TerminalManager {
         };
         if let Some(mut process) = process {
             if process.exit_status.is_none() {
+                terminate_child_process_tree(
+                    &process.child,
+                    #[cfg(windows)]
+                    process.windows_job.as_ref(),
+                );
                 let _ = process.child.start_kill();
-                kill_child_process_group(&process.child);
                 let _ =
                     tokio::time::timeout(Duration::from_millis(500), process.child.wait()).await;
             }
@@ -3281,7 +3610,11 @@ impl TerminalManager {
         };
         for mut process in processes {
             if process.exit_status.is_none() {
-                kill_child_process_group(&process.child);
+                terminate_child_process_tree(
+                    &process.child,
+                    #[cfg(windows)]
+                    process.windows_job.as_ref(),
+                );
                 let _ = process.child.start_kill();
                 let _ =
                     tokio::time::timeout(Duration::from_millis(300), process.child.wait()).await;
@@ -3372,6 +3705,8 @@ fn parse_env_variables(value: Option<&Value>) -> Result<BTreeMap<String, String>
 
 struct TerminalProcess {
     child: Child,
+    #[cfg(windows)]
+    windows_job: Option<opensui_sandbox::WindowsJobGuard>,
     _env_file: Option<EnvFileGuard>,
     container_cleanup: Option<ContainerCleanup>,
     _permit: OwnedSemaphorePermit,
@@ -3899,6 +4234,25 @@ for line in sys.stdin:
             ("command", vec!["-p", "rm", "-rf", "/"]),
             ("exec", vec!["-c", "rm", "-rf", "/"]),
             ("/bin/sh", vec!["--", "./poc.sh", "-c", "echo benign"]),
+            (
+                "powershell",
+                vec!["-Command", "Remove-Item", "-Recurse", "-Force", "C:/Users"],
+            ),
+            (
+                "pwsh",
+                vec![
+                    "-NoProfile",
+                    "-Command",
+                    "Remove-Item -Recurse -Force C:/Users",
+                ],
+            ),
+            ("cmd", vec!["/c", "rmdir", "/s", "/q", "C:/"]),
+            (
+                "cmd",
+                vec!["/c", "del", "/f", "/q", "C:/Users/Administrator/secret.txt"],
+            ),
+            ("powershell.exe", vec!["-EncodedCommand", "ZQBjaABvAA=="]),
+            ("cmd.exe", vec!["/c", "r^m^d^i^r /s /q C:\\"]),
         ] {
             let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
             assert!(
@@ -3919,6 +4273,8 @@ for line in sys.stdin:
             ("sh", vec!["-c", "echo ok && ls -la"]),
             ("bash", vec!["-lc", "echo ok"]),
             ("sh", vec!["-e", "-u", "-c", "echo ok"]),
+            ("cmd", vec!["/c", "echo", "ok"]),
+            ("powershell", vec!["-NoProfile", "-Command", "git status"]),
         ] {
             let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
             assert_eq!(

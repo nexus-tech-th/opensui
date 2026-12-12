@@ -915,10 +915,10 @@ impl AcpRegistryManager {
                     self.install_binary_distribution(agent_id, &agent.version, target)
                         .await?
                 }
-                SelectedDistribution::Npx(package) => AcpAgentLaunch {
+                SelectedDistribution::Npx(package, program) => AcpAgentLaunch {
                     version: agent.version.clone(),
                     distribution_kind: AcpDistributionKind::Npx,
-                    program: "npx".into(),
+                    program: program.to_string_lossy().into_owned(),
                     args: std::iter::once(package.package.clone())
                         .chain(package.args.iter().cloned())
                         .collect(),
@@ -930,10 +930,10 @@ impl AcpRegistryManager {
                     checksum_verified: false,
                     observed_sha256: None,
                 },
-                SelectedDistribution::Uvx(package) => AcpAgentLaunch {
+                SelectedDistribution::Uvx(package, program) => AcpAgentLaunch {
                     version: agent.version.clone(),
                     distribution_kind: AcpDistributionKind::Uvx,
-                    program: "uvx".into(),
+                    program: program.to_string_lossy().into_owned(),
                     args: std::iter::once(package.package.clone())
                         .chain(package.args.iter().cloned())
                         .collect(),
@@ -1319,8 +1319,8 @@ impl AcpRegistryManager {
 #[derive(Debug)]
 enum SelectedDistribution<'a> {
     Binary(&'a AcpBinaryTarget),
-    Npx(&'a AcpNpxDistribution),
-    Uvx(&'a AcpUvxDistribution),
+    Npx(&'a AcpNpxDistribution, PathBuf),
+    Uvx(&'a AcpUvxDistribution, PathBuf),
 }
 
 fn select_distribution<'a>(
@@ -1335,14 +1335,14 @@ fn select_distribution<'a>(
     }
     if let Some(npx) = &distribution.npx {
         validate_package_spec(&npx.package)?;
-        if executable_in_path("npx") {
-            return Ok(SelectedDistribution::Npx(npx));
+        if let Some(resolved) = crate::providers::resolve_executable_on_path("npx") {
+            return Ok(SelectedDistribution::Npx(npx, resolved));
         }
     }
     if let Some(uvx) = &distribution.uvx {
         validate_package_spec(&uvx.package)?;
-        if executable_in_path("uvx") {
-            return Ok(SelectedDistribution::Uvx(uvx));
+        if let Some(resolved) = crate::providers::resolve_executable_on_path("uvx") {
+            return Ok(SelectedDistribution::Uvx(uvx, resolved));
         }
     }
     Err(AcpRegistryError::UnsupportedDistribution {
@@ -1400,33 +1400,6 @@ fn validate_package_spec(spec: &str) -> AcpRegistryResult<()> {
     Ok(())
 }
 
-fn executable_in_path(program: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path).any(|dir| {
-        let candidate = dir.join(program);
-        let exact_candidate_is_executable_name =
-            !cfg!(windows) || Path::new(program).extension().is_some();
-        if exact_candidate_is_executable_name && candidate.is_file() && is_executable(&candidate) {
-            return true;
-        }
-        #[cfg(windows)]
-        {
-            let path_exts =
-                std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
-            for ext in path_exts.split(';').filter(|ext| !ext.trim().is_empty()) {
-                let ext = ext.trim_start_matches('.');
-                let candidate = dir.join(format!("{program}.{ext}"));
-                if candidate.is_file() && is_executable(&candidate) {
-                    return true;
-                }
-            }
-        }
-        false
-    })
-}
-
 fn is_executable(path: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -1474,7 +1447,12 @@ fn launch_is_usable(launch: &AcpAgentLaunch) -> bool {
     match launch.distribution_kind {
         AcpDistributionKind::Binary => verify_launch_integrity(launch).is_ok(),
         AcpDistributionKind::Npx | AcpDistributionKind::Uvx | AcpDistributionKind::Override => {
-            Path::new(&launch.program).is_absolute() || executable_in_path(&launch.program)
+            let path = Path::new(&launch.program);
+            if path.is_absolute() {
+                is_executable(path)
+            } else {
+                crate::providers::resolve_executable_on_path(&launch.program).is_some()
+            }
         }
     }
 }

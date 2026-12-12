@@ -1803,13 +1803,14 @@ async fn insert_project_bound_thread_in_conn(
     let now = Utc::now();
     let now_s = fmt_dt(now);
     let thread_id = format!("thr_{}", Uuid::new_v4().simple());
+    let default_sandbox_tier = SandboxTier::default_for_host();
     sqlx::query(
         r#"
         INSERT INTO threads (
             id, agent_id, project_id, parent_thread_id, relationship_to_parent, title, work_state,
-            runtime_instructions_profile, permission_ceiling, provider, model, reasoning_effort,
+            runtime_instructions_profile, permission_ceiling, sandbox_tier, provider, model, reasoning_effort,
             repo_path, worktree_path, worktree_branch, created_at, updated_at
-        ) VALUES (?, ?, ?, NULL, 'root', ?, 'idle', ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+        ) VALUES (?, ?, ?, NULL, 'root', ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
         "#,
     )
     .bind(&thread_id)
@@ -1818,6 +1819,7 @@ async fn insert_project_bound_thread_in_conn(
     .bind(&input.title)
     .bind(input.runtime_instructions_profile.as_str())
     .bind(input.permission_ceiling.as_str())
+    .bind(default_sandbox_tier as i64)
     .bind(&input.provider)
     .bind(&input.model)
     .bind(&input.reasoning_effort)
@@ -1859,7 +1861,7 @@ async fn insert_project_bound_thread_in_conn(
         work_state: WorkState::Idle,
         runtime_instructions_profile: input.runtime_instructions_profile,
         permission_ceiling: input.permission_ceiling,
-        sandbox_tier: SandboxTier::Tier1OsSandbox,
+        sandbox_tier: default_sandbox_tier,
         provider: input.provider.clone(),
         provider_instance_id: None,
         model: input.model.clone(),

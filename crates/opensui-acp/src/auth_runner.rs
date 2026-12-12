@@ -324,6 +324,14 @@ impl ProviderAuthManager {
         let mut child = command.spawn().map_err(|err| {
             ProviderAuthError::StartFailed(format!("failed to spawn {program}: {err}"))
         })?;
+        #[cfg(windows)]
+        let windows_job = {
+            let job = opensui_sandbox::WindowsJobGuard::create_kill_on_close();
+            if let Some(guard) = job.as_ref() {
+                let _ = guard.assign_child(&child);
+            }
+            job
+        };
         let stdout = child.stdout.take().ok_or_else(|| {
             ProviderAuthError::StartFailed("provider login stdout was not piped".into())
         })?;
@@ -387,6 +395,8 @@ impl ProviderAuthManager {
         tokio::spawn(monitor_login_child(
             child,
             child_pgid,
+            #[cfg(windows)]
+            windows_job,
             cancel_rx,
             done_tx,
             expires_at,
@@ -1102,6 +1112,14 @@ async fn run_bounded_command_with_home(
     let mut child = command
         .spawn()
         .map_err(|err| format!("spawn failed: {err}"))?;
+    #[cfg(windows)]
+    let windows_job = {
+        let job = opensui_sandbox::WindowsJobGuard::create_kill_on_close();
+        if let Some(guard) = job.as_ref() {
+            let _ = guard.assign_child(&child);
+        }
+        job
+    };
     let stdout = child
         .stdout
         .take()
@@ -1132,7 +1150,13 @@ async fn run_bounded_command_with_home(
             return Err(format!("command wait failed: {err}"));
         }
         Err(_) => {
-            kill_process_group(child.id().unwrap_or(0));
+            #[cfg(windows)]
+            let job_killed = windows_job.as_ref().is_some_and(|job| job.terminate(1));
+            #[cfg(not(windows))]
+            let job_killed = false;
+            if !job_killed {
+                kill_process_group(child.id().unwrap_or(0));
+            }
             let _ = child.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
             let _ = finish_capped_reader(stdout_task, stdout_buffer).await;
@@ -1266,6 +1290,7 @@ async fn append_output_line(state: &Arc<AsyncMutex<AuthSessionState>>, line: &st
 async fn monitor_login_child(
     mut child: Child,
     child_pgid: u32,
+    #[cfg(windows)] windows_job: Option<opensui_sandbox::WindowsJobGuard>,
     cancel_rx: oneshot::Receiver<ProviderAuthSessionStatus>,
     done_tx: watch::Sender<bool>,
     expires_at: DateTime<Utc>,
@@ -1293,7 +1318,13 @@ async fn monitor_login_child(
         Ended::Forced(status) => {
             // Forced termination: child.wait() has NOT returned yet, so the child's PID
             // cannot be reused by the OS until wait() completes below.
-            kill_process_group(child_pgid);
+            #[cfg(windows)]
+            let job_killed = windows_job.as_ref().is_some_and(|job| job.terminate(1));
+            #[cfg(not(windows))]
+            let job_killed = false;
+            if !job_killed {
+                kill_process_group(child_pgid);
+            }
             let _ = child.start_kill();
             let result = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
             (Some(status), result.ok())
@@ -1347,7 +1378,12 @@ fn kill_process_group(pid: u32) {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn kill_process_group(pid: u32) {
+    let _ = opensui_sandbox::terminate_windows_process_tree(pid);
+}
+
+#[cfg(all(not(unix), not(windows)))]
 fn kill_process_group(_pid: u32) {}
 
 fn canonical_provider_key(provider_id: &str) -> &str {

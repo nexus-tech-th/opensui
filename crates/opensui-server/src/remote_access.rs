@@ -794,7 +794,7 @@ fn binary_on_path(name: &str) -> Option<PathBuf> {
             && candidate.is_absolute()
             && is_executable_file(&candidate)
         {
-            return Some(candidate);
+            return Some(exact_disk_path_casing(&candidate));
         }
         #[cfg(windows)]
         {
@@ -804,12 +804,30 @@ fn binary_on_path(name: &str) -> Option<PathBuf> {
                 let ext = ext.trim_start_matches('.');
                 let exe = dir.join(format!("{name}.{ext}"));
                 if exe.is_absolute() && is_executable_file(&exe) {
-                    return Some(exe);
+                    return Some(exact_disk_path_casing(&exe));
                 }
             }
         }
     }
     None
+}
+
+fn exact_disk_path_casing(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) {
+            let target = file_name.to_string_lossy();
+            if let Ok(entries) = std::fs::read_dir(parent) {
+                for entry in entries.flatten() {
+                    let disk_name = entry.file_name();
+                    if disk_name.to_string_lossy().eq_ignore_ascii_case(&target) {
+                        return parent.join(disk_name);
+                    }
+                }
+            }
+        }
+    }
+    path.to_path_buf()
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -917,6 +935,9 @@ async fn run_tailscale_command(
     for key in [
         "USERPROFILE",
         "SystemRoot",
+        "ComSpec",
+        "COMSPEC",
+        "PATHEXT",
         "ProgramData",
         "LOCALAPPDATA",
         "APPDATA",

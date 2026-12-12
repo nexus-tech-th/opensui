@@ -74,6 +74,9 @@ mod tests {
         tokio::fs::create_dir_all(&repo).await.unwrap();
 
         run_git(&repo, &["init", "-b", "main"]).await.unwrap();
+        run_git(&repo, &["config", "core.autocrlf", "false"])
+            .await
+            .unwrap();
         run_git(&repo, &["config", "user.name", "Test"])
             .await
             .unwrap();

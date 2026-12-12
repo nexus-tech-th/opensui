@@ -30,4 +30,6 @@ pub use environment::{
 pub use error::{SandboxError, SandboxResult};
 pub use local::Tier0LocalBackend;
 pub use process::SandboxStream;
+#[cfg(windows)]
+pub use process::{terminate_windows_process_tree, WindowsJobGuard};
 pub use trust::{RepoTrustState, SandboxUnavailable, TierAvailability, TrustedRepositoryPolicy};

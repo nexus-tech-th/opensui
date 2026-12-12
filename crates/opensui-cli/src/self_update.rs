@@ -872,10 +872,19 @@ fn windows_delete_helper_command(renamed: &Path) -> Result<String> {
     Ok(format!("ping 127.0.0.1 -n 2 >NUL & del /F /Q \"{path}\""))
 }
 
+#[cfg(any(windows, test))]
+fn format_windows_delete_helper_raw_arg(helper_command: &str) -> Result<String> {
+    if helper_command.contains(['\0', '\r', '\n']) {
+        bail!("Windows delete-helper command must not contain NUL, CR, or LF characters");
+    }
+    Ok(format!("\"{helper_command}\""))
+}
+
 #[cfg(windows)]
 fn remove_binary_with_windows_delete_helper(target: &Path) -> Result<bool> {
     let renamed = windows_delete_temp_path(target)?;
     let helper_command = windows_delete_helper_command(&renamed)?;
+    let raw_helper_arg = format_windows_delete_helper_raw_arg(&helper_command)?;
     std::fs::rename(target, &renamed).with_context(|| {
         format!(
             "rename running Windows executable {} aside to {}",
@@ -886,8 +895,10 @@ fn remove_binary_with_windows_delete_helper(target: &Path) -> Result<bool> {
     let spawn_result = {
         use std::os::windows::process::CommandExt;
         std::process::Command::new("cmd.exe")
+            .arg("/D")
+            .arg("/S")
             .arg("/C")
-            .arg(&helper_command)
+            .raw_arg(raw_helper_arg)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -1174,5 +1185,10 @@ mod tests {
         assert!(windows_delete_helper_command(&renamed).is_ok());
         assert!(windows_delete_helper_command(Path::new("C:\\evil%path%\\opensui.old")).is_err());
         assert!(windows_delete_helper_command(Path::new("C:\\evil&del\\opensui.old")).is_err());
+        let raw = format_windows_delete_helper_raw_arg(&command).unwrap();
+        assert!(raw.starts_with('"') && raw.ends_with('"'));
+        assert!(format_windows_delete_helper_raw_arg("ping\necho evil").is_err());
+        assert!(format_windows_delete_helper_raw_arg("ping\recho evil").is_err());
+        assert!(format_windows_delete_helper_raw_arg("ping\0evil").is_err());
     }
 }

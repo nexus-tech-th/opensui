@@ -198,7 +198,12 @@ fn display_path(path: &Path, home: Option<&Path>) -> Option<String> {
         }
         if let Ok(rest) = path.strip_prefix(home) {
             let rest = rest.to_str()?;
-            return Some(format!("~{}{}", std::path::MAIN_SEPARATOR, rest));
+            let normalized_rest = if cfg!(windows) {
+                rest.replace('\\', "/")
+            } else {
+                rest.to_string()
+            };
+            return Some(format!("~/{normalized_rest}"));
         }
     }
     path.to_str().map(str::to_string)
@@ -1730,7 +1735,14 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
         let exact = home.join("exact");
-        let exact_space = home.join("exact ");
+        // Win32 directory APIs strip trailing ASCII spaces (`"exact "`) unless using
+        // verbatim Win32 paths, while internal whitespace is preserved literally.
+        let space_name = if cfg!(windows) {
+            "exact  space"
+        } else {
+            "exact "
+        };
+        let exact_space = home.join(space_name);
         fs::create_dir_all(exact.join("inside-normal")).unwrap();
         fs::create_dir_all(exact_space.join("inside-space")).unwrap();
 
@@ -1739,7 +1751,7 @@ mod tests {
             Some(&home),
         )
         .unwrap();
-        assert_eq!(response.display_path, "~/exact ");
+        assert_eq!(response.display_path, format!("~/{space_name}"));
         assert_eq!(
             response
                 .entries

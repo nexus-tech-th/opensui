@@ -1,3 +1,4 @@
+#[cfg(windows)]
 use std::ffi::OsString;
 use std::path::Path;
 
@@ -10,9 +11,10 @@ use crate::backend::{
     cache_pool_for_lease, enforce_risk_decision, exec_result_from_raw, execution_environment,
     host_shell_invocation, resolve_cwd, resolve_workspace_path, write_file_no_follow, ExecResult,
     ExecSpec, SandboxBackend, SandboxBackendKind, SandboxCapabilities, SandboxLease, SandboxSpec,
+    ShellCommandInvocation,
 };
 use crate::error::{SandboxError, SandboxResult};
-use crate::process::{run_process, run_process_streaming, SandboxStream};
+use crate::process::{run_process_invocation, run_process_streaming_invocation, SandboxStream};
 
 /// Tier 0 local process backend. This is intentionally honest: it is a policy-brokered
 /// trusted process runner, not a security sandbox or secure mode.
@@ -21,15 +23,16 @@ pub struct Tier0LocalBackend {
     redaction: RedactionRegistry,
 }
 
-fn tier0_invocation(spec: &ExecSpec) -> (std::path::PathBuf, Vec<OsString>) {
+fn tier0_invocation(spec: &ExecSpec) -> SandboxResult<ShellCommandInvocation> {
     #[cfg(windows)]
     if let Some(argv) = &spec.direct_argv {
         if let Some((program, args)) = argv.split_first() {
             if !program.trim().is_empty() {
-                return (
-                    std::path::PathBuf::from(program),
-                    args.iter().map(OsString::from).collect(),
-                );
+                return Ok(ShellCommandInvocation {
+                    program: std::path::PathBuf::from(program),
+                    args: args.iter().map(OsString::from).collect(),
+                    raw_windows_arg: None,
+                });
             }
         }
     }
@@ -74,10 +77,9 @@ impl Tier0LocalBackend {
         let max_output = spec
             .max_output_bytes
             .unwrap_or(lease.resource_limits.max_output_bytes);
-        let (shell, shell_args) = tier0_invocation(&spec);
-        let raw = run_process_streaming(
-            &shell,
-            shell_args,
+        let invocation = tier0_invocation(&spec)?;
+        let raw = run_process_streaming_invocation(
+            &invocation,
             &cwd,
             &env,
             spec.timeout,
@@ -162,8 +164,8 @@ impl SandboxBackend for Tier0LocalBackend {
         let max_output = spec
             .max_output_bytes
             .unwrap_or(lease.resource_limits.max_output_bytes);
-        let (shell, shell_args) = tier0_invocation(&spec);
-        let raw = run_process(&shell, shell_args, &cwd, &env, spec.timeout, max_output).await?;
+        let invocation = tier0_invocation(&spec)?;
+        let raw = run_process_invocation(&invocation, &cwd, &env, spec.timeout, max_output).await?;
 
         Ok(exec_result_from_raw(decision, raw, &self.redaction))
     }
@@ -237,7 +239,7 @@ mod tests {
         assert!(result.success);
         assert_eq!(
             result.stdout.trim_end(),
-            tmp.path().join("caches/cargo").to_string_lossy()
+            tmp.path().join("caches").join("cargo").to_string_lossy()
         );
     }
 

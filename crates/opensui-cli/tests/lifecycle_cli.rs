@@ -2,30 +2,37 @@ use std::path::Path;
 
 use tokio::process::Command;
 
-#[cfg(unix)]
 fn hermetic_tailscale_bin(data_dir: &Path) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let bin_dir = data_dir.join(".test-tailscale-bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
-    let stub = bin_dir.join("tailscale-stub");
-    std::fs::write(
-        &stub,
-        "#!/bin/sh\nprintf '%s\n' '{\"BackendState\":\"NeedsLogin\"}'\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    #[cfg(unix)]
+    let stub = {
+        use std::os::unix::fs::PermissionsExt;
+        let stub = bin_dir.join("tailscale-stub");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\nprintf '%s\n' '{\"BackendState\":\"NeedsLogin\"}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        stub
+    };
+    #[cfg(not(unix))]
+    let stub = {
+        let stub = bin_dir.join("tailscale-stub.cmd");
+        std::fs::write(
+            &stub,
+            "@echo off\r\necho {\"BackendState\":\"NeedsLogin\"}\r\n",
+        )
+        .unwrap();
+        stub
+    };
     assert!(stub.is_absolute());
     stub
 }
 
 fn add_hermetic_tailscale(command: &mut Command, data_dir: &Path) {
-    #[cfg(unix)]
     command.env("OPENSUI_TAILSCALE_BIN", hermetic_tailscale_bin(data_dir));
-    #[cfg(not(unix))]
-    {
-        let _ = data_dir;
-        command.env("OPENSUI_TAILSCALE", "off");
-    }
 }
 
 async fn run_cli(data_dir: &Path, args: &[&str]) -> std::process::Output {
