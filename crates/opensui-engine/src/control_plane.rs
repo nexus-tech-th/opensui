@@ -2596,7 +2596,10 @@ impl OrchestratorEngine {
             .resolve_attention(&session_id, header, attention_id, redacted_payload, true)
             .await?
         {
-            PairingActorOutcome::Applied((item, siblings, _)) => Ok((item, siblings)),
+            PairingActorOutcome::Applied((item, siblings, _)) => {
+                self.refresh_pairing_agents(std::iter::once(&item).chain(&siblings)).await?;
+                Ok((item, siblings))
+            }
             PairingActorOutcome::StaleGeneration {
                 expected_generation,
                 current_generation,
@@ -2792,6 +2795,8 @@ impl OrchestratorEngine {
                 .await?
         };
         drop(_ordering);
+        self.refresh_pairing_agents(&outcome.attention_items)
+            .await?;
         let already_cancelled = !outcome.stale_generation
             && outcome.status == ConnectPairingCancellationStatus::AlreadyCancelled;
         let cancelled = !outcome.stale_generation

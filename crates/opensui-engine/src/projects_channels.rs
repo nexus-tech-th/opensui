@@ -2448,18 +2448,7 @@ impl OrchestratorEngine {
     ) -> EngineResult<ChannelActionResolutionOutcome> {
         let status = action_status_from_decision(decision)?;
         let existing = self.db().get_pending_channel_action(action_id).await?;
-        if existing.status != PendingChannelActionStatus::Pending {
-            let current = self
-                .db()
-                .reconcile_resolved_channel_action_attention_tx(action_id)
-                .await?;
-            return Ok(ChannelActionResolutionOutcome {
-                attention_item_id: current.attention_item_id.clone(),
-                action: current,
-                already_resolved: true,
-                thread_id: None,
-            });
-        }
+        let pending = existing.status == PendingChannelActionStatus::Pending;
 
         // Validate all approval dependencies and build the complete durable thread plan BEFORE
         // the single-winner transaction. The transaction itself performs only SQLite writes;
@@ -2467,7 +2456,7 @@ impl OrchestratorEngine {
         let mut atomic_selected_project_id = None;
         let mut new_thread = None;
         let mut turn_prompt = None;
-        if status == PendingChannelActionStatus::Approved {
+        if pending && status == PendingChannelActionStatus::Approved {
             if existing.kind == PICK_PROJECT_ACTION
                 && selected_project_id.is_none()
                 && existing.candidate_project_ids.len() != 1
@@ -2548,17 +2537,34 @@ impl OrchestratorEngine {
             turn_prompt = Some(prompt);
         }
 
-        let resolution = self
-            .db()
-            .resolve_pending_channel_action_tx(
-                action_id,
-                status,
-                atomic_selected_project_id.as_deref(),
-                resolved_by,
-                Utc::now(),
-                new_thread,
+        let mut tx = self.db().pool().begin_with("BEGIN IMMEDIATE").await?;
+        let (resolution, closed) = if pending {
+            self.db()
+                .resolve_pending_channel_action_in_transaction(
+                    &mut tx,
+                    action_id,
+                    status,
+                    atomic_selected_project_id.as_deref(),
+                    resolved_by,
+                    Utc::now(),
+                    new_thread,
+                )
+                .await?
+        } else {
+            let (current, item) = self
+                .db()
+                .reconcile_resolved_channel_action_attention_in_transaction(&mut tx, action_id)
+                .await?;
+            (
+                ResolvePendingChannelActionTxOutcome::AlreadyResolved(Box::new(current)),
+                item,
             )
-            .await?;
+        };
+        if let Some(item) = closed {
+            self.commit_attention_answer(tx, &item).await?;
+        } else {
+            tx.commit().await?;
+        }
         let (action, thread) = match resolution {
             ResolvePendingChannelActionTxOutcome::Resolved(resolved) => {
                 (resolved.action, resolved.thread)

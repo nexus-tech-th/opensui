@@ -733,21 +733,44 @@ impl Database {
         snoozed_until: Option<DateTime<Utc>>,
         interaction_mode: Option<InteractionMode>,
     ) -> DbResult<Thread> {
-        self.get_thread(thread_id).await?;
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let thread = self
+            .organize_thread_in_transaction(
+                &mut tx,
+                thread_id,
+                action,
+                snoozed_until,
+                interaction_mode,
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(thread)
+    }
+
+    /// Let the engine record the action and its effect on the agent in the same commit.
+    pub async fn organize_thread_in_transaction(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        thread_id: &str,
+        action: ThreadOrganizeAction,
+        snoozed_until: Option<DateTime<Utc>>,
+        interaction_mode: Option<InteractionMode>,
+    ) -> DbResult<Thread> {
+        self.get_thread_in_transaction(tx, thread_id).await?;
         let now = Utc::now().to_rfc3339();
         match action {
             ThreadOrganizeAction::Pin => {
                 sqlx::query("UPDATE threads SET pinned = 1, updated_at = ? WHERE id = ?")
                     .bind(&now)
                     .bind(thread_id)
-                    .execute(self.pool())
+                    .execute(&mut **tx)
                     .await?;
             }
             ThreadOrganizeAction::Unpin => {
                 sqlx::query("UPDATE threads SET pinned = 0, updated_at = ? WHERE id = ?")
                     .bind(&now)
                     .bind(thread_id)
-                    .execute(self.pool())
+                    .execute(&mut **tx)
                     .await?;
             }
             ThreadOrganizeAction::Snooze => {
@@ -758,14 +781,14 @@ impl Database {
                     .bind(until.to_rfc3339())
                     .bind(&now)
                     .bind(thread_id)
-                    .execute(self.pool())
+                    .execute(&mut **tx)
                     .await?;
             }
             ThreadOrganizeAction::Unsnooze => {
                 sqlx::query("UPDATE threads SET snoozed_until = NULL, updated_at = ? WHERE id = ?")
                     .bind(&now)
                     .bind(thread_id)
-                    .execute(self.pool())
+                    .execute(&mut **tx)
                     .await?;
             }
             ThreadOrganizeAction::Settle => {
@@ -773,42 +796,42 @@ impl Database {
                     .bind(&now)
                     .bind(&now)
                     .bind(thread_id)
-                    .execute(self.pool())
+                    .execute(&mut **tx)
                     .await?;
             }
             ThreadOrganizeAction::Unsettle => {
                 sqlx::query("UPDATE threads SET settled_at = NULL, updated_at = ? WHERE id = ?")
                     .bind(&now)
                     .bind(thread_id)
-                    .execute(self.pool())
+                    .execute(&mut **tx)
                     .await?;
             }
             ThreadOrganizeAction::Archive => {
                 sqlx::query("UPDATE threads SET archived = 1, updated_at = ? WHERE id = ?")
                     .bind(&now)
                     .bind(thread_id)
-                    .execute(self.pool())
+                    .execute(&mut **tx)
                     .await?;
             }
             ThreadOrganizeAction::Unarchive => {
                 sqlx::query("UPDATE threads SET archived = 0, updated_at = ? WHERE id = ?")
                     .bind(&now)
                     .bind(thread_id)
-                    .execute(self.pool())
+                    .execute(&mut **tx)
                     .await?;
             }
             ThreadOrganizeAction::MarkUnread => {
                 sqlx::query("UPDATE threads SET unread_count = 1, updated_at = ? WHERE id = ?")
                     .bind(&now)
                     .bind(thread_id)
-                    .execute(self.pool())
+                    .execute(&mut **tx)
                     .await?;
             }
             ThreadOrganizeAction::MarkRead => {
                 sqlx::query("UPDATE threads SET unread_count = 0, updated_at = ? WHERE id = ?")
                     .bind(&now)
                     .bind(thread_id)
-                    .execute(self.pool())
+                    .execute(&mut **tx)
                     .await?;
             }
             ThreadOrganizeAction::SetInteractionMode => {
@@ -824,10 +847,10 @@ impl Database {
                 .bind(mode.as_str())
                 .bind(Utc::now().to_rfc3339())
                 .bind(thread_id)
-                .execute(self.pool())
+                .execute(&mut **tx)
                 .await?;
         }
-        self.get_thread(thread_id).await
+        self.get_thread_in_transaction(tx, thread_id).await
     }
 
     pub async fn set_thread_interaction_mode(
@@ -3848,12 +3871,21 @@ impl Database {
         attention_id: &str,
         resolution: serde_json::Value,
     ) -> DbResult<AttentionItem> {
-        let existing = self.get_attention_item(attention_id).await?;
-        if existing.resolved_at.is_some() {
-            return Err(DbError::InvalidTimestamp(format!(
-                "attention item {attention_id} is already resolved"
-            )));
-        }
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let item = self
+            .resolve_attention_item_in_transaction(&mut tx, attention_id, resolution)
+            .await?;
+        tx.commit().await?;
+        Ok(item)
+    }
+
+    /// Resolve exactly once, distinguishing missing items from already-resolved ones.
+    pub async fn resolve_attention_item_in_transaction(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        attention_id: &str,
+        resolution: serde_json::Value,
+    ) -> DbResult<AttentionItem> {
         let now = Utc::now().to_rfc3339();
         let res_s = serde_json::to_string(&resolution)?;
         let row = sqlx::query(
@@ -3862,9 +3894,17 @@ impl Database {
         .bind(&now)
         .bind(&res_s)
         .bind(attention_id)
-        .fetch_optional(self.pool())
+        .fetch_optional(&mut **tx)
         .await?;
         let Some(row) = row else {
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM attention_items WHERE id = ?)")
+                    .bind(attention_id)
+                    .fetch_one(&mut **tx)
+                    .await?;
+            if !exists {
+                return Err(DbError::NotFound(format!("attention_item {attention_id}")));
+            }
             return Err(DbError::InvalidTimestamp(format!(
                 "attention item {attention_id} is already resolved"
             )));
