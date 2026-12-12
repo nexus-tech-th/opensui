@@ -9,6 +9,13 @@ use opensui_server::validate_allowed_host;
 use crate::bootstrap::binary_available;
 use crate::env_detect::detect_environment;
 
+#[cfg(any(windows, test))]
+mod windows_task;
+#[cfg(windows)]
+pub use windows_task::native::LogonSession;
+#[cfg(windows)]
+use windows_task::native::{self as scheduler, Control};
+
 pub const SERVICE_NAME: &str = "opensui";
 pub const SYSTEMD_UNIT_FILE: &str = "opensui.service";
 pub const LAUNCHD_LABEL: &str = "dev.opensui.daemon";
@@ -42,10 +49,15 @@ pub struct ServiceInstallExtraOptions {
 pub enum ServicePlatform {
     Systemd,
     Launchd,
+    #[cfg(windows)]
+    WindowsLogonTask,
     Unsupported,
 }
 
 pub fn service_platform() -> ServicePlatform {
+    #[cfg(windows)]
+    return ServicePlatform::WindowsLogonTask;
+    #[cfg(not(windows))]
     if cfg!(target_os = "macos") {
         ServicePlatform::Launchd
     } else if cfg!(target_os = "linux") {
@@ -80,6 +92,15 @@ pub fn install_config_from_host_with_options(
     system: bool,
     options: ServiceInstallExtraOptions,
 ) -> Result<ServiceInstallConfig> {
+    #[cfg(windows)]
+    {
+        if system || options.service_user.is_some() || options.service_group.is_some() {
+            bail!("Windows logon tasks use the current user. Omit --system, --service-user and --service-group");
+        }
+        if !data_dir.is_absolute() {
+            bail!("Windows logon tasks require an absolute --data-dir on a fixed local drive");
+        }
+    }
     let executable_path = std::env::current_exe().context("locate current opensui executable")?;
     let mut allowed_hosts = Vec::new();
     for host in options.allowed_hosts {
@@ -320,6 +341,13 @@ fn xml_escape(value: &str) -> String {
     escaped
 }
 
+#[cfg(windows)]
+pub async fn windows_user_service_state() -> Result<(bool, bool)> {
+    let status = scheduler::status(false).await?;
+    Ok((status.installed, status.active))
+}
+
+#[cfg(not(windows))]
 pub fn user_service_installed() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -335,6 +363,7 @@ pub fn user_service_installed() -> bool {
     }
 }
 
+#[cfg(not(windows))]
 pub fn nonlinux_user_service_active() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -367,6 +396,8 @@ pub async fn install_service(
     match service_platform() {
         ServicePlatform::Systemd => install_systemd_service(config, start, print_unit).await,
         ServicePlatform::Launchd => install_launchd_service(config, start, print_unit).await,
+        #[cfg(windows)]
+        ServicePlatform::WindowsLogonTask => scheduler::install(config, start, print_unit).await,
         ServicePlatform::Unsupported => bail!(
             "background service installation is not supported on this operating system; run `opensui serve` directly"
         ),
@@ -493,6 +524,8 @@ pub async fn start_service(system: bool) -> Result<Vec<String>> {
             run_checked("launchctl", &["start", LAUNCHD_LABEL], "start OpenSUI").await?;
             Ok(vec!["OpenSUI service started".to_string()])
         }
+        #[cfg(windows)]
+        ServicePlatform::WindowsLogonTask => scheduler::control(system, Control::Start).await,
         ServicePlatform::Unsupported => bail!(unsupported_service_message()),
     }
 }
@@ -508,6 +541,8 @@ pub async fn stop_service(system: bool) -> Result<Vec<String>> {
             run_checked("launchctl", &["stop", LAUNCHD_LABEL], "stop OpenSUI").await?;
             Ok(vec!["OpenSUI service stopped".to_string()])
         }
+        #[cfg(windows)]
+        ServicePlatform::WindowsLogonTask => scheduler::control(system, Control::Stop).await,
         ServicePlatform::Unsupported => bail!(unsupported_service_message()),
     }
 }
@@ -529,6 +564,8 @@ pub async fn restart_service(system: bool) -> Result<Vec<String>> {
             run_checked("launchctl", &["start", LAUNCHD_LABEL], "restart OpenSUI").await?;
             Ok(vec!["OpenSUI service restarted".to_string()])
         }
+        #[cfg(windows)]
+        ServicePlatform::WindowsLogonTask => scheduler::control(system, Control::Restart).await,
         ServicePlatform::Unsupported => bail!(unsupported_service_message()),
     }
 }
@@ -564,6 +601,8 @@ pub async fn service_status(system: bool) -> Result<String> {
                 Ok("launchd agent is installed but not running".to_string())
             }
         }
+        #[cfg(windows)]
+        ServicePlatform::WindowsLogonTask => Ok(scheduler::status(system).await?.message),
         ServicePlatform::Unsupported => Ok(unsupported_service_message()),
     }
 }
@@ -590,6 +629,8 @@ pub async fn service_logs(system: bool, lines: u32) -> Result<String> {
             let output = run_command("tail", &["-n", &line_count, &log.to_string_lossy()]).await?;
             Ok(command_output_text(&output))
         }
+        #[cfg(windows)]
+        ServicePlatform::WindowsLogonTask => scheduler::logs(system),
         ServicePlatform::Unsupported => bail!(unsupported_service_message()),
     }
 }
@@ -634,6 +675,8 @@ pub async fn uninstall_service(system: bool) -> Result<Vec<String>> {
                 plist_path.display()
             )])
         }
+        #[cfg(windows)]
+        ServicePlatform::WindowsLogonTask => scheduler::control(system, Control::Uninstall).await,
         ServicePlatform::Unsupported => Ok(vec![unsupported_service_message()]),
     }
 }
@@ -682,6 +725,11 @@ pub async fn background_service_status() -> String {
             }
             _ => "launchd agent: not installed".to_string(),
         },
+        #[cfg(windows)]
+        ServicePlatform::WindowsLogonTask => scheduler::status(false)
+            .await
+            .map(|status| status.message)
+            .unwrap_or_else(|err| format!("Windows logon task status unavailable ({err:#})")),
         ServicePlatform::Unsupported => "background service: unsupported on this OS".to_string(),
     }
 }
