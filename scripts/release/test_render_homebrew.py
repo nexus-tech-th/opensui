@@ -117,6 +117,8 @@ class RenderHomebrewTests(unittest.TestCase):
         self.assertIn('"~/Library/Application Support/dev.opensui.desktop"', cask)
         self.assertIn('"~/Library/Caches/dev.opensui.desktop"', cask)
         self.assertIn("unsigned alpha", cask.lower())
+        self.assertIn("bundles the opensui sidecar", cask.lower())
+        self.assertIn("optional separately managed persistent cli daemon", cask.lower())
         self.assertIn("brew install nexus-tech-th/tap/opensui", cask)
 
         self.assert_ruby_syntax(formula_path)

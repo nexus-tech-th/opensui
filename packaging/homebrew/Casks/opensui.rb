@@ -30,8 +30,9 @@ cask "opensui" do
     right-clicking OpenSUI.app and choosing Open on first launch after verifying
     the release SHA-256 checksum against SHA256SUMS.txt.
 
-    The desktop app connects to the OpenSUI CLI daemon on http://127.0.0.1:4310
-    by default. Install and start the daemon with:
+    OpenSUI Desktop bundles the opensui sidecar and automatically attaches to a
+    running daemon on http://127.0.0.1:4310 or starts the bundled sidecar on
+    demand. For an optional separately managed persistent CLI daemon:
       brew install nexus-tech-th/tap/opensui
       brew services start opensui
   EOS

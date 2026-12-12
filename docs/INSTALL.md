@@ -291,7 +291,7 @@ Never expose `0.0.0.0:4310` directly on a public interface merely to make the po
 
 ## 4. Docker headless installation
 
-OpenSUI's multi-stage [Dockerfile](../Dockerfile) and [docker-compose.yml](../docker-compose.yml) are verified end-to-end in CI by [scripts/ci/test-docker.sh](../scripts/ci/test-docker.sh). The container builds the embedded Web UI with Node.js 22 and the `opensui` binary with the pinned toolchain from `rust-toolchain.toml`, then runs as non-root `opensui` (`UID 10001`) on `debian:bookworm-slim` with `bubblewrap`, `git`, `ca-certificates`, `curl`, a `HEALTHCHECK` on `http://127.0.0.1:4310/health`, and durable state in `/data`.
+OpenSUI's multi-stage [Dockerfile](../Dockerfile) is verified end-to-end in CI by [scripts/ci/test-docker.sh](../scripts/ci/test-docker.sh) (running hardened `docker run` container smoke checks alongside `docker compose config --quiet` schema validation for [docker-compose.yml](../docker-compose.yml)). The container builds the embedded Web UI with Node.js 22 and the `opensui` binary with the pinned toolchain from `rust-toolchain.toml`, then runs as non-root `opensui` (`UID 10001`) on `debian:bookworm-slim` with `bubblewrap`, `git`, `ca-certificates`, `curl`, a `HEALTHCHECK` on `http://127.0.0.1:4310/health`, and durable state in `/data`.
 
 ### Pull the GHCR release image (`linux/amd64`)
 
