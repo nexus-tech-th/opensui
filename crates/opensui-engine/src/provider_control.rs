@@ -2370,6 +2370,9 @@ impl OrchestratorEngine {
         primary_evidence: ProviderExecutionEvidence,
         evidence_sink: ProviderExecutionEvidenceSink,
         interactive_reserve_exempt: bool,
+        backup_dispatch: tokio::sync::mpsc::UnboundedSender<
+            tokio::sync::oneshot::Sender<EngineResult<()>>,
+        >,
         handoff_builder: F,
     ) -> EngineResult<ProviderExecutionOutcome>
     where
@@ -2533,6 +2536,14 @@ impl OrchestratorEngine {
                             }
                         }
                     }
+                    // Only an eligible backup reaches the turn owner's live status gate.
+                    // A detached adapter must never publish status or start another attempt.
+                    let (ready, permit) = tokio::sync::oneshot::channel();
+                    let cancelled = || {
+                        EngineError::PermissionDenied("turn ended before backup dispatch".into())
+                    };
+                    backup_dispatch.send(ready).map_err(|_| cancelled())?;
+                    permit.await.map_err(|_| cancelled())??;
                     record_dispatch(&evidence_sink, &backup_evidence);
                     match adapter.execute_turn(backup_req).await {
                         Ok(resp) => {

@@ -2348,6 +2348,18 @@ async fn backup_chain_agent(
         .unwrap()
 }
 
+fn assert_no_switching(events: &mut tokio::sync::broadcast::Receiver<WsServerEvent>) {
+    while !events.is_empty() {
+        assert!(!matches!(
+            events.try_recv().unwrap(),
+            WsServerEvent::AgentStatusChanged {
+                status: AgentStatus::FailoverSwitching,
+                ..
+            }
+        ));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn metered_primary_and_backup_wait_for_their_own_current_quota() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2452,6 +2464,7 @@ async fn metered_primary_and_backup_wait_for_their_own_current_quota() {
         .execute(db.pool())
         .await
         .unwrap();
+    let mut events = engine.subscribe_ws();
     for scenario in [
         "no observations",
         "only a sibling observation",
@@ -2506,6 +2519,7 @@ async fn metered_primary_and_backup_wait_for_their_own_current_quota() {
             );
         }
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_no_switching(&mut events);
     }
     engine
         .execute_turn(&primary.id, "interactive", CreatedBy::User, false)
@@ -3560,6 +3574,7 @@ async fn backup_failover_uses_account_captured_at_backup_dispatch() {
         .await
         .unwrap();
 
+    let mut events = engine.subscribe_ws();
     let turn_engine = Arc::clone(&engine);
     let turn_thread = thread.id.clone();
     let turn = tokio::spawn(async move {
@@ -3571,6 +3586,19 @@ async fn backup_failover_uses_account_captured_at_backup_dispatch() {
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(
+        engine.list_agents_filtered(false).await.unwrap()[0].status,
+        AgentStatus::FailoverSwitching,
+    );
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+            event,
+            WsServerEvent::AgentStatusChanged {
+                status: AgentStatus::FailoverSwitching,
+                ..
+            }
+        ))
+    );
     let mut mutated = db.get_provider_instance("pinst-backup").await.unwrap();
     mutated.account_label = Some("other@example.com".into());
     db.update_provider_instance(&mutated).await.unwrap();
@@ -3578,6 +3606,11 @@ async fn backup_failover_uses_account_captured_at_backup_dispatch() {
     turn.await
         .unwrap()
         .expect("backup with reserve headroom completes");
+    assert_no_switching(&mut events);
+    assert_eq!(
+        db.get_agent(&agent.id).await.unwrap().status,
+        AgentStatus::Idle
+    );
 
     let (account, instance, confidence): (Option<String>, Option<String>, String) = sqlx::query_as(
         "SELECT provider_account_id, provider_instance_id, attribution_confidence FROM usage_ledger WHERE thread_id = ? AND provider = 'mock-backup' ORDER BY occurred_at DESC LIMIT 1",
@@ -3589,6 +3622,41 @@ async fn backup_failover_uses_account_captured_at_backup_dispatch() {
     assert_eq!(account.as_deref(), Some("acct-backup-correct"));
     assert_eq!(instance.as_deref(), Some("pinst-backup"));
     assert_eq!(confidence, "EXACT");
+
+    // A pin on the original provider rules out this cross-provider backup.
+    db.create_provider_instance(&signed_in_hosted_instance(
+        "primary-pin",
+        "mock",
+        "primary@example.test",
+        true,
+    ))
+    .await
+    .unwrap();
+    let pinned = engine
+        .create_thread_with_options(
+            &agent.id,
+            "pinned primary",
+            Some(&repo_path),
+            opensui_engine::provider_control::CreateThreadExecutionOptions {
+                provider_instance_id: Some(Some("primary-pin".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let error = engine
+        .execute_turn(&pinned.id, "keep pin", CreatedBy::User, false)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        EngineError::Provider(ProviderError::UsageLimitExceeded { .. })
+    ));
+    assert_no_switching(&mut events);
+    assert_eq!(
+        db.get_agent(&agent.id).await.unwrap().status,
+        AgentStatus::RateLimitWaiting
+    );
 }
 
 #[tokio::test]
@@ -3666,6 +3734,7 @@ async fn background_legacy_backup_with_exhausted_metered_accounts_is_never_execu
         .await
         .unwrap();
 
+    let mut events = engine.subscribe_ws();
     let err = engine
         .execute_turn(&thread.id, "background backup", CreatedBy::System, false)
         .await
@@ -3675,6 +3744,7 @@ async fn background_legacy_backup_with_exhausted_metered_accounts_is_never_execu
         "unexpected error: {err}"
     );
     assert_eq!(*backup_executions.lock().unwrap(), 0);
+    assert_no_switching(&mut events);
     let failed_rows: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM usage_ledger WHERE thread_id = ? AND provider = 'mock' AND usage_status = 'UNAVAILABLE'",
     )
