@@ -266,12 +266,63 @@ mod tests {
     }
 
     #[test]
+    fn scheduler_engine_selection_preserves_logon_policy() {
+        let xml = render(&config()).unwrap();
+        let registered = |engine: &str| {
+            xml.replace(
+                "<Settings>",
+                &format!(
+                    "<Settings><UseUnifiedSchedulingEngine>{engine}</UseUnifiedSchedulingEngine>"
+                ),
+            )
+        };
+        for value in ["true", "1", "false", "0"] {
+            definition::verify(&registered(value)).unwrap();
+        }
+        for invalid in ["", "2", "True", "false<nested/>", "not-a-boolean"] {
+            assert!(definition::verify(&registered(invalid)).is_err());
+        }
+        let unified = registered("true");
+        for extra in [
+            "<UseUnifiedSchedulingEngine>false</UseUnifiedSchedulingEngine>",
+            "<StartWhenAvailable>true</StartWhenAvailable>",
+            "<DisallowStartOnRemoteAppSession>1</DisallowStartOnRemoteAppSession>",
+            "<MaintenanceSettings/>",
+            "<UnknownSetting>false</UnknownSetting>",
+        ] {
+            let modified = unified.replace("<Settings>", &format!("<Settings>{extra}"));
+            assert!(definition::verify(&modified).is_err(), "{extra}");
+        }
+    }
+
+    #[test]
+    fn settings_diagnostics_only_identify_known_fields() {
+        let xml = render(&config()).unwrap();
+        for (field, expected) in [
+            (
+                "<UseUnifiedSchedulingEngine>canary</UseUnifiedSchedulingEngine>",
+                "unexpected logon task setting (UseUnifiedSchedulingEngine)",
+            ),
+            (
+                r#"<Enabled xmlns="urn:canary">true</Enabled>"#,
+                "unexpected logon task setting (Enabled)",
+            ),
+            ("<canary>false</canary>", "unrecognized logon task setting"),
+        ] {
+            let modified = xml.replace("<Settings>", &format!("<Settings>{field}"));
+            let error = definition::verify(&modified).unwrap_err();
+            assert_eq!(format!("{error:#}"), expected);
+        }
+    }
+
+    #[test]
     fn registered_definition_rejects_single_field_edits_with_the_same_source() {
         let xml = render(&config()).unwrap();
         for (from, to) in [
             (r#"id="User""#, r#"id="Other""#),
             (r#"Context="User""#, r#"Context="Other""#),
             ("</Principals>", r#"<Principal id="Other"/></Principals>"#),
+            ("</Triggers>", "<BootTrigger/></Triggers>"),
             ("<LogonTrigger>", "<LogonTrigger><Enabled>false</Enabled>"),
             ("<LogonTrigger>", "<LogonTrigger><StartBoundary>2050-01-01T00:00:00</StartBoundary>"),
             ("<LogonTrigger>", "<LogonTrigger><EndBoundary>2050-01-01T00:00:00</EndBoundary>"),
@@ -291,6 +342,11 @@ mod tests {
         ] {
             let edited = xml.replacen(from, to, 1);
             assert!(definition::verify(&edited).is_err(), "{to}");
+            let unified = edited.replace(
+                "<Settings>",
+                "<Settings><UseUnifiedSchedulingEngine>true</UseUnifiedSchedulingEngine>",
+            );
+            assert!(definition::verify(&unified).is_err(), "{to}");
         }
         let (trigger, settings) = xml.split_once("<Settings>").unwrap();
         for limit in ["", "<ExecutionTimeLimit>PT1H</ExecutionTimeLimit>"] {

@@ -26,13 +26,59 @@ fn run(exe: &Path, data: &Path, args: &[&str]) -> Output {
         .expect("spawn isolated Windows CLI")
 }
 
+#[track_caller]
 fn success(output: Output) -> String {
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap()
+    if !output.status.success() {
+        // Only report static labels. The command, XML and even unexpected CLI
+        // errors can contain account identifiers, paths or private launch data.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let reason = [
+            "MultipleInstancesPolicy",
+            "DisallowStartIfOnBatteries",
+            "StopIfGoingOnBatteries",
+            "AllowStartOnDemand",
+            "AllowHardTerminate",
+            "RunOnlyIfIdle",
+            "RunOnlyIfNetworkAvailable",
+            "StartWhenAvailable",
+            "WakeToRun",
+            "Hidden",
+            "DisallowStartOnRemoteAppSession",
+            "UseUnifiedSchedulingEngine",
+            "Priority",
+            "DeleteExpiredTaskAfter",
+            "IdleSettings",
+            "NetworkSettings",
+            "RestartOnFailure",
+            "MaintenanceSettings",
+            "Volatile",
+            "NetworkProfileName",
+            "Enabled",
+            "trigger ExecutionTimeLimit",
+            "task ExecutionTimeLimit",
+            "unrecognized logon task setting",
+            "missing task definition element",
+            "duplicate task definition element",
+            "invalid registered task XML",
+            "unexpected task principal",
+            "unexpected task triggers",
+            "unexpected logon trigger conditions",
+            "unexpected task actions",
+            "unexpected logon task command",
+            "unexpected Windows task owner",
+            "unexpected Windows task trustee",
+            "unexpected Windows task access rights",
+            "expected a protected Windows ACL",
+            "register the per-user Windows logon task",
+            "foreign or modified",
+            "startup failed",
+        ]
+        .into_iter()
+        .find(|reason| stderr.contains(reason))
+        .unwrap_or("unclassified failure");
+        panic!("Windows command failed ({}, {reason})", output.status);
+    }
+    String::from_utf8(output.stdout).unwrap_or_else(|_| panic!("invalid UTF-8 in command output"))
 }
 
 #[test]
@@ -44,7 +90,7 @@ fn print_and_dry_run_are_identical_and_never_register_or_initialize() {
     let exe = executable.as_path();
     let print = |flag| success(run(exe, &data, &["service", "install", "--start", flag]));
     let xml = print("--print-unit");
-    assert_eq!(print("--dry-run"), xml);
+    assert!(print("--dry-run") == xml, "print and dry-run XML differ");
     assert!(xml.contains("<LogonTrigger>"));
     assert!(xml.contains("private &amp; 水"));
     assert!(!data.exists());
@@ -151,7 +197,7 @@ impl TestTask<'_> {
                     TASK_LOGON_INTERACTIVE_TOKEN,
                     &VARIANT::from(acl),
                 )
-                .unwrap()
+                .unwrap_or_else(|error| panic!("fixture registration failed ({:?})", error.code()))
         };
         let mut guard = self.clone();
         guard.source = field(xml, "Source").to_owned();
@@ -165,7 +211,10 @@ impl TestTask<'_> {
                 .Source(&mut source)
                 .unwrap()
         };
-        assert_eq!(source, guard.source);
+        assert!(
+            source == guard.source,
+            "fixture source changed on registration"
+        );
         guard
     }
 }
@@ -228,12 +277,18 @@ async fn real_logon_task_lifecycle_and_foreign_task_refusal() {
     let exe = bin.join("opensui.exe");
     std::fs::copy(env!("CARGO_BIN_EXE_opensui"), &exe).unwrap();
     let data = temp.path().join("task data & 水");
-    let cli = |args: &[&str]| success(run(&exe, &data, args));
+    let cli = |stage: &'static str, args: &[&str]| {
+        let output = run(&exe, &data, args);
+        if !output.status.success() {
+            eprintln!("Windows logon task failed during {stage}");
+        }
+        success(output)
+    };
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let bind = addr.to_string();
     let install = ["service", "install", "--tailscale", "off", "--bind", &bind];
-    let xml = cli(&[&install[..], &["--print-unit"]].concat());
+    let xml = cli("render task", &[&install[..], &["--print-unit"]].concat());
     let name = field(&xml, "URI").strip_prefix('\\').unwrap();
     assert!(name.starts_with("OpenSUI Logon "));
     // SAFETY: no COM interface leaves the current-thread runtime. Drop order
@@ -259,9 +314,9 @@ async fn real_logon_task_lifecycle_and_foreign_task_refusal() {
         source: field(&xml, "Source").to_owned(),
     };
     assert!(!data.exists());
-    assert!(cli(&["service", "status"]).contains("not installed"));
-    assert!(cli(&install).contains("per-user logon task"));
-    assert!(cli(&["service", "status"]).contains("stopped"));
+    assert!(cli("initial status", &["service", "status"]).contains("not installed"));
+    assert!(cli("register and verify", &install).contains("per-user logon task"));
+    assert!(cli("registered status", &["service", "status"]).contains("stopped"));
     let original = exe.metadata().unwrap().permissions();
     let mut read_only = original.clone();
     read_only.set_readonly(true);
@@ -269,7 +324,7 @@ async fn real_logon_task_lifecycle_and_foreign_task_refusal() {
     let refused = run(&exe, &data, &["uninstall", "--yes"]);
     std::fs::set_permissions(&exe, original).unwrap();
     assert!(!refused.status.success());
-    assert!(cli(&["service", "status"]).contains("stopped"));
+    assert!(cli("status after refused removal", &["service", "status"]).contains("stopped"));
     let conflict = run(
         &exe,
         &data,
@@ -285,8 +340,8 @@ async fn real_logon_task_lifecycle_and_foreign_task_refusal() {
         .timeout(Duration::from_secs(3))
         .build()
         .unwrap();
-    cli(&["service", "start"]);
-    assert!(cli(&["service", "status"]).contains(": running,"));
+    cli("start", &["service", "start"]);
+    assert!(cli("running status", &["service", "status"]).contains(": running,"));
     assert!(client
         .get(&health)
         .send()
@@ -304,9 +359,9 @@ async fn real_logon_task_lifecycle_and_foreign_task_refusal() {
     let refused = run(&exe, &unowned, &["uninstall", "--yes", "--purge-data"]);
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("ownership marker"));
-    assert!(cli(&["service", "status"]).contains(": running,"));
+    assert!(cli("status after refused purge", &["service", "status"]).contains(": running,"));
 
-    cli(&["service", "restart"]);
+    cli("restart", &["service", "restart"]);
     assert!(client
         .get(&health)
         .send()
@@ -314,10 +369,10 @@ async fn real_logon_task_lifecycle_and_foreign_task_refusal() {
         .unwrap()
         .status()
         .is_success());
-    cli(&["service", "stop"]);
-    assert!(cli(&["service", "status"]).contains("stopped"));
+    cli("stop", &["service", "stop"]);
+    assert!(cli("stopped status", &["service", "status"]).contains("stopped"));
     assert!(client.get(&health).send().await.is_err());
-    cli(&[&install[..], &["--start"]].concat());
+    cli("reuse and start", &[&install[..], &["--start"]].concat());
     assert!(client
         .get(&health)
         .send()
@@ -325,8 +380,8 @@ async fn real_logon_task_lifecycle_and_foreign_task_refusal() {
         .unwrap()
         .status()
         .is_success());
-    cli(&["service", "uninstall"]);
-    assert!(cli(&["service", "uninstall"]).contains("not installed"));
+    cli("service uninstall", &["service", "uninstall"]);
+    assert!(cli("repeat service uninstall", &["service", "uninstall"]).contains("not installed"));
     assert!(client.get(&health).send().await.is_err());
     assert!(std::fs::read(&token).unwrap() == initial);
     assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "keep");
@@ -345,10 +400,14 @@ async fn real_logon_task_lifecycle_and_foreign_task_refusal() {
             &["uninstall", "--yes", "--purge-data"],
         ] {
             let output = run(&exe, &data, args);
-            assert!(!output.status.success(), "{args:?}");
+            let command = match args {
+                ["service", command, ..] => *command,
+                _ => "full uninstall",
+            };
+            assert!(!output.status.success(), "{command} accepted the fixture");
             assert!(
                 String::from_utf8_lossy(&output.stderr).contains("foreign or modified"),
-                "{args:?}"
+                "{command} failed for the wrong reason"
             );
             assert!(unsafe { fixture.root.GetTask(&fixture.name) }.is_ok());
             assert!(exe.is_file() && sentinel.is_file());
@@ -356,48 +415,65 @@ async fn real_logon_task_lifecycle_and_foreign_task_refusal() {
     };
     // Keep every other field, including the ACL, correct for the Source test.
     let foreign = format!("test.fixture.{}", uuid::Uuid::new_v4());
+    eprintln!("Checking refusal of a modified Source");
     assert_refused(&task.register_fixture(&xml.replace(&task.source, &foreign), &acl));
 
     // Keep the original Source and action while changing just one condition.
-    for (before, after) in [
-        ("<LogonTrigger>", "<LogonTrigger><Enabled>false</Enabled>"),
-        ("</LogonTrigger>", "<Delay>PT1M</Delay></LogonTrigger>"),
+    for (label, before, after) in [
         (
+            "trigger Enabled",
+            "<LogonTrigger>",
+            "<LogonTrigger><Enabled>false</Enabled>",
+        ),
+        (
+            "Delay",
+            "</LogonTrigger>",
+            "<Delay>PT1M</Delay></LogonTrigger>",
+        ),
+        (
+            "StartBoundary",
             "<LogonTrigger>",
             "<LogonTrigger><StartBoundary>2050-01-01T00:00:00</StartBoundary>",
         ),
         (
+            "EndBoundary",
             "<LogonTrigger>",
             "<LogonTrigger><EndBoundary>2050-01-01T00:00:00</EndBoundary>",
         ),
         (
+            "Repetition",
             "<LogonTrigger>",
             "<LogonTrigger><Repetition><Interval>PT5M</Interval></Repetition>",
         ),
-        ("IgnoreNew", "Parallel"),
+        ("MultipleInstancesPolicy", "IgnoreNew", "Parallel"),
         (
+            "StopIfGoingOnBatteries",
             "<StopIfGoingOnBatteries>false",
             "<StopIfGoingOnBatteries>true",
         ),
         (
+            "AllowStartOnDemand",
             "<Settings>",
             "<Settings><AllowStartOnDemand>false</AllowStartOnDemand>",
         ),
         (
+            "task ExecutionTimeLimit",
             "PT0S</ExecutionTimeLimit>\n  </Settings>",
             "PT1H</ExecutionTimeLimit>\n  </Settings>",
         ),
     ] {
+        eprintln!("Checking refusal of a modified {label}");
         let edited = xml.replacen(before, after, 1);
         assert!(edited != xml, "fixture must change the intended field");
         let changed = task.register_fixture(&edited, &acl);
-        assert_eq!(changed.source, task.source);
+        assert!(changed.source == task.source, "unexpected fixture source");
         assert_refused(&changed);
     }
     // Change the registered ACL independently. The task XML/Source is intact.
     {
+        eprintln!("Checking refusal of a modified ACL");
         let fixture = task.register_fixture(&xml, &acl);
-        assert!(cli(&["service", "status"]).contains("stopped"));
+        assert!(cli("status before ACL mutation", &["service", "status"]).contains("stopped"));
         unsafe {
             fixture
                 .root
@@ -411,12 +487,15 @@ async fn real_logon_task_lifecycle_and_foreign_task_refusal() {
         }
         assert_refused(&fixture);
     }
-    assert!(cli(&["service", "status"]).contains("not installed"));
+    assert!(cli("status after mutations", &["service", "status"]).contains("not installed"));
 
     // Full uninstall from this copied executable must stop the daemon, remove
     // the registration and binary, and leave all data (including token) intact.
-    cli(&[&install[..], &["--start"]].concat());
-    assert!(cli(&["uninstall", "--yes"]).contains("Preserved OpenSUI data"));
+    cli(
+        "reinstall and start",
+        &[&install[..], &["--start"]].concat(),
+    );
+    assert!(cli("full uninstall", &["uninstall", "--yes"]).contains("Preserved OpenSUI data"));
     assert_eq!(
         unsafe { task.root.GetTask(&task.name) }.unwrap_err().code(),
         ERROR_FILE_NOT_FOUND.to_hresult()

@@ -1,8 +1,9 @@
 //! Verify the registered XML, including fields the singular COM Principal
 //! property cannot represent. COM separately resolves names to SIDs and checks
 //! the actual Exec action. Never compare serialized XML or echo it in errors.
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use roxmltree::{Document, Node};
+use std::collections::HashSet;
 
 const NS: &str = "http://schemas.microsoft.com/windows/2004/02/mit/task";
 
@@ -44,14 +45,18 @@ pub(super) fn verify(xml: &str) -> Result<()> {
 
     // The scheduler has separate task and trigger limits. An omitted limit
     // can default to 72 hours, so explicitly require unlimited in both.
-    let logon = one(one(root, "Triggers")?, "LogonTrigger")?;
+    let triggers = one(root, "Triggers")?;
+    ensure!(
+        triggers.children().filter(Node::is_element).count() == 1,
+        "unexpected task triggers"
+    );
+    let logon = one(triggers, "LogonTrigger")?;
     let settings = one(root, "Settings")?;
-    for node in [logon, settings] {
+    for (node, scope) in [(logon, "trigger"), (settings, "task")] {
         ensure!(
-            one(node, "ExecutionTimeLimit")?
-                .text()
-                .is_some_and(zero_duration),
-            "unexpected logon task time limit"
+            one(node, "ExecutionTimeLimit")
+                .is_ok_and(|limit| limit.text().is_some_and(zero_duration)),
+            "unexpected logon {scope} ExecutionTimeLimit"
         );
     }
     for child in logon.children().filter(Node::is_element) {
@@ -68,13 +73,15 @@ pub(super) fn verify(xml: &str) -> Result<()> {
     // Both battery guards default to true. These overrides must be present.
     for field in ["DisallowStartIfOnBatteries", "StopIfGoingOnBatteries"] {
         ensure!(
-            matches!(one(settings, field)?.text(), Some("false" | "0")),
-            "unexpected logon task battery policy"
+            one(settings, field).is_ok_and(|node| matches!(node.text(), Some("false" | "0"))),
+            "unexpected logon task setting ({field})"
         );
     }
+    let mut seen = HashSet::new();
     for child in settings.children().filter(Node::is_element) {
+        let field = child.tag_name().name();
         let text = child.text().unwrap_or_default();
-        let allowed = match child.tag_name().name() {
+        let allowed = match field {
             "DisallowStartIfOnBatteries" | "StopIfGoingOnBatteries" | "ExecutionTimeLimit" => true,
             "MultipleInstancesPolicy" => text == "IgnoreNew",
             "Enabled" | "AllowStartOnDemand" | "AllowHardTerminate" => matches!(text, "true" | "1"),
@@ -83,15 +90,27 @@ pub(super) fn verify(xml: &str) -> Result<()> {
             | "StartWhenAvailable"
             | "WakeToRun"
             | "Hidden"
-            | "DisallowStartOnRemoteAppSession"
-            | "UseUnifiedSchedulingEngine" => matches!(text, "false" | "0"),
+            | "DisallowStartOnRemoteAppSession" => matches!(text, "false" | "0"),
+            // Server 2022 can persist true even when the v1.3 XML omits
+            // this flag or requests false (Microsoft Q&A 6017181). Either
+            // engine must satisfy the same trigger and launch policies.
+            "UseUnifiedSchedulingEngine" => matches!(text, "true" | "1" | "false" | "0"),
             "Priority" => text == "7",
             "DeleteExpiredTaskAfter" => zero_duration(text),
             // Inert when RunOnlyIfIdle/RunOnlyIfNetworkAvailable are false.
             "IdleSettings" | "NetworkSettings" => true,
-            _ => false, // includes RestartOnFailure and MaintenanceSettings
+            "RestartOnFailure" | "MaintenanceSettings" | "Volatile" | "NetworkProfileName" => false,
+            // Never include an unrecognized XML name or any value in errors.
+            _ => bail!("unrecognized logon task setting"),
         };
-        ensure!(allowed, "unexpected logon task settings");
+        ensure!(
+            allowed
+                && child.tag_name().namespace() == Some(NS)
+                && seen.insert(field)
+                && (matches!(field, "IdleSettings" | "NetworkSettings")
+                    || (child.attributes().next().is_none() && child.children().count() == 1)),
+            "unexpected logon task setting ({field})"
+        );
     }
     Ok(())
 }
