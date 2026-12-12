@@ -1,0 +1,11 @@
+# Overlay the shipped service with an isolated bridge and an ephemeral loopback
+# port. Compose scopes the default network and both named volumes to -p.
+services:
+  opensui:
+    image: ${OPENSUI_SMOKE_IMAGE:?local smoke image required}
+    container_name: !reset null
+    network_mode: !reset null
+    restart: "no"
+    command: ["serve", "--bind", "0.0.0.0:4310", "--allow-remote"]
+    ports:
+      - "127.0.0.1::4310"

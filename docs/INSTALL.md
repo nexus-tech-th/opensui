@@ -308,16 +308,20 @@ docker exec opensui opensui link
 
 Open the printed [sign-in link](#first-browser-sign-in) on the host or use [SSH forwarding](#34-ssh-port-forwarding-fallback) for a remote server.
 
-The [Dockerfile](../Dockerfile) builds the embedded Web UI and CLI, then runs OpenSUI as a non-root user (UID 10001). [CI](../scripts/ci/test-docker.sh) checks the Compose configuration and tests the image with the same hardening options.
+The [Dockerfile](../Dockerfile) builds the embedded Web UI and CLI, then runs OpenSUI as a non-root user (UID 10001). CI builds images on native `linux/amd64` and `linux/arm64` runners. The [smoke test](../scripts/ci/test-docker.sh) starts each image with both `docker run` and an isolated Compose project.
 
 Hardening and networking notes:
 
 - **Default hardening:** `docker-compose.yml` uses `read_only: true`, `cap_drop: [ALL]`, `security_opt: [no-new-privileges:true]`, `init: true`, a `nosuid,nodev` `/tmp` `tmpfs`, and persistent named volumes `opensui-data` (`/data`, mode `0700`, `0600` `daemon.token`, SQLite WAL database) and `opensui-home` (`/home/opensui`).
 - **Reverse proxy, bridge network, or Docker Desktop (macOS/Windows):** `network_mode: host` is Linux-only. On non-Linux hosts or isolated bridge networks, follow the commented reverse-proxy example in [docker-compose.yml](../docker-compose.yml) to bind `--bind 0.0.0.0:4310 --allow-remote --allowed-host <exact-hostname>`, publish `127.0.0.1:4310:4310`, and place TLS termination and access control in front of OpenSUI.
 
-### GHCR image for Linux x64 (package access required)
+### Choose a GHCR image for your architecture
 
-The `linux/amd64` image was published with build provenance. On December 12, 2026, anonymous manifest requests for both `v0.3.0` and `latest` returned `unauthorized`. Only use the following commands if you have access to the package. Otherwise, [build with Compose](#build-and-run-from-a-checkout-with-docker-compose).
+**The published v0.3.0 image supports `linux/amd64` only.** On December 12, 2026, anonymous manifest requests for both `v0.3.0` and `latest` returned `unauthorized`. On ARM64, or if GHCR denies access, [build with Compose](#build-and-run-from-a-checkout-with-docker-compose).
+
+Releases built with the [multi-platform workflow](testing/docker-release.md) publish one image index for `linux/amd64` and `linux/arm64`. Docker selects the matching image automatically. The signed provenance covers the index. Each release gets `v<version>` and `<version>` tags. Only stable releases update `latest`.
+
+If you have package access, you can pull and verify the v0.3.0 image on Linux x86-64.
 
 ```bash
 docker pull ghcr.io/nexus-tech-th/opensui:v0.3.0
