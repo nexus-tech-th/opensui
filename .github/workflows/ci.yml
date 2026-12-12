@@ -468,6 +468,11 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Test Authenticode chain handling in disposable memory stores
+        if: matrix.os == 'windows-2022'
+        shell: pwsh
+        run: scripts/release/Test-DesktopWindowsSigning.ps1
+
       - name: Install pinned Rust toolchain
         shell: bash
         run: |

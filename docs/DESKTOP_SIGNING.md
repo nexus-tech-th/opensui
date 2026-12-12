@@ -63,24 +63,41 @@ and [Microsoft SignTool](https://learn.microsoft.com/en-us/windows-hardware/driv
 
 | Kind | Name | Value |
 | --- | --- | --- |
-| Secret | `WINDOWS_CERTIFICATE` | Single-line base64 of a password-protected PFX with one signing private key |
+| Secret | `WINDOWS_CERTIFICATE` | Single-line base64 of a password-protected PFX with one code signing leaf, its private key and every public intermediate CA certificate up to the trusted root |
 | Secret | `WINDOWS_CERTIFICATE_PASSWORD` | Nonempty PFX password |
 | Variable | `WINDOWS_CERTIFICATE_SHA1` | 40 hexadecimal digits from the intended signing certificate's Thumbprint property, without separators |
 | Variable | `ENABLE_WINDOWS_SIGNING` | `true` enables the x64 NSIS build |
 
-The SHA-1 thumbprints select certificates. Windows file and RFC 3161 timestamp
-digests use SHA-256. The job needs the Windows SDK, 7-Zip and access to the
-DigiCert timestamp service. Setup checks the PFX in memory, refuses to replace
-an existing certificate and imports the leaf into the current user's personal
-store. It checks both sidecar copies before signing and keeps them identical.
-Tauri signs the patched desktop host and NSIS installer. Cleanup removes the
-temporary certificate and private key before verification.
+Export the complete chain from the issuer. Omit the root and unrelated
+certificates. The leaf must have the Code Signing EKU and match the pin.
+Windows must already trust the root. The job requires PowerShell 7.5 or later
+(.NET 9 or later), the Windows SDK, 7-Zip, and access to certificate revocation
+services and the DigiCert timestamp service. The SHA-1 thumbprint selects the
+certificate. Windows file and RFC 3161 timestamp digests use SHA-256.
+
+Setup checks the PFX in memory with issuer downloads disabled. A missing
+intermediate fails the build even if the runner has a cached copy. Re-export
+the PFX with the issuer chain if this happens. The job never adds trust roots.
+It temporarily adds only missing public intermediates from the validated
+chain to `CurrentUser\CA` and the pinned leaf to `CurrentUser\My`. It refuses
+to replace an existing leaf and keeps [.NET's random key names](https://learn.microsoft.com/en-us/dotnet/api/system.security.cryptography.x509certificates.pkcs12loaderlimits.preservekeyname).
+SignTool and Tauri share this chain while signing
+the sidecar, patched host and NSIS installer. The job checks both sidecar
+copies before signing and keeps them identical.
+
+The Windows signing step runs `tauri bundle` while the temporary user key is
+available, after clearing the PFX and password from the environment. It
+removes its own marked certificates and releases the key even on failure.
+A separate cleanup step retries any remaining entries before verification.
+Discard the disposable runner if the job is interrupted or cleanup fails.
 
 Tauri restores the unpatched host after bundling. The job verifies the installer
 and extracts the actual installed host and sidecar with 7-Zip. Each must pass
 SignTool verification and have a valid timestamped Authenticode signature from
-the pinned certificate. The extracted sidecar must match the signed staged
-file by SHA-256. The Windows packager compares the SHA-256 of the canonical
+the pinned certificate. Each Authenticode signature must itself contain the
+leaf and all intermediates needed for a trusted code signing chain. The
+extracted sidecar must match the signed staged file by SHA-256. The Windows
+packager compares the SHA-256 of the canonical
 `-setup.exe` with the verified NSIS installer before upload.
 
 ## Operate and troubleshoot
@@ -107,6 +124,8 @@ file by SHA-256. The Windows packager compares the SHA-256 of the canonical
 
 Run the local regressions from the repository root with
 `python3 -m unittest discover -s scripts/release -p 'test_desktop_signing.py' -v`.
-Use a POSIX environment with PowerShell 7.1 or later on PATH to include the
-Windows tests. These tests use mock tools and synthetic files. A real signed
-release still needs verification on the native runners.
+Use a POSIX environment with PowerShell 7.5 or later on PATH to include the
+Windows tests. Run `pwsh -NoProfile -File scripts/release/Test-DesktopWindowsSigning.ps1`
+on Windows to also exercise the native add operation in a disposable memory
+store. The tests use synthetic keys, an in-memory test trust anchor and mock
+tools. A signed release still needs verification on the native runners.

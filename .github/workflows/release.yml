@@ -332,7 +332,7 @@ jobs:
           APPLE_API_ISSUER: ${{ vars.APPLE_API_ISSUER }}
         run: python3 scripts/release/sign_macos.py prepare
 
-      - name: Prepare temporary Authenticode certificate and sign Windows sidecar
+      - name: Sign Windows sidecar and bundle NSIS with a temporary Authenticode key
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && runner.os == 'Windows' && steps.os-signing.outputs.enabled == 'true'
         shell: pwsh
         env:
@@ -344,6 +344,8 @@ jobs:
       # The compile and bundle commands inherit the same public key. Only
       # stage-release signs updater artifacts, after native packaging and checks.
       - name: Build Tauri desktop bundles
+        # Signed Windows bundling runs above during the temporary user key's lifetime.
+        if: runner.os != 'Windows' || steps.os-signing.outputs.enabled != 'true'
         shell: bash
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
@@ -363,7 +365,7 @@ jobs:
           fi
           pnpm --dir apps/desktop exec tauri "$command" --bundles "$BUNDLES" --target "$TARGET" "${config[@]}"
 
-      - name: Remove temporary Authenticode certificate and private key
+      - name: Ensure temporary Authenticode identity and intermediates are removed
         if: always() && runner.os == 'Windows' && steps.os-signing.outputs.enabled == 'true'
         shell: pwsh
         env:
