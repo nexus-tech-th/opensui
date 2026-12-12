@@ -2363,12 +2363,25 @@ impl Database {
             &mut tx, thread_id, payload, key, run_after, claim,
         )
         .await?;
+        // Standalone callers have no turn registry. Preserve another worker's
+        // live phase and any operator decision. The engine projects its own
+        // aggregate when composing the thread write into a turn settlement.
+        sqlx::query(
+            "UPDATE agents SET status = 'RATE_LIMIT_WAITING', updated_at = ?
+             WHERE id = (SELECT agent_id FROM threads WHERE id = ?) AND hidden_at IS NULL
+               AND status IN ('IDLE','CODING','COMPACTING','WAITING_FOR_CHILDREN','FAILOVER_SWITCHING','RATE_LIMIT_WAITING')
+               AND NOT EXISTS (SELECT 1 FROM threads WHERE agent_id = agents.id AND work_state IN ('working','compacting'))",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(thread_id)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(())
     }
 
-    /// Transaction-composable quota deferral. The engine can therefore make deferral
-    /// conditional on a terminal-delegation re-check in the same immediate write transaction.
+    /// Defer this thread and its retry job. The caller must project the shared
+    /// agent status in the same transaction, taking live siblings into account.
     pub async fn defer_turn_for_quota_in_transaction(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
@@ -2409,8 +2422,6 @@ impl Database {
         }
         sqlx::query("UPDATE threads SET work_state = ?, rate_limit_reset_at = ?, updated_at = ? WHERE id = ?")
             .bind(WorkState::RateLimitWaiting.as_str()).bind(&retry).bind(&now).bind(thread_id).execute(&mut **tx).await?;
-        sqlx::query("UPDATE agents SET status = ?, updated_at = ? WHERE id = (SELECT agent_id FROM threads WHERE id = ?)")
-            .bind(AgentStatus::RateLimitWaiting.as_str()).bind(&now).bind(thread_id).execute(&mut **tx).await?;
         Ok(())
     }
 
