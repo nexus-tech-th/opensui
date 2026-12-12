@@ -15,6 +15,7 @@ pub enum TrayMenuItemId {
     ToggleFloatingDeskPet,
     NeedsYouInbox,
     PauseAllAgents,
+    DesktopUpdates,
     Quit,
 }
 
@@ -25,6 +26,7 @@ impl TrayMenuItemId {
             Self::ToggleFloatingDeskPet => "toggle-floating-desk-pet",
             Self::NeedsYouInbox => "needs-you-inbox",
             Self::PauseAllAgents => "pause-all-agents",
+            Self::DesktopUpdates => "desktop-updates",
             Self::Quit => "quit",
         }
     }
@@ -35,6 +37,7 @@ impl TrayMenuItemId {
             "toggle-floating-desk-pet" => Some(Self::ToggleFloatingDeskPet),
             "needs-you-inbox" => Some(Self::NeedsYouInbox),
             "pause-all-agents" => Some(Self::PauseAllAgents),
+            "desktop-updates" => Some(Self::DesktopUpdates),
             "quit" => Some(Self::Quit),
             _ => None,
         }
@@ -48,7 +51,7 @@ pub struct TrayMenuItemSpec {
     pub enabled: bool,
 }
 
-pub fn tray_menu() -> [TrayMenuItemSpec; 5] {
+pub fn tray_menu() -> [TrayMenuItemSpec; 6] {
     [
         TrayMenuItemSpec {
             id: TrayMenuItemId::ShowOpenSui,
@@ -71,6 +74,11 @@ pub fn tray_menu() -> [TrayMenuItemSpec; 5] {
             enabled: true,
         },
         TrayMenuItemSpec {
+            id: TrayMenuItemId::DesktopUpdates,
+            label: "Desktop Updates…",
+            enabled: true,
+        },
+        TrayMenuItemSpec {
             id: TrayMenuItemId::Quit,
             label: "Quit",
             enabled: true,
@@ -84,6 +92,7 @@ pub enum TrayAction {
     ShowMainWindow,
     ToggleDeskPet,
     OpenNeedsYouInbox,
+    OpenDesktopUpdates,
     PauseAllAgents,
     QuitApplication,
 }
@@ -94,6 +103,7 @@ impl From<TrayMenuItemId> for TrayAction {
             TrayMenuItemId::ShowOpenSui => Self::ShowMainWindow,
             TrayMenuItemId::ToggleFloatingDeskPet => Self::ToggleDeskPet,
             TrayMenuItemId::NeedsYouInbox => Self::OpenNeedsYouInbox,
+            TrayMenuItemId::DesktopUpdates => Self::OpenDesktopUpdates,
             TrayMenuItemId::PauseAllAgents => Self::PauseAllAgents,
             TrayMenuItemId::Quit => Self::QuitApplication,
         }
@@ -106,6 +116,7 @@ pub enum TrayEffect {
     ShowMainWindow,
     ToggleDeskPetWindow,
     OpenNeedsYouInbox,
+    OpenDesktopUpdates,
     PauseAllAgents,
     QuitApplication,
 }
@@ -137,6 +148,11 @@ pub fn dispatch_tray_action(action: TrayAction, desk_pet_visible: bool) -> TrayD
         TrayAction::PauseAllAgents => TrayDispatch {
             action,
             effects: vec![TrayEffect::PauseAllAgents],
+            next_desk_pet_visible: None,
+        },
+        TrayAction::OpenDesktopUpdates => TrayDispatch {
+            action,
+            effects: vec![TrayEffect::ShowMainWindow, TrayEffect::OpenDesktopUpdates],
             next_desk_pet_visible: None,
         },
         TrayAction::QuitApplication => TrayDispatch {
@@ -226,6 +242,7 @@ mod tests {
                 "Toggle Floating Desk Pet",
                 "Needs You Inbox",
                 "Pause All Agents",
+                "Desktop Updates…",
                 "Quit",
             ]
         );
@@ -257,6 +274,16 @@ mod tests {
         assert_eq!(
             dispatch.effects,
             [TrayEffect::ShowMainWindow, TrayEffect::OpenNeedsYouInbox]
+        );
+        assert_eq!(dispatch.next_desk_pet_visible, None);
+    }
+
+    #[test]
+    fn updates_shortcut_only_opens_settings_in_the_main_window() {
+        let dispatch = dispatch_tray_action(TrayAction::OpenDesktopUpdates, true);
+        assert_eq!(
+            dispatch.effects,
+            [TrayEffect::ShowMainWindow, TrayEffect::OpenDesktopUpdates]
         );
         assert_eq!(dispatch.next_desk_pet_visible, None);
     }

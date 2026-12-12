@@ -46,6 +46,11 @@ case ${INCLUDE_DESKTOP:-false} in
     false) ;;
     *) fail 'INCLUDE_DESKTOP must be exactly true or false when set' ;;
 esac
+case ${INCLUDE_UPDATER:-false} in
+    true) validation_args+=(--include-updater) ;;
+    false) ;;
+    *) fail 'INCLUDE_UPDATER must be exactly true or false when set' ;;
+esac
 python3 scripts/release/validate_release_assets.py "${validation_args[@]}"
 
 while IFS= read -r asset_name; do

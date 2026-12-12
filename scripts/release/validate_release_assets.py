@@ -8,9 +8,15 @@ import hashlib
 import pathlib
 import re
 import stat
+import subprocess
 import sys
 import tarfile
 import zipfile
+
+if __package__:
+    from . import desktop_updater
+else:
+    import desktop_updater
 
 CLI_TARGETS = [
     "x86_64-unknown-linux-gnu",
@@ -146,6 +152,7 @@ def validate(
     version: str,
     include_desktop: bool,
     write_manifest: bool,
+    include_updater: bool = False,
 ) -> tuple[list[str], list[str]]:
     errors: list[str] = []
     try:
@@ -156,15 +163,31 @@ def validate(
     if not root.is_dir():
         return expected, [f"release asset directory does not exist: {root}"]
 
+    updater_assets: list[str] = []
+    if include_updater:
+        if not include_desktop:
+            return expected, ["updater assets require desktop installers"]
+        updater_assets = desktop_updater.extra_assets(version)
+        expected.extend(updater_assets)
+        try:
+            desktop_updater.validate_feed(root, version)
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            errors.append(f"updater validation failed: {error}")
+
     actual_digests: dict[str, str] = {}
     for name in expected:
         path = root / name
-        if not path.is_file():
+        if not path.is_file() or path.is_symlink():
             errors.append(f"missing release asset: {name}")
             continue
         try:
-            asset_error = validate_asset(path)
-        except (OSError, tarfile.TarError, zipfile.BadZipFile) as error:
+            if name in updater_assets:
+                if name.endswith(".app.tar.gz"):
+                    desktop_updater.validate_app(path, version)
+                asset_error = None  # Feed and detached signatures checked together above.
+            else:
+                asset_error = validate_asset(path)
+        except (OSError, ValueError, tarfile.TarError, zipfile.BadZipFile) as error:
             asset_error = f"could not inspect {name}: {error}"
         if asset_error:
             errors.append(asset_error)
@@ -181,7 +204,9 @@ def validate(
 
     expected_digests = {name: actual_digests[name] for name in expected if name in actual_digests}
     manifest_path = root / MANIFEST_NAME
-    if manifest_path.exists():
+    if manifest_path.is_symlink():
+        errors.append(f"{MANIFEST_NAME} must not be a symlink")
+    elif manifest_path.exists():
         manifest_entries, manifest_errors = read_manifest(manifest_path)
         errors.extend(manifest_errors)
         if manifest_entries != expected_digests:
@@ -220,11 +245,14 @@ def main() -> int:
     parser.add_argument("--assets-dir", required=True, type=pathlib.Path)
     parser.add_argument("--version", required=True)
     parser.add_argument("--include-desktop", action="store_true")
+    parser.add_argument("--include-updater", action="store_true")
     parser.add_argument("--write-manifest", action="store_true")
     parser.add_argument("--write-asset-list", type=pathlib.Path)
     args = parser.parse_args()
 
-    expected, errors = validate(args.assets_dir, args.version, args.include_desktop, args.write_manifest)
+    expected, errors = validate(
+        args.assets_dir, args.version, args.include_desktop, args.write_manifest, args.include_updater
+    )
     if errors:
         for error in errors:
             print(f"error: {error}", file=sys.stderr)
