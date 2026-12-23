@@ -143,7 +143,10 @@ impl IdempotencyStore {
     }
 
     fn claim(&self, key: &str) -> IdempotencyClaim {
-        let mut guard = self.maps.lock().expect("idempotency lock");
+        let mut guard = self
+            .maps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let now = std::time::Instant::now();
         if let Some(done_tx) = guard.in_flight.get(key) {
             return IdempotencyClaim::Wait(done_tx.subscribe());
@@ -176,7 +179,10 @@ impl IdempotencyStore {
         expected_tx: &Arc<tokio::sync::watch::Sender<bool>>,
         entry: CompletedIdempotency,
     ) {
-        let mut guard = self.maps.lock().expect("idempotency lock");
+        let mut guard = self
+            .maps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // Ownership check: only the active in-flight holder can transition this key to completed.
         let matches_owner = matches!(
             guard.in_flight.get(key),
@@ -192,7 +198,10 @@ impl IdempotencyStore {
     }
 
     fn abort(&self, key: &str, expected_tx: &Arc<tokio::sync::watch::Sender<bool>>) {
-        let mut guard = self.maps.lock().expect("idempotency lock");
+        let mut guard = self
+            .maps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let matches_owner = matches!(
             guard.in_flight.get(key),
             Some(done_tx) if Arc::ptr_eq(done_tx, expected_tx)
@@ -212,8 +221,14 @@ pub struct AllowedHosts {
 impl PartialEq for AllowedHosts {
     fn eq(&self, other: &Self) -> bool {
         self.entries == other.entries
-            && *self.dynamic_entries.read().expect("allowed hosts lock")
-                == *other.dynamic_entries.read().expect("allowed hosts lock")
+            && *self
+                .dynamic_entries
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                == *other
+                    .dynamic_entries
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -269,7 +284,7 @@ impl AllowedHosts {
             && self
                 .dynamic_entries
                 .read()
-                .expect("allowed hosts lock")
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .is_empty()
     }
 
@@ -279,7 +294,7 @@ impl AllowedHosts {
             .chain(
                 self.dynamic_entries
                     .read()
-                    .expect("allowed hosts lock")
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .iter(),
             )
             .map(AllowedHost::canonical)
@@ -313,7 +328,7 @@ impl AllowedHosts {
             .chain(
                 self.dynamic_entries
                     .read()
-                    .expect("allowed hosts lock")
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .iter(),
             )
             .any(|entry| entry.host == host && entry.port == port)
@@ -324,7 +339,10 @@ impl AllowedHosts {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let mut dynamic = self.dynamic_entries.write().expect("allowed hosts lock");
+        let mut dynamic = self
+            .dynamic_entries
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         for value in values {
             let entry = parse_allowed_host_entry(value.as_ref())?;
             if !self.entries.contains(&entry) && !dynamic.contains(&entry) {
@@ -480,10 +498,81 @@ fn split_host_port(value: &str) -> Option<(String, Option<u16>)> {
 struct ContractErrorResponse;
 
 #[derive(Clone)]
+struct IngressRateLimiter {
+    buckets: Arc<std::sync::Mutex<std::collections::HashMap<String, std::collections::VecDeque<std::time::Instant>>>>,
+    window: Duration,
+    max_requests: usize,
+}
+
+impl Default for IngressRateLimiter {
+    fn default() -> Self {
+        Self::new(Duration::from_secs(60), 60)
+    }
+}
+
+impl IngressRateLimiter {
+    fn new(window: Duration, max_requests: usize) -> Self {
+        Self {
+            buckets: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            window,
+            max_requests,
+        }
+    }
+
+    fn check(&self, key: &str) -> Result<(), u64> {
+        const MAX_BUCKETS: usize = 256;
+        let now = std::time::Instant::now();
+        let mut buckets = self
+            .buckets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !buckets.contains_key(key) && buckets.len() >= MAX_BUCKETS {
+            buckets.retain(|_, q| {
+                while q.front().is_some_and(|t| now.duration_since(*t) >= self.window) {
+                    q.pop_front();
+                }
+                !q.is_empty()
+            });
+            if buckets.len() >= MAX_BUCKETS {
+                if let Some(evict) = buckets
+                    .iter()
+                    .min_by_key(|(_, q)| q.back().copied())
+                    .map(|(k, _)| k.clone())
+                {
+                    buckets.remove(&evict);
+                }
+            }
+        }
+        let queue = buckets.entry(key.to_string()).or_default();
+        while queue
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= self.window)
+        {
+            queue.pop_front();
+        }
+        if queue.len() >= self.max_requests {
+            let retry_after = queue
+                .front()
+                .map(|oldest| {
+                    self.window
+                        .saturating_sub(now.duration_since(*oldest))
+                        .as_secs()
+                        .max(1)
+                })
+                .unwrap_or(1);
+            return Err(retry_after);
+        }
+        queue.push_back(now);
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
 pub struct AppState {
     pub engine: Arc<OrchestratorEngine>,
     pub mcp: McpServer,
     idempotency: IdempotencyStore,
+    rate_limiter: IngressRateLimiter,
     allowed_hosts: AllowedHosts,
     access: remote_access::AccessHandle,
     /// Random UUID minted once when this router is built — in practice once per daemon
@@ -493,6 +582,7 @@ pub struct AppState {
 }
 
 pub const BOOT_ID_HEADER: &str = "x-opensui-boot-id";
+pub const REQUEST_ID_HEADER: &str = "x-request-id";
 
 fn new_boot_id() -> String {
     uuid::Uuid::new_v4().to_string()
@@ -871,6 +961,7 @@ pub fn build_router_with_access(
         engine,
         mcp,
         idempotency: IdempotencyStore::default(),
+        rate_limiter: IngressRateLimiter::default(),
         allowed_hosts,
         access,
         boot_id: new_boot_id(),
@@ -879,6 +970,8 @@ pub fn build_router_with_access(
     let mut router = Router::new()
         .merge(applications::routes())
         .route("/health", get(health))
+        .route("/health/live", get(health_live))
+        .route("/health/ready", get(health_ready))
         .route("/api/auth/adoption-proof", post(auth_adoption_proof))
         .route("/api/auth/sign-in", post(redeem_sign_in))
         .route("/api/auth/sign-in-links", post(mint_sign_in_links))
@@ -1178,6 +1271,7 @@ pub fn build_router_with_access(
     // replay) therefore still pass back out through the boot-id layer and get stamped — even a
     // rejection from a replacement daemon is world evidence the client must be able to see.
     router
+        .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             loopback_security_middleware,
@@ -1207,18 +1301,31 @@ fn is_exact_line_webhook_path(path: &str) -> bool {
         .is_some_and(|channel_id| !channel_id.is_empty() && !channel_id.contains('/'))
 }
 
-/// Stamps the daemon boot id on every response, including security-middleware rejections:
-/// even a 401 from a replacement daemon is proof the world changed underneath the client.
+/// Stamps the daemon boot id, a unique request id, and baseline HTTP security headers
+/// on every response, including security-middleware rejections.
 async fn boot_id_middleware(
     State(state): State<AppState>,
     req: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
+    let request_id = uuid::Uuid::new_v4().to_string();
     let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
     if let Ok(val) = state.boot_id.parse() {
-        resp.headers_mut()
-            .insert(axum::http::HeaderName::from_static(BOOT_ID_HEADER), val);
+        headers.insert(axum::http::HeaderName::from_static(BOOT_ID_HEADER), val);
     }
+    if let Ok(val) = request_id.parse() {
+        headers.insert(axum::http::HeaderName::from_static(REQUEST_ID_HEADER), val);
+    }
+    headers
+        .entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert_with(|| header::HeaderValue::from_static("nosniff"));
+    headers
+        .entry(header::X_FRAME_OPTIONS)
+        .or_insert_with(|| header::HeaderValue::from_static("DENY"));
+    headers
+        .entry(header::REFERRER_POLICY)
+        .or_insert_with(|| header::HeaderValue::from_static("no-referrer"));
     resp
 }
 
@@ -1274,13 +1381,19 @@ async fn loopback_security_middleware_inner(
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let tauri_origin = origin.as_deref().filter(|o| is_tauri_origin(o));
+    let tauri_origin = origin.as_deref().filter(|o| is_shell_cors_origin(o));
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.ip().to_string());
 
     let origin_sensitive = path.starts_with("/api/")
         || path == "/ws"
         || path == "/mcp"
         || path.starts_with("/routines/")
-        || path == "/health";
+        || path == "/health"
+        || path == "/health/live"
+        || path == "/health/ready";
     if origin_sensitive {
         if let Some(orig) = origin.as_deref() {
             if !valid_origin(orig, &state.allowed_hosts) {
@@ -1292,6 +1405,22 @@ async fn loopback_security_middleware_inner(
                 Some(orig) => tauri_preflight_response(orig),
                 None => json_error(StatusCode::FORBIDDEN, "forbidden_origin"),
             };
+        }
+    }
+
+    // Per-client / per-channel sliding-window rate limiting on unauthenticated public ingress routes (OWASP A07 / API4).
+    if let Some(rate_bucket) = rate_limit_bucket(&method, &path, peer_ip.as_deref()) {
+        if let Err(retry_after) = state.rate_limiter.check(&rate_bucket) {
+            let mut resp = json_error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_exceeded");
+            if let Ok(val) = retry_after.to_string().parse() {
+                resp.headers_mut().insert(header::RETRY_AFTER, val);
+            }
+            if origin_sensitive {
+                if let Some(orig) = tauri_origin {
+                    attach_tauri_cors_headers(&mut resp, orig);
+                }
+            }
+            return resp;
         }
     }
 
@@ -1642,6 +1771,35 @@ fn valid_loopback_host(host: Option<&str>) -> bool {
     matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]")
 }
 
+fn rate_limit_bucket(method: &Method, path: &str, peer_ip: Option<&str>) -> Option<String> {
+    if *method != Method::POST {
+        return None;
+    }
+    let client = peer_ip.unwrap_or("local");
+    match path {
+        "/api/auth/sign-in" => Some(format!("auth:sign-in:{client}")),
+        "/api/auth/adoption-proof" => Some(format!("auth:adoption-proof:{client}")),
+        _ if is_exact_line_webhook_path(path) => {
+            let channel = path.strip_prefix("/webhooks/line/").unwrap_or("unknown");
+            Some(format!("webhook:line:{channel}:{client}"))
+        }
+        _ if path.starts_with("/api/forge/webhooks/") => {
+            let suffix = path.strip_prefix("/api/forge/webhooks/").unwrap_or("unknown");
+            Some(format!("webhook:forge:{suffix}:{client}"))
+        }
+        _ => None,
+    }
+}
+
+/// Origins permitted to receive non-credentialed native-shell CORS preflight headers.
+/// Covers Tauri desktop (`tauri://localhost`, `http(s)://tauri.localhost`) and
+/// official Capacitor iOS (`capacitor://localhost`) and Android (`https://localhost`) shells.
+/// Cookie-authenticated WebSocket upgrades remain gated by `is_tauri_origin` in
+/// `valid_ws_cookie_origin` so third-party Capacitor apps cannot hijack cookie `/ws`.
+fn is_shell_cors_origin(origin: &str) -> bool {
+    is_tauri_origin(origin) || matches!(origin, "capacitor://localhost" | "https://localhost")
+}
+
 fn is_tauri_origin(origin: &str) -> bool {
     matches!(
         origin,
@@ -1658,7 +1816,7 @@ fn attach_tauri_cors_headers(resp: &mut Response, origin: &str) {
         .insert(header::VARY, header::HeaderValue::from_static("Origin"));
     resp.headers_mut().insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        header::HeaderValue::from_static(BOOT_ID_HEADER),
+        header::HeaderValue::from_static("x-opensui-boot-id, x-request-id"),
     );
 }
 
@@ -1703,7 +1861,7 @@ fn split_origin(origin: &str) -> Option<(&'static str, &str)> {
 }
 
 fn valid_origin(origin: &str, allowed_hosts: &AllowedHosts) -> bool {
-    if is_tauri_origin(origin) {
+    if is_shell_cors_origin(origin) {
         return true;
     }
     let Some((scheme, hostport)) = split_origin(origin) else {
@@ -2135,6 +2293,35 @@ async fn health() -> impl IntoResponse {
     }))
 }
 
+async fn health_live() -> impl IntoResponse {
+    Json(json!({
+        "status": "live",
+        "service": "opensui-server",
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+async fn health_ready(State(state): State<AppState>) -> Response {
+    match state.engine.db().ping().await {
+        Ok(()) => Json(json!({
+            "status": "ready",
+            "service": "opensui-server",
+            "version": env!("CARGO_PKG_VERSION"),
+            "database": "ok",
+        }))
+        .into_response(),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "status": "not_ready",
+                "service": "opensui-server",
+                "database": "unavailable",
+            })),
+        )
+            .into_response(),
+    }
+}
+
 async fn list_providers(State(state): State<AppState>) -> impl IntoResponse {
     Json(state.engine.providers().list_capabilities())
 }
@@ -2165,7 +2352,7 @@ async fn create_agent(
         .engine
         .create_agent(req)
         .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        .map_err(|e| api_err(&state, e))?;
     Ok((StatusCode::CREATED, Json(agent)))
 }
 
@@ -2194,7 +2381,7 @@ async fn list_threads(
         .db()
         .list_threads(None)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(|e| api_err(&state, e))?;
     Ok(Json(threads))
 }
 
@@ -2322,7 +2509,7 @@ async fn compact_thread(
         .engine
         .compact_thread(&thread_id)
         .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        .map_err(|e| api_err(&state, e))?;
     Ok(Json(json!({
         "estimated_tokens": bundle.estimated_tokens,
         "included_messages": bundle.included_messages,
@@ -2339,7 +2526,7 @@ async fn delegate_task(
         .engine
         .spawn_delegated_task(&thread_id, req)
         .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        .map_err(|e| api_err(&state, e))?;
     Ok((StatusCode::CREATED, Json(task)))
 }
 
@@ -2352,7 +2539,7 @@ async fn list_delegations(
         .db()
         .list_child_delegations(&thread_id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(|e| api_err(&state, e))?;
     Ok(Json(tasks))
 }
 
@@ -2365,7 +2552,7 @@ async fn list_checkpoints(
         .db()
         .list_checkpoints(&thread_id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(|e| api_err(&state, e))?;
     Ok(Json(cps))
 }
 
@@ -2377,7 +2564,7 @@ async fn list_attention(
         .db()
         .list_open_attention_items()
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(|e| api_err(&state, e))?;
     Ok(Json(items))
 }
 
@@ -5078,6 +5265,7 @@ mod idempotency_tests {
             engine,
             mcp,
             idempotency: IdempotencyStore::default(),
+            rate_limiter: IngressRateLimiter::default(),
             allowed_hosts: AllowedHosts::default(),
             access: remote_access::AccessHandle::detached(),
 
@@ -5292,6 +5480,7 @@ mod pairing_attention_tests {
             engine,
             mcp,
             idempotency: IdempotencyStore::default(),
+            rate_limiter: IngressRateLimiter::default(),
             allowed_hosts: AllowedHosts::default(),
             access: remote_access::AccessHandle::detached(),
 
@@ -5363,6 +5552,7 @@ mod pairing_attention_tests {
             engine,
             mcp,
             idempotency: IdempotencyStore::default(),
+            rate_limiter: IngressRateLimiter::default(),
             allowed_hosts: AllowedHosts::default(),
             access: remote_access::AccessHandle::detached(),
 
@@ -5482,6 +5672,7 @@ mod pairing_attention_tests {
             engine,
             mcp,
             idempotency: IdempotencyStore::default(),
+            rate_limiter: IngressRateLimiter::default(),
             allowed_hosts: AllowedHosts::default(),
             access: remote_access::AccessHandle::detached(),
 

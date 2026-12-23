@@ -125,7 +125,11 @@ impl AccessHandle {
     pub fn remote_access_status(&self) -> RemoteAccessStatus {
         RemoteAccessStatus {
             local_url: self.local_url(),
-            tailscale: self.tailscale.read().expect("remote access lock").clone(),
+            tailscale: self
+                .tailscale
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
         }
     }
 
@@ -134,12 +138,15 @@ impl AccessHandle {
             let mut seen = self
                 .tailscale_probe_seen
                 .lock()
-                .expect("tailscale probe lock");
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let first = !*seen;
             *seen = true;
             first
         };
-        let mut guard = self.tailscale.write().expect("remote access lock");
+        let mut guard = self
+            .tailscale
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if first_probe {
             match (&next.state, &next.url) {
                 (TailscaleState::Ready, Some(url)) => {
