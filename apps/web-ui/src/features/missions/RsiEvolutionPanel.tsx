@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   Award,
   CheckCircle2,
@@ -524,27 +524,54 @@ function GoalContractForm({
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     if (!canSubmit) return;
+
+    const trimmedTarget = targetScore.trim();
+    const targetNum = trimmedTarget === '' ? null : Number(trimmedTarget);
+    if (targetNum !== null && !Number.isFinite(targetNum)) {
+      setError('Target score must be a finite number.');
+      return;
+    }
+    const parsedParallel = Number(parallelCandidates);
+    if (!Number.isInteger(parsedParallel) || parsedParallel < 1 || parsedParallel > 16) {
+      setError('Parallel candidates must be an integer between 1 and 16.');
+      return;
+    }
+    const parsedMaxGens = Number(maxGenerations);
+    if (!Number.isInteger(parsedMaxGens) || parsedMaxGens < 1 || parsedMaxGens > 1000) {
+      setError('Max generations must be an integer between 1 and 1000.');
+      return;
+    }
+    const parsedBudget = Number(budgetUsd);
+    if (!Number.isFinite(parsedBudget) || parsedBudget <= 0) {
+      setError('Budget (USD) must be a finite number greater than 0.');
+      return;
+    }
+    const parsedPatience = Number(plateauPatience);
+    if (!Number.isInteger(parsedPatience) || parsedPatience < 1 || parsedPatience > 100) {
+      setError('Plateau patience must be an integer between 1 and 100.');
+      return;
+    }
+
     setBusy(true);
     setError(null);
     try {
-      const targetNum = targetScore.trim() === '' ? null : Number(targetScore);
       const created = await api.createRsiGoal({
         title: title.trim() || undefined,
         repo_path: repoPath.trim(),
         objective_md: objective.trim(),
         metric_name: metricName.trim(),
         metric_direction: direction,
-        target_score: targetNum !== null && Number.isFinite(targetNum) ? targetNum : null,
+        target_score: targetNum,
         evaluator_command: evaluatorCommand.trim(),
         evaluator_paths: parsedEvalPaths,
         hard_invariants: hardInvariants
           .split('\n')
           .map((s) => s.trim())
           .filter(Boolean),
-        parallel_candidates: Number(parallelCandidates) || 2,
-        max_generations: Number(maxGenerations) || 10,
-        max_budget_usd: Number(budgetUsd) || 10,
-        plateau_patience: Number(plateauPatience) || 3,
+        parallel_candidates: parsedParallel,
+        max_generations: parsedMaxGens,
+        max_budget_usd: parsedBudget,
+        plateau_patience: parsedPatience,
       });
       setTitle('');
       setObjective('');
@@ -672,30 +699,51 @@ export function RsiEvolutionPanel() {
   const [loading, setLoading] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const requestSeqRef = useRef(0);
+  const mountedRef = useRef(true);
 
-  const loadArchive = useCallback(async (goalId: string) => {
-    const snap = await api.getRsiArchive(goalId);
-    setArchive(snap);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const loadArchive = useCallback(async (goalId: string, seqOverride?: number) => {
+    const seq = seqOverride ?? ++requestSeqRef.current;
+    try {
+      const snap = await api.getRsiArchive(goalId);
+      if (!mountedRef.current || seq !== requestSeqRef.current) return;
+      setArchive(snap);
+    } catch (err) {
+      if (!mountedRef.current || seq !== requestSeqRef.current) return;
+      setError(err instanceof Error ? err.message : 'Unable to load RSI goal archive');
+    }
   }, []);
 
   const refreshLive = useCallback(async (preferGoalId?: string) => {
     if (!isLive) return;
+    const seq = ++requestSeqRef.current;
     setLoading(true);
     setError(null);
     try {
       const list = await api.listRsiGoals();
+      if (!mountedRef.current || seq !== requestSeqRef.current) return;
       setGoals(list);
       const nextId = preferGoalId ?? (selectedGoalId && list.some((g) => g.id === selectedGoalId) ? selectedGoalId : list[0]?.id ?? null);
       setSelectedGoalId(nextId);
       if (nextId) {
-        await loadArchive(nextId);
+        await loadArchive(nextId, seq);
       } else {
         setArchive(null);
       }
     } catch (err) {
+      if (!mountedRef.current || seq !== requestSeqRef.current) return;
       setError(err instanceof Error ? err.message : 'Unable to load RSI evolution state');
     } finally {
-      setLoading(false);
+      if (mountedRef.current && seq === requestSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [isLive, loadArchive, selectedGoalId]);
 
@@ -751,6 +799,7 @@ export function RsiEvolutionPanel() {
               onChange={(e) => {
                 const id = e.target.value;
                 setSelectedGoalId(id);
+                setError(null);
                 if (isLive && id) void loadArchive(id);
               }}
               className="field h-8 py-0 text-xs"
@@ -922,6 +971,8 @@ export function RsiEvolutionPanel() {
                 {candidates.map((cand) => {
                   const parentScore = cand.parent_candidate_id ? scoreById.get(cand.parent_candidate_id) : undefined;
                   const delta = cand.metric_score !== null && parentScore !== undefined ? cand.metric_score - parentScore : null;
+                  const improved = delta !== null && (activeGoal.metric_direction === 'MAXIMIZE' ? delta > 0 : delta < 0);
+                  const deltaClass = delta === 0 ? 'text-ink-3' : improved ? 'text-good' : 'text-warn';
                   const canPromote = cand.status === 'KEPT' && cand.tcb_intact && cand.invariants_passed;
                   return (
                     <li key={cand.id} className="grid gap-2 px-4 py-3 md:grid-cols-[minmax(0,1fr)_auto] md:items-center">
@@ -957,8 +1008,8 @@ export function RsiEvolutionPanel() {
                         <div className="text-right font-mono tabular-nums">
                           <div className="text-sm font-semibold text-ink">{fmtScore(cand.metric_score)}</div>
                           {delta !== null && (
-                            <div className={cx('text-[11px]', delta >= 0 ? 'text-good' : 'text-warn')}>
-                              {delta >= 0 ? '+' : ''}{fmtScore(delta)}
+                            <div className={cx('text-[11px]', deltaClass)}>
+                              {delta > 0 ? '+' : ''}{fmtScore(delta)}
                             </div>
                           )}
                         </div>

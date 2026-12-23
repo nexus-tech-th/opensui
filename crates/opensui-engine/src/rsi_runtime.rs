@@ -8,7 +8,7 @@ use opensui_index::{
 };
 use opensui_missions::{
     compute_meta_loop_proposals, compute_pinned_hashes, compute_provider_efficiency, new_id,
-    normalize_tcb_prefixes, parse_metric_score, rsi_short_id, select_next_generation_plan,
+    parse_metric_score, rsi_short_id, select_next_generation_plan, validate_tcb_prefixes,
     verify_tcb_integrity, CandidateEvaluationCommit, CreateRsiGoalInput, EvaluationCommitResult,
     MetricDirection, MissionError, RecordRsiCandidateInput, RsiArchiveSnapshot, RsiCandidate,
     RsiCandidateStrategy, RsiGoal, RsiGoalStatus, RsiMetaUpgrade, RsiMetaUpgradeStatus,
@@ -80,6 +80,7 @@ fn default_meta_loop_interval() -> u32 {
 /// Caller-supplied metadata for registering an RSI candidate. Score/invariant/TCB fields
 /// are strictly excluded so LLMs can never self-report verified results.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RegisterRsiCandidateParams {
     #[serde(default)]
     pub candidate_id: Option<String>,
@@ -143,6 +144,28 @@ struct SubprocessRun {
     redacted_stderr: String,
 }
 
+/// Strictly parses an optional `cost_usd` JSON field. Absent or `null` defaults to `0.0`;
+/// strings, booleans, negative numbers, `NaN`, and `Infinity` are rejected.
+pub fn parse_optional_cost_usd(value: Option<&Value>) -> EngineResult<f64> {
+    match value {
+        None | Some(Value::Null) => Ok(0.0),
+        Some(Value::Number(num)) => {
+            let parsed = num.as_f64().ok_or_else(|| {
+                EngineError::InvalidState("cost_usd must be a finite non-negative number".into())
+            })?;
+            if !parsed.is_finite() || parsed < 0.0 {
+                return Err(EngineError::InvalidState(
+                    "cost_usd must be a finite non-negative number".into(),
+                ));
+            }
+            Ok(parsed)
+        }
+        Some(_) => Err(EngineError::InvalidState(
+            "cost_usd must be a finite non-negative number".into(),
+        )),
+    }
+}
+
 /// Rejects any attempt by an LLM or untrusted API payload to self-report or forge evaluation truth.
 pub fn reject_forged_evaluation_fields(body: &Value) -> EngineResult<()> {
     let Some(obj) = body.as_object() else {
@@ -182,38 +205,133 @@ fn canonical_existing_repo(raw: &str) -> EngineResult<PathBuf> {
     Ok(canonical)
 }
 
-fn authorize_eval_dir(
-    repo_root: &Path,
-    worktrees_dir: &Path,
-    override_dir: Option<&str>,
-) -> EngineResult<PathBuf> {
-    let Some(raw) = override_dir.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(repo_root.to_path_buf());
+async fn git_common_dir(dir: &Path) -> Option<PathBuf> {
+    let raw = git_output_strict(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .await
+        .ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        dir.join(p)
     };
-    let path = Path::new(raw);
-    if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(EngineError::PermissionDenied(
-            "worktree_path may not contain parent-directory traversal".into(),
-        ));
+    std::fs::canonicalize(abs).ok()
+}
+
+async fn git_show_toplevel(dir: &Path) -> Option<PathBuf> {
+    let raw = git_output_strict(dir, &["rev-parse", "--show-toplevel"])
+        .await
+        .ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
     }
-    let canonical = std::fs::canonicalize(path).map_err(|_| {
-        EngineError::InvalidState("worktree_path does not exist or cannot be canonicalized".into())
-    })?;
-    if !canonical.is_dir() {
-        return Err(EngineError::InvalidState(
-            "worktree_path must be a directory".into(),
-        ));
+    std::fs::canonicalize(trimmed).ok()
+}
+
+async fn authorize_eval_dir(
+    repo_root: &Path,
+    override_dir: Option<&str>,
+    expected_branch: Option<&str>,
+    expected_commit_sha: Option<&str>,
+) -> EngineResult<PathBuf> {
+    let repo_common = git_common_dir(repo_root).await;
+    let eval_dir = match override_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        None => repo_root.to_path_buf(),
+        Some(raw) => {
+            let path = Path::new(raw);
+            if path.components().any(|c| matches!(c, Component::ParentDir)) {
+                return Err(EngineError::PermissionDenied(
+                    "worktree_path may not contain parent-directory traversal".into(),
+                ));
+            }
+            let canonical = std::fs::canonicalize(path).map_err(|_| {
+                EngineError::InvalidState(
+                    "worktree_path does not exist or cannot be canonicalized".into(),
+                )
+            })?;
+            if !canonical.is_dir() {
+                return Err(EngineError::InvalidState(
+                    "worktree_path must be a directory".into(),
+                ));
+            }
+            if canonical == repo_root {
+                canonical
+            } else {
+                let Some(repo_common_dir) = repo_common.as_ref() else {
+                    return Err(EngineError::PermissionDenied(
+                        "non-git RSI goals only permit evaluating the canonical repo_path".into(),
+                    ));
+                };
+                // Must be the root of a real git worktree belonging to `repo_root`
+                // (never a subdirectory like `repo_root/sub` and never another repo's worktree).
+                let Some(toplevel) = git_show_toplevel(&canonical).await else {
+                    return Err(EngineError::PermissionDenied(
+                        "worktree_path is not a valid git worktree".into(),
+                    ));
+                };
+                if toplevel != canonical {
+                    return Err(EngineError::PermissionDenied(
+                        "worktree_path must point to the git worktree root, not a subdirectory"
+                            .into(),
+                    ));
+                }
+                let Some(eval_common_dir) = git_common_dir(&canonical).await else {
+                    return Err(EngineError::PermissionDenied(
+                        "cannot verify git common dir for worktree_path".into(),
+                    ));
+                };
+                if &eval_common_dir != repo_common_dir {
+                    return Err(EngineError::PermissionDenied(
+                        "worktree_path belongs to a different git repository".into(),
+                    ));
+                }
+                canonical
+            }
+        }
+    };
+
+    // Verify recorded candidate branch/commit match the actual checkout when specified.
+    if let Some(branch) = expected_branch.map(str::trim).filter(|s| !s.is_empty()) {
+        let actual = git_output_strict(&eval_dir, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .await
+            .map_err(|e| {
+                EngineError::PermissionDenied(format!(
+                    "failed to verify worktree branch against '{branch}': {e}"
+                ))
+            })?;
+        if actual.trim() != branch {
+            return Err(EngineError::PermissionDenied(format!(
+                "worktree branch '{}' does not match registered candidate branch '{branch}'",
+                actual.trim()
+            )));
+        }
     }
-    let in_repo = canonical.starts_with(repo_root);
-    let in_worktrees = std::fs::canonicalize(worktrees_dir)
-        .ok()
-        .is_some_and(|wt| canonical.starts_with(wt));
-    if !in_repo && !in_worktrees {
-        return Err(EngineError::PermissionDenied(
-            "worktree_path escapes authorized repository and worktree roots".into(),
-        ));
+    if let Some(sha) = expected_commit_sha.map(str::trim).filter(|s| !s.is_empty()) {
+        let actual = git_output_strict(&eval_dir, &["rev-parse", "HEAD"])
+            .await
+            .map_err(|e| {
+                EngineError::PermissionDenied(format!(
+                    "failed to verify HEAD commit against '{sha}': {e}"
+                ))
+            })?;
+        let actual = actual.trim();
+        let matches = actual.eq_ignore_ascii_case(sha)
+            || (sha.len() >= 7
+                && actual.len() >= sha.len()
+                && actual[..sha.len()].eq_ignore_ascii_case(sha));
+        if !matches {
+            return Err(EngineError::PermissionDenied(format!(
+                "worktree HEAD '{actual}' does not match registered candidate commit '{sha}'"
+            )));
+        }
     }
-    Ok(canonical)
+
+    Ok(eval_dir)
 }
 
 fn truncate_utf8(bytes: &[u8], limit: usize) -> String {
@@ -277,57 +395,114 @@ async fn run_bounded_shell(
     }
 }
 
-async fn git_output(dir: &Path, args: &[&str]) -> Option<String> {
+async fn git_output_bytes_strict(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let out = tokio::time::timeout(
         Duration::from_secs(15),
         Command::new("git").current_dir(dir).args(args).output(),
     )
     .await
-    .ok()?
-    .ok()?;
+    .map_err(|_| format!("git {} timed out", args.join(" ")))?
+    .map_err(|e| format!("failed to spawn git {}: {e}", args.join(" ")))?;
     if !out.status.success() {
-        return None;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "git {} exited with {:?}: {}",
+            args.join(" "),
+            out.status.code(),
+            stderr.trim()
+        ));
     }
-    Some(String::from_utf8_lossy(&out.stdout).to_string())
+    Ok(out.stdout)
 }
 
-async fn collect_git_changed_files(repo_root: &Path, eval_dir: &Path) -> Vec<String> {
+async fn git_output_strict(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let bytes = git_output_bytes_strict(dir, args).await?;
+    Ok(String::from_utf8_lossy(&bytes).to_string())
+}
+
+fn parse_porcelain_z_paths(bytes: &[u8]) -> Vec<String> {
     let mut files = BTreeSet::new();
-    // 1. Uncommitted, staged, and untracked files in eval_dir.
-    if let Some(status) = git_output(eval_dir, &["status", "--porcelain", "-uall"]).await {
-        for line in status.lines() {
-            if line.len() < 4 {
-                continue;
-            }
-            let path_part = line[3..].trim();
-            // Handle rename lines `old -> new`.
-            if let Some((_, rhs)) = path_part.split_once(" -> ") {
-                files.insert(rhs.trim_matches('"').to_string());
-            } else {
-                files.insert(path_part.trim_matches('"').to_string());
-            }
+    let mut parts = bytes.split(|b| *b == 0);
+    while let Some(entry) = parts.next() {
+        if entry.len() < 4 {
+            continue;
         }
-    }
-    // 2. When evaluating an isolated worktree, also diff committed changes against repo_root HEAD.
-    if eval_dir != repo_root {
-        if let Some(base_sha) = git_output(repo_root, &["rev-parse", "HEAD"]).await {
-            let base_sha = base_sha.trim();
-            if !base_sha.is_empty() {
-                if let Some(diff) =
-                    git_output(eval_dir, &["diff", "--name-only", &format!("{base_sha}...HEAD")])
-                        .await
-                {
-                    for line in diff.lines() {
-                        let p = line.trim();
-                        if !p.is_empty() {
-                            files.insert(p.to_string());
-                        }
-                    }
+        let x = entry[0];
+        let y = entry[1];
+        // Porcelain v1 -z format: `XY <path>\0` (and for R/C: `XY <new>\0<old>\0`).
+        let first = String::from_utf8_lossy(&entry[3..]).to_string();
+        if !first.is_empty() {
+            files.insert(first);
+        }
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            if let Some(orig) = parts.next() {
+                let second = String::from_utf8_lossy(orig).to_string();
+                if !second.is_empty() {
+                    files.insert(second);
                 }
             }
         }
     }
     files.into_iter().collect()
+}
+
+fn parse_nul_paths(bytes: &[u8]) -> Vec<String> {
+    bytes
+        .split(|b| *b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).to_string())
+        .collect()
+}
+
+async fn collect_git_changed_files(
+    eval_dir: &Path,
+    base_commit_sha: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let mut files = BTreeSet::new();
+    let is_git = base_commit_sha.is_some() || git_common_dir(eval_dir).await.is_some();
+    if !is_git {
+        return Ok(Vec::new());
+    }
+
+    // 1. Uncommitted, staged, renamed/copied (both old & new paths), and untracked files.
+    let status_bytes = git_output_bytes_strict(
+        eval_dir,
+        &[
+            "-c",
+            "core.quotePath=false",
+            "status",
+            "--porcelain=v1",
+            "-uall",
+            "-z",
+        ],
+    )
+    .await?;
+    for p in parse_porcelain_z_paths(&status_bytes) {
+        files.insert(p);
+    }
+
+    // 2. Compare HEAD against the immutable pinned base_commit_sha (catches committed TCB edits
+    //    both inside isolated worktrees AND directly on repo_root!).
+    if let Some(base_sha) = base_commit_sha.map(str::trim).filter(|s| !s.is_empty()) {
+        let diff_bytes = git_output_bytes_strict(
+            eval_dir,
+            &[
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "--no-renames",
+                "--name-only",
+                "-z",
+                base_sha,
+                "HEAD",
+            ],
+        )
+        .await?;
+        for p in parse_nul_paths(&diff_bytes) {
+            files.insert(p);
+        }
+    }
+    Ok(files.into_iter().collect())
 }
 
 fn render_rsi_wiki_markdown(
@@ -393,7 +568,7 @@ fn render_rsi_wiki_markdown(
                 .as_deref()
                 .or(c.tcb_violation_detail.as_deref())
                 .unwrap_or(&c.hypothesis)
-                .replace('\n', " ")
+                .replace(['\r', '\n'], " ")
                 .replace('|', "\\|");
             let truncated: String = lesson.chars().take(180).collect();
             lines.push(format!(
@@ -417,7 +592,7 @@ fn render_rsi_wiki_markdown(
                 u.generation,
                 u.upgrade_kind.as_str(),
                 u.status.as_str(),
-                u.summary.replace('\n', " "),
+                u.summary.replace(['\r', '\n'], " "),
                 u.target_ref
             ));
         }
@@ -587,11 +762,17 @@ impl OrchestratorEngine {
             ));
         }
 
-        // Fail closed if any evaluator path is missing, traverses upward, or is a symlink.
+        // Fail closed if any evaluator path or frozen_tcb_paths entry is invalid or escaping.
         let evaluator_hashes =
             compute_pinned_hashes(&repo_root, &params.evaluator_paths).map_err(EngineError::Mission)?;
         let evaluator_paths: Vec<String> = evaluator_hashes.keys().cloned().collect();
-        let frozen_tcb_paths = normalize_tcb_prefixes(&params.frozen_tcb_paths);
+        let frozen_tcb_paths =
+            validate_tcb_prefixes(&params.frozen_tcb_paths).map_err(EngineError::Mission)?;
+        let base_commit_sha = git_output_strict(&repo_root, &["rev-parse", "HEAD"])
+            .await
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         let max_generations = params.max_generations.clamp(1, 1000);
         let parallel_candidates = params.parallel_candidates.clamp(1, 16);
@@ -600,13 +781,14 @@ impl OrchestratorEngine {
 
         let repo_path_str = repo_root.to_string_lossy().to_string();
         let safe_objective = self.redaction().redact_text(objective_md);
-        let title = params
+        let raw_title = params
             .title
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| format!("RSI: {metric_name}"));
+        let title = self.redaction().redact_text(&raw_title);
 
         let mission_summary = self
             .create_mission_with_config(
@@ -645,6 +827,7 @@ impl OrchestratorEngine {
                     mission_id: mission.id.clone(),
                     agent_id: mission.owner_agent_id.clone(),
                     repo_path: repo_path_str,
+                    base_commit_sha,
                     objective_md: safe_objective,
                     metric_name: self.redaction().redact_text(metric_name),
                     metric_direction: params.metric_direction,
@@ -764,8 +947,12 @@ impl OrchestratorEngine {
         }
 
         let (updated_goal, created) = repo
-            .advance_generation_and_create_slots(goal_id, &plan, Utc::now())
-            .await?;
+            .advance_generation_and_create_slots(goal_id, goal.current_generation, &plan, Utc::now())
+            .await
+            .map_err(|err| match err {
+                MissionError::InvalidTransition(msg) => EngineError::Conflict(msg),
+                other => EngineError::Mission(other),
+            })?;
         if let Ok(mission) = self.mission_repo.get_mission(&updated_goal.mission_id).await {
             self.broadcast_ws(WsServerEvent::MissionUpdated {
                 mission: serde_json::to_value(&mission)?,
@@ -861,9 +1048,31 @@ impl OrchestratorEngine {
         }
         let repo = self.rsi_repo();
         let goal = repo.get_goal(goal_id).await?;
+        if goal.status != RsiGoalStatus::Active {
+            return Err(EngineError::Conflict(format!(
+                "rsi goal {} is {} and cannot register candidates",
+                goal.id, goal.status
+            )));
+        }
+        let redact_opt = |v: Option<&str>| -> Option<String> {
+            v.map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| self.redaction().redact_text(s))
+        };
         let safe_hypothesis = self.redaction().redact_text(hypothesis);
+        let safe_provider = redact_opt(params.provider.as_deref());
+        let safe_model = redact_opt(params.model.as_deref());
+        let safe_task_id = redact_opt(params.delegated_task_id.as_deref());
+        let safe_branch = redact_opt(params.worktree_branch.as_deref());
+        let safe_sha = redact_opt(params.commit_sha.as_deref());
+        let safe_checkpoint = redact_opt(params.diff_checkpoint_ref.as_deref());
 
         if let Some(parent_id) = params.parent_candidate_id.as_deref() {
+            if params.candidate_id.as_deref() == Some(parent_id) {
+                return Err(EngineError::InvalidState(
+                    "candidate cannot be its own parent".into(),
+                ));
+            }
             let parent = repo.get_candidate(parent_id).await?;
             if parent.goal_id != goal.id {
                 return Err(EngineError::InvalidState(
@@ -879,13 +1088,13 @@ impl OrchestratorEngine {
                     "rsi candidate {existing_id} not found in goal {goal_id}"
                 )));
             }
-            if !existing.status.is_open() {
+            if !matches!(existing.status, opensui_missions::RsiCandidateStatus::Pending | opensui_missions::RsiCandidateStatus::Running) {
                 return Err(EngineError::Conflict(format!(
-                    "candidate {existing_id} is already finalized ({})",
+                    "candidate {existing_id} cannot be updated from status {}",
                     existing.status
                 )));
             }
-            sqlx::query(
+            let res = sqlx::query(
                 r#"UPDATE rsi_candidates
                    SET strategy = ?,
                        hypothesis = ?,
@@ -897,27 +1106,54 @@ impl OrchestratorEngine {
                        commit_sha = COALESCE(?, commit_sha),
                        diff_checkpoint_ref = COALESCE(?, diff_checkpoint_ref),
                        status = 'RUNNING'
-                   WHERE id = ? AND goal_id = ?"#,
+                   WHERE id = ? AND goal_id = ? AND status IN ('PENDING','RUNNING')
+                     AND EXISTS (SELECT 1 FROM rsi_goals g WHERE g.id = ? AND g.status = 'ACTIVE')"#,
             )
             .bind(params.strategy.as_str())
             .bind(&safe_hypothesis)
             .bind(&params.parent_candidate_id)
-            .bind(params.provider.as_deref())
-            .bind(params.model.as_deref())
-            .bind(params.delegated_task_id.as_deref())
-            .bind(params.worktree_branch.as_deref())
-            .bind(params.commit_sha.as_deref())
-            .bind(params.diff_checkpoint_ref.as_deref())
+            .bind(safe_provider.as_deref())
+            .bind(safe_model.as_deref())
+            .bind(safe_task_id.as_deref())
+            .bind(safe_branch.as_deref())
+            .bind(safe_sha.as_deref())
+            .bind(safe_checkpoint.as_deref())
             .bind(existing_id)
+            .bind(goal_id)
             .bind(goal_id)
             .execute(self.db().pool())
             .await?;
+            if res.rows_affected() != 1 {
+                return Err(EngineError::Conflict(format!(
+                    "candidate {existing_id} could not be updated (goal not ACTIVE or candidate state changed)"
+                )));
+            }
             return Ok(repo.get_candidate(existing_id).await?);
         }
 
         let generation = params
             .generation
             .unwrap_or_else(|| goal.current_generation.max(1));
+        if generation < goal.current_generation {
+            return Err(EngineError::Conflict(format!(
+                "cannot register a new candidate for older generation {generation} (current generation is {})",
+                goal.current_generation
+            )));
+        }
+        // Prevent re-opening an already-closed generation (which would distort stagnation tracking).
+        let existing_in_gen = repo.list_candidates_for_goal(goal_id).await?;
+        let gen_total = existing_in_gen.iter().filter(|c| c.generation == generation).count();
+        let gen_open = existing_in_gen
+            .iter()
+            .filter(|c| c.generation == generation && c.status.is_open())
+            .count();
+        if gen_total > 0 && gen_open == 0 {
+            return Err(EngineError::Conflict(format!(
+                "generation {generation} is already closed; advance to generation {} first",
+                generation + 1
+            )));
+        }
+
         let candidate = repo
             .insert_candidate(
                 &RecordRsiCandidateInput {
@@ -927,12 +1163,12 @@ impl OrchestratorEngine {
                     parent_candidate_id: params.parent_candidate_id,
                     strategy: params.strategy,
                     hypothesis: safe_hypothesis,
-                    provider: params.provider,
-                    model: params.model,
-                    delegated_task_id: params.delegated_task_id,
-                    worktree_branch: params.worktree_branch,
-                    commit_sha: params.commit_sha,
-                    diff_checkpoint_ref: params.diff_checkpoint_ref,
+                    provider: safe_provider,
+                    model: safe_model,
+                    delegated_task_id: safe_task_id,
+                    worktree_branch: safe_branch,
+                    commit_sha: safe_sha,
+                    diff_checkpoint_ref: safe_checkpoint,
                 },
                 Utc::now(),
             )
@@ -956,32 +1192,93 @@ impl OrchestratorEngine {
 
         let repo = self.rsi_repo();
         let goal = repo.get_goal(goal_id).await?;
+        if goal.status != RsiGoalStatus::Active {
+            return Err(EngineError::Conflict(format!(
+                "rsi goal {} is {} and cannot evaluate candidates",
+                goal.id, goal.status
+            )));
+        }
         let candidate = repo.get_candidate(candidate_id).await?;
         if candidate.goal_id != goal.id {
             return Err(EngineError::NotFound(format!(
                 "rsi candidate {candidate_id} not found in goal {goal_id}"
             )));
         }
-        if !candidate.status.is_open() {
+        if !matches!(
+            candidate.status,
+            opensui_missions::RsiCandidateStatus::Pending
+                | opensui_missions::RsiCandidateStatus::Running
+        ) {
             return Err(EngineError::Conflict(format!(
-                "rsi candidate {candidate_id} is already finalized ({})",
+                "rsi candidate {candidate_id} cannot be evaluated from status {}",
                 candidate.status
             )));
         }
 
         let repo_root = canonical_existing_repo(&goal.repo_path)?;
-        let eval_dir = authorize_eval_dir(&repo_root, self.worktrees_base_dir(), eval_dir_override)?;
+        let eval_dir = authorize_eval_dir(
+            &repo_root,
+            eval_dir_override,
+            candidate.worktree_branch.as_deref(),
+            candidate.commit_sha.as_deref(),
+        )
+        .await?;
 
         // Enter EVALUATING before launching subprocesses so concurrent calls conflict cleanly.
-        repo.mark_candidate_evaluating(candidate_id).await?;
+        repo.mark_candidate_evaluating(candidate_id)
+            .await
+            .map_err(|err| match err {
+                MissionError::InvalidTransition(msg) => EngineError::Conflict(msg),
+                other => EngineError::Mission(other),
+            })?;
+
+        let inner_res = self
+            .execute_and_commit_rsi_evaluation(
+                &goal,
+                &candidate,
+                &eval_dir,
+                changed_files_override,
+                cost_usd,
+            )
+            .await;
+        match inner_res {
+            Ok(resp) => Ok(resp),
+            Err(err) => {
+                let safe_err = self.redaction().redact_text(&err.to_string());
+                let _ = repo
+                    .fail_evaluating_candidate(candidate_id, goal_id, &safe_err, Utc::now())
+                    .await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn execute_and_commit_rsi_evaluation(
+        &self,
+        goal: &RsiGoal,
+        candidate: &RsiCandidate,
+        eval_dir: &Path,
+        changed_files_override: Option<Vec<String>>,
+        cost_usd: f64,
+    ) -> EngineResult<RsiEvaluateResponse> {
+        let goal_id = goal.id.as_str();
+        let candidate_id = candidate.id.as_str();
+        let repo = self.rsi_repo();
 
         // Always combine git-detected changed files with any caller-supplied list so an untrusted
-        // caller cannot hide TCB mutations by passing `changed_files: []`.
-        let mut combined_changed: BTreeSet<String> =
-            collect_git_changed_files(&repo_root, &eval_dir)
-                .await
-                .into_iter()
-                .collect();
+        // caller cannot hide TCB mutations by passing `changed_files: []`. Fail closed on git errors!
+        let mut git_failure_violations: Vec<String> = Vec::new();
+        let mut combined_changed: BTreeSet<String> = BTreeSet::new();
+        match collect_git_changed_files(eval_dir, goal.base_commit_sha.as_deref()).await {
+            Ok(list) => {
+                for f in list {
+                    combined_changed.insert(f);
+                }
+            }
+            Err(err) => {
+                git_failure_violations.push(format!("git diff/status verification failed closed: {err}"));
+            }
+        }
         if let Some(extra) = changed_files_override {
             for f in extra {
                 let trimmed = f.trim();
@@ -993,19 +1290,23 @@ impl OrchestratorEngine {
         let changed_list: Vec<String> = combined_changed.into_iter().collect();
 
         let timeout = Duration::from_secs(DEFAULT_EVAL_TIMEOUT_SECS);
-        let pre_tcb = verify_tcb_integrity(
-            &eval_dir,
+        let mut pre_tcb = verify_tcb_integrity(
+            eval_dir,
             &goal.evaluator_hashes,
             &goal.frozen_tcb_paths,
             &changed_list,
         );
+        if !git_failure_violations.is_empty() {
+            pre_tcb.intact = false;
+            pre_tcb.violations.extend(git_failure_violations.clone());
+        }
 
         let mut invariant_results = Vec::new();
         let mut invariants_passed = false;
         let mut evaluator_succeeded = false;
         let mut metric_score: Option<f64> = None;
         let mut evaluator_evidence_obj = json!({});
-        let final_tcb;
+        let mut final_tcb;
 
         if !pre_tcb.intact {
             // Fail closed BEFORE executing any potentially tampered evaluator or invariant script.
@@ -1019,7 +1320,7 @@ impl OrchestratorEngine {
             // Run hard invariants outside any SQLite transaction.
             let mut all_inv_ok = true;
             for inv_cmd in &goal.hard_invariants {
-                let run = run_bounded_shell(&eval_dir, inv_cmd, timeout, self.redaction()).await;
+                let run = run_bounded_shell(eval_dir, inv_cmd, timeout, self.redaction()).await;
                 if !run.passed {
                     all_inv_ok = false;
                 }
@@ -1039,7 +1340,7 @@ impl OrchestratorEngine {
 
             // Run pinned evaluator command outside any SQLite transaction.
             let eval_run =
-                run_bounded_shell(&eval_dir, &goal.evaluator_command, timeout, self.redaction())
+                run_bounded_shell(eval_dir, &goal.evaluator_command, timeout, self.redaction())
                     .await;
             evaluator_succeeded = eval_run.passed;
             if eval_run.passed {
@@ -1048,16 +1349,28 @@ impl OrchestratorEngine {
 
             // Re-verify TCB integrity AFTER running commands to catch self-modifying evaluators.
             let mut post_changed: BTreeSet<String> = changed_list.iter().cloned().collect();
-            for f in collect_git_changed_files(&repo_root, &eval_dir).await {
-                post_changed.insert(f);
+            let mut post_git_errors = Vec::new();
+            match collect_git_changed_files(eval_dir, goal.base_commit_sha.as_deref()).await {
+                Ok(list) => {
+                    for f in list {
+                        post_changed.insert(f);
+                    }
+                }
+                Err(err) => {
+                    post_git_errors.push(format!("post-eval git diff/status failed closed: {err}"));
+                }
             }
             let post_changed_list: Vec<String> = post_changed.into_iter().collect();
             final_tcb = verify_tcb_integrity(
-                &eval_dir,
+                eval_dir,
                 &goal.evaluator_hashes,
                 &goal.frozen_tcb_paths,
                 &post_changed_list,
             );
+            if !post_git_errors.is_empty() {
+                final_tcb.intact = false;
+                final_tcb.violations.extend(post_git_errors);
+            }
 
             evaluator_evidence_obj = json!({
                 "stage": if final_tcb.intact { "completed" } else { "post_eval_tcb_check" },
@@ -1152,19 +1465,20 @@ impl OrchestratorEngine {
         if gen_num > 0
             && !open_in_gen
             && gen_num % updated_goal.meta_loop_interval == 0
-            && !repo.has_meta_upgrades_for_generation(goal_id, gen_num).await?
         {
-            let proposals = compute_meta_loop_proposals(&updated_goal, &candidates, gen_num);
+            let mut proposals = compute_meta_loop_proposals(&updated_goal, &candidates, gen_num);
+            for proposal in &mut proposals {
+                proposal.summary = self.redaction().redact_text(&proposal.summary);
+                proposal.payload = self.redaction().redact_json(&proposal.payload);
+            }
+            let inserted = repo.insert_meta_upgrades_atomic(&proposals).await?;
             let thread_id = self
                 .mission_repo
                 .get_mission(&updated_goal.mission_id)
                 .await
                 .ok()
                 .and_then(|m| m.orchestrator_thread_id);
-            for mut proposal in proposals {
-                proposal.summary = self.redaction().redact_text(&proposal.summary);
-                proposal.payload = self.redaction().redact_json(&proposal.payload);
-                repo.insert_meta_upgrade(&proposal).await?;
+            for mut proposal in inserted {
                 if proposal.status == RsiMetaUpgradeStatus::AwaitingHuman {
                     let raised = self
                         .raise_rsi_attention(

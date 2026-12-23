@@ -9,6 +9,7 @@ CREATE TABLE IF NOT EXISTS rsi_goals (
     mission_id TEXT NOT NULL UNIQUE REFERENCES missions(id) ON DELETE CASCADE,
     agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
     repo_path TEXT NOT NULL,
+    base_commit_sha TEXT,
     objective_md TEXT NOT NULL,
     metric_name TEXT NOT NULL,
     metric_direction TEXT NOT NULL
@@ -106,7 +107,8 @@ CREATE TABLE IF NOT EXISTS rsi_meta_upgrades (
         )),
     attention_item_id TEXT,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    UNIQUE(goal_id, generation, upgrade_kind)
 );
 
 CREATE INDEX IF NOT EXISTS ix_rsi_goals_status_updated

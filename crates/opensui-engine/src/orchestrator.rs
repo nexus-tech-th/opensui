@@ -1855,10 +1855,6 @@ impl OrchestratorEngine {
         &self.path_locks
     }
 
-    pub(crate) fn worktrees_base_dir(&self) -> &Path {
-        self.worktrees.base_dir()
-    }
-
     pub fn redaction(&self) -> &RedactionRegistry {
         self.vault.redaction()
     }
@@ -10844,6 +10840,24 @@ impl OrchestratorEngine {
         }
     }
 
+    async fn mcp_load_authorized_rsi_goal(
+        &self,
+        caller: &SessionClaims,
+        goal_id: &str,
+    ) -> Result<opensui_missions::RsiGoal, McpError> {
+        let not_found = || McpError::InvalidParams("rsi goal not found".into());
+        let goal = self.get_rsi_goal(goal_id).await.map_err(|_| not_found())?;
+        // Authorize BOTH mission lineage AND workspace path containment; return a uniform
+        // error shape on missing vs unauthorized goals to prevent existence probing.
+        self.mcp_authorize_mission(caller, &goal.mission_id)
+            .await
+            .map_err(|_| not_found())?;
+        self.authorize_workspace_path(caller, &goal.repo_path)
+            .await
+            .map_err(|_| not_found())?;
+        Ok(goal)
+    }
+
     async fn mcp_rsi_goal_status_impl(
         &self,
         caller: &SessionClaims,
@@ -10853,11 +10867,7 @@ impl OrchestratorEngine {
             .get("goal_id")
             .and_then(|v| v.as_str())
             .ok_or_else(|| McpError::InvalidParams("goal_id is required".into()))?;
-        let goal = self
-            .get_rsi_goal(goal_id)
-            .await
-            .map_err(|e| self.map_rsi_engine_err(e))?;
-        self.mcp_authorize_mission(caller, &goal.mission_id).await?;
+        let goal = self.mcp_load_authorized_rsi_goal(caller, goal_id).await?;
         serde_json::to_value(goal).map_err(|e| McpError::Internal(e.to_string()))
     }
 
@@ -10870,11 +10880,7 @@ impl OrchestratorEngine {
             .get("goal_id")
             .and_then(|v| v.as_str())
             .ok_or_else(|| McpError::InvalidParams("goal_id is required".into()))?;
-        let goal = self
-            .get_rsi_goal(goal_id)
-            .await
-            .map_err(|e| self.map_rsi_engine_err(e))?;
-        self.mcp_authorize_mission(caller, &goal.mission_id).await?;
+        let _goal = self.mcp_load_authorized_rsi_goal(caller, goal_id).await?;
         let archive = self
             .get_rsi_archive(goal_id)
             .await
@@ -10904,13 +10910,14 @@ impl OrchestratorEngine {
             .and_then(|v| v.as_str())
             .ok_or_else(|| McpError::InvalidParams("goal_id is required".into()))?
             .to_string();
-        let goal = self
-            .get_rsi_goal(&goal_id)
-            .await
-            .map_err(|e| self.map_rsi_engine_err(e))?;
-        self.mcp_authorize_mission(caller, &goal.mission_id).await?;
-        let params: crate::rsi_runtime::RegisterRsiCandidateParams = serde_json::from_value(args)
-            .map_err(|e| McpError::InvalidParams(format!("invalid candidate payload: {e}")))?;
+        let _goal = self.mcp_load_authorized_rsi_goal(caller, &goal_id).await?;
+        let mut stripped = args;
+        if let Some(obj) = stripped.as_object_mut() {
+            obj.remove("goal_id");
+        }
+        let params: crate::rsi_runtime::RegisterRsiCandidateParams =
+            serde_json::from_value(stripped)
+                .map_err(|e| McpError::InvalidParams(format!("invalid candidate payload: {e}")))?;
         let candidate = self
             .register_rsi_candidate(&goal_id, params)
             .await
@@ -10948,12 +10955,9 @@ impl OrchestratorEngine {
                 McpError::InvalidParams("`changed_files` must be an array of strings".into())
             })?),
         };
-        let cost_usd = args.get("cost_usd").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let goal = self
-            .get_rsi_goal(goal_id)
-            .await
+        let cost_usd = crate::rsi_runtime::parse_optional_cost_usd(args.get("cost_usd"))
             .map_err(|e| self.map_rsi_engine_err(e))?;
-        self.mcp_authorize_mission(caller, &goal.mission_id).await?;
+        let _goal = self.mcp_load_authorized_rsi_goal(caller, goal_id).await?;
         let outcome = self
             .evaluate_rsi_candidate(goal_id, candidate_id, worktree_path, changed_files, cost_usd)
             .await

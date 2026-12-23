@@ -503,11 +503,12 @@ impl OrchestratorEngine {
                 }
             }
         }
+        let safe_title = self.redaction().redact_text(title.trim());
         let mission = Mission {
             id: opensui_missions::new_id("mis"),
             kind: parse_mission_kind(mode)?,
-            name: title.trim().to_string(),
-            goal_prompt: self.redaction().redact_text(goal.unwrap_or(title)),
+            name: safe_title.clone(),
+            goal_prompt: self.redaction().redact_text(goal.unwrap_or(&safe_title)),
             owner_agent_id: owner_agent_id.clone(),
             orchestrator_thread_id: None,
             status: MissionStatus::Active,

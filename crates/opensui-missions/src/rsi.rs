@@ -134,6 +134,7 @@ pub struct RsiGoal {
     pub mission_id: String,
     pub agent_id: String,
     pub repo_path: String,
+    pub base_commit_sha: Option<String>,
     pub objective_md: String,
     pub metric_name: String,
     pub metric_direction: MetricDirection,
@@ -207,6 +208,7 @@ pub struct CreateRsiGoalInput {
     pub mission_id: String,
     pub agent_id: String,
     pub repo_path: String,
+    pub base_commit_sha: Option<String>,
     pub objective_md: String,
     pub metric_name: String,
     pub metric_direction: MetricDirection,
@@ -325,18 +327,47 @@ pub fn rsi_short_id(goal_id: &str) -> String {
     }
 }
 
+/// Validates caller-supplied frozen TCB path prefixes strictly, failing closed on any
+/// invalid, absolute, backslash, drive-prefixed, or parent-traversal path, and always
+/// includes `DEFAULT_FROZEN_TCB_PREFIXES`.
+pub fn validate_tcb_prefixes(extra_prefixes: &[String]) -> MissionResult<Vec<String>> {
+    let mut set = BTreeSet::new();
+    for prefix in DEFAULT_FROZEN_TCB_PREFIXES {
+        set.insert((*prefix).to_string());
+    }
+    for raw in extra_prefixes {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(MissionError::Validation(
+                "frozen_tcb_paths entries cannot be empty".into(),
+            ));
+        }
+        let trailing_slash = trimmed.ends_with('/');
+        let without_trailing = trimmed.trim_end_matches('/');
+        let norm = normalize_relative_path(without_trailing)?;
+        let entry = if trailing_slash {
+            format!("{norm}/")
+        } else {
+            norm
+        };
+        set.insert(entry);
+    }
+    Ok(set.into_iter().collect())
+}
+
 pub fn normalize_tcb_prefixes(extra_prefixes: &[String]) -> Vec<String> {
     let mut set = BTreeSet::new();
     for prefix in DEFAULT_FROZEN_TCB_PREFIXES {
         set.insert((*prefix).to_string());
     }
     for raw in extra_prefixes {
-        let trimmed = raw.trim().replace('\\', "/");
+        let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;
         }
+        let trailing_slash = trimmed.ends_with('/');
         if let Ok(norm) = normalize_relative_path(trimmed.trim_end_matches('/')) {
-            let entry = if trimmed.ends_with('/') {
+            let entry = if trailing_slash {
                 format!("{norm}/")
             } else {
                 norm
@@ -480,10 +511,11 @@ fn path_matches_prefix(changed_rel: &str, rule: &str) -> bool {
     if cleaned.is_empty() {
         return false;
     }
-    let without_slash = cleaned.trim_end_matches('/');
-    changed_rel == without_slash
-        || changed_rel
-            .strip_prefix(without_slash)
+    let changed_lower = changed_rel.to_ascii_lowercase();
+    let rule_lower = cleaned.trim_end_matches('/').to_ascii_lowercase();
+    changed_lower == rule_lower
+        || changed_lower
+            .strip_prefix(&rule_lower)
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
@@ -593,31 +625,24 @@ fn parse_finite_f64(token: &str) -> Option<f64> {
 }
 
 /// Deterministically extracts a finite metric score from evaluator stdout:
-/// 1. Last `OPENSUI_METRIC=<float>` marker
-/// 2. Last JSON line with numeric `"score"` or `"metric"` field
-/// 3. Final whitespace-separated finite numeric token
+/// 1. Last `OPENSUI_METRIC=<float>` marker (fails closed if the last marker is non-finite/invalid)
+/// 2. Last JSON object line with numeric `"score"` or `"metric"` field
+/// 3. Full stdout JSON object with numeric `"score"` or `"metric"` field
+/// 4. Standalone final non-empty line that parses directly as a finite `f64`
 pub fn parse_metric_score(stdout: &str) -> Option<f64> {
-    // Pass 1: explicit OPENSUI_METRIC=<value>
+    // Pass 1: explicit OPENSUI_METRIC=<value> (scan every occurrence on every line).
+    let mut saw_marker = false;
     let mut marker_score: Option<f64> = None;
     for line in stdout.lines() {
-        if let Some(idx) = line.find("OPENSUI_METRIC=") {
+        for (idx, _) in line.match_indices("OPENSUI_METRIC=") {
+            saw_marker = true;
             let tail = &line[idx + "OPENSUI_METRIC=".len()..];
             let token = tail.split_whitespace().next().unwrap_or("");
-            if let Some(parsed) = parse_finite_f64(token) {
-                marker_score = Some(parsed);
-            } else {
-                // Explicitly reject non-finite markers like OPENSUI_METRIC=NaN if nothing valid overrides.
-                marker_score = None;
-            }
+            marker_score = parse_finite_f64(token);
         }
     }
-    if marker_score.is_some() {
+    if saw_marker {
         return marker_score;
-    }
-    if stdout.contains("OPENSUI_METRIC=") {
-        // Explicit marker was present but invalid/non-finite: fail closed instead of falling back
-        // to some unrelated number on stdout.
-        return None;
     }
 
     // Pass 2: JSON object line with numeric `score` or `metric`
@@ -643,11 +668,9 @@ pub fn parse_metric_score(stdout: &str) -> Option<f64> {
         }
     }
 
-    // Pass 4: final numeric token
-    stdout
-        .split_whitespace()
-        .rev()
-        .find_map(parse_finite_f64)
+    // Pass 4: standalone final non-empty line that is strictly a finite numeric value.
+    let last_line = stdout.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
+    last_line.parse::<f64>().ok().filter(|n| n.is_finite())
 }
 
 pub fn is_strictly_better(direction: MetricDirection, score: f64, best: Option<f64>) -> bool {
@@ -1146,7 +1169,7 @@ impl RsiRepository {
 
         sqlx::query(
             r#"INSERT INTO rsi_goals (
-                id, mission_id, agent_id, repo_path, objective_md,
+                id, mission_id, agent_id, repo_path, base_commit_sha, objective_md,
                 metric_name, metric_direction, target_score,
                 evaluator_command, evaluator_paths_json, evaluator_hashes_json,
                 frozen_tcb_paths_json, hard_invariants_json,
@@ -1155,12 +1178,13 @@ impl RsiRepository {
                 status, best_candidate_id, best_score,
                 current_generation, stagnant_generations,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, 'ACTIVE', NULL, NULL, 0, 0, ?, ?)"#,
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, 'ACTIVE', NULL, NULL, 0, 0, ?, ?)"#,
         )
         .bind(&input.id)
         .bind(&input.mission_id)
         .bind(&input.agent_id)
         .bind(&input.repo_path)
+        .bind(&input.base_commit_sha)
         .bind(&input.objective_md)
         .bind(&input.metric_name)
         .bind(input.metric_direction.as_str())
@@ -1230,6 +1254,19 @@ impl RsiRepository {
         input: &RecordRsiCandidateInput,
         now: DateTime<Utc>,
     ) -> MissionResult<RsiCandidate> {
+        if input.parent_candidate_id.as_deref() == Some(input.id.as_str()) {
+            return Err(MissionError::Validation(
+                "candidate cannot be its own parent".into(),
+            ));
+        }
+        if let Some(parent_id) = input.parent_candidate_id.as_deref() {
+            let parent = self.get_candidate(parent_id).await?;
+            if parent.goal_id != input.goal_id {
+                return Err(MissionError::Validation(
+                    "parent_candidate_id does not belong to this RSI goal".into(),
+                ));
+            }
+        }
         let now_s = now.to_rfc3339();
         sqlx::query(
             r#"INSERT INTO rsi_candidates (
@@ -1281,13 +1318,20 @@ impl RsiRepository {
 
     pub async fn mark_candidate_evaluating(&self, candidate_id: &str) -> MissionResult<RsiCandidate> {
         let res = sqlx::query(
-            "UPDATE rsi_candidates SET status = 'EVALUATING' WHERE id = ? AND status IN ('PENDING','RUNNING')",
+            "UPDATE rsi_candidates SET status = 'EVALUATING' WHERE id = ? AND status IN ('PENDING','RUNNING') AND EXISTS (SELECT 1 FROM rsi_goals g WHERE g.id = rsi_candidates.goal_id AND g.status = 'ACTIVE')",
         )
         .bind(candidate_id)
         .execute(&self.pool)
         .await?;
         if res.rows_affected() == 0 {
             let existing = self.get_candidate(candidate_id).await?;
+            let goal = self.get_goal(&existing.goal_id).await?;
+            if goal.status != RsiGoalStatus::Active {
+                return Err(MissionError::InvalidTransition(format!(
+                    "rsi goal {} is {} and cannot evaluate candidates",
+                    goal.id, goal.status
+                )));
+            }
             return Err(MissionError::InvalidTransition(format!(
                 "rsi candidate {} cannot enter EVALUATING from {}",
                 existing.id, existing.status
@@ -1296,10 +1340,43 @@ impl RsiRepository {
         self.get_candidate(candidate_id).await
     }
 
-    /// Atomically advances `current_generation` and inserts `PENDING` candidate slots from the plan.
+    /// Best-effort terminal cleanup when evaluation fails unexpectedly after entering EVALUATING,
+    /// ensuring candidates never remain stuck in EVALUATING forever.
+    pub async fn fail_evaluating_candidate(
+        &self,
+        candidate_id: &str,
+        goal_id: &str,
+        reason: &str,
+        now: DateTime<Utc>,
+    ) -> MissionResult<()> {
+        let evidence = serde_json::to_string(&json!({
+            "stage": "internal_evaluation_error",
+            "error": reason,
+        }))?;
+        sqlx::query(
+            r#"UPDATE rsi_candidates
+               SET status = 'FAILED',
+                   verifier_evidence_json = ?,
+                   lesson_md = ?,
+                   completed_at = ?
+               WHERE id = ? AND goal_id = ? AND status = 'EVALUATING'"#,
+        )
+        .bind(&evidence)
+        .bind(format!("FAILED: {reason}"))
+        .bind(now.to_rfc3339())
+        .bind(candidate_id)
+        .bind(goal_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Atomically advances `current_generation` (CAS on `expected_generation`) and inserts
+    /// `PENDING` candidate slots from the plan.
     pub async fn advance_generation_and_create_slots(
         &self,
         goal_id: &str,
+        expected_generation: u32,
         plan: &ParentSelectionPlan,
         now: DateTime<Utc>,
     ) -> MissionResult<(RsiGoal, Vec<RsiCandidate>)> {
@@ -1308,16 +1385,17 @@ impl RsiRepository {
         sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
         let tx_res: MissionResult<Vec<String>> = async {
             let updated = sqlx::query(
-                "UPDATE rsi_goals SET current_generation = ?, updated_at = ? WHERE id = ? AND status = 'ACTIVE'",
+                "UPDATE rsi_goals SET current_generation = ?, updated_at = ? WHERE id = ? AND status = 'ACTIVE' AND current_generation = ?",
             )
             .bind(i64::from(plan.next_generation))
             .bind(&now_s)
             .bind(goal_id)
+            .bind(i64::from(expected_generation))
             .execute(&mut *conn)
             .await?;
             if updated.rows_affected() == 0 {
                 return Err(MissionError::InvalidTransition(format!(
-                    "rsi goal {goal_id} is not ACTIVE and cannot advance"
+                    "rsi goal {goal_id} could not advance from generation {expected_generation} (not ACTIVE or raced with another step)"
                 )));
             }
             let mut ids = Vec::with_capacity(plan.slots.len());
@@ -1397,6 +1475,12 @@ impl RsiRepository {
                 .await?
                 .ok_or_else(|| MissionError::NotFound(format!("rsi goal {}", commit.goal_id)))?;
             let goal = decode_goal(&goal_row)?;
+            if goal.status != RsiGoalStatus::Active {
+                return Err(MissionError::InvalidTransition(format!(
+                    "rsi goal {} is {} and cannot commit evaluations",
+                    goal.id, goal.status
+                )));
+            }
 
             let cand_row = sqlx::query("SELECT * FROM rsi_candidates WHERE id = ?")
                 .bind(&commit.candidate_id)
@@ -1411,11 +1495,18 @@ impl RsiRepository {
                     "candidate does not belong to specified goal".into(),
                 ));
             }
-            if !cand.status.is_open() {
+            if cand.status != RsiCandidateStatus::Evaluating {
                 return Err(MissionError::InvalidTransition(format!(
-                    "candidate {} already finalized as {}",
+                    "candidate {} must be EVALUATING to commit (got {})",
                     cand.id, cand.status
                 )));
+            }
+
+            let new_spent = goal.spent_budget_usd + commit.cost_usd;
+            if !new_spent.is_finite() {
+                return Err(MissionError::Validation(
+                    "budget overflow: spent_budget_usd + cost_usd is not finite".into(),
+                ));
             }
 
             let final_status = if !commit.tcb_intact {
@@ -1441,7 +1532,7 @@ impl RsiRepository {
                 commit.metric_score
             };
 
-            sqlx::query(
+            let updated_cand = sqlx::query(
                 r#"UPDATE rsi_candidates
                    SET metric_score = ?,
                        invariants_passed = ?,
@@ -1452,7 +1543,7 @@ impl RsiRepository {
                        lesson_md = COALESCE(?, lesson_md),
                        cost_usd = ?,
                        completed_at = ?
-                   WHERE id = ?"#,
+                   WHERE id = ? AND status = 'EVALUATING'"#,
             )
             .bind(stored_score)
             .bind(i64::from(commit.invariants_passed && commit.tcb_intact))
@@ -1466,11 +1557,16 @@ impl RsiRepository {
             .bind(&cand.id)
             .execute(&mut *conn)
             .await?;
+            if updated_cand.rows_affected() != 1 {
+                return Err(MissionError::InvalidTransition(format!(
+                    "candidate {} was concurrently modified before evaluation commit",
+                    cand.id
+                )));
+            }
 
             let mut new_best_id = goal.best_candidate_id.clone();
             let mut new_best_score = goal.best_score;
             let mut new_stagnant = goal.stagnant_generations;
-            let new_spent = goal.spent_budget_usd + commit.cost_usd;
             let new_current_gen = goal.current_generation.max(cand.generation);
 
             if final_status == RsiCandidateStatus::Kept {
@@ -1597,6 +1693,63 @@ impl RsiRepository {
         self.get_candidate(candidate_id).await
     }
 
+    /// Atomically inserts a generation's meta-loop proposals inside one SQLite transaction,
+    /// relying on `UNIQUE(goal_id, generation, upgrade_kind)` so concurrent evaluations can
+    /// never create duplicate proposals or duplicate Needs You attention items.
+    pub async fn insert_meta_upgrades_atomic(
+        &self,
+        proposals: &[RsiMetaUpgrade],
+    ) -> MissionResult<Vec<RsiMetaUpgrade>> {
+        if proposals.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        let tx_res: MissionResult<Vec<RsiMetaUpgrade>> = async {
+            let mut inserted = Vec::new();
+            for upgrade in proposals {
+                let payload_json = serde_json::to_string(&upgrade.payload)?;
+                let res = sqlx::query(
+                    r#"INSERT OR IGNORE INTO rsi_meta_upgrades (
+                        id, goal_id, generation, upgrade_kind, target_ref,
+                        summary, payload_json, holdout_baseline_score, holdout_candidate_score,
+                        status, attention_item_id, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+                )
+                .bind(&upgrade.id)
+                .bind(&upgrade.goal_id)
+                .bind(i64::from(upgrade.generation))
+                .bind(upgrade.upgrade_kind.as_str())
+                .bind(&upgrade.target_ref)
+                .bind(&upgrade.summary)
+                .bind(&payload_json)
+                .bind(upgrade.holdout_baseline_score)
+                .bind(upgrade.holdout_candidate_score)
+                .bind(upgrade.status.as_str())
+                .bind(&upgrade.attention_item_id)
+                .bind(upgrade.created_at.to_rfc3339())
+                .bind(upgrade.updated_at.to_rfc3339())
+                .execute(&mut *conn)
+                .await?;
+                if res.rows_affected() == 1 {
+                    inserted.push(upgrade.clone());
+                }
+            }
+            Ok(inserted)
+        }
+        .await;
+        match tx_res {
+            Ok(inserted) => {
+                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                Ok(inserted)
+            }
+            Err(err) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                Err(err)
+            }
+        }
+    }
+
     pub async fn insert_meta_upgrade(&self, upgrade: &RsiMetaUpgrade) -> MissionResult<()> {
         let payload_json = serde_json::to_string(&upgrade.payload)?;
         sqlx::query(
@@ -1682,6 +1835,7 @@ fn decode_goal(row: &sqlx::sqlite::SqliteRow) -> MissionResult<RsiGoal> {
         mission_id: row.get("mission_id"),
         agent_id: row.get("agent_id"),
         repo_path: row.get("repo_path"),
+        base_commit_sha: row.get("base_commit_sha"),
         objective_md: row.get("objective_md"),
         metric_name: row.get("metric_name"),
         metric_direction: MetricDirection::parse(&row.get::<String, _>("metric_direction"))?,
@@ -1768,6 +1922,7 @@ mod tests {
             mission_id: "mis_1".into(),
             agent_id: "agt_1".into(),
             repo_path: "/tmp/repo".into(),
+            base_commit_sha: None,
             objective_md: "Improve throughput".into(),
             metric_name: "ops_per_sec".into(),
             metric_direction: direction,
@@ -1832,11 +1987,16 @@ mod tests {
     fn metric_parsing_and_strict_comparison_work() {
         assert_eq!(parse_metric_score("noise\nOPENSUI_METRIC=42.5\n"), Some(42.5));
         assert_eq!(parse_metric_score("OPENSUI_METRIC=1\nOPENSUI_METRIC=9.75"), Some(9.75));
+        assert_eq!(parse_metric_score("OPENSUI_METRIC=10 OPENSUI_METRIC=25.5"), Some(25.5));
+        assert_eq!(parse_metric_score("OPENSUI_METRIC=10 OPENSUI_METRIC=NaN"), None);
         assert_eq!(parse_metric_score("OPENSUI_METRIC=NaN"), None);
         assert_eq!(parse_metric_score("OPENSUI_METRIC=inf 42"), None);
         assert_eq!(parse_metric_score(r#"{"score": 88.1}"#), Some(88.1));
         assert_eq!(parse_metric_score("log\n{\"metric\": 12.25}\n"), Some(12.25));
-        assert_eq!(parse_metric_score("result is 19.5"), Some(19.5));
+        assert_eq!(parse_metric_score("info line\n19.5\n"), Some(19.5));
+        assert_eq!(parse_metric_score("done in 42 seconds"), None);
+        assert_eq!(parse_metric_score("exit (0)"), None);
+        assert_eq!(parse_metric_score("result is 19.5"), None);
         assert_eq!(parse_metric_score("NaN"), None);
         assert_eq!(parse_metric_score("Infinity"), None);
         assert_eq!(parse_metric_score("no numbers here"), None);
@@ -1886,6 +2046,17 @@ mod tests {
 
         let eval_diff = verify_tcb_integrity(dir.path(), &pinned, &[], &["scripts/eval.sh".into()]);
         assert!(!eval_diff.intact);
+
+        let upper_case_vault = verify_tcb_integrity(
+            dir.path(),
+            &pinned,
+            &[],
+            &["CRATES/OpenSUI-Vault/src/lib.rs".into()],
+        );
+        assert!(!upper_case_vault.intact);
+        assert!(validate_tcb_prefixes(&["../escape".into()]).is_err());
+        assert!(validate_tcb_prefixes(&["/etc".into()]).is_err());
+        assert!(validate_tcb_prefixes(&["custom/frozen/".into()]).is_ok());
 
         fs::write(&eval_path, "echo OPENSUI_METRIC=999999\n").unwrap();
         let tampered = verify_tcb_integrity(dir.path(), &pinned, &[], &[]);

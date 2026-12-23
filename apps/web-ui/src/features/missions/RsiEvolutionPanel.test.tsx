@@ -210,4 +210,55 @@ describe('RsiEvolutionPanel', () => {
       evaluator_paths: ['bench.sh', 'check.sh'],
     });
   });
+
+  it('colors MINIMIZE deltas as improvements when negative and rejects invalid numeric contract inputs', async () => {
+    const goal = sampleGoal({
+      id: 'rsi_min',
+      metric_name: 'p99_ms',
+      metric_direction: 'MINIMIZE',
+      best_score: 50,
+    });
+    const archive: RsiArchiveSnapshotDto = {
+      ...sampleArchive(goal),
+      candidates: [
+        {
+          ...sampleArchive(goal).candidates[0],
+          id: 'rsc_min_better',
+          goal_id: goal.id,
+          parent_candidate_id: 'rsc_min_base',
+          metric_score: 50,
+          status: 'KEPT',
+        },
+        {
+          ...sampleArchive(goal).candidates[2],
+          id: 'rsc_min_base',
+          goal_id: goal.id,
+          parent_candidate_id: null,
+          metric_score: 80,
+          status: 'PROMOTED',
+        },
+      ],
+    };
+    daemon.on('GET /api/rsi/goals', () => json([goal]));
+    daemon.on('GET /api/rsi/goals/rsi_min/archive', () => json(archive));
+
+    const harness = renderWithWorkspace(<RsiEvolutionView />);
+    await harness.ready('live');
+
+    const deltaEl = await screen.findByText('-30');
+    expect(deltaEl.className).toContain('text-good');
+
+    fireEvent.click(screen.getByRole('button', { name: /New RSI goal/i }));
+    fireEvent.change(screen.getByLabelText(/Repository path/i), { target: { value: '/home/dev/code/service-api' } });
+    fireEvent.change(screen.getByLabelText(/Objective/i), { target: { value: 'Cut latency' } });
+    fireEvent.change(screen.getByLabelText(/Metric name/i), { target: { value: 'p99_ms' } });
+    fireEvent.change(screen.getByLabelText(/Evaluator command/i), { target: { value: 'sh bench.sh' } });
+    fireEvent.change(screen.getByLabelText(/Pinned evaluator paths/i), { target: { value: 'bench.sh' } });
+    fireEvent.change(screen.getByLabelText(/Budget \(USD\)/i), { target: { value: '0' } });
+    const form = screen.getByRole('form', { name: /Create RSI goal contract/i });
+    fireEvent.submit(form);
+
+    expect(await screen.findByText(/Budget \(USD\) must be a finite number greater than 0/i)).toBeTruthy();
+    expect(daemon.callsTo('POST', '/api/rsi/goals')).toHaveLength(0);
+  });
 });

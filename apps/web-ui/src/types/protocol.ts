@@ -2196,6 +2196,7 @@ export interface RsiGoalDto {
   mission_id: string;
   agent_id: string;
   repo_path: string;
+  base_commit_sha?: string | null;
   objective_md: string;
   metric_name: string;
   metric_direction: RsiMetricDirection;

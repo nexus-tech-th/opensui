@@ -86,12 +86,12 @@ async fn rsi_http_endpoints_end_to_end_and_security_codes() {
         "/api/rsi/goals",
         Some(json!({
             "repo_path": repo_path,
-            "title": "Latency Quest",
+            "title": format!("Latency Quest {secret}"),
             "objective_md": format!("Improve metric safely (no {secret})"),
             "metric_name": "throughput",
             "metric_direction": "MAXIMIZE",
             "target_score": 100.0,
-            "evaluator_command": "sh scripts/eval.sh",
+            "evaluator_command": format!("OPENSUI_TOKEN={secret} sh scripts/eval.sh"),
             "evaluator_paths": ["scripts/eval.sh"],
             "parallel_candidates": 2,
             "max_generations": 5,
@@ -106,14 +106,16 @@ async fn rsi_http_endpoints_end_to_end_and_security_codes() {
     let goal: Value = serde_json::from_str(&body).unwrap();
     let goal_id = goal["id"].as_str().unwrap().to_string();
 
-    // List and get goal.
+    // List and get goal — verify secret in evaluator_command is redacted.
     let (status, body) = req(&router, Method::GET, "/api/rsi/goals", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.contains(secret), "secret leaked in list goals: {body}");
     let listed: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(listed.as_array().unwrap().len(), 1);
 
     let (status, body) = req(&router, Method::GET, &format!("/api/rsi/goals/{goal_id}"), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.contains(secret), "secret leaked in get goal: {body}");
 
     // 404 on unknown goal.
     let (status, _) = req(&router, Method::GET, "/api/rsi/goals/rsi_missing", None).await;
@@ -147,22 +149,45 @@ async fn rsi_http_endpoints_end_to_end_and_security_codes() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
-    // Register legit candidate (201).
+    // Reject unknown camelCase alias field via deny_unknown_fields (400).
+    let (status, body) = req(
+        &router,
+        Method::POST,
+        &format!("/api/rsi/goals/{goal_id}/candidates"),
+        Some(json!({ "hypothesis": "alias", "metricScore": 99999.0 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    // Reject non-numeric/boolean/negative cost_usd on evaluate (400).
     let cand_slot = stepped["candidates"][0]["id"].as_str().unwrap().to_string();
+    for bad_cost in [json!("5.0"), json!(true), json!(-1.0)] {
+        let (status, body) = req(
+            &router,
+            Method::POST,
+            &format!("/api/rsi/goals/{goal_id}/candidates/{cand_slot}/evaluate"),
+            Some(json!({ "cost_usd": bad_cost })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "bad cost {bad_cost}: {body}");
+    }
+
+    // Register legit candidate containing a secret in metadata (201) — secret must be redacted.
     let (status, body) = req(
         &router,
         Method::POST,
         &format!("/api/rsi/goals/{goal_id}/candidates"),
         Some(json!({
             "candidate_id": cand_slot,
-            "hypothesis": "Tune buffer size",
+            "hypothesis": format!("Tune buffer size {secret}"),
             "strategy": "EXPLOIT",
-            "provider": "claude-code",
+            "provider": format!("claude-{secret}"),
             "model": "sonnet"
         })),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(!body.contains(secret), "secret leaked in register response: {body}");
 
     // Evaluate candidate (200) -> KEPT with verified score 42.5.
     let (status, body) = req(
@@ -200,9 +225,10 @@ async fn rsi_http_endpoints_end_to_end_and_security_codes() {
     let promoted: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(promoted["status"], "PROMOTED");
 
-    // Archive endpoint returns goal, candidates, meta_upgrades, provider_stats, next_plan.
+    // Archive endpoint returns goal, candidates, meta_upgrades, provider_stats, next_plan (redacted).
     let (status, body) = req(&router, Method::GET, &format!("/api/rsi/goals/{goal_id}/archive"), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.contains(secret), "secret leaked in archive: {body}");
     let archive: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(archive["candidates"].as_array().unwrap().len(), 2);
     assert!(!archive["provider_stats"].as_array().unwrap().is_empty());

@@ -3117,12 +3117,17 @@ fn rsi_api_err(state: &AppState, err: EngineError) -> (StatusCode, String) {
     }
 }
 
+fn redacted_rsi_json(state: &AppState, value: impl serde::Serialize) -> Json<Value> {
+    let raw = serde_json::to_value(value).unwrap_or(Value::Null);
+    Json(state.engine.redaction().redact_json(&raw))
+}
+
 async fn list_rsi_goals(State(state): State<AppState>) -> ApiResult<impl IntoResponse> {
     state
         .engine
         .list_rsi_goals()
         .await
-        .map(Json)
+        .map(|v| redacted_rsi_json(&state, v))
         .map_err(|e| rsi_api_err(&state, e))
 }
 
@@ -3142,7 +3147,7 @@ async fn create_rsi_goal(
         .create_rsi_goal(params)
         .await
         .map_err(|e| rsi_api_err(&state, e))?;
-    Ok((StatusCode::CREATED, Json(goal)))
+    Ok((StatusCode::CREATED, redacted_rsi_json(&state, goal)))
 }
 
 async fn get_rsi_goal(
@@ -3153,7 +3158,7 @@ async fn get_rsi_goal(
         .engine
         .get_rsi_goal(&goal_id)
         .await
-        .map(Json)
+        .map(|v| redacted_rsi_json(&state, v))
         .map_err(|e| rsi_api_err(&state, e))
 }
 
@@ -3165,7 +3170,7 @@ async fn get_rsi_archive(
         .engine
         .get_rsi_archive(&goal_id)
         .await
-        .map(Json)
+        .map(|v| redacted_rsi_json(&state, v))
         .map_err(|e| rsi_api_err(&state, e))
 }
 
@@ -3177,7 +3182,7 @@ async fn step_rsi_goal(
         .engine
         .step_rsi_goal(&goal_id)
         .await
-        .map(Json)
+        .map(|v| redacted_rsi_json(&state, v))
         .map_err(|e| rsi_api_err(&state, e))
 }
 
@@ -3189,7 +3194,7 @@ async fn pause_rsi_goal(
         .engine
         .set_rsi_goal_paused(&goal_id, true)
         .await
-        .map(Json)
+        .map(|v| redacted_rsi_json(&state, v))
         .map_err(|e| rsi_api_err(&state, e))
 }
 
@@ -3201,7 +3206,7 @@ async fn resume_rsi_goal(
         .engine
         .set_rsi_goal_paused(&goal_id, false)
         .await
-        .map(Json)
+        .map(|v| redacted_rsi_json(&state, v))
         .map_err(|e| rsi_api_err(&state, e))
 }
 
@@ -3224,7 +3229,7 @@ async fn register_rsi_candidate(
         .register_rsi_candidate(&goal_id, params)
         .await
         .map_err(|e| rsi_api_err(&state, e))?;
-    Ok((StatusCode::CREATED, Json(candidate)))
+    Ok((StatusCode::CREATED, redacted_rsi_json(&state, candidate)))
 }
 
 async fn evaluate_rsi_candidate(
@@ -3243,15 +3248,13 @@ async fn evaluate_rsi_candidate(
             )
         })?),
     };
-    let cost_usd = payload
-        .get("cost_usd")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
+    let cost_usd = opensui_engine::rsi_runtime::parse_optional_cost_usd(payload.get("cost_usd"))
+        .map_err(|e| rsi_api_err(&state, e))?;
     state
         .engine
         .evaluate_rsi_candidate(&goal_id, &candidate_id, worktree_path, changed_files, cost_usd)
         .await
-        .map(Json)
+        .map(|v| redacted_rsi_json(&state, v))
         .map_err(|e| rsi_api_err(&state, e))
 }
 
@@ -3263,7 +3266,7 @@ async fn promote_rsi_candidate(
         .engine
         .promote_rsi_candidate(&goal_id, &candidate_id)
         .await
-        .map(Json)
+        .map(|v| redacted_rsi_json(&state, v))
         .map_err(|e| rsi_api_err(&state, e))
 }
 
