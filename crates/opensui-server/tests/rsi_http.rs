@@ -1,0 +1,210 @@
+use std::path::Path;
+use std::sync::Arc;
+
+use axum::body::to_bytes;
+use axum::http::{Method, StatusCode};
+use opensui_acp::ProviderRegistry;
+use opensui_db::Database;
+use opensui_engine::OrchestratorEngine;
+use opensui_server::build_router_with_web_dist;
+use opensui_vault::RedactionRegistry;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+const TOKEN: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+
+fn init_repo(path: &Path) {
+    std::fs::create_dir_all(path.join("scripts")).unwrap();
+    std::fs::write(path.join("scripts/eval.sh"), "#!/bin/sh\necho OPENSUI_METRIC=42.5\n").unwrap();
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["config", "user.name", "OpenSUI Test"],
+        vec!["config", "user.email", "test@opensui.local"],
+        vec!["add", "."],
+        vec!["commit", "-m", "init"],
+    ] {
+        assert!(std::process::Command::new("git")
+            .current_dir(path)
+            .args(&args)
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+}
+
+async fn req(
+    router: &axum::Router,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, String) {
+    let builder = axum::http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("host", "127.0.0.1:4310")
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("content-type", "application/json");
+    let request = match body {
+        Some(v) => builder.body(axum::body::Body::from(v.to_string())).unwrap(),
+        None => builder.body(axum::body::Body::empty()).unwrap(),
+    };
+    let resp = router.clone().oneshot(request).await.unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    (status, String::from_utf8_lossy(&bytes).to_string())
+}
+
+#[tokio::test]
+async fn rsi_http_endpoints_end_to_end_and_security_codes() {
+    std::env::set_var("OPENSUI_DAEMON_TOKEN", TOKEN);
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let repo_path = repo.to_string_lossy().to_string();
+
+    let db = Database::connect_in_memory().await.unwrap();
+    let redaction = RedactionRegistry::new();
+    let secret = "rsi_http_secret_leak_check_777";
+    redaction.register_secret(secret);
+    let engine = OrchestratorEngine::new(
+        db,
+        ProviderRegistry::new(),
+        tmp.path().join("worktrees"),
+        redaction,
+        None,
+    );
+    let dist = tmp.path().join("dist");
+    std::fs::create_dir_all(&dist).unwrap();
+    std::fs::write(dist.join("index.html"), "<!doctype html>").unwrap();
+    let router = build_router_with_web_dist(Arc::clone(&engine), Some(dist));
+
+    // Create goal (201).
+    let (status, body) = req(
+        &router,
+        Method::POST,
+        "/api/rsi/goals",
+        Some(json!({
+            "repo_path": repo_path,
+            "title": "Latency Quest",
+            "objective_md": format!("Improve metric safely (no {secret})"),
+            "metric_name": "throughput",
+            "metric_direction": "MAXIMIZE",
+            "target_score": 100.0,
+            "evaluator_command": "sh scripts/eval.sh",
+            "evaluator_paths": ["scripts/eval.sh"],
+            "parallel_candidates": 2,
+            "max_generations": 5,
+            "plateau_patience": 3,
+            "max_budget_usd": 5.0,
+            "meta_loop_interval": 2
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(!body.contains(secret));
+    let goal: Value = serde_json::from_str(&body).unwrap();
+    let goal_id = goal["id"].as_str().unwrap().to_string();
+
+    // List and get goal.
+    let (status, body) = req(&router, Method::GET, "/api/rsi/goals", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let listed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+
+    let (status, body) = req(&router, Method::GET, &format!("/api/rsi/goals/{goal_id}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // 404 on unknown goal.
+    let (status, _) = req(&router, Method::GET, "/api/rsi/goals/rsi_missing", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Pause / resume.
+    let (status, body) = req(&router, Method::POST, &format!("/api/rsi/goals/{goal_id}/pause"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let paused: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(paused["status"], "PAUSED");
+
+    let (status, body) = req(&router, Method::POST, &format!("/api/rsi/goals/{goal_id}/resume"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let resumed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(resumed["status"], "ACTIVE");
+
+    // Step creates Gen 1 pending candidate slots.
+    let (status, body) = req(&router, Method::POST, &format!("/api/rsi/goals/{goal_id}/step"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let stepped: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(stepped["goal"]["current_generation"], 1);
+    assert_eq!(stepped["candidates"].as_array().unwrap().len(), 2);
+
+    // Reject forged metric_score on register (400).
+    let (status, body) = req(
+        &router,
+        Method::POST,
+        &format!("/api/rsi/goals/{goal_id}/candidates"),
+        Some(json!({ "hypothesis": "forge", "metric_score": 99999.0 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    // Register legit candidate (201).
+    let cand_slot = stepped["candidates"][0]["id"].as_str().unwrap().to_string();
+    let (status, body) = req(
+        &router,
+        Method::POST,
+        &format!("/api/rsi/goals/{goal_id}/candidates"),
+        Some(json!({
+            "candidate_id": cand_slot,
+            "hypothesis": "Tune buffer size",
+            "strategy": "EXPLOIT",
+            "provider": "claude-code",
+            "model": "sonnet"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // Evaluate candidate (200) -> KEPT with verified score 42.5.
+    let (status, body) = req(
+        &router,
+        Method::POST,
+        &format!("/api/rsi/goals/{goal_id}/candidates/{cand_slot}/evaluate"),
+        Some(json!({ "cost_usd": 0.25 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let evaluated: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(evaluated["candidate"]["status"], "KEPT");
+    assert_eq!(evaluated["candidate"]["metric_score"], 42.5);
+
+    // Promote PENDING slot fails (409).
+    let pending_slot = stepped["candidates"][1]["id"].as_str().unwrap().to_string();
+    let (status, _) = req(
+        &router,
+        Method::POST,
+        &format!("/api/rsi/goals/{goal_id}/promote/{pending_slot}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Promote verified KEPT winner succeeds (200).
+    let (status, body) = req(
+        &router,
+        Method::POST,
+        &format!("/api/rsi/goals/{goal_id}/promote/{cand_slot}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let promoted: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(promoted["status"], "PROMOTED");
+
+    // Archive endpoint returns goal, candidates, meta_upgrades, provider_stats, next_plan.
+    let (status, body) = req(&router, Method::GET, &format!("/api/rsi/goals/{goal_id}/archive"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let archive: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(archive["candidates"].as_array().unwrap().len(), 2);
+    assert!(!archive["provider_stats"].as_array().unwrap().is_empty());
+    assert!(archive["next_plan"].is_object());
+}

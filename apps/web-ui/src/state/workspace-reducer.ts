@@ -39,7 +39,7 @@ import {
   type WorkspaceSnapshot,
 } from './workspace-data';
 
-export type ViewKey = 'home' | 'attention' | 'projects' | 'missions' | 'playbooks' | 'apps' | 'quota' | 'connect' | 'settings';
+export type ViewKey = 'home' | 'attention' | 'projects' | 'missions' | 'playbooks' | 'rsi' | 'apps' | 'quota' | 'connect' | 'settings';
 export const THEMES = ['day', 'onsen', 'clean'] as const;
 export type ThemeKey = (typeof THEMES)[number];
 export const BACKDROPS = ['caustics', 'onsen', 'clean'] as const;

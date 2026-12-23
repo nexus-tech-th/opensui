@@ -163,14 +163,25 @@ impl EngineError {
     pub fn is_invalid_input(&self) -> bool {
         matches!(
             self,
-            Self::Index(IndexError::InvalidInput(_)) | Self::InvalidState(_)
+            Self::Index(IndexError::InvalidInput(_))
+                | Self::InvalidState(_)
+                | Self::Mission(MissionError::Validation(_))
         )
     }
 
     pub fn is_not_found(&self) -> bool {
         matches!(
             self,
-            Self::Index(IndexError::NotFound(_)) | Self::NotFound(_)
+            Self::Index(IndexError::NotFound(_))
+                | Self::NotFound(_)
+                | Self::Mission(MissionError::NotFound(_))
+        )
+    }
+
+    pub fn is_conflict(&self) -> bool {
+        matches!(
+            self,
+            Self::Conflict(_) | Self::Mission(MissionError::InvalidTransition(_))
         )
     }
 }

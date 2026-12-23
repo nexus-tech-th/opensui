@@ -173,6 +173,7 @@ export function CommandPalette() {
       ['projects', 'Team projects', 'Repositories, agent rosters, and LINE routing', FolderKanban],
       ['missions', 'Missions', 'Long-running mission control', Target],
       ['playbooks', 'Playbooks', 'Reusable mission templates', ListChecks],
+      ['rsi', 'RSI Evolution', 'Self-improvement goals, lineage, and TCB scoreboard', Target, 'rsi evolution self improvement droplet'],
       ['apps', 'Applications', 'MCP apps, connectors, and tool catalog', Blocks, 'apps applications mcp connectors catalog integrations linear notion github'],
       ['quota', 'Quota & usage', 'Provider budgets and usage', BarChart3],
       ['connect', 'Connect & security', 'Phones, pairing, and security', Smartphone],

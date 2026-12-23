@@ -135,6 +135,7 @@ const VIEW_TITLES: Record<ViewKey, string> = {
   projects: 'Projects',
   missions: 'Missions',
   playbooks: 'Playbooks',
+  rsi: 'RSI Evolution',
   apps: 'Applications',
   quota: 'Quota & cost',
   connect: 'Connect & security',

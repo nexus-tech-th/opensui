@@ -156,6 +156,10 @@ impl WorktreeManager {
         }
     }
 
+    pub fn base_dir(&self) -> &Path {
+        &self.worktrees_base_dir
+    }
+
     pub async fn create_worktree(
         &self,
         repo_root: impl AsRef<Path>,

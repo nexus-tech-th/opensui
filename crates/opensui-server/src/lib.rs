@@ -1063,6 +1063,24 @@ pub fn build_router_with_access(
         .route("/api/missions/{mission_id}/resume", post(resume_mission))
         .route("/api/missions/{mission_id}/dag", get(get_mission_dag))
         .route("/api/missions/{mission_id}/tick", post(tick_mission))
+        .route("/api/rsi/goals", get(list_rsi_goals).post(create_rsi_goal))
+        .route("/api/rsi/goals/{goal_id}", get(get_rsi_goal))
+        .route("/api/rsi/goals/{goal_id}/archive", get(get_rsi_archive))
+        .route("/api/rsi/goals/{goal_id}/step", post(step_rsi_goal))
+        .route("/api/rsi/goals/{goal_id}/pause", post(pause_rsi_goal))
+        .route("/api/rsi/goals/{goal_id}/resume", post(resume_rsi_goal))
+        .route(
+            "/api/rsi/goals/{goal_id}/candidates",
+            post(register_rsi_candidate),
+        )
+        .route(
+            "/api/rsi/goals/{goal_id}/candidates/{candidate_id}/evaluate",
+            post(evaluate_rsi_candidate),
+        )
+        .route(
+            "/api/rsi/goals/{goal_id}/promote/{candidate_id}",
+            post(promote_rsi_candidate),
+        )
         .route("/api/playbooks", get(list_playbooks).post(create_playbook))
         .route("/api/playbooks/{playbook_id}/run", post(run_playbook))
         .route("/api/quota/limits", get(quota_limits))
@@ -3082,6 +3100,171 @@ async fn tick_mission(
         .await
         .map(Json)
         .map_err(|e| api_err(&state, e))
+}
+
+fn rsi_api_err(state: &AppState, err: EngineError) -> (StatusCode, String) {
+    let redacted = state.engine.redaction().redact_text(&err.to_string());
+    if err.is_invalid_input() {
+        (StatusCode::BAD_REQUEST, redacted)
+    } else if err.is_not_found() {
+        (StatusCode::NOT_FOUND, redacted)
+    } else if matches!(err, EngineError::PermissionDenied(_)) {
+        (StatusCode::FORBIDDEN, redacted)
+    } else if err.is_conflict() {
+        (StatusCode::CONFLICT, redacted)
+    } else {
+        api_err(state, err)
+    }
+}
+
+async fn list_rsi_goals(State(state): State<AppState>) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .list_rsi_goals()
+        .await
+        .map(Json)
+        .map_err(|e| rsi_api_err(&state, e))
+}
+
+async fn create_rsi_goal(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<impl IntoResponse> {
+    let params: opensui_engine::rsi_runtime::CreateRsiGoalParams = serde_json::from_value(body)
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                state.engine.redaction().redact_text(&format!("invalid RSI goal payload: {e}")),
+            )
+        })?;
+    let goal = state
+        .engine
+        .create_rsi_goal(params)
+        .await
+        .map_err(|e| rsi_api_err(&state, e))?;
+    Ok((StatusCode::CREATED, Json(goal)))
+}
+
+async fn get_rsi_goal(
+    State(state): State<AppState>,
+    Path(goal_id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .get_rsi_goal(&goal_id)
+        .await
+        .map(Json)
+        .map_err(|e| rsi_api_err(&state, e))
+}
+
+async fn get_rsi_archive(
+    State(state): State<AppState>,
+    Path(goal_id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .get_rsi_archive(&goal_id)
+        .await
+        .map(Json)
+        .map_err(|e| rsi_api_err(&state, e))
+}
+
+async fn step_rsi_goal(
+    State(state): State<AppState>,
+    Path(goal_id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .step_rsi_goal(&goal_id)
+        .await
+        .map(Json)
+        .map_err(|e| rsi_api_err(&state, e))
+}
+
+async fn pause_rsi_goal(
+    State(state): State<AppState>,
+    Path(goal_id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .set_rsi_goal_paused(&goal_id, true)
+        .await
+        .map(Json)
+        .map_err(|e| rsi_api_err(&state, e))
+}
+
+async fn resume_rsi_goal(
+    State(state): State<AppState>,
+    Path(goal_id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .set_rsi_goal_paused(&goal_id, false)
+        .await
+        .map(Json)
+        .map_err(|e| rsi_api_err(&state, e))
+}
+
+async fn register_rsi_candidate(
+    State(state): State<AppState>,
+    Path(goal_id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult<impl IntoResponse> {
+    opensui_engine::rsi_runtime::reject_forged_evaluation_fields(&body)
+        .map_err(|e| rsi_api_err(&state, e))?;
+    let params: opensui_engine::rsi_runtime::RegisterRsiCandidateParams =
+        serde_json::from_value(body).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                state.engine.redaction().redact_text(&format!("invalid candidate payload: {e}")),
+            )
+        })?;
+    let candidate = state
+        .engine
+        .register_rsi_candidate(&goal_id, params)
+        .await
+        .map_err(|e| rsi_api_err(&state, e))?;
+    Ok((StatusCode::CREATED, Json(candidate)))
+}
+
+async fn evaluate_rsi_candidate(
+    State(state): State<AppState>,
+    Path((goal_id, candidate_id)): Path<(String, String)>,
+    body: Option<Json<Value>>,
+) -> ApiResult<impl IntoResponse> {
+    let payload = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    let worktree_path = payload.get("worktree_path").and_then(Value::as_str);
+    let changed_files: Option<Vec<String>> = match payload.get("changed_files") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(serde_json::from_value(v.clone()).map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                "changed_files must be an array of strings".to_string(),
+            )
+        })?),
+    };
+    let cost_usd = payload
+        .get("cost_usd")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    state
+        .engine
+        .evaluate_rsi_candidate(&goal_id, &candidate_id, worktree_path, changed_files, cost_usd)
+        .await
+        .map(Json)
+        .map_err(|e| rsi_api_err(&state, e))
+}
+
+async fn promote_rsi_candidate(
+    State(state): State<AppState>,
+    Path((goal_id, candidate_id)): Path<(String, String)>,
+) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .promote_rsi_candidate(&goal_id, &candidate_id)
+        .await
+        .map(Json)
+        .map_err(|e| rsi_api_err(&state, e))
 }
 
 async fn run_playbook(

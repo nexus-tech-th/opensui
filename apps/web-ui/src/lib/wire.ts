@@ -68,6 +68,7 @@ export const MISSION_KIND_LABELS: Record<MissionKind, { label: string; hint: str
   BACKLOG_SWEEP: { label: '🧹 Backlog sweep', hint: 'Work through ready issues one by one' },
   PR_WATCH: { label: '👀 PR watch', hint: 'Watch pull requests and report what changed' },
   DEPENDENCY_UPGRADE: { label: '📦 Dependency upgrade', hint: 'Upgrade packages with verification' },
+  RECURSIVE_SELF_IMPROVEMENT: { label: '🧬 Self-improvement (RSI)', hint: 'Evolve and verify changes against a pinned metric' },
   CUSTOM: { label: '✨ Custom outcome', hint: 'Describe your own goal' },
 };
 
@@ -76,6 +77,7 @@ const LEGACY_MISSION_KINDS: Record<string, MissionKind> = {
   AUTONOMOUS_SDLC: 'GREENFIELD_BUILD',
   REPO_MAINTENANCE: 'BACKLOG_SWEEP',
   ZERO_TOKEN_WATCH: 'PR_WATCH',
+  RSI: 'RECURSIVE_SELF_IMPROVEMENT',
 };
 
 /** `{id,status}`-only pause/resume replies from older daemons use `running` for an active mission. */

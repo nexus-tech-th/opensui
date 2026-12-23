@@ -54,6 +54,7 @@ string_enum!(MissionKind {
     BacklogSweep => "BACKLOG_SWEEP",
     PrWatch => "PR_WATCH",
     DependencyUpgrade => "DEPENDENCY_UPGRADE",
+    RecursiveSelfImprovement => "RECURSIVE_SELF_IMPROVEMENT",
     Custom => "CUSTOM",
     // Legacy internal spellings retained so existing databases remain readable.
     CrossPlatformParitySync => "CROSS_PLATFORM_PARITY_SYNC",

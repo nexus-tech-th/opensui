@@ -415,7 +415,7 @@ describe('clean live mode', () => {
     daemon.data.missions = [mission({ status: 'PAUSED' })];
     await renderLive(<MissionsView />);
     const options = Array.from(screen.getByLabelText(/^Mode/).querySelectorAll('option'));
-    expect(options.map((option) => option.value)).toEqual(['GREENFIELD_BUILD', 'PARITY_SYNC', 'BACKLOG_SWEEP', 'PR_WATCH', 'DEPENDENCY_UPGRADE', 'CUSTOM']);
+    expect(options.map((option) => option.value)).toEqual(['GREENFIELD_BUILD', 'PARITY_SYNC', 'BACKLOG_SWEEP', 'PR_WATCH', 'DEPENDENCY_UPGRADE', 'RECURSIVE_SELF_IMPROVEMENT', 'CUSTOM']);
     expect(options.every((option) => !/_/.test(option.textContent ?? ''))).toBe(true);
     expect(screen.getByRole('button', { name: /resume/i })).toBeTruthy();
   });

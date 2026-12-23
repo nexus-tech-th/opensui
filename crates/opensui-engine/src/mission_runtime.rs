@@ -162,6 +162,41 @@ pub fn initial_plan_for_mission(
                 version,
             )
         }
+        MissionKind::RecursiveSelfImprovement => Ok(StructuredMissionPlan {
+            plan_version: version,
+            objective: mission.goal_prompt.clone(),
+            non_goals: vec![
+                "Never modify pinned evaluator paths or frozen TCB crates.".into(),
+                "Never self-report metric scores outside the Rust control plane.".into(),
+            ],
+            assumptions: vec![],
+            open_questions: vec![],
+            milestones: vec![],
+            items: vec![PlannedMissionItem {
+                item_key: "rsi:evolution-loop".to_string(),
+                title: format!("RSI Evolution Loop: {}", mission.name),
+                kind: opensui_missions::MissionItemKind::Milestone,
+                status: MissionItemStatus::Ready,
+                priority: 100,
+                layer_rank: 0,
+                depends_on: vec![],
+                source_paths: vec![],
+                target_paths: vec![],
+                acceptance_criteria: vec![
+                    "Pinned evaluator hashes remain intact before and after each trial.".into(),
+                    "Hard invariants pass before any score can be kept.".into(),
+                    "Lessons distilled to .opensui/wiki/experiments/.".into(),
+                ],
+                verification_requirements: vec!["rsi_pinned_evaluator".into()],
+                estimated_complexity: None,
+                implementation_hints_from_index: vec![],
+                input: json!({"rsi_loop": true}),
+            }],
+            dependencies: vec![],
+            global_verification: Some("rsi_tcb_locked".into()),
+            risks: vec![],
+            rollback_strategy: Some("discard non-kept candidate worktrees; promote only verified KEPT winners".into()),
+        }),
         _ => {
             // Backlog/custom/dependency missions still receive a genuine inspectable DAG.
             // The backlog driver is used for externally discovered tickets during discovery;

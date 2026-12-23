@@ -5,6 +5,7 @@ pub mod error;
 pub mod mission;
 pub mod playbook;
 pub mod repo;
+pub mod rsi;
 pub mod stuck;
 pub mod takeover;
 
@@ -15,5 +16,6 @@ pub use error::{MissionError, MissionResult};
 pub use mission::*;
 pub use playbook::*;
 pub use repo::*;
+pub use rsi::*;
 pub use stuck::*;
 pub use takeover::*;

@@ -430,6 +430,14 @@ impl PromptCompiler {
             };
             lines.push(format!("`mission_dag`, `takeover_status`, and {wiki_tools}: use scoped workspace wiki state under `.opensui/wiki/` (redacted Markdown, FTS5 search, zero-LLM stale/lint)."));
         }
+        if input.caller.permits("rsi_goal_status") {
+            let rsi_tools = if input.caller.permits("rsi_register_candidate") {
+                "`rsi_goal_status`, `rsi_archive_list`, `rsi_register_candidate`, `rsi_evaluate_candidate`"
+            } else {
+                "`rsi_goal_status`, `rsi_archive_list` (read-only)"
+            };
+            lines.push(format!("{rsi_tools}: RSI scores and TCB checks are computed only by Rust; never forge metrics or touch frozen evaluator/TCB paths."));
+        }
         lines.join("\n")
     }
 }

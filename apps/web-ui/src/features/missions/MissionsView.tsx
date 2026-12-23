@@ -19,6 +19,7 @@ import { HumanTakeoverBanner } from './HumanTakeoverBanner';
 import { LiveMissionInspector } from './MissionDagPanel';
 import { MissionProgressBar } from './MissionProgressBar';
 import { PlaybookRunner } from './PlaybookRunner';
+import { RsiEvolutionPanel } from './RsiEvolutionPanel';
 import { humanizeWireStatus } from './mission-dag-utils';
 
 interface LayerNode {
@@ -111,16 +112,17 @@ function MissionCount({ value, label, suffix = '', danger = false }: { value: nu
   );
 }
 
-/** Missions and playbooks are two sides of long-running work, so they share one header. */
+/** Missions, playbooks, and RSI evolution share one header. */
 function WorkTabs({ children }: { children?: ReactNode }) {
   const { state, setActiveView } = useWorkspace();
-  const current = state.activeView === 'playbooks' ? 'playbooks' : 'missions';
+  const current = state.activeView === 'playbooks' ? 'playbooks' : state.activeView === 'rsi' ? 'rsi' : 'missions';
   return (
     <div className="mt-3 flex flex-wrap items-end justify-between gap-x-4 gap-y-1 border-b border-line">
       <nav className="flex gap-4" aria-label="Missions and playbooks">
         {([
           ['missions', 'Missions'],
           ['playbooks', 'Playbooks'],
+          ['rsi', 'RSI Evolution'],
         ] as const).map(([key, text]) => (
           <button
             key={key}
@@ -654,6 +656,25 @@ export function PlaybooksView() {
           </p>
         </section>
       )}
+    </Page>
+  );
+}
+
+export function RsiEvolutionView() {
+  const { state } = useWorkspace();
+  return (
+    <Page>
+      <PageHeader
+        title="Missions & Playbooks"
+        subtitle="Recursive self-improvement with SHA-256 pinned evaluators, frozen TCB guards, and Wiki-backed lineage."
+      >
+        <WorkTabs>
+          <span className="chip mb-1.5" data-tone={state.connectionMode === 'live' ? 'good' : 'accent'}>
+            {state.connectionMode === 'live' ? 'Live server' : 'Offline demo'}
+          </span>
+        </WorkTabs>
+      </PageHeader>
+      <RsiEvolutionPanel />
     </Page>
   );
 }

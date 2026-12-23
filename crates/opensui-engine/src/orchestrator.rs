@@ -1855,6 +1855,10 @@ impl OrchestratorEngine {
         &self.path_locks
     }
 
+    pub(crate) fn worktrees_base_dir(&self) -> &Path {
+        self.worktrees.base_dir()
+    }
+
     pub fn redaction(&self) -> &RedactionRegistry {
         self.vault.redaction()
     }
@@ -9931,6 +9935,42 @@ impl ControlPlaneBackend for OrchestratorEngine {
             .await
             .map(|v| self.redaction().redact_json(&v))
     }
+    async fn rsi_goal_status(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        self.mcp_rsi_goal_status_impl(caller, args)
+            .await
+            .map(|v| self.redaction().redact_json(&v))
+    }
+    async fn rsi_archive_list(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        self.mcp_rsi_archive_list_impl(caller, args)
+            .await
+            .map(|v| self.redaction().redact_json(&v))
+    }
+    async fn rsi_register_candidate(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        self.mcp_rsi_register_candidate_impl(caller, args)
+            .await
+            .map(|v| self.redaction().redact_json(&v))
+    }
+    async fn rsi_evaluate_candidate(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        self.mcp_rsi_evaluate_candidate_impl(caller, args)
+            .await
+            .map(|v| self.redaction().redact_json(&v))
+    }
     async fn pull_request_watch(
         &self,
         caller: &SessionClaims,
@@ -10233,6 +10273,34 @@ impl ControlPlaneBackend for EngineMcpBackend {
         args: serde_json::Value,
     ) -> Result<serde_json::Value, McpError> {
         ControlPlaneBackend::wiki_lint(self.0.as_ref(), caller, args).await
+    }
+    async fn rsi_goal_status(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        ControlPlaneBackend::rsi_goal_status(self.0.as_ref(), caller, args).await
+    }
+    async fn rsi_archive_list(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        ControlPlaneBackend::rsi_archive_list(self.0.as_ref(), caller, args).await
+    }
+    async fn rsi_register_candidate(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        ControlPlaneBackend::rsi_register_candidate(self.0.as_ref(), caller, args).await
+    }
+    async fn rsi_evaluate_candidate(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        ControlPlaneBackend::rsi_evaluate_candidate(self.0.as_ref(), caller, args).await
     }
     async fn pull_request_watch(
         &self,
@@ -10765,6 +10833,132 @@ impl OrchestratorEngine {
         self.lint_wiki(&canonical.to_string_lossy(), Some(&caller.thread_id))
             .await
             .map_err(|e| self.map_wiki_engine_err(e))
+    }
+
+    fn map_rsi_engine_err(&self, err: EngineError) -> McpError {
+        let msg = self.redaction().redact_text(&err.to_string());
+        match err {
+            EngineError::PermissionDenied(_) => McpError::PermissionDenied(msg),
+            e if e.is_invalid_input() || e.is_not_found() => McpError::InvalidParams(msg),
+            _ => McpError::Internal(msg),
+        }
+    }
+
+    async fn mcp_rsi_goal_status_impl(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        let goal_id = args
+            .get("goal_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| McpError::InvalidParams("goal_id is required".into()))?;
+        let goal = self
+            .get_rsi_goal(goal_id)
+            .await
+            .map_err(|e| self.map_rsi_engine_err(e))?;
+        self.mcp_authorize_mission(caller, &goal.mission_id).await?;
+        serde_json::to_value(goal).map_err(|e| McpError::Internal(e.to_string()))
+    }
+
+    async fn mcp_rsi_archive_list_impl(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        let goal_id = args
+            .get("goal_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| McpError::InvalidParams("goal_id is required".into()))?;
+        let goal = self
+            .get_rsi_goal(goal_id)
+            .await
+            .map_err(|e| self.map_rsi_engine_err(e))?;
+        self.mcp_authorize_mission(caller, &goal.mission_id).await?;
+        let archive = self
+            .get_rsi_archive(goal_id)
+            .await
+            .map_err(|e| self.map_rsi_engine_err(e))?;
+        serde_json::to_value(archive).map_err(|e| McpError::Internal(e.to_string()))
+    }
+
+    async fn mcp_rsi_register_candidate_impl(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        if caller.profile != RuntimeInstructionsProfile::Orchestrator {
+            return Err(McpError::PermissionDenied(
+                "tool 'rsi_register_candidate' is orchestrator-only".into(),
+            ));
+        }
+        if caller.interaction_mode == InteractionMode::Plan {
+            return Err(McpError::PermissionDenied(
+                "tool 'rsi_register_candidate' mutates control-plane or execution state and is disabled in Plan mode".into(),
+            ));
+        }
+        crate::rsi_runtime::reject_forged_evaluation_fields(&args)
+            .map_err(|e| self.map_rsi_engine_err(e))?;
+        let goal_id = args
+            .get("goal_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| McpError::InvalidParams("goal_id is required".into()))?
+            .to_string();
+        let goal = self
+            .get_rsi_goal(&goal_id)
+            .await
+            .map_err(|e| self.map_rsi_engine_err(e))?;
+        self.mcp_authorize_mission(caller, &goal.mission_id).await?;
+        let params: crate::rsi_runtime::RegisterRsiCandidateParams = serde_json::from_value(args)
+            .map_err(|e| McpError::InvalidParams(format!("invalid candidate payload: {e}")))?;
+        let candidate = self
+            .register_rsi_candidate(&goal_id, params)
+            .await
+            .map_err(|e| self.map_rsi_engine_err(e))?;
+        serde_json::to_value(candidate).map_err(|e| McpError::Internal(e.to_string()))
+    }
+
+    async fn mcp_rsi_evaluate_candidate_impl(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        if caller.profile != RuntimeInstructionsProfile::Orchestrator {
+            return Err(McpError::PermissionDenied(
+                "tool 'rsi_evaluate_candidate' is orchestrator-only".into(),
+            ));
+        }
+        if caller.interaction_mode == InteractionMode::Plan {
+            return Err(McpError::PermissionDenied(
+                "tool 'rsi_evaluate_candidate' mutates control-plane or execution state and is disabled in Plan mode".into(),
+            ));
+        }
+        let goal_id = args
+            .get("goal_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| McpError::InvalidParams("goal_id is required".into()))?;
+        let candidate_id = args
+            .get("candidate_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| McpError::InvalidParams("candidate_id is required".into()))?;
+        let worktree_path = args.get("worktree_path").and_then(|v| v.as_str());
+        let changed_files: Option<Vec<String>> = match args.get("changed_files") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => Some(serde_json::from_value(v.clone()).map_err(|_| {
+                McpError::InvalidParams("`changed_files` must be an array of strings".into())
+            })?),
+        };
+        let cost_usd = args.get("cost_usd").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let goal = self
+            .get_rsi_goal(goal_id)
+            .await
+            .map_err(|e| self.map_rsi_engine_err(e))?;
+        self.mcp_authorize_mission(caller, &goal.mission_id).await?;
+        let outcome = self
+            .evaluate_rsi_candidate(goal_id, candidate_id, worktree_path, changed_files, cost_usd)
+            .await
+            .map_err(|e| self.map_rsi_engine_err(e))?;
+        serde_json::to_value(outcome).map_err(|e| McpError::Internal(e.to_string()))
     }
 
     async fn mcp_pull_request_watch_impl(

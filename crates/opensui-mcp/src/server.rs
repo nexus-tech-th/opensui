@@ -337,6 +337,45 @@ impl McpServer {
                 let normalized = json!({ "repo_path": opt_str(&args, "repo_path")? });
                 self.backend.wiki_lint(caller, normalized).await
             }
+            "rsi_goal_status" => {
+                let goal_id = req_str(&args, "goal_id")?;
+                self.backend
+                    .rsi_goal_status(caller, json!({ "goal_id": goal_id }))
+                    .await
+            }
+            "rsi_archive_list" => {
+                let goal_id = req_str(&args, "goal_id")?;
+                self.backend
+                    .rsi_archive_list(caller, json!({ "goal_id": goal_id }))
+                    .await
+            }
+            "rsi_register_candidate" => {
+                let goal_id = req_str(&args, "goal_id")?;
+                let _hypothesis = req_str(&args, "hypothesis")?;
+                if let Some(obj) = args.as_object() {
+                    for forbidden in [
+                        "metric_score",
+                        "invariants_passed",
+                        "tcb_intact",
+                        "tcb_violation_detail",
+                        "verifier_evidence",
+                        "status",
+                    ] {
+                        if obj.contains_key(forbidden) {
+                            return Err(McpError::InvalidParams(format!(
+                                "field `{forbidden}` is control-plane-owned and forbidden in rsi_register_candidate"
+                            )));
+                        }
+                    }
+                }
+                let _ = goal_id;
+                self.backend.rsi_register_candidate(caller, args).await
+            }
+            "rsi_evaluate_candidate" => {
+                let _goal_id = req_str(&args, "goal_id")?;
+                let _candidate_id = req_str(&args, "candidate_id")?;
+                self.backend.rsi_evaluate_candidate(caller, args).await
+            }
             "pull_request_watch" => self.backend.pull_request_watch(caller, args).await,
             "quota_probe" => self.backend.quota_probe(caller, args).await,
             "project_list" => self.backend.project_list(caller).await,
@@ -489,6 +528,8 @@ fn plan_mode_denies_tool(name: &str) -> bool {
             | "project_request_confirmation"
             | "request_secret"
             | "wiki_upsert"
+            | "rsi_register_candidate"
+            | "rsi_evaluate_candidate"
             | "pull_request_watch"
             | "quota_probe"
             | "app_call_tool"
@@ -723,6 +764,61 @@ fn catalog_definitions() -> Vec<serde_json::Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": { "repo_path": { "type": "string" } }
+            }
+        }),
+        json!({
+            "name": "rsi_goal_status",
+            "description": "Read-only status for a lineage-scoped Recursive Self-Improvement (RSI) goal, pinned evaluator contract, and best verified score.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["goal_id"],
+                "properties": { "goal_id": { "type": "string" } }
+            }
+        }),
+        json!({
+            "name": "rsi_archive_list",
+            "description": "Read-only lineage archive, provider efficiency stats, meta-loop proposals, and next exploit/explore plan for an RSI goal.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["goal_id"],
+                "properties": { "goal_id": { "type": "string" } }
+            }
+        }),
+        json!({
+            "name": "rsi_register_candidate",
+            "description": "Orchestrator-only. Register a candidate hypothesis/branch for an RSI goal. Scores, invariants, and TCB integrity are NEVER accepted from the caller.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["goal_id", "hypothesis"],
+                "properties": {
+                    "goal_id": { "type": "string" },
+                    "candidate_id": { "type": "string" },
+                    "generation": { "type": "integer" },
+                    "hypothesis": { "type": "string" },
+                    "strategy": { "type": "string", "enum": ["EXPLOIT", "EXPLORE", "META_UPGRADE"] },
+                    "parent_candidate_id": { "type": "string" },
+                    "provider": { "type": "string" },
+                    "model": { "type": "string" },
+                    "delegated_task_id": { "type": "string" },
+                    "worktree_branch": { "type": "string" },
+                    "commit_sha": { "type": "string" },
+                    "diff_checkpoint_ref": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "rsi_evaluate_candidate",
+            "description": "Orchestrator-only. Verify frozen TCB/evaluator hashes, run hard invariants and pinned evaluator inside Rust control plane, commit verified score, and ingest lesson into LLM Wiki.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["goal_id", "candidate_id"],
+                "properties": {
+                    "goal_id": { "type": "string" },
+                    "candidate_id": { "type": "string" },
+                    "worktree_path": { "type": "string" },
+                    "changed_files": { "type": "array", "items": { "type": "string" } },
+                    "cost_usd": { "type": "number" }
+                }
             }
         }),
         json!({
@@ -1025,6 +1121,34 @@ mod tests {
             args: serde_json::Value,
         ) -> Result<serde_json::Value, McpError> {
             self.record("wiki_lint", args)
+        }
+        async fn rsi_goal_status(
+            &self,
+            _caller: &SessionClaims,
+            args: serde_json::Value,
+        ) -> Result<serde_json::Value, McpError> {
+            self.record("rsi_goal_status", args)
+        }
+        async fn rsi_archive_list(
+            &self,
+            _caller: &SessionClaims,
+            args: serde_json::Value,
+        ) -> Result<serde_json::Value, McpError> {
+            self.record("rsi_archive_list", args)
+        }
+        async fn rsi_register_candidate(
+            &self,
+            _caller: &SessionClaims,
+            args: serde_json::Value,
+        ) -> Result<serde_json::Value, McpError> {
+            self.record("rsi_register_candidate", args)
+        }
+        async fn rsi_evaluate_candidate(
+            &self,
+            _caller: &SessionClaims,
+            args: serde_json::Value,
+        ) -> Result<serde_json::Value, McpError> {
+            self.record("rsi_evaluate_candidate", args)
         }
 
         async fn pull_request_watch(
@@ -1523,5 +1647,63 @@ mod tests {
             call_tool(&plan_server, &plan_token, "wiki_read", json!({"special": "log"})).await;
         assert!(allowed_read.get("isError").is_none());
         assert_eq!(plan_backend.call_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn rsi_mcp_tools_block_plan_mode_and_forged_scores() {
+        let sessions = McpSessionRegistry::new();
+        let backend = StubBackend::default();
+        let orch_token = sessions.issue_token(
+            "thr_orch",
+            "agt_orch",
+            RuntimeInstructionsProfile::Orchestrator,
+            AccessPolicy::AskFirst,
+        );
+        let plan_token = sessions.issue_token_with_mode(
+            "thr_plan",
+            "agt_orch",
+            RuntimeInstructionsProfile::Orchestrator,
+            AccessPolicy::AskFirst,
+            InteractionMode::Plan,
+        );
+        let server = McpServer::new(sessions, Arc::new(backend.clone()));
+
+        let forged = call_tool(
+            &server,
+            &orch_token,
+            "rsi_register_candidate",
+            json!({
+                "goal_id": "rsi_1",
+                "hypothesis": "cheat",
+                "metric_score": 999999.0
+            }),
+        )
+        .await;
+        assert_eq!(forged.get("isError"), Some(&json!(true)));
+        assert_eq!(backend.call_count(), 0);
+
+        let plan_reg = call_tool(
+            &server,
+            &plan_token,
+            "rsi_register_candidate",
+            json!({ "goal_id": "rsi_1", "hypothesis": "legit" }),
+        )
+        .await;
+        assert_eq!(plan_reg.get("isError"), Some(&json!(true)));
+
+        let plan_eval = call_tool(
+            &server,
+            &plan_token,
+            "rsi_evaluate_candidate",
+            json!({ "goal_id": "rsi_1", "candidate_id": "rsc_1" }),
+        )
+        .await;
+        assert_eq!(plan_eval.get("isError"), Some(&json!(true)));
+        assert_eq!(backend.call_count(), 0);
+
+        let plan_read =
+            call_tool(&server, &plan_token, "rsi_goal_status", json!({ "goal_id": "rsi_1" })).await;
+        assert!(plan_read.get("isError").is_none());
+        assert_eq!(backend.call_count(), 1);
     }
 }
