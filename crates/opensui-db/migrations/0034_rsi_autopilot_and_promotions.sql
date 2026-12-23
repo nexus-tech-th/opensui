@@ -11,6 +11,8 @@ ALTER TABLE rsi_candidates ADD COLUMN promoted_branch TEXT;
 ALTER TABLE rsi_candidates ADD COLUMN promoted_commit_sha TEXT;
 ALTER TABLE rsi_candidates ADD COLUMN holdout_score REAL;
 
+ALTER TABLE rsi_meta_upgrades ADD COLUMN claimed_at TEXT;
+
 CREATE INDEX IF NOT EXISTS ix_rsi_candidates_delegated_task
     ON rsi_candidates(delegated_task_id)
     WHERE delegated_task_id IS NOT NULL;

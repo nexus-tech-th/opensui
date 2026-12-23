@@ -828,6 +828,7 @@ export function RsiEvolutionPanel() {
           {goals.length > 1 && (
             <select
               aria-label="Select RSI goal"
+              disabled={busyAction !== null}
               value={selectedGoalId ?? ''}
               onChange={(e) => {
                 const id = e.target.value;

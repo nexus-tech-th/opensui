@@ -1315,6 +1315,70 @@ impl RsiRepository {
         Ok(Some(self.get_goal(goal_id).await?))
     }
 
+    /// Atomically resumes a `PLATEAU_ESCALATED` (resetting `stagnant_generations = 0`) or
+    /// `PAUSED` goal into `ACTIVE`. Returns the goal unchanged if already `ACTIVE`.
+    pub async fn resume_goal_for_exploration(
+        &self,
+        goal_id: &str,
+        now: DateTime<Utc>,
+    ) -> MissionResult<RsiGoal> {
+        let now_s = now.to_rfc3339();
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        let tx_res: MissionResult<RsiGoal> = async {
+            let row = sqlx::query("SELECT * FROM rsi_goals WHERE id = ?")
+                .bind(goal_id)
+                .fetch_optional(&mut *conn)
+                .await?
+                .ok_or_else(|| MissionError::NotFound(format!("rsi goal {goal_id}")))?;
+            let goal = decode_goal(&row)?;
+            match goal.status {
+                RsiGoalStatus::PlateauEscalated => {
+                    sqlx::query(
+                        "UPDATE rsi_goals SET status = 'ACTIVE', stagnant_generations = 0, updated_at = ? WHERE id = ? AND status = 'PLATEAU_ESCALATED'",
+                    )
+                    .bind(&now_s)
+                    .bind(goal_id)
+                    .execute(&mut *conn)
+                    .await?;
+                }
+                RsiGoalStatus::Paused => {
+                    sqlx::query(
+                        "UPDATE rsi_goals SET status = 'ACTIVE', updated_at = ? WHERE id = ? AND status = 'PAUSED'",
+                    )
+                    .bind(&now_s)
+                    .bind(goal_id)
+                    .execute(&mut *conn)
+                    .await?;
+                }
+                RsiGoalStatus::Active => {
+                    return Ok(goal);
+                }
+                other => {
+                    return Err(MissionError::InvalidTransition(format!(
+                        "cannot resume RSI goal {goal_id} for exploration from status {other}"
+                    )));
+                }
+            }
+            let updated_row = sqlx::query("SELECT * FROM rsi_goals WHERE id = ?")
+                .bind(goal_id)
+                .fetch_one(&mut *conn)
+                .await?;
+            decode_goal(&updated_row)
+        }
+        .await;
+        match tx_res {
+            Ok(goal) => {
+                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                Ok(goal)
+            }
+            Err(err) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                Err(err)
+            }
+        }
+    }
+
     pub async fn set_goal_autopilot(
         &self,
         goal_id: &str,
@@ -2074,6 +2138,28 @@ impl RsiRepository {
         self.get_candidate(candidate_id).await
     }
 
+    /// Reverts a newly promoted candidate back to `KEPT` if creating the Git winner branch
+    /// fails immediately after the DB promotion commit, keeping DB and Git consistent.
+    pub async fn revert_promoted_candidate_to_kept(
+        &self,
+        goal_id: &str,
+        candidate_id: &str,
+    ) -> MissionResult<()> {
+        sqlx::query(
+            r#"UPDATE rsi_candidates
+               SET status = 'KEPT',
+                   promoted_branch = NULL,
+                   promoted_commit_sha = NULL,
+                   holdout_score = NULL
+               WHERE id = ? AND goal_id = ? AND status = 'PROMOTED'"#,
+        )
+        .bind(candidate_id)
+        .bind(goal_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// Atomically inserts a generation's meta-loop proposals inside one SQLite transaction,
     /// relying on `UNIQUE(goal_id, generation, upgrade_kind)` so concurrent evaluations can
     /// never create duplicate proposals or duplicate Needs You attention items.
@@ -2185,8 +2271,189 @@ impl RsiRepository {
         decode_meta_upgrade(&row)
     }
 
-    /// Atomically transitions a meta-loop proposal from one of `allowed_from` states into `next`,
-    /// optionally replacing `payload_json`. Returns `InvalidTransition` when already terminal.
+    /// Atomically claims an open, unclaimed meta-loop proposal before executing external
+    /// side-effects (Wiki page write, learning candidate insert), preventing duplicate
+    /// concurrent `apply` executions or racing `reject`.
+    pub async fn claim_meta_upgrade_for_apply(
+        &self,
+        upgrade_id: &str,
+        goal_id: &str,
+        allowed_from: &[RsiMetaUpgradeStatus],
+        now: DateTime<Utc>,
+    ) -> MissionResult<RsiMetaUpgrade> {
+        if allowed_from.is_empty() {
+            return Err(MissionError::Validation(
+                "allowed_from must not be empty".into(),
+            ));
+        }
+        let now_s = now.to_rfc3339();
+        let placeholders = std::iter::repeat_n("?", allowed_from.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "UPDATE rsi_meta_upgrades SET claimed_at = ?, updated_at = ? WHERE id = ? AND goal_id = ? AND claimed_at IS NULL AND status IN ({placeholders})"
+        );
+        let mut q = sqlx::query(&sql)
+            .bind(&now_s)
+            .bind(&now_s)
+            .bind(upgrade_id)
+            .bind(goal_id);
+        for st in allowed_from {
+            q = q.bind(st.as_str());
+        }
+        let res = q.execute(&self.pool).await?;
+        if res.rows_affected() == 0 {
+            let existing = self.get_meta_upgrade(upgrade_id).await?;
+            if existing.goal_id != goal_id {
+                return Err(MissionError::NotFound(format!(
+                    "rsi meta upgrade {upgrade_id} not found in goal {goal_id}"
+                )));
+            }
+            return Err(MissionError::InvalidTransition(format!(
+                "meta upgrade {upgrade_id} is already terminal or currently being applied (status={})",
+                existing.status
+            )));
+        }
+        self.get_meta_upgrade(upgrade_id).await
+    }
+
+    pub async fn release_meta_upgrade_claim(
+        &self,
+        upgrade_id: &str,
+        goal_id: &str,
+        now: DateTime<Utc>,
+    ) -> MissionResult<()> {
+        sqlx::query(
+            "UPDATE rsi_meta_upgrades SET claimed_at = NULL, updated_at = ? WHERE id = ? AND goal_id = ?",
+        )
+        .bind(now.to_rfc3339())
+        .bind(upgrade_id)
+        .bind(goal_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Finalizes a claimed meta-loop proposal after its side-effect succeeded, releasing
+    /// the apply lease and writing the new status and payload atomically.
+    pub async fn complete_claimed_meta_upgrade(
+        &self,
+        upgrade_id: &str,
+        goal_id: &str,
+        next: RsiMetaUpgradeStatus,
+        updated_payload: &Value,
+        now: DateTime<Utc>,
+    ) -> MissionResult<RsiMetaUpgrade> {
+        let res = sqlx::query(
+            "UPDATE rsi_meta_upgrades SET status = ?, payload_json = ?, claimed_at = NULL, updated_at = ? WHERE id = ? AND goal_id = ? AND claimed_at IS NOT NULL",
+        )
+        .bind(next.as_str())
+        .bind(serde_json::to_string(updated_payload)?)
+        .bind(now.to_rfc3339())
+        .bind(upgrade_id)
+        .bind(goal_id)
+        .execute(&self.pool)
+        .await?;
+        if res.rows_affected() != 1 {
+            return Err(MissionError::InvalidTransition(format!(
+                "meta upgrade {upgrade_id} apply lease was lost before completion"
+            )));
+        }
+        self.get_meta_upgrade(upgrade_id).await
+    }
+
+    /// Atomically applies a `ROUTING_PRIOR` upgrade AND updates `rsi_goals.preferred_*`
+    /// in a single `BEGIN IMMEDIATE` transaction so concurrent `apply`/`reject` can never
+    /// race or write a routing prior onto a rejected proposal.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn apply_routing_prior_atomic(
+        &self,
+        upgrade_id: &str,
+        goal_id: &str,
+        allowed_from: &[RsiMetaUpgradeStatus],
+        provider: &str,
+        model: &str,
+        updated_payload: &Value,
+        now: DateTime<Utc>,
+    ) -> MissionResult<RsiMetaUpgrade> {
+        if allowed_from.is_empty() {
+            return Err(MissionError::Validation(
+                "allowed_from must not be empty".into(),
+            ));
+        }
+        let now_s = now.to_rfc3339();
+        let payload_json = serde_json::to_string(updated_payload)?;
+        let placeholders = std::iter::repeat_n("?", allowed_from.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        let tx_res: MissionResult<RsiMetaUpgrade> = async {
+            let sql = format!(
+                "UPDATE rsi_meta_upgrades SET status = 'PROMOTED', payload_json = ?, claimed_at = NULL, updated_at = ? WHERE id = ? AND goal_id = ? AND claimed_at IS NULL AND status IN ({placeholders})"
+            );
+            let mut q = sqlx::query(&sql)
+                .bind(&payload_json)
+                .bind(&now_s)
+                .bind(upgrade_id)
+                .bind(goal_id);
+            for st in allowed_from {
+                q = q.bind(st.as_str());
+            }
+            let res = q.execute(&mut *conn).await?;
+            if res.rows_affected() != 1 {
+                let row = sqlx::query("SELECT * FROM rsi_meta_upgrades WHERE id = ?")
+                    .bind(upgrade_id)
+                    .fetch_optional(&mut *conn)
+                    .await?
+                    .ok_or_else(|| {
+                        MissionError::NotFound(format!("rsi meta upgrade {upgrade_id}"))
+                    })?;
+                let existing = decode_meta_upgrade(&row)?;
+                if existing.goal_id != goal_id {
+                    return Err(MissionError::NotFound(format!(
+                        "rsi meta upgrade {upgrade_id} not found in goal {goal_id}"
+                    )));
+                }
+                return Err(MissionError::InvalidTransition(format!(
+                    "meta upgrade {upgrade_id} cannot transition from {} to PROMOTED (or is currently claimed)",
+                    existing.status
+                )));
+            }
+            let goal_res = sqlx::query(
+                "UPDATE rsi_goals SET preferred_provider = ?, preferred_model = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(provider)
+            .bind(model)
+            .bind(&now_s)
+            .bind(goal_id)
+            .execute(&mut *conn)
+            .await?;
+            if goal_res.rows_affected() != 1 {
+                return Err(MissionError::NotFound(format!("rsi goal {goal_id}")));
+            }
+            let updated_row = sqlx::query("SELECT * FROM rsi_meta_upgrades WHERE id = ?")
+                .bind(upgrade_id)
+                .fetch_one(&mut *conn)
+                .await?;
+            decode_meta_upgrade(&updated_row)
+        }
+        .await;
+        match tx_res {
+            Ok(upgrade) => {
+                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                Ok(upgrade)
+            }
+            Err(err) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                Err(err)
+            }
+        }
+    }
+
+    /// Atomically transitions an unclaimed meta-loop proposal from one of `allowed_from`
+    /// states into `next`, optionally replacing `payload_json`. Returns `InvalidTransition`
+    /// when already terminal or currently claimed by an in-flight `apply`.
     pub async fn transition_meta_upgrade_status(
         &self,
         upgrade_id: &str,
@@ -2206,11 +2473,11 @@ impl RsiRepository {
             .join(",");
         let sql = if updated_payload.is_some() {
             format!(
-                "UPDATE rsi_meta_upgrades SET status = ?, payload_json = ?, updated_at = ? WHERE id = ? AND goal_id = ? AND status IN ({placeholders})"
+                "UPDATE rsi_meta_upgrades SET status = ?, payload_json = ?, updated_at = ? WHERE id = ? AND goal_id = ? AND claimed_at IS NULL AND status IN ({placeholders})"
             )
         } else {
             format!(
-                "UPDATE rsi_meta_upgrades SET status = ?, updated_at = ? WHERE id = ? AND goal_id = ? AND status IN ({placeholders})"
+                "UPDATE rsi_meta_upgrades SET status = ?, updated_at = ? WHERE id = ? AND goal_id = ? AND claimed_at IS NULL AND status IN ({placeholders})"
             )
         };
         let mut q = sqlx::query(&sql).bind(next.as_str());
@@ -2230,7 +2497,7 @@ impl RsiRepository {
                 )));
             }
             return Err(MissionError::InvalidTransition(format!(
-                "meta upgrade {upgrade_id} cannot transition from {} to {}",
+                "meta upgrade {upgrade_id} cannot transition from {} to {} (or is currently claimed)",
                 existing.status, next
             )));
         }

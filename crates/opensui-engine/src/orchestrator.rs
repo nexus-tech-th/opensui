@@ -7430,12 +7430,14 @@ impl OrchestratorEngine {
             WorkState::Failed => opensui_missions::AttemptStatus::Failed,
             _ => opensui_missions::AttemptStatus::Failed,
         };
-        self.handle_rsi_delegated_task_terminal(
-            &task.id,
-            outcome,
-            task.summary.as_deref().unwrap_or_default(),
-        )
-        .await;
+        let task_summary = task.summary.as_deref().unwrap_or_default();
+        if outcome == opensui_missions::AttemptStatus::Cancelled {
+            self.fail_rsi_candidate_for_cancelled_task(&task.id, task_summary)
+                .await;
+        } else {
+            self.handle_rsi_delegated_task_terminal(&task.id, outcome, task_summary)
+                .await;
+        }
         self.emit_ws(WsServerEvent::DelegationUpdated { task: task.clone() });
         let child_thread = self.db.get_thread(&task.child_thread_id).await?;
         let tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;

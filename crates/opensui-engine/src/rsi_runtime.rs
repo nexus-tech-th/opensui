@@ -24,7 +24,7 @@ use opensui_protocol::{
     IsolationMode, ModelTarget, WsServerEvent,
 };
 use opensui_quota::BudgetPolicy;
-use opensui_router::effective_interactive_reserve_percent;
+use opensui_router::{BudgetGuardEvaluator, PriorityClass};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::process::Command;
@@ -47,6 +47,7 @@ const FORGED_EVAL_FIELDS: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateRsiGoalParams {
     pub repo_path: String,
     #[serde(default)]
@@ -100,6 +101,7 @@ fn default_autopilot_enabled() -> bool {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RsiAutopilotParams {
     #[serde(default)]
     pub enabled: Option<bool>,
@@ -117,6 +119,7 @@ pub struct RsiAutopilotResponse {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApplyRsiMetaUpgradeParams {
     #[serde(default)]
     pub approved_by_human: bool,
@@ -1004,16 +1007,37 @@ impl OrchestratorEngine {
     /// Creates an RSI goal and, when `autopilot_enabled && auto_start` is requested, immediately
     /// steps into Generation 1 and dispatches available worker slots (leaving them `PENDING`
     /// gracefully if no eligible provider or git HEAD is currently available).
+    /// Returns any redacted kickoff warning alongside the created goal.
+    pub async fn create_rsi_goal_with_autopilot_report(
+        self: &Arc<Self>,
+        params: CreateRsiGoalParams,
+    ) -> EngineResult<(RsiGoal, Option<String>)> {
+        let should_start = params.autopilot_enabled && params.auto_start;
+        let goal = self.create_rsi_goal(params).await?;
+        if should_start {
+            let warning = match self.set_rsi_autopilot(&goal.id, true, true).await {
+                Ok(_) => None,
+                Err(err) => {
+                    let safe = self.redaction().redact_text(&err.to_string());
+                    tracing::warn!(
+                        goal_id = %goal.id,
+                        error = %safe,
+                        "RSI auto-start kickoff failed after goal creation"
+                    );
+                    Some(safe)
+                }
+            };
+            let refreshed = self.get_rsi_goal(&goal.id).await?;
+            return Ok((refreshed, warning));
+        }
+        Ok((goal, None))
+    }
+
     pub async fn create_rsi_goal_with_autopilot(
         self: &Arc<Self>,
         params: CreateRsiGoalParams,
     ) -> EngineResult<RsiGoal> {
-        let should_start = params.autopilot_enabled && params.auto_start;
-        let goal = self.create_rsi_goal(params).await?;
-        if should_start {
-            let _ = self.set_rsi_autopilot(&goal.id, true, true).await;
-            return self.get_rsi_goal(&goal.id).await;
-        }
+        let (goal, _warning) = self.create_rsi_goal_with_autopilot_report(params).await?;
         Ok(goal)
     }
 
@@ -1139,58 +1163,110 @@ impl OrchestratorEngine {
         Some((fallback.provider_id.clone(), model))
     }
 
-    /// Returns `false` when quota snapshots exist for `provider` and every enabled account
-    /// is exhausted or inside the interactive human reserve ceiling.
-    async fn rsi_provider_has_background_quota(&self, provider: &str) -> bool {
-        let Ok(accounts) = self
+    /// Returns `false` when quota DB errors occur or when enabled accounts exist for `provider`
+    /// and none are admitted by `BudgetGuardEvaluator` for `PriorityClass::Background`.
+    /// Providers with zero registered quota accounts (e.g. local/mock adapters) remain allowed.
+    async fn rsi_provider_has_background_quota(&self, provider: &str, model: &str) -> bool {
+        let accounts = match self
             .quota_repo
-            .list_provider_accounts(Some(provider), false)
+            .list_provider_accounts(Some(provider), true)
             .await
-        else {
-            return true;
+        {
+            Ok(list) => list,
+            Err(err) => {
+                tracing::warn!(
+                    provider = %provider,
+                    error = %self.redaction().redact_text(&err.to_string()),
+                    "RSI quota lookup failed; failing closed"
+                );
+                return false;
+            }
         };
         if accounts.is_empty() {
             return true;
         }
         let policy = BudgetPolicy::default();
-        let mut saw_snapshot = false;
-        let mut saw_available = false;
-        for account in accounts {
-            let Ok(Some(latest)) = self.quota_repo.latest_snapshot(&account.id).await else {
-                saw_available = true;
-                continue;
+        let evaluator = BudgetGuardEvaluator;
+        for account in &accounts {
+            let latest = match self.quota_repo.latest_snapshot(&account.id).await {
+                Ok(snap) => snap,
+                Err(err) => {
+                    tracing::warn!(
+                        account_id = %account.id,
+                        error = %self.redaction().redact_text(&err.to_string()),
+                        "RSI quota snapshot lookup failed; skipping account"
+                    );
+                    continue;
+                }
             };
-            saw_snapshot = true;
-            let Some(worst) = latest.snapshot.worst_window() else {
-                saw_available = true;
-                continue;
-            };
-            let used = worst.used_percent.clamp(0.0, 100.0);
-            let reserve = effective_interactive_reserve_percent(&policy, &account);
-            if used < 100.0 && used < 100.0 - reserve {
-                saw_available = true;
+            let decision = evaluator.evaluate(
+                PriorityClass::BackgroundRoutine,
+                &policy,
+                account,
+                latest.as_ref().map(|s| &s.snapshot),
+                model,
+                false,
+            );
+            if decision.admit {
+                return true;
             }
         }
-        !saw_snapshot || saw_available
+        false
     }
 
-    fn load_rsi_wiki_excerpt(&self, goal: &RsiGoal) -> String {
-        let path = Path::new(&goal.repo_path)
-            .join(".opensui/wiki/experiments")
-            .join(format!("rsi-{}.md", rsi_short_id(&goal.id)));
-        let Ok(raw) = std::fs::read_to_string(path) else {
-            return String::new();
-        };
-        let redacted = self.redaction().redact_text(&raw);
-        let truncated: String = redacted
-            .chars()
-            .take(MAX_WIKI_PROMPT_EXCERPT_CHARS)
-            .collect();
-        if redacted.chars().count() > MAX_WIKI_PROMPT_EXCERPT_CHARS {
-            format!("{truncated}\n...[truncated]")
-        } else {
-            truncated
-        }
+    async fn load_rsi_wiki_excerpt(&self, goal: &RsiGoal) -> String {
+        let repo_root = PathBuf::from(&goal.repo_path);
+        let short = rsi_short_id(&goal.id);
+        let redaction = self.redaction().clone();
+        tokio::task::spawn_blocking(move || {
+            use std::io::Read;
+            let opensui_dir = repo_root.join(".opensui");
+            let wiki_dir = opensui_dir.join("wiki");
+            let exp_dir = wiki_dir.join("experiments");
+            let file_path = exp_dir.join(format!("rsi-{short}.md"));
+            // Reject symlinked wiki directories or files to prevent arbitrary host file reads.
+            for p in [&opensui_dir, &wiki_dir, &exp_dir, &file_path] {
+                let Ok(meta) = std::fs::symlink_metadata(p) else {
+                    return String::new();
+                };
+                if meta.file_type().is_symlink() {
+                    return String::new();
+                }
+            }
+            let Ok(canon_wiki) = std::fs::canonicalize(&wiki_dir) else {
+                return String::new();
+            };
+            let Ok(canon_file) = std::fs::canonicalize(&file_path) else {
+                return String::new();
+            };
+            if !canon_file.starts_with(&canon_wiki) {
+                return String::new();
+            }
+            let Ok(file) = std::fs::File::open(&canon_file) else {
+                return String::new();
+            };
+            let mut buf = Vec::new();
+            if file
+                .take(MAX_CAPTURED_OUTPUT_BYTES as u64)
+                .read_to_end(&mut buf)
+                .is_err()
+            {
+                return String::new();
+            }
+            let raw = String::from_utf8_lossy(&buf);
+            let redacted = redaction.redact_text(&raw);
+            let truncated: String = redacted
+                .chars()
+                .take(MAX_WIKI_PROMPT_EXCERPT_CHARS)
+                .collect();
+            if redacted.chars().count() > MAX_WIKI_PROMPT_EXCERPT_CHARS {
+                format!("{truncated}\n...[truncated]")
+            } else {
+                truncated
+            }
+        })
+        .await
+        .unwrap_or_default()
     }
 
     fn build_rsi_worker_prompt(
@@ -1300,10 +1376,14 @@ impl OrchestratorEngine {
         else {
             return Ok(Vec::new());
         };
-        if !self.rsi_provider_has_background_quota(&provider).await {
+        if !self
+            .rsi_provider_has_background_quota(&provider, &model)
+            .await
+        {
             tracing::warn!(
                 goal_id = %goal.id,
                 provider = %provider,
+                model = %model,
                 "RSI auto-pilot paused dispatch: provider quota is within interactive human reserve"
             );
             return Ok(Vec::new());
@@ -1335,7 +1415,7 @@ impl OrchestratorEngine {
             return Ok(Vec::new());
         }
 
-        let wiki_excerpt = self.load_rsi_wiki_excerpt(&goal);
+        let wiki_excerpt = self.load_rsi_wiki_excerpt(&goal).await;
         let mut dispatched = Vec::new();
         for cand in pending {
             let claimed = repo
@@ -1538,10 +1618,83 @@ impl OrchestratorEngine {
         }
     }
 
+    async fn commit_rsi_worker_failure(
+        &self,
+        goal: &RsiGoal,
+        candidate_id: &str,
+        stage: &str,
+        lesson_raw: &str,
+        evidence: Value,
+        cost_usd: f64,
+    ) -> bool {
+        let repo = self.rsi_repo();
+        let safe_lesson = self.redaction().redact_text(lesson_raw);
+        let safe_evidence = self.redaction().redact_json(&evidence);
+        if repo.mark_candidate_evaluating(candidate_id).await.is_err() {
+            return false;
+        }
+        match repo
+            .commit_candidate_evaluation(
+                &CandidateEvaluationCommit {
+                    candidate_id: candidate_id.to_string(),
+                    goal_id: goal.id.clone(),
+                    evaluator_succeeded: false,
+                    metric_score: None,
+                    invariants_passed: false,
+                    tcb_intact: true,
+                    tcb_violation_detail: None,
+                    verifier_evidence: json!({
+                        "stage": stage,
+                        "detail": safe_evidence,
+                    }),
+                    lesson_md: Some(safe_lesson.clone()),
+                    cost_usd,
+                },
+                Utc::now(),
+            )
+            .await
+        {
+            Ok(committed) => {
+                if let Ok(mut candidates) = repo.list_candidates_for_goal(&goal.id).await {
+                    candidates.sort_by_key(|c| (c.generation, c.created_at));
+                    let meta = repo
+                        .list_meta_upgrades_for_goal(&goal.id)
+                        .await
+                        .unwrap_or_default();
+                    let _ = self
+                        .sync_rsi_wiki_page(
+                            &committed.goal,
+                            &candidates,
+                            &meta,
+                            Some(&format!("Candidate `{candidate_id}` {safe_lesson}")),
+                        )
+                        .await;
+                }
+                if let Some(new_status) = committed.transitioned_goal_status {
+                    let _ = self
+                        .maybe_emit_goal_stop_attention(&committed.goal, new_status)
+                        .await;
+                }
+                true
+            }
+            Err(err) => {
+                tracing::warn!(
+                    goal_id = %goal.id,
+                    candidate_id = %candidate_id,
+                    error = %self.redaction().redact_text(&err.to_string()),
+                    "failed to commit RSI negative lesson"
+                );
+                false
+            }
+        }
+    }
+
     /// Reactive post-commit hook fired when a delegated child task reaches a terminal state.
     /// Runs completely outside SQLite transactions, is strictly idempotent, auto-evaluates
-    /// completed workers (or records negative lessons for failed workers), and advances +
-    /// dispatches the next generation when `autopilot_enabled` is true.
+    /// clean committed completed workers (failing closed on dirty worktrees or unverifiable
+    /// commits), and advances + dispatches the next generation when `autopilot_enabled` is true.
+    /// Manually cancelled tasks are routed to `fail_rsi_candidate_for_cancelled_task` and NEVER
+    /// advance or spawn the next generation.
     pub(crate) fn handle_rsi_delegated_task_terminal<'a>(
         self: &'a Arc<Self>,
         delegated_task_id: &'a str,
@@ -1549,6 +1702,13 @@ impl OrchestratorEngine {
         summary: &'a str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
+            // Defense-in-depth: never advance or spawn next generation on manual cancellation.
+            if outcome == AttemptStatus::Cancelled {
+                self.fail_rsi_candidate_for_cancelled_task(delegated_task_id, summary)
+                    .await;
+                return;
+            }
+
             let repo = self.rsi_repo();
             let cand = match repo
                 .find_candidate_by_delegated_task(delegated_task_id)
@@ -1592,104 +1752,170 @@ impl OrchestratorEngine {
                     Err(_) => (None, 0.0),
                 };
 
-            if let Some(wt) = worktree_path.as_deref() {
-                let wt_path = Path::new(wt);
-                if wt_path.exists() {
-                    if let Ok(head) = git_output_strict(wt_path, &["rev-parse", "HEAD"]).await {
-                        let sha = head.trim();
-                        if !sha.is_empty() {
-                            let _ = repo.set_candidate_commit_sha(&cand.id, &goal.id, sha).await;
-                        }
-                    }
-                }
-            }
-
             let evaluated_ok = if outcome == AttemptStatus::Completed {
-                match self
-                    .evaluate_rsi_candidate(
-                        &goal.id,
-                        &cand.id,
-                        worktree_path.as_deref(),
-                        None,
-                        cost_usd,
-                    )
-                    .await
+                match worktree_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                 {
-                    Ok(_) => true,
-                    Err(err) => {
-                        tracing::warn!(
-                            goal_id = %goal.id,
-                            candidate_id = %cand.id,
-                            error = %self.redaction().redact_text(&err.to_string()),
-                            "RSI auto-evaluation failed"
-                        );
-                        false
+                    None => {
+                        self.commit_rsi_worker_failure(
+                            &goal,
+                            &cand.id,
+                            "missing_worktree",
+                            "FAILED: worker completed without an isolated worktree path; commit cannot be verified",
+                            json!({"error": "missing worktree_path"}),
+                            cost_usd,
+                        )
+                        .await
+                    }
+                    Some(wt) if !Path::new(wt).is_dir() => {
+                        self.commit_rsi_worker_failure(
+                            &goal,
+                            &cand.id,
+                            "missing_worktree_dir",
+                            "FAILED: isolated worktree directory does not exist on disk",
+                            json!({"error": "worktree directory missing"}),
+                            cost_usd,
+                        )
+                        .await
+                    }
+                    Some(wt) => {
+                        let wt_path = Path::new(wt);
+                        // P0 #1: Fail closed if worker left any uncommitted/untracked changes or if
+                        // git status fails — metric_score must strictly correspond to commit_sha.
+                        let status_res = git_output_bytes_strict(
+                            wt_path,
+                            &[
+                                "-c",
+                                "core.quotePath=false",
+                                "status",
+                                "--porcelain=v1",
+                                "-uall",
+                                "-z",
+                            ],
+                        )
+                        .await;
+                        let dirty_or_err = match status_res {
+                            Ok(bytes) if bytes.is_empty() => None,
+                            Ok(bytes) => {
+                                let dirty_files = parse_porcelain_z_paths(&bytes);
+                                Some((
+                                    "dirty_worktree",
+                                    "FAILED: worker left uncommitted/untracked changes in isolated worktree; commits are required so metric_score matches promoted commit_sha".to_string(),
+                                    json!({"dirty_files": dirty_files}),
+                                ))
+                            }
+                            Err(err) => Some((
+                                "git_status_failed",
+                                format!(
+                                    "FAILED: unable to verify clean worktree via git status: {err}"
+                                ),
+                                json!({"error": err}),
+                            )),
+                        };
+                        if let Some((stage, lesson, evidence)) = dirty_or_err {
+                            self.commit_rsi_worker_failure(
+                                &goal, &cand.id, stage, &lesson, evidence, cost_usd,
+                            )
+                            .await
+                        } else {
+                            match git_output_strict(wt_path, &["rev-parse", "HEAD"]).await {
+                                Ok(head) if is_strict_hex_sha(head.trim()) => {
+                                    let sha = head.trim();
+                                    let _ = repo
+                                        .set_candidate_commit_sha(&cand.id, &goal.id, sha)
+                                        .await;
+                                    match self
+                                        .evaluate_rsi_candidate(
+                                            &goal.id,
+                                            &cand.id,
+                                            Some(wt),
+                                            None,
+                                            cost_usd,
+                                        )
+                                        .await
+                                    {
+                                        Ok(_) => true,
+                                        Err(err) => {
+                                            let safe_err =
+                                                self.redaction().redact_text(&err.to_string());
+                                            tracing::warn!(
+                                                goal_id = %goal.id,
+                                                candidate_id = %cand.id,
+                                                error = %safe_err,
+                                                "RSI auto-evaluation failed"
+                                            );
+                                            // P2 #4: If evaluate_rsi_candidate failed BEFORE entering
+                                            // EVALUATING, commit a FAILED negative lesson so the
+                                            // generation does not stall forever in RUNNING.
+                                            if let Ok(curr) = repo.get_candidate(&cand.id).await {
+                                                if matches!(
+                                                    curr.status,
+                                                    RsiCandidateStatus::Pending
+                                                        | RsiCandidateStatus::Running
+                                                ) {
+                                                    self.commit_rsi_worker_failure(
+                                                        &goal,
+                                                        &cand.id,
+                                                        "pre_eval_error",
+                                                        &format!(
+                                                            "FAILED: auto-evaluation could not run: {safe_err}"
+                                                        ),
+                                                        json!({"error": safe_err}),
+                                                        cost_usd,
+                                                    )
+                                                    .await
+                                                } else {
+                                                    false
+                                                }
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                    }
+                                }
+                                Ok(head) => {
+                                    self.commit_rsi_worker_failure(
+                                        &goal,
+                                        &cand.id,
+                                        "invalid_commit_sha",
+                                        "FAILED: worktree HEAD did not resolve to a valid hex commit SHA",
+                                        json!({"head": head.trim()}),
+                                        cost_usd,
+                                    )
+                                    .await
+                                }
+                                Err(err) => {
+                                    self.commit_rsi_worker_failure(
+                                        &goal,
+                                        &cand.id,
+                                        "rev_parse_head_failed",
+                                        &format!("FAILED: unable to resolve worktree HEAD: {err}"),
+                                        json!({"error": err}),
+                                        cost_usd,
+                                    )
+                                    .await
+                                }
+                            }
+                        }
                     }
                 }
             } else {
                 let safe_summary = self.redaction().redact_text(summary);
                 let lesson = format!("FAILED ({}): {safe_summary}", outcome.as_str());
-                if repo.mark_candidate_evaluating(&cand.id).await.is_ok() {
-                    match repo
-                        .commit_candidate_evaluation(
-                            &CandidateEvaluationCommit {
-                                candidate_id: cand.id.clone(),
-                                goal_id: goal.id.clone(),
-                                evaluator_succeeded: false,
-                                metric_score: None,
-                                invariants_passed: false,
-                                tcb_intact: true,
-                                tcb_violation_detail: None,
-                                verifier_evidence: json!({
-                                    "stage": "delegated_worker_failed",
-                                    "outcome": outcome.as_str(),
-                                    "summary": safe_summary,
-                                }),
-                                lesson_md: Some(lesson.clone()),
-                                cost_usd,
-                            },
-                            Utc::now(),
-                        )
-                        .await
-                    {
-                        Ok(committed) => {
-                            if let Some(new_status) = committed.transitioned_goal_status {
-                                let _ = self
-                                    .maybe_emit_goal_stop_attention(&committed.goal, new_status)
-                                    .await;
-                            }
-                            if let Ok(mut candidates) =
-                                repo.list_candidates_for_goal(&goal.id).await
-                            {
-                                candidates.sort_by_key(|c| (c.generation, c.created_at));
-                                let meta = repo
-                                    .list_meta_upgrades_for_goal(&goal.id)
-                                    .await
-                                    .unwrap_or_default();
-                                let _ = self
-                                    .sync_rsi_wiki_page(
-                                        &committed.goal,
-                                        &candidates,
-                                        &meta,
-                                        Some(&format!("Candidate `{}` {lesson}", cand.id)),
-                                    )
-                                    .await;
-                            }
-                            true
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                goal_id = %goal.id,
-                                candidate_id = %cand.id,
-                                error = %self.redaction().redact_text(&err.to_string()),
-                                "failed to commit RSI negative lesson"
-                            );
-                            false
-                        }
-                    }
-                } else {
-                    false
-                }
+                self.commit_rsi_worker_failure(
+                    &goal,
+                    &cand.id,
+                    "delegated_worker_failed",
+                    &lesson,
+                    json!({
+                        "outcome": outcome.as_str(),
+                        "summary": safe_summary,
+                    }),
+                    cost_usd,
+                )
+                .await
             };
 
             if !evaluated_ok {
@@ -2499,56 +2725,81 @@ impl OrchestratorEngine {
         goal: &RsiGoal,
         commit_sha: &str,
     ) -> EngineResult<()> {
-        if let Some(base_sha) = goal
+        if !is_strict_hex_sha(commit_sha) {
+            return Err(EngineError::InvalidState(format!(
+                "invalid commit SHA '{commit_sha}'"
+            )));
+        }
+        // P1 #6: If base_commit_sha is missing, diff against EMPTY_TREE_SHA instead of skipping.
+        let base_sha = goal
             .base_commit_sha
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            let diff_bytes = git_output_bytes_strict(
-                repo_root,
-                &[
-                    "-c",
-                    "core.quotePath=false",
-                    "diff",
-                    "--no-renames",
-                    "--name-only",
-                    "-z",
-                    base_sha,
-                    commit_sha,
-                ],
-            )
-            .await
-            .map_err(|e| EngineError::InvalidState(format!("promotion TCB diff failed: {e}")))?;
-            let changed = parse_nul_paths(&diff_bytes);
-            let effective_frozen = opensui_missions::normalize_tcb_prefixes(&goal.frozen_tcb_paths);
-            for path in &changed {
-                let lower = path.to_ascii_lowercase();
-                if goal
-                    .evaluator_hashes
-                    .keys()
-                    .any(|p| p.eq_ignore_ascii_case(path))
+            .unwrap_or(EMPTY_TREE_SHA);
+        let diff_bytes = git_output_bytes_strict(
+            repo_root,
+            &[
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "--no-renames",
+                "--name-only",
+                "-z",
+                base_sha,
+                commit_sha,
+            ],
+        )
+        .await
+        .map_err(|e| EngineError::InvalidState(format!("promotion TCB diff failed: {e}")))?;
+        let changed = parse_nul_paths(&diff_bytes);
+        let effective_frozen = opensui_missions::normalize_tcb_prefixes(&goal.frozen_tcb_paths);
+        for path in &changed {
+            let lower = path.to_ascii_lowercase();
+            if goal
+                .evaluator_hashes
+                .keys()
+                .any(|p| p.eq_ignore_ascii_case(path))
+            {
+                return Err(EngineError::PermissionDenied(format!(
+                    "promotion blocked: commit {commit_sha} modified pinned evaluator '{path}'"
+                )));
+            }
+            for prefix in &effective_frozen {
+                let rule = prefix.trim_end_matches('/').to_ascii_lowercase();
+                if lower == rule
+                    || lower
+                        .strip_prefix(&rule)
+                        .is_some_and(|rest| rest.starts_with('/'))
                 {
                     return Err(EngineError::PermissionDenied(format!(
-                        "promotion blocked: commit {commit_sha} modified pinned evaluator '{path}'"
+                        "promotion blocked: commit {commit_sha} modified frozen TCB path '{path}'"
                     )));
-                }
-                for prefix in &effective_frozen {
-                    let rule = prefix.trim_end_matches('/').to_ascii_lowercase();
-                    if lower == rule
-                        || lower
-                            .strip_prefix(&rule)
-                            .is_some_and(|rest| rest.starts_with('/'))
-                    {
-                        return Err(EngineError::PermissionDenied(format!(
-                            "promotion blocked: commit {commit_sha} modified frozen TCB path '{path}'"
-                        )));
-                    }
                 }
             }
         }
-        // Verify pinned evaluator file blobs inside the commit directly against SHA-256 hashes.
+        // P2 #2: Reject symlink blobs (mode 120000) and verify regular blob SHA-256 hashes.
         for (rel, expected_hash) in &goal.evaluator_hashes {
+            let ls_bytes = git_output_bytes_strict(repo_root, &["ls-tree", "-z", commit_sha, "--", rel])
+                .await
+                .map_err(|e| {
+                    EngineError::PermissionDenied(format!(
+                        "promotion blocked: failed to inspect pinned evaluator '{rel}' at {commit_sha}: {e}"
+                    ))
+                })?;
+            let entry = ls_bytes
+                .split(|b| *b == 0)
+                .find(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    EngineError::PermissionDenied(format!(
+                        "promotion blocked: pinned evaluator '{rel}' missing at {commit_sha}"
+                    ))
+                })?;
+            if !(entry.starts_with(b"100644 blob ") || entry.starts_with(b"100755 blob ")) {
+                return Err(EngineError::PermissionDenied(format!(
+                    "promotion blocked: pinned evaluator '{rel}' at {commit_sha} is not a regular file blob (symlink/submodule rejected)"
+                )));
+            }
             let spec = format!("{commit_sha}:{rel}");
             let bytes = git_output_bytes_strict(repo_root, &["show", &spec])
                 .await
@@ -2564,6 +2815,64 @@ impl OrchestratorEngine {
             }
         }
         Ok(())
+    }
+
+    async fn run_holdout_in_temp_worktree(
+        &self,
+        repo_root: &Path,
+        goal: &RsiGoal,
+        commit_sha: &str,
+        holdout_cmd: &str,
+    ) -> EngineResult<f64> {
+        struct HoldoutDirGuard {
+            repo_root: PathBuf,
+            wt_root: PathBuf,
+            cleaned: bool,
+        }
+        impl Drop for HoldoutDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.wt_root);
+                if !self.cleaned {
+                    let _ = std::process::Command::new("git")
+                        .current_dir(&self.repo_root)
+                        .args(["worktree", "prune"])
+                        .output();
+                }
+            }
+        }
+        let wt_root = std::env::temp_dir().join(format!(
+            "opensui-rsi-holdout-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&wt_root).map_err(|e| {
+            EngineError::InvalidState(format!(
+                "failed to allocate temporary holdout worktree: {e}"
+            ))
+        })?;
+        let mut guard = HoldoutDirGuard {
+            repo_root: repo_root.to_path_buf(),
+            wt_root: wt_root.clone(),
+            cleaned: false,
+        };
+        let wt_path = wt_root.join("checkout");
+        let wt_str = wt_path.to_string_lossy().to_string();
+        git_output_strict(
+            repo_root,
+            &["worktree", "add", "--detach", &wt_str, commit_sha],
+        )
+        .await
+        .map_err(|e| {
+            EngineError::InvalidState(format!(
+                "failed to checkout commit '{commit_sha}' for holdout evaluation: {e}"
+            ))
+        })?;
+        let check_res = self
+            .run_holdout_check(goal, &wt_path, holdout_cmd, goal.base_commit_sha.as_deref())
+            .await;
+        let _ = git_output_strict(repo_root, &["worktree", "remove", "--force", &wt_str]).await;
+        let _ = git_output_strict(repo_root, &["worktree", "prune"]).await;
+        guard.cleaned = true;
+        check_res
     }
 
     async fn run_holdout_check(
@@ -2664,12 +2973,17 @@ impl OrchestratorEngine {
         let is_git = git_common_dir(&repo_root).await.is_some();
         let mut verified_commit_sha: Option<String> = None;
         if is_git {
-            if let Some(raw_sha) = candidate
+            let raw_sha = candidate
                 .commit_sha
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty() && *s != EMPTY_TREE_SHA)
-            {
+                .filter(|s| !s.is_empty() && *s != EMPTY_TREE_SHA);
+            if let Some(raw_sha) = raw_sha {
+                if !is_strict_hex_sha(raw_sha) {
+                    return Err(EngineError::InvalidState(format!(
+                        "candidate commit_sha '{raw_sha}' is not a valid hex SHA"
+                    )));
+                }
                 let verified = git_output_strict(
                     &repo_root,
                     &["rev-parse", "--verify", &format!("{raw_sha}^{{commit}}")],
@@ -2684,10 +2998,20 @@ impl OrchestratorEngine {
                 self.verify_commit_tcb_integrity(&repo_root, &goal, &sha)
                     .await?;
                 verified_commit_sha = Some(sha);
+            } else if goal
+                .holdout_evaluator_command
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                // P1 #6: Never execute holdout directly inside repo_root for git-backed goals.
+                return Err(EngineError::InvalidState(
+                    "cannot promote git-backed candidate without a verified commit_sha when holdout_evaluator_command is configured".into(),
+                ));
             }
         }
 
-        // Run optional holdout evaluator (anti-overfitting gate) before creating the promotion branch.
+        // Run optional holdout evaluator (anti-overfitting + baseline regression gate)
+        // before modifying DB status or creating the promotion branch.
         let holdout_score = if let Some(holdout_cmd) = goal
             .holdout_evaluator_command
             .as_deref()
@@ -2695,45 +3019,68 @@ impl OrchestratorEngine {
             .filter(|s| !s.is_empty())
         {
             if let Some(sha) = verified_commit_sha.as_deref() {
-                struct HoldoutDirGuard(PathBuf);
-                impl Drop for HoldoutDirGuard {
-                    fn drop(&mut self) {
-                        let _ = std::fs::remove_dir_all(&self.0);
+                let candidate_holdout = self
+                    .run_holdout_in_temp_worktree(&repo_root, &goal, sha, holdout_cmd)
+                    .await?;
+                // P2 #6: Compare against isolated baseline holdout when base_commit_sha is valid.
+                if let Some(base_sha) = goal
+                    .base_commit_sha
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != EMPTY_TREE_SHA && is_strict_hex_sha(s))
+                {
+                    if base_sha != sha {
+                        if let Ok(base_verified) = git_output_strict(
+                            &repo_root,
+                            &["rev-parse", "--verify", &format!("{base_sha}^{{commit}}")],
+                        )
+                        .await
+                        {
+                            let base_commit = base_verified.trim();
+                            if is_strict_hex_sha(base_commit) && base_commit != sha {
+                                match self
+                                    .run_holdout_in_temp_worktree(
+                                        &repo_root,
+                                        &goal,
+                                        base_commit,
+                                        holdout_cmd,
+                                    )
+                                    .await
+                                {
+                                    Ok(baseline_holdout) => {
+                                        if is_strictly_better(
+                                            goal.metric_direction,
+                                            baseline_holdout,
+                                            Some(candidate_holdout),
+                                        ) {
+                                            return Err(EngineError::InvalidState(format!(
+                                                "holdout regression: candidate scored {candidate_holdout:.4} vs baseline {baseline_holdout:.4} ({})",
+                                                goal.metric_direction.as_str()
+                                            )));
+                                        }
+                                    }
+                                    Err(err @ EngineError::PermissionDenied(_)) => {
+                                        return Err(err);
+                                    }
+                                    Err(err) => {
+                                        // Baseline did not produce a comparable holdout score
+                                        // (e.g. a newly added invariant fixed by this candidate);
+                                        // candidate itself already passed holdout strictly above.
+                                        tracing::warn!(
+                                            goal_id = %goal.id,
+                                            base_commit = %base_commit,
+                                            error = %self.redaction().redact_text(&err.to_string()),
+                                            "baseline holdout check unavailable; promoting candidate based on passing candidate holdout"
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-                let wt_root = std::env::temp_dir().join(format!(
-                    "opensui-rsi-holdout-{}",
-                    uuid::Uuid::new_v4().simple()
-                ));
-                std::fs::create_dir_all(&wt_root).map_err(|e| {
-                    EngineError::InvalidState(format!(
-                        "failed to allocate temporary holdout worktree: {e}"
-                    ))
-                })?;
-                let _guard = HoldoutDirGuard(wt_root.clone());
-                let wt_path = wt_root.join("checkout");
-                let wt_str = wt_path.to_string_lossy().to_string();
-                git_output_strict(&repo_root, &["worktree", "add", "--detach", &wt_str, sha])
-                    .await
-                    .map_err(|e| {
-                        EngineError::InvalidState(format!(
-                            "failed to checkout candidate commit for holdout evaluation: {e}"
-                        ))
-                    })?;
-                let check_res = self
-                    .run_holdout_check(
-                        &goal,
-                        &wt_path,
-                        holdout_cmd,
-                        goal.base_commit_sha.as_deref(),
-                    )
-                    .await;
-                // Always detach and clean up the temporary holdout worktree without touching repo_root.
-                let _ = git_output_strict(&repo_root, &["worktree", "remove", "--force", &wt_str])
-                    .await;
-                let _ = git_output_strict(&repo_root, &["worktree", "prune"]).await;
-                Some(check_res?)
+                Some(candidate_holdout)
             } else {
+                // Non-git goals only.
                 Some(
                     self.run_holdout_check(
                         &goal,
@@ -2748,8 +3095,8 @@ impl OrchestratorEngine {
             None
         };
 
-        // Create/update dedicated winner branch ref without ever mutating repo_root's working tree.
-        let promoted_branch = if let Some(sha) = verified_commit_sha.as_deref() {
+        // Compute dedicated winner branch name (never mutates repo_root's working tree).
+        let promoted_branch = verified_commit_sha.as_deref().map(|_| {
             let short_cand: String = candidate
                 .id
                 .strip_prefix("rsc_")
@@ -2759,7 +3106,7 @@ impl OrchestratorEngine {
                 .map(|c| c.to_ascii_lowercase())
                 .take(12)
                 .collect();
-            let branch = format!(
+            format!(
                 "opensui/rsi-winner-{}-{}",
                 rsi_short_id(&goal.id),
                 if short_cand.is_empty() {
@@ -2767,19 +3114,11 @@ impl OrchestratorEngine {
                 } else {
                     short_cand
                 }
-            );
-            git_output_strict(&repo_root, &["branch", "-f", &branch, sha])
-                .await
-                .map_err(|e| {
-                    EngineError::InvalidState(format!(
-                        "failed to create promotion branch '{branch}': {e}"
-                    ))
-                })?;
-            Some(branch)
-        } else {
-            None
-        };
+            )
+        });
 
+        // P1 #5: Atomically win DB promotion CAS BEFORE creating the git branch ref so
+        // concurrent promotions never race and failures never strand partial winner branches.
         let promoted = repo
             .promote_candidate_with_details(
                 goal_id,
@@ -2794,6 +3133,18 @@ impl OrchestratorEngine {
                 MissionError::InvalidTransition(msg) => EngineError::Conflict(msg),
                 other => EngineError::Mission(other),
             })?;
+        if let (Some(branch), Some(sha)) =
+            (promoted_branch.as_deref(), verified_commit_sha.as_deref())
+        {
+            if let Err(err) = git_output_strict(&repo_root, &["branch", "-f", branch, sha]).await {
+                let _ = repo
+                    .revert_promoted_candidate_to_kept(goal_id, candidate_id)
+                    .await;
+                return Err(EngineError::InvalidState(format!(
+                    "failed to create promotion branch '{branch}': {err}"
+                )));
+            }
+        }
         let refreshed_goal = repo.get_goal(goal_id).await?;
         let mut candidates = repo.list_candidates_for_goal(goal_id).await?;
         candidates.sort_by_key(|c| (c.generation, c.created_at));
@@ -2886,7 +3237,8 @@ impl OrchestratorEngine {
         Ok(page_key.to_string())
     }
 
-    /// Applies an outer meta-loop proposal with real durable side-effects.
+    /// Applies an outer meta-loop proposal with real durable side-effects and strict
+    /// mutual exclusion against concurrent `apply` / `reject`.
     /// `CORE_PR_PROPOSAL` strictly requires `approved_by_human == true`.
     pub async fn apply_rsi_meta_upgrade(
         &self,
@@ -2921,194 +3273,254 @@ impl OrchestratorEngine {
 
         let now = Utc::now();
         let mut updated_payload = upgrade.payload.clone();
-        let next_status: RsiMetaUpgradeStatus;
 
-        match upgrade.upgrade_kind {
-            RsiMetaUpgradeKind::WikiExperimentLesson => {
-                let page_key = format!(
-                    "rsi-{}-meta-g{}",
-                    rsi_short_id(&goal.id),
-                    upgrade.generation
-                );
-                let body = format!(
-                    "## Meta-Loop Synthesis (Generation {})\n\n{}\n\n```json\n{}\n```",
-                    upgrade.generation,
-                    upgrade.summary,
-                    serde_json::to_string_pretty(&self.redaction().redact_json(&upgrade.payload))
-                        .unwrap_or_default()
-                );
-                let _ = self
-                    .upsert_rsi_meta_wiki_page(
-                        &goal,
-                        &page_key,
-                        &format!(
-                            "RSI Meta-Lesson Gen {}: {}",
-                            upgrade.generation, goal.metric_name
-                        ),
-                        &body,
-                    )
-                    .await?;
-                if let Some(obj) = updated_payload.as_object_mut() {
-                    obj.insert("wiki_page_key".into(), json!(page_key));
-                    obj.insert("applied_at".into(), json!(now.to_rfc3339()));
-                }
-                next_status = RsiMetaUpgradeStatus::Promoted;
+        // P1 #1: RoutingPrior has zero external I/O, so validate first and commit BOTH
+        // rsi_meta_upgrades.status='PROMOTED' and rsi_goals.preferred_* in ONE transaction.
+        let transitioned = if upgrade.upgrade_kind == RsiMetaUpgradeKind::RoutingPrior {
+            let (provider, model) = extract_routing_prior(&upgrade.payload).ok_or_else(|| {
+                EngineError::InvalidState(
+                    "ROUTING_PRIOR payload must specify valid non-unspecified provider and model"
+                        .into(),
+                )
+            })?;
+            // P1 #7: Enforce provider registration and agent allowed_providers ceiling.
+            if self.providers().get(&provider).is_err() {
+                return Err(EngineError::InvalidState(format!(
+                    "ROUTING_PRIOR provider '{provider}' is not registered in this engine"
+                )));
             }
-            RsiMetaUpgradeKind::RoutingPrior => {
-                let (provider, model) = extract_routing_prior(&upgrade.payload).ok_or_else(|| {
-                    EngineError::InvalidState(
-                        "ROUTING_PRIOR payload must specify valid non-unspecified provider and model".into(),
-                    )
-                })?;
-                if let (Some(base), Some(cand)) = (
-                    upgrade.holdout_baseline_score,
-                    upgrade.holdout_candidate_score,
-                ) {
-                    let regressed = is_strictly_better(goal.metric_direction, base, Some(cand));
-                    if regressed {
-                        let _ = repo
-                            .transition_meta_upgrade_status(
-                                upgrade_id,
-                                goal_id,
-                                &allowed_from,
-                                RsiMetaUpgradeStatus::Rejected,
-                                Some(&self.redaction().redact_json(&json!({
-                                    "rejected_reason": "holdout regression detected",
-                                    "holdout_baseline_score": base,
-                                    "holdout_candidate_score": cand,
-                                }))),
-                                now,
-                            )
-                            .await;
-                        return Err(EngineError::InvalidState(
-                            "ROUTING_PRIOR rejected because holdout score regressed".into(),
-                        ));
-                    }
-                }
-                let safe_provider = self.redaction().redact_text(&provider);
-                let safe_model = self.redaction().redact_text(&model);
-                repo.set_goal_preferred_route(goal_id, &safe_provider, &safe_model, now)
-                    .await?;
-                if let Some(obj) = updated_payload.as_object_mut() {
-                    obj.insert("applied_provider".into(), json!(safe_provider));
-                    obj.insert("applied_model".into(), json!(safe_model));
-                    obj.insert("applied_at".into(), json!(now.to_rfc3339()));
-                }
-                next_status = RsiMetaUpgradeStatus::Promoted;
+            let agent = self.db().get_agent(&goal.agent_id).await?;
+            if !agent.delegation_policy.allowed_providers.is_empty()
+                && !agent
+                    .delegation_policy
+                    .allowed_providers
+                    .iter()
+                    .any(|p| p == &provider)
+            {
+                return Err(EngineError::PermissionDenied(format!(
+                    "ROUTING_PRIOR provider '{provider}' is outside delegation policy allowed_providers"
+                )));
             }
-            RsiMetaUpgradeKind::SkillUpdate | RsiMetaUpgradeKind::PlaybookUpdate => {
-                let kind = if upgrade.upgrade_kind == RsiMetaUpgradeKind::SkillUpdate {
-                    LearningCandidateKind::SkillScript
-                } else {
-                    LearningCandidateKind::PlaybookUpdate
-                };
-                let risk = if upgrade.upgrade_kind == RsiMetaUpgradeKind::SkillUpdate {
-                    RiskLevel::High
-                } else {
-                    RiskLevel::Medium
-                };
-                let pipeline = LearningPipeline::new(
-                    self.knowledge_repo.clone(),
-                    None,
-                    self.redaction().clone(),
-                );
-                let body_md = format!(
-                    "### RSI Meta-Loop Proposal (Gen {})\n\n{}\n\nTarget: `{}`\nGoal: `{}` (`{}`)",
-                    upgrade.generation,
-                    upgrade.summary,
-                    upgrade.target_ref,
-                    goal.id,
-                    goal.metric_name
-                );
-                let outcome = pipeline
-                    .propose_candidate(LearningCandidateInput {
-                        learning_event_id: None,
-                        candidate_kind: kind,
-                        scope_kind: ScopeLevel::Repository,
-                        scope_id: goal.repo_path.clone(),
-                        title: format!(
-                            "RSI {}: {}",
-                            upgrade.upgrade_kind.as_str(),
-                            goal.metric_name
-                        ),
-                        proposed_body_md: body_md,
-                        rationale: format!(
-                            "Generated by RSI meta-loop for mission {} goal {} generation {}.",
-                            goal.mission_id, goal.id, upgrade.generation
-                        ),
-                        confidence: 0.75,
-                        risk_level: risk,
-                        target_directive_id: None,
-                    })
-                    .await
-                    .map_err(|e| {
-                        EngineError::InvalidState(self.redaction().redact_text(&e.to_string()))
-                    })?;
-                if let Some(obj) = updated_payload.as_object_mut() {
-                    obj.insert("learning_candidate_id".into(), json!(outcome.candidate_id));
-                    obj.insert(
-                        "learning_policy_decision".into(),
-                        json!(outcome.policy_decision.as_str()),
-                    );
-                    obj.insert("learning_status".into(), json!(outcome.status));
-                    obj.insert("approved_by_human".into(), json!(approved_by_human));
+            if let (Some(base), Some(cand)) = (
+                upgrade.holdout_baseline_score,
+                upgrade.holdout_candidate_score,
+            ) {
+                if is_strictly_better(goal.metric_direction, base, Some(cand)) {
+                    let _ = repo
+                        .transition_meta_upgrade_status(
+                            upgrade_id,
+                            goal_id,
+                            &allowed_from,
+                            RsiMetaUpgradeStatus::Rejected,
+                            Some(&self.redaction().redact_json(&json!({
+                                "rejected_reason": "holdout regression detected",
+                                "holdout_baseline_score": base,
+                                "holdout_candidate_score": cand,
+                            }))),
+                            now,
+                        )
+                        .await;
+                    return Err(EngineError::InvalidState(
+                        "ROUTING_PRIOR rejected because holdout score regressed".into(),
+                    ));
                 }
-                next_status = if approved_by_human {
-                    RsiMetaUpgradeStatus::Promoted
-                } else {
-                    RsiMetaUpgradeStatus::Validated
-                };
             }
-            RsiMetaUpgradeKind::CorePrProposal => {
-                let page_key = format!(
-                    "rsi-{}-core-pr-g{}",
-                    rsi_short_id(&goal.id),
-                    upgrade.generation
-                );
-                let body = format!(
-                    "## Human-Approved Core PR Proposal (Generation {})\n\n- **Target Ref:** `{}`\n- **Approved By Human:** `true`\n- **Approved At:** `{}`\n\n{}\n\n```json\n{}\n```",
-                    upgrade.generation,
-                    upgrade.target_ref,
-                    now.to_rfc3339(),
-                    upgrade.summary,
-                    serde_json::to_string_pretty(&self.redaction().redact_json(&upgrade.payload))
-                        .unwrap_or_default()
-                );
-                let _ = self
-                    .upsert_rsi_meta_wiki_page(
-                        &goal,
-                        &page_key,
-                        &format!(
-                            "RSI Core PR Proposal Gen {}: {}",
-                            upgrade.generation, goal.metric_name
-                        ),
-                        &body,
-                    )
-                    .await?;
-                if let Some(obj) = updated_payload.as_object_mut() {
-                    obj.insert("wiki_page_key".into(), json!(page_key));
-                    obj.insert("approved_by_human".into(), json!(true));
-                    obj.insert("approved_at".into(), json!(now.to_rfc3339()));
-                }
-                next_status = RsiMetaUpgradeStatus::Promoted;
+            let safe_provider = self.redaction().redact_text(&provider);
+            let safe_model = self.redaction().redact_text(&model);
+            if let Some(obj) = updated_payload.as_object_mut() {
+                obj.insert("applied_provider".into(), json!(safe_provider));
+                obj.insert("applied_model".into(), json!(safe_model));
+                obj.insert("applied_at".into(), json!(now.to_rfc3339()));
             }
-        }
-
-        let safe_payload = self.redaction().redact_json(&updated_payload);
-        let transitioned = repo
-            .transition_meta_upgrade_status(
+            let safe_payload = self.redaction().redact_json(&updated_payload);
+            repo.apply_routing_prior_atomic(
                 upgrade_id,
                 goal_id,
                 &allowed_from,
-                next_status,
-                Some(&safe_payload),
+                &safe_provider,
+                &safe_model,
+                &safe_payload,
                 now,
             )
             .await
             .map_err(|err| match err {
                 MissionError::InvalidTransition(msg) => EngineError::Conflict(msg),
                 other => EngineError::Mission(other),
-            })?;
+            })?
+        } else {
+            // P1 #1: Atomically acquire the apply lease BEFORE running external side-effects.
+            let claimed = repo
+                .claim_meta_upgrade_for_apply(upgrade_id, goal_id, &allowed_from, now)
+                .await
+                .map_err(|err| match err {
+                    MissionError::InvalidTransition(msg) => EngineError::Conflict(msg),
+                    other => EngineError::Mission(other),
+                })?;
+            let side_effect: EngineResult<(RsiMetaUpgradeStatus, Value)> = async {
+                let mut payload = claimed.payload.clone();
+                match claimed.upgrade_kind {
+                    RsiMetaUpgradeKind::WikiExperimentLesson => {
+                        let page_key = format!(
+                            "rsi-{}-meta-g{}",
+                            rsi_short_id(&goal.id),
+                            claimed.generation
+                        );
+                        let body = format!(
+                            "## Meta-Loop Synthesis (Generation {})\n\n{}\n\n```json\n{}\n```",
+                            claimed.generation,
+                            claimed.summary,
+                            serde_json::to_string_pretty(
+                                &self.redaction().redact_json(&claimed.payload)
+                            )
+                            .unwrap_or_default()
+                        );
+                        let _ = self
+                            .upsert_rsi_meta_wiki_page(
+                                &goal,
+                                &page_key,
+                                &format!(
+                                    "RSI Meta-Lesson Gen {}: {}",
+                                    claimed.generation, goal.metric_name
+                                ),
+                                &body,
+                            )
+                            .await?;
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.insert("wiki_page_key".into(), json!(page_key));
+                            obj.insert("applied_at".into(), json!(now.to_rfc3339()));
+                        }
+                        Ok((RsiMetaUpgradeStatus::Promoted, payload))
+                    }
+                    RsiMetaUpgradeKind::SkillUpdate | RsiMetaUpgradeKind::PlaybookUpdate => {
+                        let kind = if claimed.upgrade_kind == RsiMetaUpgradeKind::SkillUpdate {
+                            LearningCandidateKind::SkillScript
+                        } else {
+                            LearningCandidateKind::PlaybookUpdate
+                        };
+                        let risk = if claimed.upgrade_kind == RsiMetaUpgradeKind::SkillUpdate {
+                            RiskLevel::High
+                        } else {
+                            RiskLevel::Medium
+                        };
+                        let pipeline = LearningPipeline::new(
+                            self.knowledge_repo.clone(),
+                            None,
+                            self.redaction().clone(),
+                        );
+                        let body_md = format!(
+                            "### RSI Meta-Loop Proposal (Gen {})\n\n{}\n\nTarget: `{}`\nGoal: `{}` (`{}`)",
+                            claimed.generation,
+                            claimed.summary,
+                            claimed.target_ref,
+                            goal.id,
+                            goal.metric_name
+                        );
+                        let outcome = pipeline
+                            .propose_candidate(LearningCandidateInput {
+                                learning_event_id: None,
+                                candidate_kind: kind,
+                                scope_kind: ScopeLevel::Repository,
+                                scope_id: goal.repo_path.clone(),
+                                title: format!(
+                                    "RSI {}: {}",
+                                    claimed.upgrade_kind.as_str(),
+                                    goal.metric_name
+                                ),
+                                proposed_body_md: body_md,
+                                rationale: format!(
+                                    "Generated by RSI meta-loop for mission {} goal {} generation {}.",
+                                    goal.mission_id, goal.id, claimed.generation
+                                ),
+                                confidence: 0.75,
+                                risk_level: risk,
+                                target_directive_id: None,
+                            })
+                            .await
+                            .map_err(|e| {
+                                EngineError::InvalidState(
+                                    self.redaction().redact_text(&e.to_string()),
+                                )
+                            })?;
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.insert("learning_candidate_id".into(), json!(outcome.candidate_id));
+                            obj.insert(
+                                "learning_policy_decision".into(),
+                                json!(outcome.policy_decision.as_str()),
+                            );
+                            obj.insert("learning_status".into(), json!(outcome.status));
+                            obj.insert("approved_by_human".into(), json!(approved_by_human));
+                        }
+                        let next_status = if approved_by_human {
+                            RsiMetaUpgradeStatus::Promoted
+                        } else {
+                            RsiMetaUpgradeStatus::Validated
+                        };
+                        Ok((next_status, payload))
+                    }
+                    RsiMetaUpgradeKind::CorePrProposal => {
+                        let page_key = format!(
+                            "rsi-{}-core-pr-g{}",
+                            rsi_short_id(&goal.id),
+                            claimed.generation
+                        );
+                        let body = format!(
+                            "## Human-Approved Core PR Proposal (Generation {})\n\n- **Target Ref:** `{}`\n- **Approved By Human:** `true`\n- **Approved At:** `{}`\n\n{}\n\n```json\n{}\n```",
+                            claimed.generation,
+                            claimed.target_ref,
+                            now.to_rfc3339(),
+                            claimed.summary,
+                            serde_json::to_string_pretty(
+                                &self.redaction().redact_json(&claimed.payload)
+                            )
+                            .unwrap_or_default()
+                        );
+                        let _ = self
+                            .upsert_rsi_meta_wiki_page(
+                                &goal,
+                                &page_key,
+                                &format!(
+                                    "RSI Core PR Proposal Gen {}: {}",
+                                    claimed.generation, goal.metric_name
+                                ),
+                                &body,
+                            )
+                            .await?;
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.insert("wiki_page_key".into(), json!(page_key));
+                            obj.insert("approved_by_human".into(), json!(true));
+                            obj.insert("approved_at".into(), json!(now.to_rfc3339()));
+                        }
+                        Ok((RsiMetaUpgradeStatus::Promoted, payload))
+                    }
+                    RsiMetaUpgradeKind::RoutingPrior => unreachable!(),
+                }
+            }
+            .await;
+
+            match side_effect {
+                Ok((next_status, payload)) => {
+                    let safe_payload = self.redaction().redact_json(&payload);
+                    repo.complete_claimed_meta_upgrade(
+                        upgrade_id,
+                        goal_id,
+                        next_status,
+                        &safe_payload,
+                        Utc::now(),
+                    )
+                    .await
+                    .map_err(|err| match err {
+                        MissionError::InvalidTransition(msg) => EngineError::Conflict(msg),
+                        other => EngineError::Mission(other),
+                    })?
+                }
+                Err(err) => {
+                    let _ = repo
+                        .release_meta_upgrade_claim(upgrade_id, goal_id, Utc::now())
+                        .await;
+                    return Err(err);
+                }
+            }
+        };
         let refreshed_goal = repo.get_goal(goal_id).await?;
         if let Ok(mission) = self
             .mission_repo
@@ -3161,8 +3573,8 @@ impl OrchestratorEngine {
         Ok(rejected)
     }
 
-    /// Validates that a resolution payload for an RSI `Needs You` attention item contains
-    /// a recognized canonical choice before atomically resolving the attention row.
+    /// Validates that a resolution payload for an RSI `Needs You` attention item is an object
+    /// containing a single unambiguous canonical choice before atomically resolving the row.
     pub fn validate_rsi_attention_choice(
         item: &AttentionItem,
         resolution_payload: &Value,
@@ -3175,41 +3587,34 @@ impl OrchestratorEngine {
         else {
             return Ok(());
         };
-        let choice = resolution_payload
-            .get("choice")
-            .or_else(|| resolution_payload.get("option"))
-            .and_then(Value::as_str);
+        if !matches!(
+            ctx_type,
+            "rsi_goal_stop" | "rsi_goal_status" | "rsi_meta_upgrade"
+        ) {
+            return Ok(());
+        }
+        let choice = extract_rsi_attention_choice(resolution_payload)?;
         match ctx_type {
-            "rsi_goal_stop" | "rsi_goal_status" => {
-                if let Some(c) = choice {
-                    if !matches!(
-                        c,
-                        "Promote winner"
-                            | "Resume with exploration"
-                            | "Pause goal"
-                            | "Keep inspecting"
-                            | "Acknowledge"
-                            | "Inspect archive"
-                    ) {
-                        return Err(EngineError::InvalidState(format!(
-                            "unknown RSI goal attention choice '{c}'"
-                        )));
-                    }
-                }
+            "rsi_goal_stop" | "rsi_goal_status"
+                if !matches!(
+                    choice,
+                    "Promote winner"
+                        | "Resume with exploration"
+                        | "Pause goal"
+                        | "Keep inspecting"
+                        | "Acknowledge"
+                        | "Inspect archive"
+                ) =>
+            {
+                return Err(EngineError::InvalidState(format!(
+                    "unknown RSI goal attention choice '{choice}'"
+                )));
             }
-            "rsi_meta_upgrade" => match choice {
-                Some("Approve & promote") | Some("Reject proposal") => {}
-                Some(c) => {
-                    return Err(EngineError::InvalidState(format!(
-                        "unknown RSI meta-upgrade attention choice '{c}'"
-                    )));
-                }
-                None => {
-                    return Err(EngineError::InvalidState(
-                            "RSI meta-upgrade resolution requires choice 'Approve & promote' or 'Reject proposal'".into(),
-                        ));
-                }
-            },
+            "rsi_meta_upgrade" if !matches!(choice, "Approve & promote" | "Reject proposal") => {
+                return Err(EngineError::InvalidState(format!(
+                    "unknown RSI meta-upgrade attention choice '{choice}'"
+                )));
+            }
             _ => {}
         }
         Ok(())
@@ -3219,7 +3624,7 @@ impl OrchestratorEngine {
     /// error (e.g. holdout regression) so the operator can inspect and retry cleanly.
     pub async fn reopen_rsi_attention_item(&self, attention_id: &str) -> EngineResult<()> {
         sqlx::query(
-            "UPDATE attention_items SET resolved_at = NULL, resolution_payload = NULL WHERE id = ?",
+            "UPDATE attention_items SET resolved_at = NULL, resolution_payload = NULL WHERE id = ? AND resolved_at IS NOT NULL",
         )
         .bind(attention_id)
         .execute(self.db().pool())
@@ -3240,11 +3645,13 @@ impl OrchestratorEngine {
         let Some(ctx_type) = ctx.get("type").and_then(Value::as_str) else {
             return Ok(None);
         };
-        let choice = resolution_payload
-            .get("choice")
-            .or_else(|| resolution_payload.get("option"))
-            .and_then(Value::as_str)
-            .unwrap_or("Acknowledge");
+        if !matches!(
+            ctx_type,
+            "rsi_goal_stop" | "rsi_goal_status" | "rsi_meta_upgrade"
+        ) {
+            return Ok(None);
+        }
+        let choice = extract_rsi_attention_choice(resolution_payload)?;
 
         match ctx_type {
             "rsi_goal_stop" | "rsi_goal_status" => {
@@ -3278,18 +3685,61 @@ impl OrchestratorEngine {
                         })))
                     }
                     "Resume with exploration" => {
-                        let goal = self.set_rsi_goal_paused(goal_id, false).await?;
-                        let step = self.step_rsi_goal(&goal.id).await?;
-                        let dispatched = if !step.plan.should_stop && !step.candidates.is_empty() {
-                            self.dispatch_pending_rsi_candidates(&goal.id).await?
+                        let repo = self.rsi_repo();
+                        // P1 #4 & #5: Idempotently resume & reset stagnant_generations = 0 on PLATEAU_ESCALATED.
+                        let goal = repo
+                            .resume_goal_for_exploration(goal_id, Utc::now())
+                            .await
+                            .map_err(|err| match err {
+                                MissionError::InvalidTransition(msg) => EngineError::Conflict(msg),
+                                other => EngineError::Mission(other),
+                            })?;
+                        let existing = repo.list_candidates_for_goal(&goal.id).await?;
+                        let open_in_current = existing
+                            .iter()
+                            .any(|c| c.generation == goal.current_generation && c.status.is_open());
+                        let step = if open_in_current {
+                            None
+                        } else {
+                            Some(self.step_rsi_goal(&goal.id).await?)
+                        };
+                        let should_dispatch = match &step {
+                            Some(s) => !s.plan.should_stop && !s.candidates.is_empty(),
+                            None => true,
+                        };
+                        let mut dispatch_warning: Option<String> = None;
+                        let dispatched = if should_dispatch {
+                            match self.dispatch_pending_rsi_candidates(&goal.id).await {
+                                Ok(list) => list,
+                                Err(err) => {
+                                    let safe = self.redaction().redact_text(&err.to_string());
+                                    tracing::warn!(
+                                        goal_id = %goal.id,
+                                        error = %safe,
+                                        "resume_with_exploration succeeded but dispatch failed"
+                                    );
+                                    dispatch_warning = Some(safe);
+                                    Vec::new()
+                                }
+                            }
                         } else {
                             Vec::new()
                         };
+                        let refreshed = repo.get_goal(&goal.id).await?;
+                        if let Ok(mission) =
+                            self.mission_repo.get_mission(&refreshed.mission_id).await
+                        {
+                            self.broadcast_ws(WsServerEvent::MissionUpdated {
+                                mission: serde_json::to_value(&mission)?,
+                            });
+                        }
                         Ok(Some(json!({
                             "action": "resume_with_exploration",
                             "goal_id": goal_id,
+                            "goal": refreshed,
                             "step": step,
                             "dispatched": dispatched,
+                            "dispatch_warning": dispatch_warning,
                         })))
                     }
                     "Pause goal" => {
@@ -3347,6 +3797,45 @@ impl OrchestratorEngine {
             }
             _ => Ok(None),
         }
+    }
+}
+
+fn is_strict_hex_sha(sha: &str) -> bool {
+    (sha.len() == 40 || sha.len() == 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn extract_rsi_attention_choice(resolution_payload: &Value) -> EngineResult<&str> {
+    let Some(obj) = resolution_payload.as_object() else {
+        return Err(EngineError::InvalidState(
+            "RSI attention resolution payload must be a JSON object".into(),
+        ));
+    };
+    let choice_field = match obj.get("choice") {
+        None => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => {
+            return Err(EngineError::InvalidState(
+                "RSI attention 'choice' field must be a string".into(),
+            ));
+        }
+    };
+    let option_field = match obj.get("option") {
+        None => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => {
+            return Err(EngineError::InvalidState(
+                "RSI attention 'option' field must be a string".into(),
+            ));
+        }
+    };
+    match (choice_field, option_field) {
+        (Some(c), Some(o)) if c != o => Err(EngineError::InvalidState(format!(
+            "conflicting RSI attention fields: choice='{c}' vs option='{o}'"
+        ))),
+        (Some(c), _) | (None, Some(c)) => Ok(c),
+        (None, None) => Err(EngineError::InvalidState(
+            "RSI attention resolution requires a 'choice' string".into(),
+        )),
     }
 }
 

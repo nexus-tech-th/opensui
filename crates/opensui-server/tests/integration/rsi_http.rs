@@ -445,6 +445,53 @@ async fn rsi_http_endpoints_end_to_end_and_security_codes() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
 
+    // Phase 4: strict deny_unknown_fields on autopilot / apply / create payloads (400).
+    for (uri, body) in [
+        (
+            format!("/api/rsi/goals/{goal_id}/autopilot"),
+            json!({ "enabled": false, "rogue": true }),
+        ),
+        (
+            format!("/api/rsi/goals/{goal_id}/meta-upgrades/rmu_http_pr/apply"),
+            json!({ "approved_by_human": false, "rogue": true }),
+        ),
+        (
+            "/api/rsi/goals".to_string(),
+            json!({
+                "repo_path": repo_path,
+                "objective_md": "bad",
+                "metric_name": "m",
+                "metric_direction": "MAXIMIZE",
+                "evaluator_command": "sh scripts/eval.sh",
+                "evaluator_paths": ["scripts/eval.sh"],
+                "rogue": true
+            }),
+        ),
+    ] {
+        let (status, resp_body) = req(&router, Method::POST, &uri, Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {resp_body}");
+    }
+
+    // Strict attention payload validation: non-string choice, conflicting choice/option, missing choice (400).
+    for bad_payload in [
+        json!({ "choice": 42 }),
+        json!({ "choice": "Approve & promote", "option": "Reject proposal" }),
+        json!({}),
+    ] {
+        let (status, resp_body) = req(
+            &router,
+            Method::POST,
+            &format!("/api/attention/{}/resolve", att.id),
+            Some(bad_payload.clone()),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{bad_payload}: {resp_body}"
+        );
+    }
+
     // Reject endpoint works (200) and double-reject conflicts (409).
     let (status, body) = req(
         &router,

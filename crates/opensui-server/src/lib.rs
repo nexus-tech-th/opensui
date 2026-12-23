@@ -3193,12 +3193,25 @@ async fn create_rsi_goal(
                     .redact_text(&format!("invalid RSI goal payload: {e}")),
             )
         })?;
-    let goal = state
+    let (goal, kickoff_warning) = state
         .engine
-        .create_rsi_goal_with_autopilot(params)
+        .create_rsi_goal_with_autopilot_report(params)
         .await
         .map_err(|e| rsi_api_err(&state, e))?;
-    Ok((StatusCode::CREATED, redacted_rsi_json(&state, goal)))
+    let mut response = (StatusCode::CREATED, redacted_rsi_json(&state, goal)).into_response();
+    if let Some(warning) = kickoff_warning {
+        let single_line: String = warning
+            .chars()
+            .filter(|c| c.is_ascii() && !c.is_ascii_control())
+            .take(512)
+            .collect();
+        if let Ok(val) = axum::http::HeaderValue::from_str(&single_line) {
+            response
+                .headers_mut()
+                .insert("x-opensui-autopilot-warning", val);
+        }
+    }
+    Ok(response)
 }
 
 async fn get_rsi_goal(
