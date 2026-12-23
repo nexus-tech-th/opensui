@@ -2040,9 +2040,11 @@ impl OrchestratorEngine {
         };
         let updated = repo.update_goal_status(goal_id, next, Utc::now()).await?;
         if let Ok(mission) = self.mission_repo.get_mission(&updated.mission_id).await {
-            self.broadcast_ws(WsServerEvent::MissionUpdated {
-                mission: serde_json::to_value(&mission)?,
-            });
+            if let Ok(mission_val) = serde_json::to_value(&mission) {
+                self.broadcast_ws(WsServerEvent::MissionUpdated {
+                    mission: mission_val,
+                });
+            }
         }
         Ok(updated)
     }
@@ -3616,15 +3618,18 @@ impl OrchestratorEngine {
                 MissionError::InvalidTransition(msg) => EngineError::Conflict(msg),
                 other => EngineError::Mission(other),
             })?;
-        let refreshed_goal = repo.get_goal(goal_id).await?;
-        if let Ok(mission) = self
-            .mission_repo
-            .get_mission(&refreshed_goal.mission_id)
-            .await
-        {
-            self.broadcast_ws(WsServerEvent::MissionUpdated {
-                mission: serde_json::to_value(&mission)?,
-            });
+        if let Ok(refreshed_goal) = repo.get_goal(goal_id).await {
+            if let Ok(mission) = self
+                .mission_repo
+                .get_mission(&refreshed_goal.mission_id)
+                .await
+            {
+                if let Ok(mission_val) = serde_json::to_value(&mission) {
+                    self.broadcast_ws(WsServerEvent::MissionUpdated {
+                        mission: mission_val,
+                    });
+                }
+            }
         }
         Ok(rejected)
     }
@@ -3750,12 +3755,29 @@ impl OrchestratorEngine {
                                 MissionError::InvalidTransition(msg) => EngineError::Conflict(msg),
                                 other => EngineError::Mission(other),
                             })?;
-                        let existing = repo.list_candidates_for_goal(&goal.id).await?;
-                        let open_in_current = existing
-                            .iter()
-                            .any(|c| c.generation == goal.current_generation && c.status.is_open());
                         let mut step_warning: Option<String> = None;
-                        let step = if open_in_current {
+                        let (open_in_current, list_failed) = match repo
+                            .list_candidates_for_goal(&goal.id)
+                            .await
+                        {
+                            Ok(existing) => (
+                                existing.iter().any(|c| {
+                                    c.generation == goal.current_generation && c.status.is_open()
+                                }),
+                                false,
+                            ),
+                            Err(err) => {
+                                let safe = self.redaction().redact_text(&err.to_string());
+                                tracing::warn!(
+                                    goal_id = %goal.id,
+                                    error = %safe,
+                                    "resume_with_exploration committed but candidate inspection failed"
+                                );
+                                step_warning = Some(safe);
+                                (false, true)
+                            }
+                        };
+                        let step = if open_in_current || list_failed {
                             None
                         } else {
                             match self.step_rsi_goal(&goal.id).await {

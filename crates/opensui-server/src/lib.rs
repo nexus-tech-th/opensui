@@ -1692,7 +1692,7 @@ fn attach_tauri_cors_headers(resp: &mut Response, origin: &str) {
         .insert(header::VARY, header::HeaderValue::from_static("Origin"));
     resp.headers_mut().insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        header::HeaderValue::from_static(BOOT_ID_HEADER),
+        header::HeaderValue::from_static("x-opensui-boot-id, x-opensui-autopilot-warning"),
     );
 }
 
