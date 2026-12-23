@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
-import { CheckCircle2, Clock3, GitBranch, HeartHandshake, ListChecks, Loader2, Menu, Pin, ShieldCheck, ShieldQuestion, Shrink, Sparkles, Sunrise, X } from 'lucide-react';
+import { CheckCircle2, Clock3, GitBranch, HeartHandshake, ListChecks, Loader2, Menu, PanelRight, Pin, ShieldCheck, ShieldQuestion, Shrink, Sparkles, Sunrise, X } from 'lucide-react';
 import { useDismissable } from '../../hooks/useDismissable';
 import { cx, percent, statusLabel } from '../../lib/utils';
 import { accessPolicyLabel, ACCESS_POLICY_LABELS, activeSandboxTierLabel, providerColor, sandboxTierShortName } from '../../lib/wire';
@@ -302,7 +302,13 @@ function rescueTabFocus(threadId: string | null | undefined) {
   }, 0);
 }
 
-export function ChatHeader() {
+export function ChatHeader({
+  inspectorOpen = false,
+  onToggleInspector,
+}: {
+  inspectorOpen?: boolean;
+  onToggleInspector?: () => void;
+} = {}) {
   const {
     state,
     selectThread,
@@ -500,6 +506,21 @@ export function ChatHeader() {
               {density === 'full' && <span>{state.busy.compact ? 'Compacting…' : 'Compact'}</span>}
             </button>
           </div>
+        )}
+        {thread && onToggleInspector && (
+          <button
+            type="button"
+            onClick={onToggleInspector}
+            aria-pressed={inspectorOpen}
+            aria-label={inspectorOpen ? 'Hide workspace inspector' : 'Show workspace inspector'}
+            title="Workspace inspector: Diff, Files & Checks (⌘I / Ctrl+I)"
+            className={cx(
+              'ghost-button size-9 shrink-0 max-md:size-11',
+              inspectorOpen && 'bg-accent-soft text-accent',
+            )}
+          >
+            <PanelRight className="size-4" />
+          </button>
         )}
         {thread && <ThreadOrganizeMenu thread={thread} />}
       </div>

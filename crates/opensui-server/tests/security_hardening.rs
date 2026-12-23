@@ -632,3 +632,111 @@ async fn wave6d_secret_entropy_and_upfront_playbook_thread_validation() {
     assert_eq!(runs_valid, runs_before + 1);
     assert_eq!(attention_valid, attention_before + 1);
 }
+
+#[tokio::test]
+async fn baseline_security_headers_health_endpoints_capacitor_cors_and_rate_limit() {
+    let (_engine, router) = fixture().await;
+
+    // 1. /health/live and /health/ready return 200 OK with baseline security headers + x-request-id.
+    for path in ["/health", "/health/live", "/health/ready"] {
+        let resp = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::GET)
+                    .uri(path)
+                    .header("host", "127.0.0.1:4310")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "health route {path} failed");
+        assert_eq!(
+            resp.headers()
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("x-frame-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("referrer-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        assert!(
+            resp.headers()
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|id| !id.is_empty()),
+            "missing x-request-id header on {path}"
+        );
+    }
+
+    // 2. Official Capacitor iOS (`capacitor://localhost`) and Android (`https://localhost`)
+    //    origins receive audited non-credentialed CORS preflight headers.
+    for mobile_origin in ["capacitor://localhost", "https://localhost"] {
+        let cap_preflight = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/api/agents")
+                    .header("host", "127.0.0.1:4310")
+                    .header("origin", mobile_origin)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            cap_preflight.status(),
+            StatusCode::NO_CONTENT,
+            "preflight failed for {mobile_origin}"
+        );
+        assert_eq!(
+            cap_preflight
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some(mobile_origin)
+        );
+        assert!(
+            cap_preflight
+                .headers()
+                .get("access-control-allow-credentials")
+                .is_none(),
+            "mobile shell CORS must remain non-credentialed"
+        );
+    }
+
+    // 3. Public auth ingress enforces sliding-window rate limiting with 429 + Retry-After.
+    let mut hit_429 = false;
+    for _ in 0..65 {
+        let resp = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/auth/sign-in")
+                    .header("host", "127.0.0.1:4310")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(r#"{"code":"invalid"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+            assert!(resp.headers().get("retry-after").is_some());
+            hit_429 = true;
+            break;
+        }
+    }
+    assert!(hit_429, "expected /api/auth/sign-in flood to trigger 429");
+}

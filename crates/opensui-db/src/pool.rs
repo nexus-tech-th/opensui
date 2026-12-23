@@ -93,8 +93,18 @@ impl Database {
         &self.pool
     }
 
+    pub async fn ping(&self) -> DbResult<()> {
+        sqlx::query_scalar::<_, i64>("SELECT 1")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub(crate) fn turn_lock(&self, thread_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut guard = self.turn_locks.lock().expect("turn lock registry");
+        let mut guard = self
+            .turn_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard
             .entry(thread_id.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))

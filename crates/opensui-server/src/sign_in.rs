@@ -78,7 +78,10 @@ impl SignInCodeStore {
         let now = (self.clock)();
         let expires_at = now
             + chrono::Duration::from_std(self.ttl).unwrap_or_else(|_| chrono::Duration::seconds(0));
-        let mut guard = self.inner.lock().expect("sign-in code store lock");
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         prune_expired(&mut guard.entries, now);
 
         let mut minted = Vec::with_capacity(kinds.len());
@@ -122,7 +125,7 @@ impl SignInCodeStore {
     pub fn expire_all_for_test(&self) {
         self.inner
             .lock()
-            .expect("sign-in code store lock")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .entries
             .values_mut()
             .for_each(|entry| entry.expires_at = chrono::DateTime::UNIX_EPOCH);
@@ -136,7 +139,10 @@ impl SignInCodeStore {
         }
         let now = (self.clock)();
         let hash = *blake3::hash(code.as_bytes()).as_bytes();
-        let mut guard = self.inner.lock().expect("sign-in code store lock");
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         prune_expired(&mut guard.entries, now);
         guard.entries.remove(&hash).is_some()
     }
@@ -144,7 +150,10 @@ impl SignInCodeStore {
     /// Invalidate every outstanding code. "Sign out of all browsers" must also kill links
     /// that were minted but not yet used, or a browser still holding one could sign back in.
     pub fn revoke_all(&self) -> usize {
-        let mut guard = self.inner.lock().expect("sign-in code store lock");
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let revoked = guard.entries.len();
         guard.entries.clear();
         revoked
@@ -154,7 +163,7 @@ impl SignInCodeStore {
     fn outstanding_len(&self) -> usize {
         self.inner
             .lock()
-            .expect("sign-in code store lock")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .entries
             .len()
     }
