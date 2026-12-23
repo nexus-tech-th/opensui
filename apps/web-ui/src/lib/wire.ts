@@ -256,6 +256,14 @@ export function normalizeDelegationStrategy(value: unknown): DelegationStrategy 
 }
 
 export function clampMaxChildSummaryChars(value: unknown): number {
+  if (
+    value === null
+    || value === undefined
+    || typeof value === 'boolean'
+    || (typeof value === 'string' && value.trim() === '')
+  ) {
+    return DEFAULT_MAX_CHILD_SUMMARY_CHARS;
+  }
   const num = typeof value === 'number' ? value : Number(value);
   if (!Number.isFinite(num)) return DEFAULT_MAX_CHILD_SUMMARY_CHARS;
   return Math.min(MAX_MAX_CHILD_SUMMARY_CHARS, Math.max(MIN_MAX_CHILD_SUMMARY_CHARS, Math.round(num)));

@@ -2976,7 +2976,26 @@ impl OrchestratorEngine {
         let followup_wake = if delegation_baseline.driver_task_id.is_none() {
             match delegation_baseline.owning_task.as_ref() {
                 Some(task) if work_state_is_terminal(task.work_state) => {
-                    let prompt = render_delegated_followup_wake(task, safe_reply);
+                    let max_chars = match self
+                        .db
+                        .get_thread_in_transaction(&mut tx, &task.parent_thread_id)
+                        .await
+                    {
+                        Ok(parent_thread) => match self
+                            .db
+                            .get_agent_in_transaction(&mut tx, &parent_thread.agent_id)
+                            .await
+                        {
+                            Ok(parent_agent) => {
+                                parent_agent.delegation_policy.clamped_max_child_summary_chars()
+                            }
+                            Err(_) => opensui_protocol::DEFAULT_MAX_CHILD_SUMMARY_CHARS,
+                        },
+                        Err(_) => opensui_protocol::DEFAULT_MAX_CHILD_SUMMARY_CHARS,
+                    };
+                    let bounded_reply =
+                        sanitize_and_bound_child_summary(safe_reply, max_chars, self.vault.redaction());
+                    let prompt = render_delegated_followup_wake(task, &bounded_reply);
                     let key = format!("delegated-followup:{}:{}", task.id, assistant_msg.id);
                     let effect = match self
                         .db
@@ -7800,8 +7819,8 @@ Reasons: {}",
                         }
                     }
                     let summary = format!(
-                        "{}\n\n[Verification Passed] `{}` exited 0 in {}ms (retries: {}).",
-                        reply.content, outcome.command, outcome.duration_ms, attempt
+                        "[Verification Passed] `{}` exited 0 in {}ms (retries: {}).\n\n{}",
+                        outcome.command, outcome.duration_ms, attempt, reply.content
                     );
                     self.finalize_subagent_task(task_id, repo_key, &summary, attempt)
                         .await?;

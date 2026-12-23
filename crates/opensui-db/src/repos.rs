@@ -71,9 +71,11 @@ pub enum ClaimSettlement {
 impl Database {
     // =========================== AGENTS ===========================
 
-    pub async fn create_agent(&self, req: CreateAgentRequest) -> DbResult<Agent> {
+    pub async fn create_agent(&self, mut req: CreateAgentRequest) -> DbResult<Agent> {
         let now = Utc::now();
         let id = format!("agt_{}", Uuid::new_v4().simple());
+        req.delegation_policy.max_child_summary_chars =
+            req.delegation_policy.clamped_max_child_summary_chars();
         let droplet_json = serde_json::to_string(&req.droplet_config)?;
         let backup_json = serde_json::to_string(&req.backup_models)?;
         let delegation_json = serde_json::to_string(&req.delegation_policy)?;
@@ -282,7 +284,9 @@ impl Database {
         let primary_model = patch.primary_model.unwrap_or(current.primary_model);
         let reasoning_effort = patch.reasoning_effort.unwrap_or(current.reasoning_effort);
         let backup_models = patch.backup_models.unwrap_or(current.backup_models);
-        let delegation_policy = patch.delegation_policy.unwrap_or(current.delegation_policy);
+        let mut delegation_policy = patch.delegation_policy.unwrap_or(current.delegation_policy);
+        delegation_policy.max_child_summary_chars =
+            delegation_policy.clamped_max_child_summary_chars();
         let access_policy = patch.access_policy.unwrap_or(current.access_policy);
         let busy_message_mode = patch.busy_message_mode.unwrap_or(current.busy_message_mode);
         let droplet_config = patch.droplet_config.unwrap_or(current.droplet_config);

@@ -1080,7 +1080,7 @@ function StudioDialog() {
                         />
                       </label>
                       <p id="max-child-summary-hint" className={cx('mt-1 text-xs', maxChildSummaryError ? 'text-bad' : 'text-ink-3')}>
-                        {maxChildSummaryError ?? `${MIN_MAX_CHILD_SUMMARY_CHARS}–${MAX_MAX_CHILD_SUMMARY_CHARS} chars; full detail stays on child threads.`}
+                        {maxChildSummaryError ?? `${MIN_MAX_CHILD_SUMMARY_CHARS}–${MAX_MAX_CHILD_SUMMARY_CHARS} chars (structured JSON output allows up to 4096 chars); full detail stays on child threads.`}
                       </p>
                     </div>
                   </div>

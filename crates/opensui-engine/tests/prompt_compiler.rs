@@ -531,8 +531,8 @@ async fn finalize_subagent_task_bounds_utf8_thai_summary_and_redacts_secrets() {
         "Mock",
         vec!["mock-model".into()],
         Arc::new(move |_req| {
-            // Place secrets right across the 256-char boundary and deep in the tail of Thai text.
-            let prefix = "น้องหยดน้ำ".repeat(22); // 220 Unicode scalar values (multi-byte UTF-8)
+            // Place secrets right across the 148-char kept-content boundary (256 min minus 108-char marker) and deep in the tail of Thai text.
+            let prefix = "น้องหยดน้ำ".repeat(14); // 140 Unicode scalar values (multi-byte UTF-8)
             let body = format!(
                 "{prefix}{secret_clone}{}{ghp_clone}",
                 "สวัสดี".repeat(120)

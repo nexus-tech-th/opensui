@@ -41,6 +41,7 @@ import {
   pairingDeviceId,
 } from '../lib/pairing';
 import {
+  clampMaxChildSummaryChars,
   firstAvailableProvider,
   isAbsoluteWorkspacePath,
   isQueuedReply,
@@ -1528,7 +1529,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           permission_ceiling: input.accessPolicy,
           enforce_cross_provider_review: true,
           strategy: input.delegationStrategy ?? 'DELEGATE_FIRST',
-          max_child_summary_chars: input.maxChildSummaryChars ?? 1_200,
+          max_child_summary_chars: clampMaxChildSummaryChars(input.maxChildSummaryChars),
         },
         access_policy: input.accessPolicy,
         busy_message_mode: 'QUEUE',
