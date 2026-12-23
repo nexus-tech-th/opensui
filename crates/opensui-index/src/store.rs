@@ -1310,7 +1310,9 @@ impl IndexRepository {
             if layer.is_some() {
                 sql.push_str(" AND COALESCE(m.wiki_layer, 'CODE_MAP') = ?");
             }
-            sql.push_str(" ORDER BY COALESCE(m.updated_at, p.generated_at) DESC, p.page_key ASC LIMIT ?");
+            sql.push_str(
+                " ORDER BY COALESCE(m.updated_at, p.generated_at) DESC, p.page_key ASC LIMIT ?",
+            );
             let mut q = sqlx::query(&sql).bind(repo_index_id);
             if let Some(cat) = category {
                 q = q.bind(cat.as_str());
@@ -1396,7 +1398,9 @@ impl IndexRepository {
             if layer.is_some() {
                 fallback_sql.push_str(" AND COALESCE(m.wiki_layer, 'CODE_MAP') = ?");
             }
-            fallback_sql.push_str(" ORDER BY COALESCE(m.updated_at, p.generated_at) DESC, p.page_key ASC LIMIT ?");
+            fallback_sql.push_str(
+                " ORDER BY COALESCE(m.updated_at, p.generated_at) DESC, p.page_key ASC LIMIT ?",
+            );
             let mut fq = sqlx::query(&fallback_sql)
                 .bind(repo_index_id)
                 .bind(&pattern)

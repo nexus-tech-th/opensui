@@ -252,13 +252,25 @@ mod tests {
             RuntimeInstructionsProfile::Worker,
         ] {
             let tools = tools_for_profile(profile);
-            for expected in ["wiki_list", "wiki_read", "wiki_search", "wiki_upsert", "wiki_lint"] {
-                assert!(tools.iter().any(|tool| tool == expected), "missing {expected}");
+            for expected in [
+                "wiki_list",
+                "wiki_read",
+                "wiki_search",
+                "wiki_upsert",
+                "wiki_lint",
+            ] {
+                assert!(
+                    tools.iter().any(|tool| tool == expected),
+                    "missing {expected}"
+                );
             }
         }
         let routine = tools_for_profile(RuntimeInstructionsProfile::Routine);
         for expected in ["wiki_list", "wiki_read", "wiki_search", "wiki_lint"] {
-            assert!(routine.iter().any(|tool| tool == expected), "missing {expected}");
+            assert!(
+                routine.iter().any(|tool| tool == expected),
+                "missing {expected}"
+            );
         }
         assert!(
             !routine.iter().any(|tool| tool == "wiki_upsert"),
@@ -275,7 +287,10 @@ mod tests {
             "rsi_register_candidate",
             "rsi_evaluate_candidate",
         ] {
-            assert!(orch.iter().any(|tool| tool == expected), "missing {expected}");
+            assert!(
+                orch.iter().any(|tool| tool == expected),
+                "missing {expected}"
+            );
         }
         for profile in [
             RuntimeInstructionsProfile::Worker,
@@ -283,7 +298,10 @@ mod tests {
         ] {
             let tools = tools_for_profile(profile);
             for expected in ["rsi_goal_status", "rsi_archive_list"] {
-                assert!(tools.iter().any(|tool| tool == expected), "missing {expected}");
+                assert!(
+                    tools.iter().any(|tool| tool == expected),
+                    "missing {expected}"
+                );
             }
             for forbidden in ["rsi_register_candidate", "rsi_evaluate_candidate"] {
                 assert!(

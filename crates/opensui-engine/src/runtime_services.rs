@@ -394,8 +394,9 @@ impl OrchestratorEngine {
             }
             return Ok(stored_wiki_page_json(&page));
         }
-        let key = page_key
-            .ok_or_else(|| EngineError::InvalidState("page_key, page_id, or special is required".into()))?;
+        let key = page_key.ok_or_else(|| {
+            EngineError::InvalidState("page_key, page_id, or special is required".into())
+        })?;
         let page = self
             .index_repo
             .get_wiki_page(&indexed.report.repo_index_id, key)
@@ -471,8 +472,9 @@ impl OrchestratorEngine {
             .map(str::to_string);
         let tags: Vec<String> = match body.get("tags") {
             None | Some(Value::Null) => Vec::new(),
-            Some(value) => serde_json::from_value(value.clone())
-                .map_err(|_| EngineError::InvalidState("tags must be an array of strings".into()))?,
+            Some(value) => serde_json::from_value(value.clone()).map_err(|_| {
+                EngineError::InvalidState("tags must be an array of strings".into())
+            })?,
         };
         let sources = parse_wiki_sources_arg(body.get("sources"))?;
 
@@ -874,21 +876,22 @@ fn parse_wiki_sources_arg(raw: Option<&Value>) -> EngineResult<Vec<WikiSourceInp
             if trimmed.is_empty() {
                 continue;
             }
-            let (file_path, start_line, end_line) = if let Some((path, range)) = trimmed.rsplit_once(':') {
-                if let Some((s, e)) = range.split_once('-') {
-                    if let (Ok(start), Ok(end)) = (s.parse::<usize>(), e.parse::<usize>()) {
-                        (path.to_string(), start.max(1), Some(end.max(start.max(1))))
+            let (file_path, start_line, end_line) =
+                if let Some((path, range)) = trimmed.rsplit_once(':') {
+                    if let Some((s, e)) = range.split_once('-') {
+                        if let (Ok(start), Ok(end)) = (s.parse::<usize>(), e.parse::<usize>()) {
+                            (path.to_string(), start.max(1), Some(end.max(start.max(1))))
+                        } else {
+                            (trimmed.to_string(), 1, None)
+                        }
+                    } else if let Ok(start) = range.parse::<usize>() {
+                        (path.to_string(), start.max(1), None)
                     } else {
                         (trimmed.to_string(), 1, None)
                     }
-                } else if let Ok(start) = range.parse::<usize>() {
-                    (path.to_string(), start.max(1), None)
                 } else {
                     (trimmed.to_string(), 1, None)
-                }
-            } else {
-                (trimmed.to_string(), 1, None)
-            };
+                };
             out.push(WikiSourceInput {
                 file_path,
                 symbol_id: None,
@@ -898,9 +901,9 @@ fn parse_wiki_sources_arg(raw: Option<&Value>) -> EngineResult<Vec<WikiSourceInp
             });
             continue;
         }
-        let obj = item
-            .as_object()
-            .ok_or_else(|| EngineError::InvalidState("each wiki source must be a string or object".into()))?;
+        let obj = item.as_object().ok_or_else(|| {
+            EngineError::InvalidState("each wiki source must be a string or object".into())
+        })?;
         let file_path = obj
             .get("file_path")
             .and_then(Value::as_str)

@@ -533,10 +533,7 @@ async fn finalize_subagent_task_bounds_utf8_thai_summary_and_redacts_secrets() {
         Arc::new(move |_req| {
             // Place secrets right across the 148-char kept-content boundary (256 min minus 108-char marker) and deep in the tail of Thai text.
             let prefix = "น้องหยดน้ำ".repeat(14); // 140 Unicode scalar values (multi-byte UTF-8)
-            let body = format!(
-                "{prefix}{secret_clone}{}{ghp_clone}",
-                "สวัสดี".repeat(120)
-            );
+            let body = format!("{prefix}{secret_clone}{}{ghp_clone}", "สวัสดี".repeat(120));
             Ok(ProviderTurnResponse {
                 provider_session_id: "child-s1".into(),
                 assistant_text: body,
@@ -549,13 +546,8 @@ async fn finalize_subagent_task_bounds_utf8_thai_summary_and_redacts_secrets() {
     )));
 
     let db = Database::connect_in_memory().await.unwrap();
-    let engine = OrchestratorEngine::new(
-        db,
-        providers,
-        tmp.path().join("worktrees"),
-        redaction,
-        None,
-    );
+    let engine =
+        OrchestratorEngine::new(db, providers, tmp.path().join("worktrees"), redaction, None);
     let agent = engine
         .create_agent(CreateAgentRequest {
             name: "Mizu".into(),
@@ -656,12 +648,18 @@ async fn finalize_subagent_task_bounds_utf8_thai_summary_and_redacts_secrets() {
     assert!(summary.contains("น้องหยดน้ำ"));
 
     // Parent wakeup message must carry the bounded summary and preserved redacted structured output.
-    let parent_msgs = engine.db().list_latest_messages(&parent.id, 20).await.unwrap();
+    let parent_msgs = engine
+        .db()
+        .list_latest_messages(&parent.id, 20)
+        .await
+        .unwrap();
     let wakeup = parent_msgs
         .iter()
         .find(|m| m.created_by == CreatedBy::SubagentWakeup)
         .expect("parent subagent wakeup message");
-    assert!(wakeup.content.contains("truncated to preserve orchestrator context"));
+    assert!(wakeup
+        .content
+        .contains("truncated to preserve orchestrator context"));
     assert!(wakeup.content.contains("\"verdict\":\"ok\""));
     assert!(!wakeup.content.contains(secret));
     assert!(!wakeup.content.contains(ghp));

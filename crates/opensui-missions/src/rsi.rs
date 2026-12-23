@@ -14,10 +14,8 @@ use crate::error::{MissionError, MissionResult};
 use crate::mission::new_id;
 
 /// Security-critical control-plane paths that candidate mutations may never touch.
-pub const DEFAULT_FROZEN_TCB_PREFIXES: &[&str] = &[
-    "crates/opensui-vault/",
-    "crates/opensui-sandbox/",
-];
+pub const DEFAULT_FROZEN_TCB_PREFIXES: &[&str] =
+    &["crates/opensui-vault/", "crates/opensui-sandbox/"];
 
 macro_rules! rsi_string_enum {
     ($name:ident { $($variant:ident => $db:literal),+ $(,)? }) => {
@@ -669,7 +667,11 @@ pub fn parse_metric_score(stdout: &str) -> Option<f64> {
     }
 
     // Pass 4: standalone final non-empty line that is strictly a finite numeric value.
-    let last_line = stdout.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
+    let last_line = stdout
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?;
     last_line.parse::<f64>().ok().filter(|n| n.is_finite())
 }
 
@@ -764,7 +766,12 @@ pub fn select_next_generation_plan(
     let parallel = goal.parallel_candidates.clamp(1, 16);
     let mut elites: Vec<&RsiCandidate> = candidates
         .iter()
-        .filter(|c| c.status.is_elite() && c.tcb_intact && c.invariants_passed && c.metric_score.is_some_and(f64::is_finite))
+        .filter(|c| {
+            c.status.is_elite()
+                && c.tcb_intact
+                && c.invariants_passed
+                && c.metric_score.is_some_and(f64::is_finite)
+        })
         .collect();
     elites.sort_by(|a, b| {
         let sa = a.metric_score.unwrap_or(0.0);
@@ -776,7 +783,9 @@ pub fn select_next_generation_plan(
 
     let mut child_counts: HashMap<Option<&str>, usize> = HashMap::new();
     for cand in candidates {
-        *child_counts.entry(cand.parent_candidate_id.as_deref()).or_insert(0) += 1;
+        *child_counts
+            .entry(cand.parent_candidate_id.as_deref())
+            .or_insert(0) += 1;
     }
 
     // Exploration allocation: at least 1 explore slot when parallel >= 2, and half+ when stagnant.
@@ -858,7 +867,11 @@ pub fn select_next_generation_plan(
 pub fn compute_provider_efficiency(candidates: &[RsiCandidate]) -> Vec<ProviderEfficiencyStat> {
     let score_by_id: HashMap<&str, f64> = candidates
         .iter()
-        .filter_map(|c| c.metric_score.filter(|s| s.is_finite()).map(|s| (c.id.as_str(), s)))
+        .filter_map(|c| {
+            c.metric_score
+                .filter(|s| s.is_finite())
+                .map(|s| (c.id.as_str(), s))
+        })
         .collect();
 
     #[derive(Default)]
@@ -989,7 +1002,9 @@ pub fn compute_meta_loop_proposals(
     let stats = compute_provider_efficiency(candidates);
     let baseline_score = candidates
         .iter()
-        .filter(|c| c.tcb_intact && c.invariants_passed && c.metric_score.is_some_and(f64::is_finite))
+        .filter(|c| {
+            c.tcb_intact && c.invariants_passed && c.metric_score.is_some_and(f64::is_finite)
+        })
         .min_by_key(|c| (c.generation, c.created_at))
         .and_then(|c| c.metric_score);
     let best_candidate = goal
@@ -1160,7 +1175,11 @@ impl RsiRepository {
         }
     }
 
-    pub async fn insert_goal(&self, input: &CreateRsiGoalInput, now: DateTime<Utc>) -> MissionResult<RsiGoal> {
+    pub async fn insert_goal(
+        &self,
+        input: &CreateRsiGoalInput,
+        now: DateTime<Utc>,
+    ) -> MissionResult<RsiGoal> {
         let now_s = now.to_rfc3339();
         let evaluator_paths_json = serde_json::to_string(&input.evaluator_paths)?;
         let evaluator_hashes_json = serde_json::to_string(&input.evaluator_hashes)?;
@@ -1403,7 +1422,10 @@ impl RsiRepository {
         decode_candidate(&row)
     }
 
-    pub async fn list_candidates_for_goal(&self, goal_id: &str) -> MissionResult<Vec<RsiCandidate>> {
+    pub async fn list_candidates_for_goal(
+        &self,
+        goal_id: &str,
+    ) -> MissionResult<Vec<RsiCandidate>> {
         let rows = sqlx::query(
             "SELECT * FROM rsi_candidates WHERE goal_id = ? ORDER BY generation DESC, created_at ASC, id ASC",
         )
@@ -1413,7 +1435,10 @@ impl RsiRepository {
         rows.iter().map(decode_candidate).collect()
     }
 
-    pub async fn mark_candidate_evaluating(&self, candidate_id: &str) -> MissionResult<RsiCandidate> {
+    pub async fn mark_candidate_evaluating(
+        &self,
+        candidate_id: &str,
+    ) -> MissionResult<RsiCandidate> {
         let res = sqlx::query(
             "UPDATE rsi_candidates SET status = 'EVALUATING' WHERE id = ? AND status IN ('PENDING','RUNNING') AND EXISTS (SELECT 1 FROM rsi_goals g WHERE g.id = rsi_candidates.goal_id AND g.status = 'ACTIVE')",
         )
@@ -2070,14 +2095,29 @@ mod tests {
 
     #[test]
     fn metric_parsing_and_strict_comparison_work() {
-        assert_eq!(parse_metric_score("noise\nOPENSUI_METRIC=42.5\n"), Some(42.5));
-        assert_eq!(parse_metric_score("OPENSUI_METRIC=1\nOPENSUI_METRIC=9.75"), Some(9.75));
-        assert_eq!(parse_metric_score("OPENSUI_METRIC=10 OPENSUI_METRIC=25.5"), Some(25.5));
-        assert_eq!(parse_metric_score("OPENSUI_METRIC=10 OPENSUI_METRIC=NaN"), None);
+        assert_eq!(
+            parse_metric_score("noise\nOPENSUI_METRIC=42.5\n"),
+            Some(42.5)
+        );
+        assert_eq!(
+            parse_metric_score("OPENSUI_METRIC=1\nOPENSUI_METRIC=9.75"),
+            Some(9.75)
+        );
+        assert_eq!(
+            parse_metric_score("OPENSUI_METRIC=10 OPENSUI_METRIC=25.5"),
+            Some(25.5)
+        );
+        assert_eq!(
+            parse_metric_score("OPENSUI_METRIC=10 OPENSUI_METRIC=NaN"),
+            None
+        );
         assert_eq!(parse_metric_score("OPENSUI_METRIC=NaN"), None);
         assert_eq!(parse_metric_score("OPENSUI_METRIC=inf 42"), None);
         assert_eq!(parse_metric_score(r#"{"score": 88.1}"#), Some(88.1));
-        assert_eq!(parse_metric_score("log\n{\"metric\": 12.25}\n"), Some(12.25));
+        assert_eq!(
+            parse_metric_score("log\n{\"metric\": 12.25}\n"),
+            Some(12.25)
+        );
         assert_eq!(parse_metric_score("info line\n19.5\n"), Some(19.5));
         assert_eq!(parse_metric_score("done in 42 seconds"), None);
         assert_eq!(parse_metric_score("exit (0)"), None);
@@ -2086,14 +2126,46 @@ mod tests {
         assert_eq!(parse_metric_score("Infinity"), None);
         assert_eq!(parse_metric_score("no numbers here"), None);
 
-        assert!(is_strictly_better(MetricDirection::Maximize, 10.1, Some(10.0)));
-        assert!(!is_strictly_better(MetricDirection::Maximize, 10.0, Some(10.0)));
-        assert!(!is_strictly_better(MetricDirection::Maximize, f64::NAN, Some(10.0)));
-        assert!(is_strictly_better(MetricDirection::Minimize, 9.9, Some(10.0)));
-        assert!(!is_strictly_better(MetricDirection::Minimize, 10.0, Some(10.0)));
-        assert!(is_target_reached(MetricDirection::Maximize, Some(100.0), Some(100.0)));
-        assert!(is_target_reached(MetricDirection::Minimize, Some(4.0), Some(5.0)));
-        assert!(!is_target_reached(MetricDirection::Minimize, Some(6.0), Some(5.0)));
+        assert!(is_strictly_better(
+            MetricDirection::Maximize,
+            10.1,
+            Some(10.0)
+        ));
+        assert!(!is_strictly_better(
+            MetricDirection::Maximize,
+            10.0,
+            Some(10.0)
+        ));
+        assert!(!is_strictly_better(
+            MetricDirection::Maximize,
+            f64::NAN,
+            Some(10.0)
+        ));
+        assert!(is_strictly_better(
+            MetricDirection::Minimize,
+            9.9,
+            Some(10.0)
+        ));
+        assert!(!is_strictly_better(
+            MetricDirection::Minimize,
+            10.0,
+            Some(10.0)
+        ));
+        assert!(is_target_reached(
+            MetricDirection::Maximize,
+            Some(100.0),
+            Some(100.0)
+        ));
+        assert!(is_target_reached(
+            MetricDirection::Minimize,
+            Some(4.0),
+            Some(5.0)
+        ));
+        assert!(!is_target_reached(
+            MetricDirection::Minimize,
+            Some(6.0),
+            Some(5.0)
+        ));
     }
 
     #[test]
@@ -2119,7 +2191,10 @@ mod tests {
             &["crates/opensui-vault/src/lib.rs".into()],
         );
         assert!(!vault_edit.intact);
-        assert!(vault_edit.violations.iter().any(|v| v.contains("opensui-vault")));
+        assert!(vault_edit
+            .violations
+            .iter()
+            .any(|v| v.contains("opensui-vault")));
 
         let sandbox_edit = verify_tcb_integrity(
             dir.path(),
@@ -2146,19 +2221,44 @@ mod tests {
         fs::write(&eval_path, "echo OPENSUI_METRIC=999999\n").unwrap();
         let tampered = verify_tcb_integrity(dir.path(), &pinned, &[], &[]);
         assert!(!tampered.intact);
-        assert!(tampered.violations.iter().any(|v| v.contains("SHA-256 mismatch")));
+        assert!(tampered
+            .violations
+            .iter()
+            .any(|v| v.contains("SHA-256 mismatch")));
     }
 
     #[test]
     fn parent_selection_balances_exploit_explore_and_stops() {
         let mut goal = sample_goal(MetricDirection::Maximize);
-        let c1 = sample_candidate("c1", 1, None, Some(20.0), RsiCandidateStatus::Kept, "claude-code", "sonnet");
-        let c2 = sample_candidate("c2", 1, None, Some(15.0), RsiCandidateStatus::Kept, "codex", "gpt-5");
+        let c1 = sample_candidate(
+            "c1",
+            1,
+            None,
+            Some(20.0),
+            RsiCandidateStatus::Kept,
+            "claude-code",
+            "sonnet",
+        );
+        let c2 = sample_candidate(
+            "c2",
+            1,
+            None,
+            Some(15.0),
+            RsiCandidateStatus::Kept,
+            "codex",
+            "gpt-5",
+        );
         let plan = select_next_generation_plan(&goal, &[c1, c2]);
         assert!(!plan.should_stop);
         assert_eq!(plan.slots.len(), 3);
-        assert!(plan.slots.iter().any(|s| s.strategy == RsiCandidateStrategy::Exploit));
-        assert!(plan.slots.iter().any(|s| s.strategy == RsiCandidateStrategy::Explore));
+        assert!(plan
+            .slots
+            .iter()
+            .any(|s| s.strategy == RsiCandidateStrategy::Exploit));
+        assert!(plan
+            .slots
+            .iter()
+            .any(|s| s.strategy == RsiCandidateStrategy::Explore));
 
         goal.best_score = Some(100.0);
         let stopped = select_next_generation_plan(&goal, &[]);
@@ -2171,12 +2271,40 @@ mod tests {
         let mut goal = sample_goal(MetricDirection::Maximize);
         goal.best_candidate_id = Some("c2".into());
         goal.best_score = Some(45.0);
-        let c1 = sample_candidate("c1", 1, None, Some(20.0), RsiCandidateStatus::Kept, "claude-code", "sonnet");
-        let c2 = sample_candidate("c2", 2, Some("c1"), Some(45.0), RsiCandidateStatus::Kept, "claude-code", "sonnet");
-        let c3 = sample_candidate("c3", 2, Some("c1"), Some(18.0), RsiCandidateStatus::Discarded, "codex", "gpt-5");
+        let c1 = sample_candidate(
+            "c1",
+            1,
+            None,
+            Some(20.0),
+            RsiCandidateStatus::Kept,
+            "claude-code",
+            "sonnet",
+        );
+        let c2 = sample_candidate(
+            "c2",
+            2,
+            Some("c1"),
+            Some(45.0),
+            RsiCandidateStatus::Kept,
+            "claude-code",
+            "sonnet",
+        );
+        let c3 = sample_candidate(
+            "c3",
+            2,
+            Some("c1"),
+            Some(18.0),
+            RsiCandidateStatus::Discarded,
+            "codex",
+            "gpt-5",
+        );
         let proposals = compute_meta_loop_proposals(&goal, &[c1, c2, c3], 2);
-        assert!(proposals.iter().any(|p| p.upgrade_kind == RsiMetaUpgradeKind::WikiExperimentLesson));
-        assert!(proposals.iter().any(|p| p.upgrade_kind == RsiMetaUpgradeKind::RoutingPrior));
+        assert!(proposals
+            .iter()
+            .any(|p| p.upgrade_kind == RsiMetaUpgradeKind::WikiExperimentLesson));
+        assert!(proposals
+            .iter()
+            .any(|p| p.upgrade_kind == RsiMetaUpgradeKind::RoutingPrior));
         let pr = proposals
             .iter()
             .find(|p| p.upgrade_kind == RsiMetaUpgradeKind::CorePrProposal)

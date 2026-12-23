@@ -1592,8 +1592,13 @@ mod tests {
         let bad_read = call_tool(&server, &token, "wiki_read", json!({})).await;
         assert_eq!(bad_read.get("isError"), Some(&json!(true)));
 
-        let bad_special =
-            call_tool(&server, &token, "wiki_read", json!({"special": "../secret"})).await;
+        let bad_special = call_tool(
+            &server,
+            &token,
+            "wiki_read",
+            json!({"special": "../secret"}),
+        )
+        .await;
         assert_eq!(bad_special.get("isError"), Some(&json!(true)));
 
         let read_ok = call_tool(&server, &token, "wiki_read", json!({"special": "index"})).await;
@@ -1643,8 +1648,13 @@ mod tests {
             .contains("Plan mode"));
         assert_eq!(plan_backend.call_count(), 0);
 
-        let allowed_read =
-            call_tool(&plan_server, &plan_token, "wiki_read", json!({"special": "log"})).await;
+        let allowed_read = call_tool(
+            &plan_server,
+            &plan_token,
+            "wiki_read",
+            json!({"special": "log"}),
+        )
+        .await;
         assert!(allowed_read.get("isError").is_none());
         assert_eq!(plan_backend.call_count(), 1);
     }
@@ -1701,8 +1711,13 @@ mod tests {
         assert_eq!(plan_eval.get("isError"), Some(&json!(true)));
         assert_eq!(backend.call_count(), 0);
 
-        let plan_read =
-            call_tool(&server, &plan_token, "rsi_goal_status", json!({ "goal_id": "rsi_1" })).await;
+        let plan_read = call_tool(
+            &server,
+            &plan_token,
+            "rsi_goal_status",
+            json!({ "goal_id": "rsi_1" }),
+        )
+        .await;
         assert!(plan_read.get("isError").is_none());
         assert_eq!(backend.call_count(), 1);
     }

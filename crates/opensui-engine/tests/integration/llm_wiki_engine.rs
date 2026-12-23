@@ -50,13 +50,8 @@ async fn mcp_wiki_tools_enforce_workspace_plan_mode_and_routine_policy() {
     let redaction = RedactionRegistry::new();
     let secret = "engine_wiki_secret_tok_55555";
     redaction.register_secret(secret);
-    let engine = OrchestratorEngine::new(
-        db,
-        providers,
-        tmp.path().join("worktrees"),
-        redaction,
-        None,
-    );
+    let engine =
+        OrchestratorEngine::new(db, providers, tmp.path().join("worktrees"), redaction, None);
 
     let agent = engine
         .create_agent(CreateAgentRequest {
@@ -168,12 +163,9 @@ async fn mcp_wiki_tools_enforce_workspace_plan_mode_and_routine_policy() {
         .unwrap();
     let other_page_id = other_page["id"].as_str().unwrap().to_string();
 
-    let denied_read = ControlPlaneBackend::wiki_read(
-        engine.as_ref(),
-        &orch,
-        json!({ "page_id": other_page_id }),
-    )
-    .await;
+    let denied_read =
+        ControlPlaneBackend::wiki_read(engine.as_ref(), &orch, json!({ "page_id": other_page_id }))
+            .await;
     let missing_read = ControlPlaneBackend::wiki_read(
         engine.as_ref(),
         &orch,
@@ -198,22 +190,19 @@ async fn mcp_wiki_tools_enforce_workspace_plan_mode_and_routine_policy() {
     assert!(matches!(denied_search, Err(McpError::PermissionDenied(_))));
 
     // Allowed reads, search, and lint in caller workspace.
-    let read_index = ControlPlaneBackend::wiki_read(
-        engine.as_ref(),
-        &routine,
-        json!({ "special": "index" }),
-    )
-    .await
-    .unwrap();
-    assert!(read_index["markdown"].as_str().unwrap().contains("[[auth-notes]]"));
+    let read_index =
+        ControlPlaneBackend::wiki_read(engine.as_ref(), &routine, json!({ "special": "index" }))
+            .await
+            .unwrap();
+    assert!(read_index["markdown"]
+        .as_str()
+        .unwrap()
+        .contains("[[auth-notes]]"));
 
-    let read_by_id = ControlPlaneBackend::wiki_read(
-        engine.as_ref(),
-        &routine,
-        json!({ "page_id": page_id }),
-    )
-    .await
-    .unwrap();
+    let read_by_id =
+        ControlPlaneBackend::wiki_read(engine.as_ref(), &routine, json!({ "page_id": page_id }))
+            .await
+            .unwrap();
     assert_eq!(read_by_id["page_key"], "auth-notes");
 
     let search = ControlPlaneBackend::wiki_search(
@@ -228,7 +217,11 @@ async fn mcp_wiki_tools_enforce_workspace_plan_mode_and_routine_policy() {
     let lint = ControlPlaneBackend::wiki_lint(engine.as_ref(), &routine, json!({}))
         .await
         .unwrap();
-    assert!(lint["issues"].as_array().unwrap().iter().any(|i| i["kind"] == "broken_wikilink"));
+    assert!(lint["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|i| i["kind"] == "broken_wikilink"));
 
     // Prompt compiler capability contract stays under MAX_PROMPT_SECTION_BYTES and respects Routine profile.
     let compiler = PromptCompiler::new(RedactionRegistry::new());

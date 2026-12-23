@@ -621,10 +621,7 @@ pub fn wiki_index_citations(
         })
         .collect();
 
-    scored.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| a.1.page_key.cmp(&b.1.page_key))
-    });
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.page_key.cmp(&b.1.page_key)));
     scored
         .into_iter()
         .take(max_pages)

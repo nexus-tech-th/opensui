@@ -208,9 +208,12 @@ fn canonical_existing_repo(raw: &str) -> EngineResult<PathBuf> {
 }
 
 async fn git_common_dir(dir: &Path) -> Option<PathBuf> {
-    let raw = git_output_strict(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .await
-        .ok()?;
+    let raw = git_output_strict(
+        dir,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .await
+    .ok()?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -236,7 +239,8 @@ async fn git_show_toplevel(dir: &Path) -> Option<PathBuf> {
 }
 
 async fn git_registered_worktrees(repo_root: &Path) -> Result<Vec<PathBuf>, String> {
-    let bytes = git_output_bytes_strict(repo_root, &["worktree", "list", "--porcelain", "-z"]).await?;
+    let bytes =
+        git_output_bytes_strict(repo_root, &["worktree", "list", "--porcelain", "-z"]).await?;
     let mut worktrees = Vec::new();
     for entry in bytes.split(|b| *b == 0) {
         if let Some(raw_path) = entry.strip_prefix(b"worktree ") {
@@ -713,12 +717,17 @@ impl OrchestratorEngine {
             }
         };
 
-        let body_md = self
-            .redaction()
-            .redact_text(&render_rsi_wiki_markdown(goal, candidates, meta_upgrades, latest_note));
-        let title = self
-            .redaction()
-            .redact_text(&format!("RSI Experiment: {} ({})", goal.metric_name, rsi_short_id(&goal.id)));
+        let body_md = self.redaction().redact_text(&render_rsi_wiki_markdown(
+            goal,
+            candidates,
+            meta_upgrades,
+            latest_note,
+        ));
+        let title = self.redaction().redact_text(&format!(
+            "RSI Experiment: {} ({})",
+            goal.metric_name,
+            rsi_short_id(&goal.id)
+        ));
         let purpose = self.redaction().redact_text(&format!(
             "Durable experiment log and lessons for RSI goal {} optimizing {} ({}).",
             goal.id,
@@ -832,8 +841,8 @@ impl OrchestratorEngine {
         }
 
         // Fail closed if any evaluator path or frozen_tcb_paths entry is invalid or escaping.
-        let evaluator_hashes =
-            compute_pinned_hashes(&repo_root, &params.evaluator_paths).map_err(EngineError::Mission)?;
+        let evaluator_hashes = compute_pinned_hashes(&repo_root, &params.evaluator_paths)
+            .map_err(EngineError::Mission)?;
         let evaluator_paths: Vec<String> = evaluator_hashes.keys().cloned().collect();
         let frozen_tcb_paths =
             validate_tcb_prefixes(&params.frozen_tcb_paths).map_err(EngineError::Mission)?;
@@ -962,7 +971,10 @@ impl OrchestratorEngine {
         let repo = self.rsi_repo();
         let goal = repo.get_goal(goal_id).await?;
         let next = if paused {
-            if matches!(goal.status, RsiGoalStatus::Active | RsiGoalStatus::PlateauEscalated) {
+            if matches!(
+                goal.status,
+                RsiGoalStatus::Active | RsiGoalStatus::PlateauEscalated
+            ) {
                 RsiGoalStatus::Paused
             } else {
                 return Err(EngineError::Conflict(format!(
@@ -970,7 +982,10 @@ impl OrchestratorEngine {
                     goal.status
                 )));
             }
-        } else if matches!(goal.status, RsiGoalStatus::Paused | RsiGoalStatus::PlateauEscalated) {
+        } else if matches!(
+            goal.status,
+            RsiGoalStatus::Paused | RsiGoalStatus::PlateauEscalated
+        ) {
             RsiGoalStatus::Active
         } else {
             return Err(EngineError::Conflict(format!(
@@ -1025,13 +1040,22 @@ impl OrchestratorEngine {
         }
 
         let (updated_goal, created) = repo
-            .advance_generation_and_create_slots(goal_id, goal.current_generation, &plan, Utc::now())
+            .advance_generation_and_create_slots(
+                goal_id,
+                goal.current_generation,
+                &plan,
+                Utc::now(),
+            )
             .await
             .map_err(|err| match err {
                 MissionError::InvalidTransition(msg) => EngineError::Conflict(msg),
                 other => EngineError::Mission(other),
             })?;
-        if let Ok(mission) = self.mission_repo.get_mission(&updated_goal.mission_id).await {
+        if let Ok(mission) = self
+            .mission_repo
+            .get_mission(&updated_goal.mission_id)
+            .await
+        {
             self.broadcast_ws(WsServerEvent::MissionUpdated {
                 mission: serde_json::to_value(&mission)?,
             });
@@ -1166,7 +1190,11 @@ impl OrchestratorEngine {
                     "rsi candidate {existing_id} not found in goal {goal_id}"
                 )));
             }
-            if !matches!(existing.status, opensui_missions::RsiCandidateStatus::Pending | opensui_missions::RsiCandidateStatus::Running) {
+            if !matches!(
+                existing.status,
+                opensui_missions::RsiCandidateStatus::Pending
+                    | opensui_missions::RsiCandidateStatus::Running
+            ) {
                 return Err(EngineError::Conflict(format!(
                     "candidate {existing_id} cannot be updated from status {}",
                     existing.status
@@ -1220,7 +1248,10 @@ impl OrchestratorEngine {
         }
         // Prevent re-opening an already-closed generation (which would distort stagnation tracking).
         let existing_in_gen = repo.list_candidates_for_goal(goal_id).await?;
-        let gen_total = existing_in_gen.iter().filter(|c| c.generation == generation).count();
+        let gen_total = existing_in_gen
+            .iter()
+            .filter(|c| c.generation == generation)
+            .count();
         let gen_open = existing_in_gen
             .iter()
             .filter(|c| c.generation == generation && c.status.is_open())
@@ -1377,7 +1408,8 @@ impl OrchestratorEngine {
                 }
             }
             Err(err) => {
-                git_failure_violations.push(format!("git diff/status verification failed closed: {err}"));
+                git_failure_violations
+                    .push(format!("git diff/status verification failed closed: {err}"));
             }
         }
         if let Some(extra) = changed_files_override {
@@ -1494,14 +1526,14 @@ impl OrchestratorEngine {
         let tcb_violation_detail = if final_tcb.intact {
             None
         } else {
-            Some(self.redaction().redact_text(&final_tcb.violations.join("; ")))
+            Some(
+                self.redaction()
+                    .redact_text(&final_tcb.violations.join("; ")),
+            )
         };
 
         let lesson_raw = if !final_tcb.intact {
-            format!(
-                "BLOCKED_TCB_VIOLATION: {}",
-                final_tcb.violations.join("; ")
-            )
+            format!("BLOCKED_TCB_VIOLATION: {}", final_tcb.violations.join("; "))
         } else if !evaluator_succeeded || metric_score.is_none() {
             format!(
                 "FAILED evaluator for hypothesis '{}' (no finite metric score).",
@@ -1563,10 +1595,7 @@ impl OrchestratorEngine {
         let open_in_gen = candidates
             .iter()
             .any(|c| c.generation == gen_num && c.status.is_open());
-        if gen_num > 0
-            && !open_in_gen
-            && gen_num % updated_goal.meta_loop_interval == 0
-        {
+        if gen_num > 0 && !open_in_gen && gen_num % updated_goal.meta_loop_interval == 0 {
             let mut proposals = compute_meta_loop_proposals(&updated_goal, &candidates, gen_num);
             for proposal in &mut proposals {
                 proposal.summary = self.redaction().redact_text(&proposal.summary);
@@ -1586,7 +1615,10 @@ impl OrchestratorEngine {
                             &updated_goal.agent_id,
                             thread_id.as_deref(),
                             AttentionKind::DiffApproval,
-                            &format!("RSI Meta-Loop Proposal (Gen {gen_num}): {}", updated_goal.metric_name),
+                            &format!(
+                                "RSI Meta-Loop Proposal (Gen {gen_num}): {}",
+                                updated_goal.metric_name
+                            ),
                             &proposal.summary,
                             &["Approve & promote".into(), "Reject proposal".into()],
                             json!({
@@ -1626,7 +1658,11 @@ impl OrchestratorEngine {
             )
             .await;
 
-        if let Ok(mission) = self.mission_repo.get_mission(&updated_goal.mission_id).await {
+        if let Ok(mission) = self
+            .mission_repo
+            .get_mission(&updated_goal.mission_id)
+            .await
+        {
             self.broadcast_ws(WsServerEvent::MissionUpdated {
                 mission: serde_json::to_value(&mission)?,
             });

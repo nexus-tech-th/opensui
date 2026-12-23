@@ -15,7 +15,11 @@ const TOKEN: &str = "11111111111111111111111111111111111111111111111111111111111
 
 fn init_repo(path: &Path) {
     std::fs::create_dir_all(path.join("src")).unwrap();
-    std::fs::write(path.join("src/lib.rs"), "pub fn hello() -> &'static str { \"hi\" }\n").unwrap();
+    std::fs::write(
+        path.join("src/lib.rs"),
+        "pub fn hello() -> &'static str { \"hi\" }\n",
+    )
+    .unwrap();
     for args in [
         vec!["init", "-b", "main"],
         vec!["config", "user.name", "OpenSUI Test"],
@@ -156,7 +160,10 @@ async fn llm_wiki_http_endpoints_end_to_end_and_error_codes() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let cat_val: Value = serde_json::from_str(&body).unwrap();
-    assert!(cat_val["index_md"].as_str().unwrap().contains("[[thai-guide]]"));
+    assert!(cat_val["index_md"]
+        .as_str()
+        .unwrap()
+        .contains("[[thai-guide]]"));
     assert!(cat_val["log_md"].as_str().unwrap().contains("LINT"));
     assert_eq!(cat_val["category_counts"]["experiments"], 1);
     assert_eq!(cat_val["layer_counts"]["LLM_COMPILED"], 1);

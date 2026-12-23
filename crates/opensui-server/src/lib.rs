@@ -3139,7 +3139,10 @@ async fn create_rsi_goal(
         .map_err(|e| {
             (
                 StatusCode::BAD_REQUEST,
-                state.engine.redaction().redact_text(&format!("invalid RSI goal payload: {e}")),
+                state
+                    .engine
+                    .redaction()
+                    .redact_text(&format!("invalid RSI goal payload: {e}")),
             )
         })?;
     let goal = state
@@ -3221,7 +3224,10 @@ async fn register_rsi_candidate(
         serde_json::from_value(body).map_err(|e| {
             (
                 StatusCode::BAD_REQUEST,
-                state.engine.redaction().redact_text(&format!("invalid candidate payload: {e}")),
+                state
+                    .engine
+                    .redaction()
+                    .redact_text(&format!("invalid candidate payload: {e}")),
             )
         })?;
     let candidate = state
@@ -3252,7 +3258,13 @@ async fn evaluate_rsi_candidate(
         .map_err(|e| rsi_api_err(&state, e))?;
     state
         .engine
-        .evaluate_rsi_candidate(&goal_id, &candidate_id, worktree_path, changed_files, cost_usd)
+        .evaluate_rsi_candidate(
+            &goal_id,
+            &candidate_id,
+            worktree_path,
+            changed_files,
+            cost_usd,
+        )
         .await
         .map(|v| redacted_rsi_json(&state, v))
         .map_err(|e| rsi_api_err(&state, e))

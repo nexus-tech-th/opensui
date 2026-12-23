@@ -2986,15 +2986,18 @@ impl OrchestratorEngine {
                             .get_agent_in_transaction(&mut tx, &parent_thread.agent_id)
                             .await
                         {
-                            Ok(parent_agent) => {
-                                parent_agent.delegation_policy.clamped_max_child_summary_chars()
-                            }
+                            Ok(parent_agent) => parent_agent
+                                .delegation_policy
+                                .clamped_max_child_summary_chars(),
                             Err(_) => opensui_protocol::DEFAULT_MAX_CHILD_SUMMARY_CHARS,
                         },
                         Err(_) => opensui_protocol::DEFAULT_MAX_CHILD_SUMMARY_CHARS,
                     };
-                    let bounded_reply =
-                        sanitize_and_bound_child_summary(safe_reply, max_chars, self.vault.redaction());
+                    let bounded_reply = sanitize_and_bound_child_summary(
+                        safe_reply,
+                        max_chars,
+                        self.vault.redaction(),
+                    );
                     let prompt = render_delegated_followup_wake(task, &bounded_reply);
                     let key = format!("delegated-followup:{}:{}", task.id, assistant_msg.id);
                     let effect = match self
@@ -7484,7 +7487,8 @@ impl OrchestratorEngine {
             Err(_) => DEFAULT_MAX_CHILD_SUMMARY_CHARS,
         };
         let redaction = self.redaction();
-        let bounded_summary = sanitize_and_bound_child_summary(summary, max_summary_chars, redaction);
+        let bounded_summary =
+            sanitize_and_bound_child_summary(summary, max_summary_chars, redaction);
         match self
             .db
             .finish_delegation_and_reserve_wake(
@@ -10748,14 +10752,9 @@ impl OrchestratorEngine {
         let canonical = self
             .authorize_optional_workspace_path(caller, repo_path)
             .await?;
-        self.read_wiki_for_repo(
-            &canonical.to_string_lossy(),
-            page_key,
-            page_id,
-            special,
-        )
-        .await
-        .map_err(|e| self.map_wiki_engine_err(e))
+        self.read_wiki_for_repo(&canonical.to_string_lossy(), page_key, page_id, special)
+            .await
+            .map_err(|e| self.map_wiki_engine_err(e))
     }
 
     async fn mcp_wiki_search_impl(
@@ -10778,15 +10777,9 @@ impl OrchestratorEngine {
         let canonical = self
             .authorize_optional_workspace_path(caller, repo_path)
             .await?;
-        self.search_wiki(
-            &canonical.to_string_lossy(),
-            query,
-            category,
-            layer,
-            limit,
-        )
-        .await
-        .map_err(|e| self.map_wiki_engine_err(e))
+        self.search_wiki(&canonical.to_string_lossy(), query, category, layer, limit)
+            .await
+            .map_err(|e| self.map_wiki_engine_err(e))
     }
 
     async fn mcp_wiki_upsert_impl(
@@ -10808,13 +10801,9 @@ impl OrchestratorEngine {
         let canonical = self
             .authorize_optional_workspace_path(caller, repo_path)
             .await?;
-        self.upsert_llm_wiki_page(
-            &canonical.to_string_lossy(),
-            &args,
-            Some(&caller.thread_id),
-        )
-        .await
-        .map_err(|e| self.map_wiki_engine_err(e))
+        self.upsert_llm_wiki_page(&canonical.to_string_lossy(), &args, Some(&caller.thread_id))
+            .await
+            .map_err(|e| self.map_wiki_engine_err(e))
     }
 
     async fn mcp_wiki_lint_impl(
@@ -10959,7 +10948,13 @@ impl OrchestratorEngine {
             .map_err(|e| self.map_rsi_engine_err(e))?;
         let _goal = self.mcp_load_authorized_rsi_goal(caller, goal_id).await?;
         let outcome = self
-            .evaluate_rsi_candidate(goal_id, candidate_id, worktree_path, changed_files, cost_usd)
+            .evaluate_rsi_candidate(
+                goal_id,
+                candidate_id,
+                worktree_path,
+                changed_files,
+                cost_usd,
+            )
             .await
             .map_err(|e| self.map_rsi_engine_err(e))?;
         serde_json::to_value(outcome).map_err(|e| McpError::Internal(e.to_string()))

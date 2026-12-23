@@ -494,7 +494,9 @@ impl LlmWikiManager {
             return Ok(WikiSyncReport::default());
         };
 
-        let existing_pages = repository.list_wiki_pages_with_sources(repo_index_id).await?;
+        let existing_pages = repository
+            .list_wiki_pages_with_sources(repo_index_id)
+            .await?;
         let existing_by_key: HashMap<String, StoredWikiPage> = existing_pages
             .into_iter()
             .map(|p| (p.summary.page_key.clone(), p))
@@ -526,8 +528,7 @@ impl LlmWikiManager {
                 )));
             }
 
-            let mut entries = fs::read_dir(&canonical_cat)?
-                .collect::<Result<Vec<_>, _>>()?;
+            let mut entries = fs::read_dir(&canonical_cat)?.collect::<Result<Vec<_>, _>>()?;
             entries.sort_by_key(|e| e.file_name());
 
             for entry in entries {
@@ -570,65 +571,84 @@ impl LlmWikiManager {
                     report.skipped_pages += 1;
                     continue;
                 };
-                let (page_key, title, parsed_category, parsed_layer, purpose, tags, sources, source_head_sha, stale) =
-                    if let Some(fm) = fm_opt {
-                        let key = if fm.page_key.trim().is_empty() {
-                            stem.to_string()
-                        } else {
-                            fm.page_key.trim().to_string()
-                        };
-                        if validate_page_key(&key).is_err() || key != stem {
-                            report.skipped_pages += 1;
-                            continue;
-                        }
-                        let layer = if fm.layer.trim().is_empty() {
-                            WikiLayer::LlmCompiled
-                        } else {
-                            WikiLayer::parse(&fm.layer).unwrap_or(WikiLayer::LlmCompiled)
-                        };
-                        let cat = if fm.category.trim().is_empty() {
-                            *category
-                        } else {
-                            WikiCategory::parse(&fm.category).unwrap_or(*category)
-                        };
-                        let title = if fm.title.trim().is_empty() {
-                            extract_first_heading(raw_body).unwrap_or_else(|| humanize_key(&key))
-                        } else {
-                            fm.title.trim().to_string()
-                        };
-                        let purpose = if fm.purpose.trim().is_empty() {
-                            title.clone()
-                        } else {
-                            fm.purpose.trim().to_string()
-                        };
-                        let mut parsed_sources = Vec::new();
-                        for src in fm.sources {
-                            if let Some(parsed) = parse_frontmatter_source(src) {
-                                parsed_sources.push(parsed);
-                            }
-                        }
-                        let sha = if fm.source_head_sha.trim().is_empty() {
-                            head_sha.to_string()
-                        } else {
-                            fm.source_head_sha.trim().to_string()
-                        };
-                        (key, title, cat, layer, purpose, fm.tags, parsed_sources, sha, fm.stale)
+                let (
+                    page_key,
+                    title,
+                    parsed_category,
+                    parsed_layer,
+                    purpose,
+                    tags,
+                    sources,
+                    source_head_sha,
+                    stale,
+                ) = if let Some(fm) = fm_opt {
+                    let key = if fm.page_key.trim().is_empty() {
+                        stem.to_string()
                     } else {
-                        let key = stem.to_string();
-                        let title =
-                            extract_first_heading(raw_body).unwrap_or_else(|| humanize_key(&key));
-                        (
-                            key,
-                            title.clone(),
-                            *category,
-                            WikiLayer::LlmCompiled,
-                            title,
-                            Vec::new(),
-                            Vec::new(),
-                            head_sha.to_string(),
-                            false,
-                        )
+                        fm.page_key.trim().to_string()
                     };
+                    if validate_page_key(&key).is_err() || key != stem {
+                        report.skipped_pages += 1;
+                        continue;
+                    }
+                    let layer = if fm.layer.trim().is_empty() {
+                        WikiLayer::LlmCompiled
+                    } else {
+                        WikiLayer::parse(&fm.layer).unwrap_or(WikiLayer::LlmCompiled)
+                    };
+                    let cat = if fm.category.trim().is_empty() {
+                        *category
+                    } else {
+                        WikiCategory::parse(&fm.category).unwrap_or(*category)
+                    };
+                    let title = if fm.title.trim().is_empty() {
+                        extract_first_heading(raw_body).unwrap_or_else(|| humanize_key(&key))
+                    } else {
+                        fm.title.trim().to_string()
+                    };
+                    let purpose = if fm.purpose.trim().is_empty() {
+                        title.clone()
+                    } else {
+                        fm.purpose.trim().to_string()
+                    };
+                    let mut parsed_sources = Vec::new();
+                    for src in fm.sources {
+                        if let Some(parsed) = parse_frontmatter_source(src) {
+                            parsed_sources.push(parsed);
+                        }
+                    }
+                    let sha = if fm.source_head_sha.trim().is_empty() {
+                        head_sha.to_string()
+                    } else {
+                        fm.source_head_sha.trim().to_string()
+                    };
+                    (
+                        key,
+                        title,
+                        cat,
+                        layer,
+                        purpose,
+                        fm.tags,
+                        parsed_sources,
+                        sha,
+                        fm.stale,
+                    )
+                } else {
+                    let key = stem.to_string();
+                    let title =
+                        extract_first_heading(raw_body).unwrap_or_else(|| humanize_key(&key));
+                    (
+                        key,
+                        title.clone(),
+                        *category,
+                        WikiLayer::LlmCompiled,
+                        title,
+                        Vec::new(),
+                        Vec::new(),
+                        head_sha.to_string(),
+                        false,
+                    )
+                };
 
                 if parsed_layer == WikiLayer::CodeMap {
                     report.skipped_pages += 1;
@@ -665,9 +685,7 @@ impl LlmWikiManager {
                                 file_path: rel,
                                 symbol_id: source.symbol_id.map(|s| redaction.redact_text(&s)),
                                 start_line: source.start_line.max(1),
-                                end_line: source
-                                    .end_line
-                                    .map(|e| e.max(source.start_line.max(1))),
+                                end_line: source.end_line.map(|e| e.max(source.start_line.max(1))),
                                 citation_note: source
                                     .citation_note
                                     .map(|n| redaction.redact_text(&n)),
@@ -767,7 +785,9 @@ impl LlmWikiManager {
         let canonical_root = canonical_repo_root(repo_root.as_ref())?;
         let wiki_root_opt = wiki_root_if_exists(&canonical_root)?;
         let is_git = is_git_repo(&canonical_root);
-        let pages = repository.list_wiki_pages_with_sources(repo_index_id).await?;
+        let pages = repository
+            .list_wiki_pages_with_sources(repo_index_id)
+            .await?;
         let mut diff_cache: HashMap<String, Option<HashSet<String>>> = HashMap::new();
         let mut report = StaleRefreshReport::default();
         let mut to_mark_stale = Vec::new();
@@ -860,7 +880,9 @@ impl LlmWikiManager {
             )
             .await?;
 
-        let pages = repository.list_wiki_pages_with_sources(repo_index_id).await?;
+        let pages = repository
+            .list_wiki_pages_with_sources(repo_index_id)
+            .await?;
         let known_keys: HashSet<String> =
             pages.iter().map(|p| p.summary.page_key.clone()).collect();
         let mut inbound_links: HashMap<String, usize> = HashMap::new();
@@ -1407,7 +1429,9 @@ fn read_contained_file_if_exists(
     redaction: &RedactionRegistry,
 ) -> IndexResult<Option<String>> {
     if filename.contains('/') || filename.contains('\\') || filename.contains("..") {
-        return Err(IndexError::InvalidInput("invalid wiki filename".to_string()));
+        return Err(IndexError::InvalidInput(
+            "invalid wiki filename".to_string(),
+        ));
     }
     let path = canonical_wiki_root.join(filename);
     match fs::symlink_metadata(&path) {
@@ -1434,11 +1458,7 @@ fn read_contained_file_if_exists(
     }
 }
 
-fn remove_old_wiki_file_if_safe(
-    canonical_root: &Path,
-    canonical_wiki_root: &Path,
-    rel_path: &str,
-) {
+fn remove_old_wiki_file_if_safe(canonical_root: &Path, canonical_wiki_root: &Path, rel_path: &str) {
     let Ok(clean) = validate_relative_repo_path(rel_path) else {
         return;
     };
@@ -1625,12 +1645,7 @@ fn render_index_md(
                 WikiLayer::LlmCompiled => "llm_compiled",
             };
             let stale_tag = if item.stale { " [stale]" } else { "" };
-            let summary = item
-                .purpose
-                .lines()
-                .next()
-                .unwrap_or("")
-                .trim();
+            let summary = item.purpose.lines().next().unwrap_or("").trim();
             out.push_str(&format!(
                 "- [[{}]] — {} [{}]{}\n",
                 item.page_key, summary, layer_label, stale_tag
@@ -1642,9 +1657,7 @@ fn render_index_md(
 }
 
 fn sanitize_log_field(raw: &str, redaction: &RedactionRegistry) -> String {
-    redaction
-        .redact_text(raw)
-        .replace(['\r', '\n', '|'], " ")
+    redaction.redact_text(raw).replace(['\r', '\n', '|'], " ")
 }
 
 fn format_log_line(entry: &WikiChangeLogEntry, redaction: &RedactionRegistry) -> String {
@@ -1690,7 +1703,11 @@ fn append_log_md_atomic(
     }
     updated.push_str(&format_log_line(entry, redaction));
     let redacted = redaction.redact_text(&updated);
-    write_file_atomic(canonical_wiki_root, &canonical_wiki_root.join(LOG_FILENAME), &redacted)
+    write_file_atomic(
+        canonical_wiki_root,
+        &canonical_wiki_root.join(LOG_FILENAME),
+        &redacted,
+    )
 }
 
 fn is_safe_existing_repo_file(canonical_root: &Path, rel_path: &str) -> bool {
@@ -1731,7 +1748,14 @@ fn git_changed_files_since(canonical_root: &Path, old_sha: &str) -> Option<HashS
     let output = Command::new("git")
         .arg("-C")
         .arg(canonical_root)
-        .args(["-c", "core.quotePath=false", "diff", "--name-only", "-z", old_sha])
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--name-only",
+            "-z",
+            old_sha,
+        ])
         .output()
         .ok()?;
     if !output.status.success() {

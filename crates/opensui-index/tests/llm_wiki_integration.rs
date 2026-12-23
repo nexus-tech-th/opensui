@@ -27,7 +27,11 @@ fn git(root: &Path, args: &[&str]) {
 
 fn init_git_fixture(root: &Path) {
     fs::create_dir_all(root.join("src")).unwrap();
-    fs::write(root.join("Cargo.toml"), "[package]\nname = \"wiki-fixture\"\n").unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"wiki-fixture\"\n",
+    )
+    .unwrap();
     fs::write(root.join("src/a.rs"), "pub fn alpha() -> u32 { 1 }\n").unwrap();
     fs::write(root.join("src/b.rs"), "pub fn beta() -> u32 { 2 }\n").unwrap();
     fs::write(root.join("src/c.rs"), "pub fn gamma() -> u32 { 3 }\n").unwrap();
@@ -68,12 +72,11 @@ async fn migration_0032_is_backward_compatible_with_bare_wiki_pages_rows() {
 
     // Confirm additive tables exist.
     for table in ["wiki_page_meta", "wiki_pages_fts", "wiki_change_log"] {
-        let count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE name = ?")
-                .bind(table)
-                .fetch_one(db.pool())
-                .await
-                .unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE name = ?")
+            .bind(table)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
         assert_eq!(count, 1, "missing table {table}");
     }
 }
@@ -107,7 +110,9 @@ async fn upsert_redacts_secrets_across_disk_sqlite_fts_and_logs() {
                 title: format!("Auth flow {secret_literal}"),
                 category: WikiCategory::Concepts,
                 purpose: format!("Explains tokens like {api_key_shape}"),
-                body_md: format!("Never log {secret_literal} or {api_key_shape}. See [[architecture-overview]]."),
+                body_md: format!(
+                    "Never log {secret_literal} or {api_key_shape}. See [[architecture-overview]]."
+                ),
                 tags: vec!["security".into(), secret_literal.into()],
                 sources: vec![WikiSourceInput {
                     file_path: "src/a.rs".into(),
@@ -116,7 +121,9 @@ async fn upsert_redacts_secrets_across_disk_sqlite_fts_and_logs() {
                     end_line: Some(1),
                     citation_note: Some(format!("note with {secret_literal}")),
                 }],
-                diagram_mermaid: Some(format!("flowchart LR\n  A[\"tok {secret_literal}\"] --> B[\"ok\"]")),
+                diagram_mermaid: Some(format!(
+                    "flowchart LR\n  A[\"tok {secret_literal}\"] --> B[\"ok\"]"
+                )),
                 updated_by_thread_id: Some("thr_author".into()),
             },
             &redaction,
@@ -139,24 +146,43 @@ async fn upsert_redacts_secrets_across_disk_sqlite_fts_and_logs() {
         ".opensui/wiki/log.md",
     ] {
         let content = fs::read_to_string(root.join(rel)).unwrap();
-        assert!(!content.contains(secret_literal), "secret leaked into {rel}");
-        assert!(!content.contains(api_key_shape), "API key leaked into {rel}");
+        assert!(
+            !content.contains(secret_literal),
+            "secret leaked into {rel}"
+        );
+        assert!(
+            !content.contains(api_key_shape),
+            "API key leaked into {rel}"
+        );
     }
 
     // Check SQLite tables & FTS5.
-    let raw_page_row = sqlx::query("SELECT title, purpose, body_md, diagram_mermaid FROM wiki_pages WHERE id = ?")
-        .bind(&page.summary.id)
-        .fetch_one(db.pool())
-        .await
-        .unwrap();
+    let raw_page_row =
+        sqlx::query("SELECT title, purpose, body_md, diagram_mermaid FROM wiki_pages WHERE id = ?")
+            .bind(&page.summary.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
     for col in ["title", "purpose", "body_md", "diagram_mermaid"] {
         let val: Option<String> = raw_page_row.try_get(col).unwrap();
         let text = val.unwrap_or_default();
-        assert!(!text.contains(secret_literal), "secret leaked in wiki_pages.{col}");
-        assert!(!text.contains(api_key_shape), "key leaked in wiki_pages.{col}");
+        assert!(
+            !text.contains(secret_literal),
+            "secret leaked in wiki_pages.{col}"
+        );
+        assert!(
+            !text.contains(api_key_shape),
+            "key leaked in wiki_pages.{col}"
+        );
     }
     let fts_hits = repo
-        .search_wiki_pages(&indexed.report.repo_index_id, secret_literal, None, None, 10)
+        .search_wiki_pages(
+            &indexed.report.repo_index_id,
+            secret_literal,
+            None,
+            None,
+            10,
+        )
         .await
         .unwrap();
     assert!(fts_hits.is_empty(), "redacted secret must never match FTS5");
@@ -261,7 +287,10 @@ async fn rejects_path_traversal_and_symlink_escapes() {
             &redaction,
         )
         .await;
-    assert!(sync_err.is_err(), "expected symlink escape rejection in sync_from_disk");
+    assert!(
+        sync_err.is_err(),
+        "expected symlink escape rejection in sync_from_disk"
+    );
 
     // Symlinked .opensui/wiki directory.
     fs::remove_dir_all(root.join(".opensui/wiki")).unwrap();
@@ -427,9 +456,15 @@ async fn layer1_refresh_preserves_layer2_and_marks_affected_pages_stale_zero_llm
         .get_wiki_page(&refreshed.report.repo_index_id, "note-a")
         .await
         .unwrap();
-    assert!(note_a.summary.stale, "note-a must be marked stale after src/a.rs changed");
+    assert!(
+        note_a.summary.stale,
+        "note-a must be marked stale after src/a.rs changed"
+    );
     let note_a_disk = fs::read_to_string(root.join(".opensui/wiki/concepts/note-a.md")).unwrap();
-    assert!(note_a_disk.contains("stale: true"), "frontmatter stale bit must update: {note_a_disk}");
+    assert!(
+        note_a_disk.contains("stale: true"),
+        "frontmatter stale bit must update: {note_a_disk}"
+    );
     let index_disk = fs::read_to_string(root.join(".opensui/wiki/index.md")).unwrap();
     assert!(index_disk.contains("[[note-a]]") && index_disk.contains("[stale]"));
 
@@ -437,7 +472,10 @@ async fn layer1_refresh_preserves_layer2_and_marks_affected_pages_stale_zero_llm
         .get_wiki_page(&refreshed.report.repo_index_id, "note-b")
         .await
         .unwrap();
-    assert!(!note_b.summary.stale, "note-b cites untouched src/b.rs and must remain fresh");
+    assert!(
+        !note_b.summary.stale,
+        "note-b cites untouched src/b.rs and must remain fresh"
+    );
 }
 
 #[tokio::test]
@@ -520,7 +558,13 @@ async fn fts5_search_handles_thai_punctuation_and_filters() {
     // Punctuation / quote injection must not error; quoted literals still match safely while
     // FTS operator keywords are treated as literal tokens (no syntax error or widening).
     let quoted_literal = repo
-        .search_wiki_pages(&indexed.report.repo_index_id, "\"SQLite\" (WAL*)", None, None, 10)
+        .search_wiki_pages(
+            &indexed.report.repo_index_id,
+            "\"SQLite\" (WAL*)",
+            None,
+            None,
+            10,
+        )
         .await
         .unwrap();
     assert!(!quoted_literal.is_empty());
@@ -667,7 +711,10 @@ async fn lint_detects_all_five_issue_kinds_and_feeds_context_pack() {
     );
 
     // Verify ContextPack integration ranks experiments/query matches first.
-    let pages = repo.list_wiki_pages(&indexed.report.repo_index_id).await.unwrap();
+    let pages = repo
+        .list_wiki_pages(&indexed.report.repo_index_id)
+        .await
+        .unwrap();
     let citations = wiki_index_citations(&pages, &["backoff", "rsi"], 5);
     assert_eq!(citations[0].source_kind, "llm_wiki:experiments");
     let pack = ContextPackBuilder::new().build(ContextPackInput {
@@ -1141,7 +1188,10 @@ async fn thai_git_diff_path_triggers_staleness_and_combining_marks_stay_intact()
         .get_wiki_page(&refreshed.report.repo_index_id, "thai-guide-note")
         .await
         .unwrap();
-    assert!(page.summary.stale, "non-ASCII Thai git path change must mark page stale");
+    assert!(
+        page.summary.stale,
+        "non-ASCII Thai git path change must mark page stale"
+    );
 }
 
 #[tokio::test]

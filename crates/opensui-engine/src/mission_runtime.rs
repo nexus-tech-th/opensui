@@ -195,7 +195,9 @@ pub fn initial_plan_for_mission(
             dependencies: vec![],
             global_verification: Some("rsi_tcb_locked".into()),
             risks: vec![],
-            rollback_strategy: Some("discard non-kept candidate worktrees; promote only verified KEPT winners".into()),
+            rollback_strategy: Some(
+                "discard non-kept candidate worktrees; promote only verified KEPT winners".into(),
+            ),
         }),
         _ => {
             // Backlog/custom/dependency missions still receive a genuine inspectable DAG.
