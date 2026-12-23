@@ -57,7 +57,6 @@ async fn req(
 
 #[tokio::test]
 async fn rsi_http_endpoints_end_to_end_and_security_codes() {
-    std::env::set_var("OPENSUI_DAEMON_TOKEN", TOKEN);
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     init_repo(&repo);
@@ -67,12 +66,16 @@ async fn rsi_http_endpoints_end_to_end_and_security_codes() {
     let redaction = RedactionRegistry::new();
     let secret = "rsi_http_secret_leak_check_777";
     redaction.register_secret(secret);
-    let engine = OrchestratorEngine::new(
+    let engine = OrchestratorEngine::new_with_security(
         db,
         ProviderRegistry::new(),
         tmp.path().join("worktrees"),
         redaction,
         None,
+        None,
+        None,
+        None,
+        Some(TOKEN.to_string()),
     );
     let dist = tmp.path().join("dist");
     std::fs::create_dir_all(&dist).unwrap();

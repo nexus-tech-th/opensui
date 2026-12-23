@@ -23,17 +23,20 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
-    std::env::set_var("OPENSUI_DAEMON_TOKEN", TOKEN);
     let tmp = tempfile::tempdir().unwrap();
     let db = Database::connect_in_memory().await.unwrap();
     let providers = ProviderRegistry::new();
     providers.register(Arc::new(opensui_acp::MockProviderAdapter::echo("mock")));
-    let engine = OrchestratorEngine::new(
+    let engine = OrchestratorEngine::new_with_security(
         db,
         providers,
         tmp.path().join("worktrees"),
         RedactionRegistry::new(),
         None,
+        None,
+        None,
+        None,
+        Some(TOKEN.to_string()),
     );
     engine.set_opensui_data_dir(tmp.path().to_path_buf());
     let dist = tmp.path().join("dist");

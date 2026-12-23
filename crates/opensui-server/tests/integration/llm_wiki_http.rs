@@ -56,7 +56,6 @@ async fn request(
 
 #[tokio::test]
 async fn llm_wiki_http_endpoints_end_to_end_and_error_codes() {
-    std::env::set_var("OPENSUI_DAEMON_TOKEN", TOKEN);
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     init_repo(&repo);
@@ -67,12 +66,16 @@ async fn llm_wiki_http_endpoints_end_to_end_and_error_codes() {
     let redaction = RedactionRegistry::new();
     let secret = "http_wiki_secret_literal_12345";
     redaction.register_secret(secret);
-    let engine = OrchestratorEngine::new(
+    let engine = OrchestratorEngine::new_with_security(
         db,
         providers,
         tmp.path().join("worktrees"),
         redaction,
         None,
+        None,
+        None,
+        None,
+        Some(TOKEN.to_string()),
     );
     let dist = tmp.path().join("dist");
     std::fs::create_dir_all(&dist).unwrap();

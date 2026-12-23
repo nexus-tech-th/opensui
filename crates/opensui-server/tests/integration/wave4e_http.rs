@@ -45,7 +45,6 @@ fn init_repo(path: &Path) {
 }
 
 async fn fixture() -> Fixture {
-    std::env::set_var("OPENSUI_DAEMON_TOKEN", TOKEN);
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     init_repo(&repo);
@@ -53,12 +52,16 @@ async fn fixture() -> Fixture {
     let db = Database::connect_in_memory().await.unwrap();
     let providers = ProviderRegistry::new();
     providers.register(Arc::new(opensui_acp::MockProviderAdapter::echo("mock")));
-    let engine = OrchestratorEngine::new(
+    let engine = OrchestratorEngine::new_with_security(
         db,
         providers,
         tmp.path().join("worktrees"),
         RedactionRegistry::new(),
         None,
+        None,
+        None,
+        None,
+        Some(TOKEN.to_string()),
     );
     let agent = engine
         .create_agent(CreateAgentRequest {

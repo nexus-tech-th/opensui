@@ -20,17 +20,20 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
-    std::env::set_var("OPENSUI_DAEMON_TOKEN", TOKEN);
     let tmp = tempfile::tempdir().unwrap();
     let db = Database::connect_in_memory().await.unwrap();
     let providers = ProviderRegistry::new();
     providers.register(Arc::new(opensui_acp::MockProviderAdapter::echo("mock")));
-    let engine = OrchestratorEngine::new(
+    let engine = OrchestratorEngine::new_with_security(
         db,
         providers,
         tmp.path().join("worktrees"),
         RedactionRegistry::new(),
         None,
+        None,
+        None,
+        None,
+        Some(TOKEN.to_string()),
     );
     let access = AccessHandle::detached();
     let router = build_router_with_access(
@@ -767,17 +770,20 @@ async fn options_serve_starts_even_when_the_injected_initial_probe_hangs() {
     use opensui_server::{serve_with_options_ready_callback, ServeOptions};
     use tokio::sync::oneshot;
 
-    std::env::set_var("OPENSUI_DAEMON_TOKEN", TOKEN);
     let tmp = tempfile::tempdir().unwrap();
     let db = Database::connect_in_memory().await.unwrap();
     let providers = ProviderRegistry::new();
     providers.register(Arc::new(opensui_acp::MockProviderAdapter::echo("mock")));
-    let engine = OrchestratorEngine::new(
+    let engine = OrchestratorEngine::new_with_security(
         db,
         providers,
         tmp.path().join("worktrees"),
         RedactionRegistry::new(),
         None,
+        None,
+        None,
+        None,
+        Some(TOKEN.to_string()),
     );
     let mut options = ServeOptions::new("127.0.0.1:0".parse().unwrap(), engine);
     options.tailscale_config = TailscaleRuntimeConfig {
