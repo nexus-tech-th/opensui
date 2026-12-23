@@ -162,6 +162,38 @@ pub trait ControlPlaneBackend: Send + Sync {
         args: serde_json::Value,
     ) -> Result<serde_json::Value, McpError>;
 
+    async fn wiki_read(
+        &self,
+        _caller: &SessionClaims,
+        _args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        Err(McpError::Internal("not implemented by backend".into()))
+    }
+
+    async fn wiki_search(
+        &self,
+        _caller: &SessionClaims,
+        _args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        Err(McpError::Internal("not implemented by backend".into()))
+    }
+
+    async fn wiki_upsert(
+        &self,
+        _caller: &SessionClaims,
+        _args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        Err(McpError::Internal("not implemented by backend".into()))
+    }
+
+    async fn wiki_lint(
+        &self,
+        _caller: &SessionClaims,
+        _args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        Err(McpError::Internal("not implemented by backend".into()))
+    }
+
     async fn pull_request_watch(
         &self,
         caller: &SessionClaims,

@@ -9895,6 +9895,42 @@ impl ControlPlaneBackend for OrchestratorEngine {
             .await
             .map(|v| self.redaction().redact_json(&v))
     }
+    async fn wiki_read(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        self.mcp_wiki_read_impl(caller, args)
+            .await
+            .map(|v| self.redaction().redact_json(&v))
+    }
+    async fn wiki_search(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        self.mcp_wiki_search_impl(caller, args)
+            .await
+            .map(|v| self.redaction().redact_json(&v))
+    }
+    async fn wiki_upsert(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        self.mcp_wiki_upsert_impl(caller, args)
+            .await
+            .map(|v| self.redaction().redact_json(&v))
+    }
+    async fn wiki_lint(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        self.mcp_wiki_lint_impl(caller, args)
+            .await
+            .map(|v| self.redaction().redact_json(&v))
+    }
     async fn pull_request_watch(
         &self,
         caller: &SessionClaims,
@@ -10169,6 +10205,34 @@ impl ControlPlaneBackend for EngineMcpBackend {
         args: serde_json::Value,
     ) -> Result<serde_json::Value, McpError> {
         ControlPlaneBackend::wiki_list(self.0.as_ref(), caller, args).await
+    }
+    async fn wiki_read(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        ControlPlaneBackend::wiki_read(self.0.as_ref(), caller, args).await
+    }
+    async fn wiki_search(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        ControlPlaneBackend::wiki_search(self.0.as_ref(), caller, args).await
+    }
+    async fn wiki_upsert(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        ControlPlaneBackend::wiki_upsert(self.0.as_ref(), caller, args).await
+    }
+    async fn wiki_lint(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        ControlPlaneBackend::wiki_lint(self.0.as_ref(), caller, args).await
     }
     async fn pull_request_watch(
         &self,
@@ -10555,6 +10619,44 @@ impl OrchestratorEngine {
         Ok(value)
     }
 
+    async fn authorize_optional_workspace_path(
+        &self,
+        caller: &SessionClaims,
+        repo_path: Option<&str>,
+    ) -> Result<std::path::PathBuf, McpError> {
+        if let Some(explicit) = repo_path.filter(|s| !s.trim().is_empty()) {
+            return self.authorize_workspace_path(caller, explicit).await;
+        }
+        let thread = self
+            .db
+            .get_thread(&caller.thread_id)
+            .await
+            .map_err(|e| McpError::Internal(e.to_string()))?;
+        let agent = self
+            .db
+            .get_agent(&thread.agent_id)
+            .await
+            .map_err(|e| McpError::Internal(e.to_string()))?;
+        let default_raw = thread
+            .repo_path
+            .clone()
+            .or(thread.worktree_path.clone())
+            .unwrap_or(agent.workspace_path.clone());
+        self.authorize_workspace_path(caller, &default_raw).await
+    }
+
+    fn map_wiki_engine_err(&self, err: EngineError) -> McpError {
+        let msg = self.redaction().redact_text(&err.to_string());
+        match err {
+            EngineError::PermissionDenied(_) => McpError::PermissionDenied(msg),
+            EngineError::Index(opensui_index::IndexError::InvalidInput(_))
+            | EngineError::InvalidState(_) => McpError::InvalidParams(msg),
+            EngineError::Index(opensui_index::IndexError::NotFound(_))
+            | EngineError::NotFound(_) => McpError::InvalidParams(msg),
+            _ => McpError::Internal(msg),
+        }
+    }
+
     async fn mcp_wiki_list_impl(
         &self,
         caller: &SessionClaims,
@@ -10567,7 +10669,102 @@ impl OrchestratorEngine {
         let canonical = self.authorize_workspace_path(caller, repo_path).await?;
         self.list_wiki(&canonical.to_string_lossy())
             .await
-            .map_err(|e| McpError::Internal(e.to_string()))
+            .map_err(|e| self.map_wiki_engine_err(e))
+    }
+
+    async fn mcp_wiki_read_impl(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        let repo_path = args.get("repo_path").and_then(|v| v.as_str());
+        let page_key = args.get("page_key").and_then(|v| v.as_str());
+        let page_id = args.get("page_id").and_then(|v| v.as_str());
+        let special = args.get("special").and_then(|v| v.as_str());
+        let canonical = self
+            .authorize_optional_workspace_path(caller, repo_path)
+            .await?;
+        self.read_wiki_for_repo(
+            &canonical.to_string_lossy(),
+            page_key,
+            page_id,
+            special,
+        )
+        .await
+        .map_err(|e| self.map_wiki_engine_err(e))
+    }
+
+    async fn mcp_wiki_search_impl(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        let query = args
+            .get("query")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| McpError::InvalidParams("query is required".into()))?;
+        let repo_path = args.get("repo_path").and_then(|v| v.as_str());
+        let category = args.get("category").and_then(|v| v.as_str());
+        let layer = args.get("layer").and_then(|v| v.as_str());
+        let limit = args
+            .get("limit")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(20)
+            .clamp(1, 100) as usize;
+        let canonical = self
+            .authorize_optional_workspace_path(caller, repo_path)
+            .await?;
+        self.search_wiki(
+            &canonical.to_string_lossy(),
+            query,
+            category,
+            layer,
+            limit,
+        )
+        .await
+        .map_err(|e| self.map_wiki_engine_err(e))
+    }
+
+    async fn mcp_wiki_upsert_impl(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        if caller.interaction_mode == InteractionMode::Plan {
+            return Err(McpError::PermissionDenied(
+                "tool 'wiki_upsert' mutates control-plane or execution state and is disabled in Plan mode".into(),
+            ));
+        }
+        if caller.profile == RuntimeInstructionsProfile::Routine {
+            return Err(McpError::PermissionDenied(
+                "tool 'wiki_upsert' is not permitted for Routine sessions".into(),
+            ));
+        }
+        let repo_path = args.get("repo_path").and_then(|v| v.as_str());
+        let canonical = self
+            .authorize_optional_workspace_path(caller, repo_path)
+            .await?;
+        self.upsert_llm_wiki_page(
+            &canonical.to_string_lossy(),
+            &args,
+            Some(&caller.thread_id),
+        )
+        .await
+        .map_err(|e| self.map_wiki_engine_err(e))
+    }
+
+    async fn mcp_wiki_lint_impl(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        let repo_path = args.get("repo_path").and_then(|v| v.as_str());
+        let canonical = self
+            .authorize_optional_workspace_path(caller, repo_path)
+            .await?;
+        self.lint_wiki(&canonical.to_string_lossy(), Some(&caller.thread_id))
+            .await
+            .map_err(|e| self.map_wiki_engine_err(e))
     }
 
     async fn mcp_pull_request_watch_impl(

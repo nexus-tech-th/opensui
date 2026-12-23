@@ -159,4 +159,20 @@ pub enum EngineError {
     Io(#[from] std::io::Error),
 }
 
+impl EngineError {
+    pub fn is_invalid_input(&self) -> bool {
+        matches!(
+            self,
+            Self::Index(IndexError::InvalidInput(_)) | Self::InvalidState(_)
+        )
+    }
+
+    pub fn is_not_found(&self) -> bool {
+        matches!(
+            self,
+            Self::Index(IndexError::NotFound(_)) | Self::NotFound(_)
+        )
+    }
+}
+
 pub type EngineResult<T> = Result<T, EngineError>;

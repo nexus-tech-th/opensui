@@ -423,7 +423,12 @@ impl PromptCompiler {
             lines.push("`pull_request_watch`: orchestrator-only read access to durable PR watch projections; never expose this capability to delegated workers.".into());
         }
         if input.caller.permits("mission_dag") {
-            lines.push("`mission_dag`, `takeover_status`, and `wiki_list`: read only lineage- or repository-scoped state needed for the current work.".into());
+            let wiki_tools = if input.caller.permits("wiki_upsert") {
+                "`wiki_list`, `wiki_read`, `wiki_search`, `wiki_upsert`, and `wiki_lint`"
+            } else {
+                "`wiki_list`, `wiki_read`, `wiki_search`, and `wiki_lint` (read-only)"
+            };
+            lines.push(format!("`mission_dag`, `takeover_status`, and {wiki_tools}: use scoped workspace wiki state under `.opensui/wiki/` (redacted Markdown, FTS5 search, zero-LLM stale/lint)."));
         }
         lines.join("\n")
     }

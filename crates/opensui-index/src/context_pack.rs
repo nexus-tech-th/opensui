@@ -1,6 +1,8 @@
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
+use crate::llm_wiki::{WikiCategory, WikiLayer};
+use crate::store::WikiPageSummary;
 use crate::types::{ModuleEdge, Recipe, Symbol};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -539,6 +541,95 @@ fn collect_included_sources(input: &ContextPackInput) -> Vec<String> {
     sources.sort();
     sources.dedup();
     sources
+}
+
+/// Build a single `ContextCitation` for either a Layer 1 `CODE_MAP` or Layer 2 `LLM_COMPILED`
+/// wiki page so `ContextPackBuilder` can include it in the `architecture_wiki` budget slice.
+pub fn wiki_page_citation(page: &WikiPageSummary) -> ContextCitation {
+    let source_kind = match page.wiki_layer {
+        WikiLayer::CodeMap => "code_map".to_string(),
+        WikiLayer::LlmCompiled => format!("llm_wiki:{}", page.category.as_str()),
+    };
+    let stale_marker = if page.stale { " (stale)" } else { "" };
+    let tags = if page.tags.is_empty() {
+        String::new()
+    } else {
+        format!(" [tags: {}]", page.tags.join(", "))
+    };
+    let text = format!(
+        "[[{}]] {} — {}{}{}",
+        page.page_key, page.title, page.purpose, tags, stale_marker
+    );
+    ContextCitation {
+        text,
+        path: page
+            .markdown_path
+            .clone()
+            .or_else(|| Some(format!("wiki:{}", page.page_key))),
+        start_line: None,
+        end_line: None,
+        source_kind,
+    }
+}
+
+/// Select and rank wiki catalog citations for the `architecture_wiki` budget slice of a
+/// `ContextPack`, prioritizing query-matching LLM-compiled pages and `experiments/` lessons
+/// (usable by Phase 3 RSI loops) while demoting stale pages without dropping them completely.
+pub fn wiki_index_citations(
+    pages: &[WikiPageSummary],
+    query_terms: &[&str],
+    max_pages: usize,
+) -> Vec<ContextCitation> {
+    if max_pages == 0 || pages.is_empty() {
+        return Vec::new();
+    }
+    let lowered_terms: Vec<String> = query_terms
+        .iter()
+        .map(|term| term.trim().to_lowercase())
+        .filter(|term| !term.is_empty())
+        .collect();
+
+    let mut scored: Vec<(i32, &WikiPageSummary)> = pages
+        .iter()
+        .map(|page| {
+            let mut score = 0i32;
+            if page.wiki_layer == WikiLayer::LlmCompiled {
+                score += 20;
+            }
+            if page.category == WikiCategory::Experiments {
+                score += 10;
+            }
+            if !page.stale {
+                score += 5;
+            }
+            if !lowered_terms.is_empty() {
+                let haystack = format!(
+                    "{} {} {} {}",
+                    page.page_key,
+                    page.title,
+                    page.purpose,
+                    page.tags.join(" ")
+                )
+                .to_lowercase();
+                for term in &lowered_terms {
+                    if haystack.contains(term) {
+                        score += 30;
+                    }
+                }
+            }
+            (score, page)
+        })
+        .collect();
+
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.page_key.cmp(&b.1.page_key))
+    });
+    scored
+        .into_iter()
+        .take(max_pages)
+        .map(|(_, page)| wiki_page_citation(page))
+        .collect()
 }
 
 fn stable_pack_id(input: &ContextPackInput) -> String {

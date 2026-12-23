@@ -3,7 +3,10 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use opensui_db::repos::WebhookReplacement;
-use opensui_index::{RepoIndexer, WikiGenerator};
+use opensui_index::{
+    LlmWikiManager, LlmWikiUpsertInput, RepoIndexer, WikiCategory, WikiGenerator, WikiLayer,
+    WikiPageSummary, WikiSourceInput,
+};
 use opensui_notify::{AlertEvent, AlertKind, WebhookDispatcher};
 use opensui_protocol::{AttentionItem, AttentionKind, NotificationWebhook};
 use opensui_quota::{
@@ -305,6 +308,8 @@ impl OrchestratorEngine {
         Ok(json!({
             "repo_index_id": indexed.report.repo_index_id,
             "page_count": report.page_count,
+            "preserved_llm_page_count": report.preserved_llm_page_count,
+            "stale_llm_page_count": report.stale_llm_page_count,
             "pages": report.pages.iter().map(|p| json!({
                 "id": p.page_id,
                 "page_key": p.page_key,
@@ -319,53 +324,221 @@ impl OrchestratorEngine {
         let indexed = RepoIndexer::new()
             .ensure_repository_index_redacted(&self.index_repo, &root, None, self.redaction())
             .await?;
+        let _ = LlmWikiManager::new()
+            .sync_from_disk(
+                &self.index_repo,
+                &indexed.report.repo_index_id,
+                &root,
+                &indexed.report.head_sha,
+                self.redaction(),
+            )
+            .await?;
         let pages = self
             .index_repo
             .list_wiki_pages(&indexed.report.repo_index_id)
             .await?;
         Ok(json!({
             "repo_index_id": indexed.report.repo_index_id,
-            "pages": pages.iter().map(|p| json!({
-                "id": p.id,
-                "repo_index_id": p.repo_index_id,
-                "page_key": p.page_key,
-                "title": p.title,
-                "purpose": p.purpose,
-                "parent_page_key": p.parent_page_key,
-                "generated_by": p.generated_by,
-                "source_head_sha": p.source_head_sha,
-                "stale": p.stale,
-                "generated_at": p.generated_at,
-                "source_count": p.source_count,
-            })).collect::<Vec<_>>() ,
+            "pages": pages.iter().map(wiki_summary_json).collect::<Vec<_>>(),
         }))
     }
 
     pub async fn get_wiki_page(&self, page_id: &str) -> EngineResult<Value> {
         let page = self.index_repo.get_wiki_page_by_id(page_id).await?;
+        Ok(stored_wiki_page_json(&page))
+    }
+
+    pub async fn read_wiki_for_repo(
+        &self,
+        repo_path: &str,
+        page_key: Option<&str>,
+        page_id: Option<&str>,
+        special: Option<&str>,
+    ) -> EngineResult<Value> {
+        let root = canonical_existing_dir(repo_path)?;
+        let indexed = RepoIndexer::new()
+            .ensure_repository_index_redacted(&self.index_repo, &root, None, self.redaction())
+            .await?;
+        let manager = LlmWikiManager::new();
+        let _ = manager
+            .sync_from_disk(
+                &self.index_repo,
+                &indexed.report.repo_index_id,
+                &root,
+                &indexed.report.head_sha,
+                self.redaction(),
+            )
+            .await?;
+        if let Some(kind) = special {
+            let content = manager
+                .read_special_file(
+                    &self.index_repo,
+                    &indexed.report.repo_index_id,
+                    &root,
+                    kind,
+                    self.redaction(),
+                )
+                .await?;
+            return Ok(json!({
+                "repo_index_id": indexed.report.repo_index_id,
+                "special": kind,
+                "markdown": content,
+            }));
+        }
+        if let Some(id) = page_id {
+            let page = self.index_repo.get_wiki_page_by_id(id).await?;
+            if page.summary.repo_index_id != indexed.report.repo_index_id {
+                return Err(EngineError::PermissionDenied(
+                    "wiki page does not belong to caller workspace".into(),
+                ));
+            }
+            return Ok(stored_wiki_page_json(&page));
+        }
+        let key = page_key
+            .ok_or_else(|| EngineError::InvalidState("page_key, page_id, or special is required".into()))?;
+        let page = self
+            .index_repo
+            .get_wiki_page(&indexed.report.repo_index_id, key)
+            .await?;
+        Ok(stored_wiki_page_json(&page))
+    }
+
+    pub async fn search_wiki(
+        &self,
+        repo_path: &str,
+        query: &str,
+        category: Option<&str>,
+        layer: Option<&str>,
+        limit: usize,
+    ) -> EngineResult<Value> {
+        let root = canonical_existing_dir(repo_path)?;
+        let parsed_category = category
+            .filter(|c| !c.trim().is_empty())
+            .map(WikiCategory::parse)
+            .transpose()?;
+        let parsed_layer = layer
+            .filter(|l| !l.trim().is_empty())
+            .map(WikiLayer::parse)
+            .transpose()?;
+        let indexed = RepoIndexer::new()
+            .ensure_repository_index_redacted(&self.index_repo, &root, None, self.redaction())
+            .await?;
+        let _ = LlmWikiManager::new()
+            .sync_from_disk(
+                &self.index_repo,
+                &indexed.report.repo_index_id,
+                &root,
+                &indexed.report.head_sha,
+                self.redaction(),
+            )
+            .await?;
+        let results = self
+            .index_repo
+            .search_wiki_pages(
+                &indexed.report.repo_index_id,
+                query,
+                parsed_category,
+                parsed_layer,
+                limit,
+            )
+            .await?;
         Ok(json!({
-            "id": page.summary.id,
-            "repo_index_id": page.summary.repo_index_id,
-            "page_key": page.summary.page_key,
-            "title": page.summary.title,
-            "purpose": page.summary.purpose,
-            "parent_page_key": page.summary.parent_page_key,
-            "generated_by": page.summary.generated_by,
-            "source_head_sha": page.summary.source_head_sha,
-            "stale": page.summary.stale,
-            "generated_at": page.summary.generated_at,
-            "source_count": page.sources.len(),
-            "body_md": page.body_md,
-            "markdown": format!("{}\n\n```mermaid\n{}\n```\n", page.body_md, page.diagram_mermaid.as_deref().unwrap_or("")),
-            "diagram_mermaid": page.diagram_mermaid,
-            "sources": page.sources.iter().map(|source| json!({
-                "file_path": source.file_path,
-                "symbol_id": source.symbol_id,
-                "start_line": source.start_line,
-                "end_line": source.end_line,
-                "citation_note": source.citation_note,
-            })).collect::<Vec<_>>() ,
+            "repo_index_id": indexed.report.repo_index_id,
+            "query": query,
+            "results": results,
         }))
+    }
+
+    pub async fn upsert_llm_wiki_page(
+        &self,
+        repo_path: &str,
+        body: &Value,
+        updated_by_thread_id: Option<&str>,
+    ) -> EngineResult<Value> {
+        let root = canonical_existing_dir(repo_path)?;
+        let page_key = required(body, "page_key")?.to_string();
+        let title = required(body, "title")?.to_string();
+        let category = WikiCategory::parse(required(body, "category")?)?;
+        let purpose = required(body, "purpose")?.to_string();
+        let body_md = body
+            .get("body_md")
+            .and_then(Value::as_str)
+            .ok_or_else(|| EngineError::InvalidState("body_md is required".into()))?
+            .to_string();
+        let diagram_mermaid = body
+            .get("diagram_mermaid")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let tags: Vec<String> = match body.get("tags") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(value) => serde_json::from_value(value.clone())
+                .map_err(|_| EngineError::InvalidState("tags must be an array of strings".into()))?,
+        };
+        let sources = parse_wiki_sources_arg(body.get("sources"))?;
+
+        let indexed = RepoIndexer::new()
+            .ensure_repository_index_redacted(&self.index_repo, &root, None, self.redaction())
+            .await?;
+        let page = LlmWikiManager::new()
+            .upsert_llm_page(
+                &self.index_repo,
+                &indexed.report.repo_index_id,
+                &root,
+                &indexed.report.head_sha,
+                LlmWikiUpsertInput {
+                    page_key,
+                    title,
+                    category,
+                    purpose,
+                    body_md,
+                    tags,
+                    sources,
+                    diagram_mermaid,
+                    updated_by_thread_id: updated_by_thread_id.map(str::to_string),
+                },
+                self.redaction(),
+            )
+            .await?;
+        Ok(stored_wiki_page_json(&page))
+    }
+
+    pub async fn lint_wiki(
+        &self,
+        repo_path: &str,
+        source_thread_id: Option<&str>,
+    ) -> EngineResult<Value> {
+        let root = canonical_existing_dir(repo_path)?;
+        let indexed = RepoIndexer::new()
+            .ensure_repository_index_redacted(&self.index_repo, &root, None, self.redaction())
+            .await?;
+        let report = LlmWikiManager::new()
+            .lint_wiki(
+                &self.index_repo,
+                &indexed.report.repo_index_id,
+                &root,
+                &indexed.report.head_sha,
+                source_thread_id,
+                self.redaction(),
+            )
+            .await?;
+        Ok(serde_json::to_value(report)?)
+    }
+
+    pub async fn get_wiki_catalog(&self, repo_path: &str) -> EngineResult<Value> {
+        let root = canonical_existing_dir(repo_path)?;
+        let indexed = RepoIndexer::new()
+            .ensure_repository_index_redacted(&self.index_repo, &root, None, self.redaction())
+            .await?;
+        let catalog = LlmWikiManager::new()
+            .get_catalog(
+                &self.index_repo,
+                &indexed.report.repo_index_id,
+                &root,
+                &indexed.report.head_sha,
+                self.redaction(),
+            )
+            .await?;
+        Ok(serde_json::to_value(catalog)?)
     }
 
     pub async fn mint_ics_token(&self, body: &Value) -> EngineResult<Value> {
@@ -628,6 +801,138 @@ fn canonical_existing_dir(repo_path: &str) -> EngineResult<PathBuf> {
         ));
     }
     Ok(path)
+}
+
+fn wiki_summary_json(p: &WikiPageSummary) -> Value {
+    json!({
+        "id": p.id,
+        "repo_index_id": p.repo_index_id,
+        "page_key": p.page_key,
+        "title": p.title,
+        "purpose": p.purpose,
+        "parent_page_key": p.parent_page_key,
+        "generated_by": p.generated_by,
+        "source_head_sha": p.source_head_sha,
+        "stale": p.stale,
+        "generated_at": p.generated_at,
+        "source_count": p.source_count,
+        "wiki_layer": p.wiki_layer.as_str(),
+        "category": p.category.as_str(),
+        "markdown_path": p.markdown_path,
+        "tags": p.tags,
+        "wikilinks": p.wikilinks,
+        "updated_by_thread_id": p.updated_by_thread_id,
+        "updated_at": p.updated_at,
+    })
+}
+
+fn stored_wiki_page_json(page: &opensui_index::StoredWikiPage) -> Value {
+    let mut val = wiki_summary_json(&page.summary);
+    let markdown = match page.diagram_mermaid.as_deref() {
+        Some(mermaid) if !mermaid.trim().is_empty() && !page.body_md.contains("```mermaid") => {
+            format!("{}\n\n```mermaid\n{}\n```\n", page.body_md, mermaid)
+        }
+        _ => page.body_md.clone(),
+    };
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("source_count".into(), json!(page.sources.len()));
+        obj.insert("body_md".into(), json!(page.body_md));
+        obj.insert("markdown".into(), json!(markdown));
+        obj.insert("diagram_mermaid".into(), json!(page.diagram_mermaid));
+        obj.insert(
+            "sources".into(),
+            json!(page
+                .sources
+                .iter()
+                .map(|source| json!({
+                    "file_path": source.file_path,
+                    "symbol_id": source.symbol_id,
+                    "start_line": source.start_line,
+                    "end_line": source.end_line,
+                    "citation_note": source.citation_note,
+                }))
+                .collect::<Vec<_>>()),
+        );
+    }
+    val
+}
+
+fn parse_wiki_sources_arg(raw: Option<&Value>) -> EngineResult<Vec<WikiSourceInput>> {
+    let Some(value) = raw else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let items = value
+        .as_array()
+        .ok_or_else(|| EngineError::InvalidState("sources must be an array".into()))?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if let Some(text) = item.as_str() {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (file_path, start_line, end_line) = if let Some((path, range)) = trimmed.rsplit_once(':') {
+                if let Some((s, e)) = range.split_once('-') {
+                    if let (Ok(start), Ok(end)) = (s.parse::<usize>(), e.parse::<usize>()) {
+                        (path.to_string(), start.max(1), Some(end.max(start.max(1))))
+                    } else {
+                        (trimmed.to_string(), 1, None)
+                    }
+                } else if let Ok(start) = range.parse::<usize>() {
+                    (path.to_string(), start.max(1), None)
+                } else {
+                    (trimmed.to_string(), 1, None)
+                }
+            } else {
+                (trimmed.to_string(), 1, None)
+            };
+            out.push(WikiSourceInput {
+                file_path,
+                symbol_id: None,
+                start_line,
+                end_line,
+                citation_note: None,
+            });
+            continue;
+        }
+        let obj = item
+            .as_object()
+            .ok_or_else(|| EngineError::InvalidState("each wiki source must be a string or object".into()))?;
+        let file_path = obj
+            .get("file_path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| EngineError::InvalidState("wiki source file_path is required".into()))?
+            .to_string();
+        let start_line = obj
+            .get("start_line")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .max(1) as usize;
+        let end_line = obj
+            .get("end_line")
+            .and_then(Value::as_u64)
+            .map(|e| (e as usize).max(start_line));
+        let symbol_id = obj
+            .get("symbol_id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let citation_note = obj
+            .get("citation_note")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        out.push(WikiSourceInput {
+            file_path,
+            symbol_id,
+            start_line,
+            end_line,
+            citation_note,
+        });
+    }
+    Ok(out)
 }
 
 /// Stable 16-hex blake3 fingerprint used as the public `id` for ICS feed tokens so listings

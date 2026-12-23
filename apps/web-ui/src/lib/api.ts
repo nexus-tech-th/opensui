@@ -135,9 +135,13 @@ import type {
   UpdateLineChannelRequest,
   UpdateProjectRequest,
   ValidateDirResponse,
+  WikiCatalogResponseDto,
+  WikiLintReportDto,
   WikiPageDetailDto,
   WikiPagesResponseDto,
   WikiRegenerateResponseDto,
+  WikiSearchResponseDto,
+  WikiUpsertRequestDto,
 } from '../types/protocol';
 import {
   apiUrl,
@@ -1470,6 +1474,18 @@ export const api = {
   regenerateWiki: (repoPath?: string) =>
     post<WikiRegenerateResponseDto>('/api/index/wiki/regenerate', repoPath ? { repo_path: repoPath } : {}),
   getWikiPage: (pageId: string) => request<WikiPageDetailDto>(`/api/index/wiki/${encodeId(pageId)}`),
+  searchWiki: (params: { repoPath: string; q: string; category?: string | null; layer?: string | null; limit?: number }) =>
+    request<WikiSearchResponseDto>(`/api/wiki/search${query({
+      repo_path: params.repoPath,
+      q: params.q,
+      category: params.category ?? null,
+      layer: params.layer ?? null,
+      limit: params.limit != null ? String(params.limit) : null,
+    })}`),
+  upsertWikiPage: (body: WikiUpsertRequestDto) => post<WikiPageDetailDto>('/api/wiki/upsert', body),
+  lintWiki: (repoPath: string) => post<WikiLintReportDto>('/api/wiki/lint', { repo_path: repoPath }),
+  getWikiCatalog: (repoPath: string) =>
+    request<WikiCatalogResponseDto>(`/api/wiki/catalog${query({ repo_path: repoPath })}`),
 
   getQuotaLimits: () => request<QuotaLimitsResponse>('/api/quota/limits'),
   getQuotaCosts: () => request<QuotaCostsResponse>('/api/quota/costs'),

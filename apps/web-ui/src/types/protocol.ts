@@ -1311,6 +1311,10 @@ export interface RepoIndexScanResponseDto {
   [key: string]: unknown;
 }
 
+export type WikiLayer = 'CODE_MAP' | 'LLM_COMPILED';
+
+export type WikiCategory = 'architecture' | 'concepts' | 'entities' | 'experiments' | 'custom';
+
 export interface WikiPageSummaryDto {
   id: string;
   repo_index_id?: string;
@@ -1323,6 +1327,13 @@ export interface WikiPageSummaryDto {
   stale?: boolean;
   generated_at?: string;
   source_count?: number;
+  wiki_layer?: WikiLayer;
+  category?: WikiCategory;
+  markdown_path?: string | null;
+  tags?: string[];
+  wikilinks?: string[];
+  updated_by_thread_id?: string | null;
+  updated_at?: string | null;
   [key: string]: unknown;
 }
 
@@ -1334,6 +1345,8 @@ export interface WikiPagesResponseDto {
 export interface WikiRegenerateResponseDto {
   repo_index_id: string;
   page_count: number;
+  preserved_llm_page_count?: number;
+  stale_llm_page_count?: number;
   pages: WikiPageSummaryDto[];
 }
 
@@ -1350,6 +1363,88 @@ export interface WikiPageDetailDto extends WikiPageSummaryDto {
   markdown?: string;
   diagram_mermaid?: string | null;
   sources?: WikiPageSourceDto[];
+}
+
+export interface WikiSearchResultDto {
+  id: string;
+  repo_index_id: string;
+  page_key: string;
+  title: string;
+  purpose: string;
+  wiki_layer: WikiLayer;
+  category: WikiCategory;
+  markdown_path?: string | null;
+  tags: string[];
+  wikilinks: string[];
+  stale: boolean;
+  snippet: string;
+  rank: number;
+  generated_at: string;
+}
+
+export interface WikiSearchResponseDto {
+  repo_index_id: string;
+  query: string;
+  results: WikiSearchResultDto[];
+}
+
+export interface WikiUpsertRequestDto {
+  repo_path: string;
+  page_key: string;
+  title: string;
+  category: WikiCategory;
+  purpose: string;
+  body_md: string;
+  tags?: string[];
+  sources?: Array<string | WikiPageSourceDto>;
+  diagram_mermaid?: string | null;
+}
+
+export type WikiLintIssueKind =
+  | 'broken_wikilink'
+  | 'orphan_page'
+  | 'stale_page'
+  | 'missing_source_file'
+  | 'duplicate_page_candidate';
+
+export interface WikiLintIssueDto {
+  kind: WikiLintIssueKind;
+  severity: string;
+  page_key: string;
+  detail: string;
+  target?: string | null;
+}
+
+export interface WikiLintReportDto {
+  repo_index_id: string;
+  checked_pages: number;
+  llm_page_count: number;
+  code_map_page_count: number;
+  stale_count: number;
+  newly_marked_stale: number;
+  issues: WikiLintIssueDto[];
+  generated_at: string;
+}
+
+export interface WikiChangeLogEntryDto {
+  id: string;
+  repo_index_id: string;
+  action: string;
+  page_key?: string | null;
+  summary: string;
+  source_thread_id?: string | null;
+  source_head_sha?: string | null;
+  created_at: string;
+}
+
+export interface WikiCatalogResponseDto {
+  repo_index_id: string;
+  index_md: string;
+  log_md: string;
+  category_counts: Record<string, number>;
+  layer_counts: Record<string, number>;
+  stale_count: number;
+  recent_log: WikiChangeLogEntryDto[];
 }
 
 export interface QuotaProbeAccountDto {

@@ -1076,6 +1076,10 @@ pub fn build_router_with_access(
         .route("/api/index/scan", post(scan_repo_index))
         .route("/api/index/wiki", get(list_wiki))
         .route("/api/wiki/pages", get(list_wiki))
+        .route("/api/wiki/search", get(search_wiki))
+        .route("/api/wiki/upsert", post(upsert_wiki))
+        .route("/api/wiki/lint", post(lint_wiki))
+        .route("/api/wiki/catalog", get(get_wiki_catalog))
         .route("/api/index/wiki/regenerate", post(regenerate_wiki))
         .route("/api/index/wiki/refresh", post(regenerate_wiki))
         .route("/api/wiki/refresh", post(regenerate_wiki))
@@ -3165,9 +3169,35 @@ async fn probe_quota(State(state): State<AppState>) -> ApiResult<impl IntoRespon
         .map_err(|e| api_err(&state, e))
 }
 
+fn wiki_api_err(state: &AppState, err: EngineError) -> (StatusCode, String) {
+    let redacted = state.engine.redaction().redact_text(&err.to_string());
+    if err.is_invalid_input() {
+        (StatusCode::BAD_REQUEST, redacted)
+    } else if err.is_not_found() {
+        (StatusCode::NOT_FOUND, redacted)
+    } else if matches!(err, EngineError::PermissionDenied(_)) {
+        (StatusCode::FORBIDDEN, redacted)
+    } else {
+        api_err(state, err)
+    }
+}
+
 #[derive(Deserialize)]
 struct WikiQuery {
     repo_path: String,
+}
+
+#[derive(Deserialize)]
+struct WikiSearchQuery {
+    repo_path: String,
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    layer: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
 async fn list_wiki(
@@ -3179,7 +3209,71 @@ async fn list_wiki(
         .list_wiki(&query.repo_path)
         .await
         .map(Json)
-        .map_err(|e| api_err(&state, e))
+        .map_err(|e| wiki_api_err(&state, e))
+}
+
+async fn search_wiki(
+    State(state): State<AppState>,
+    Query(query): Query<WikiSearchQuery>,
+) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .search_wiki(
+            &query.repo_path,
+            &query.q,
+            query.category.as_deref(),
+            query.layer.as_deref(),
+            query.limit.unwrap_or(20).clamp(1, 100),
+        )
+        .await
+        .map(Json)
+        .map_err(|e| wiki_api_err(&state, e))
+}
+
+async fn upsert_wiki(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<impl IntoResponse> {
+    let repo_path = body
+        .get("repo_path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or((StatusCode::BAD_REQUEST, "repo_path is required".to_string()))?;
+    state
+        .engine
+        .upsert_llm_wiki_page(repo_path, &body, None)
+        .await
+        .map(Json)
+        .map_err(|e| wiki_api_err(&state, e))
+}
+
+async fn lint_wiki(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<impl IntoResponse> {
+    let repo_path = body
+        .get("repo_path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or((StatusCode::BAD_REQUEST, "repo_path is required".to_string()))?;
+    state
+        .engine
+        .lint_wiki(repo_path, None)
+        .await
+        .map(Json)
+        .map_err(|e| wiki_api_err(&state, e))
+}
+
+async fn get_wiki_catalog(
+    State(state): State<AppState>,
+    Query(query): Query<WikiQuery>,
+) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .get_wiki_catalog(&query.repo_path)
+        .await
+        .map(Json)
+        .map_err(|e| wiki_api_err(&state, e))
 }
 
 async fn scan_repo_index(
@@ -3208,7 +3302,7 @@ async fn regenerate_wiki(
         .regenerate_wiki(repo_path)
         .await
         .map(Json)
-        .map_err(|e| api_err(&state, e))
+        .map_err(|e| wiki_api_err(&state, e))
 }
 
 async fn get_wiki_page(
@@ -3220,7 +3314,7 @@ async fn get_wiki_page(
         .get_wiki_page(&id)
         .await
         .map(Json)
-        .map_err(|e| api_err(&state, e))
+        .map_err(|e| wiki_api_err(&state, e))
 }
 
 async fn regenerate_pr_guide(
