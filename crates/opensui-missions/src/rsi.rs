@@ -13,6 +13,22 @@ use sqlx::{Row, SqlitePool};
 use crate::error::{MissionError, MissionResult};
 use crate::mission::new_id;
 
+/// Lease duration before an interrupted `rsi_meta_upgrades` apply claim may be reclaimed.
+pub const META_UPGRADE_CLAIM_TTL_SECS: i64 = 300;
+
+fn meta_upgrade_claim_token(now: DateTime<Utc>) -> String {
+    format!(
+        "{}#{}",
+        now.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+        new_id("clm")
+    )
+}
+
+fn meta_upgrade_stale_cutoff(now: DateTime<Utc>) -> String {
+    (now - chrono::Duration::seconds(META_UPGRADE_CLAIM_TTL_SECS))
+        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+}
+
 /// Security-critical control-plane paths that candidate mutations may never touch.
 pub const DEFAULT_FROZEN_TCB_PREFIXES: &[&str] =
     &["crates/opensui-vault/", "crates/opensui-sandbox/"];
@@ -2271,33 +2287,36 @@ impl RsiRepository {
         decode_meta_upgrade(&row)
     }
 
-    /// Atomically claims an open, unclaimed meta-loop proposal before executing external
-    /// side-effects (Wiki page write, learning candidate insert), preventing duplicate
-    /// concurrent `apply` executions or racing `reject`.
+    /// Atomically claims an open, unclaimed (or stale-expired) meta-loop proposal before
+    /// executing external side-effects (Wiki page write, learning candidate insert),
+    /// returning `(upgrade, claim_token)` to fence completion and release.
     pub async fn claim_meta_upgrade_for_apply(
         &self,
         upgrade_id: &str,
         goal_id: &str,
         allowed_from: &[RsiMetaUpgradeStatus],
         now: DateTime<Utc>,
-    ) -> MissionResult<RsiMetaUpgrade> {
+    ) -> MissionResult<(RsiMetaUpgrade, String)> {
         if allowed_from.is_empty() {
             return Err(MissionError::Validation(
                 "allowed_from must not be empty".into(),
             ));
         }
         let now_s = now.to_rfc3339();
+        let claim_token = meta_upgrade_claim_token(now);
+        let stale_cutoff = meta_upgrade_stale_cutoff(now);
         let placeholders = std::iter::repeat_n("?", allowed_from.len())
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
-            "UPDATE rsi_meta_upgrades SET claimed_at = ?, updated_at = ? WHERE id = ? AND goal_id = ? AND claimed_at IS NULL AND status IN ({placeholders})"
+            "UPDATE rsi_meta_upgrades SET claimed_at = ?, updated_at = ? WHERE id = ? AND goal_id = ? AND (claimed_at IS NULL OR claimed_at < ?) AND status IN ({placeholders})"
         );
         let mut q = sqlx::query(&sql)
-            .bind(&now_s)
+            .bind(&claim_token)
             .bind(&now_s)
             .bind(upgrade_id)
-            .bind(goal_id);
+            .bind(goal_id)
+            .bind(&stale_cutoff);
         for st in allowed_from {
             q = q.bind(st.as_str());
         }
@@ -2314,44 +2333,50 @@ impl RsiRepository {
                 existing.status
             )));
         }
-        self.get_meta_upgrade(upgrade_id).await
+        Ok((self.get_meta_upgrade(upgrade_id).await?, claim_token))
     }
 
+    /// Releases a meta-loop apply lease ONLY if it is still owned by `claim_token`, preventing
+    /// a stale owner from clearing a newer owner's active claim.
     pub async fn release_meta_upgrade_claim(
         &self,
         upgrade_id: &str,
         goal_id: &str,
+        claim_token: &str,
         now: DateTime<Utc>,
-    ) -> MissionResult<()> {
-        sqlx::query(
-            "UPDATE rsi_meta_upgrades SET claimed_at = NULL, updated_at = ? WHERE id = ? AND goal_id = ?",
+    ) -> MissionResult<bool> {
+        let res = sqlx::query(
+            "UPDATE rsi_meta_upgrades SET claimed_at = NULL, updated_at = ? WHERE id = ? AND goal_id = ? AND claimed_at = ?",
         )
         .bind(now.to_rfc3339())
         .bind(upgrade_id)
         .bind(goal_id)
+        .bind(claim_token)
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(res.rows_affected() == 1)
     }
 
-    /// Finalizes a claimed meta-loop proposal after its side-effect succeeded, releasing
+    /// Finalizes a claimed meta-loop proposal ONLY if still owned by `claim_token`, clearing
     /// the apply lease and writing the new status and payload atomically.
     pub async fn complete_claimed_meta_upgrade(
         &self,
         upgrade_id: &str,
         goal_id: &str,
+        claim_token: &str,
         next: RsiMetaUpgradeStatus,
         updated_payload: &Value,
         now: DateTime<Utc>,
     ) -> MissionResult<RsiMetaUpgrade> {
         let res = sqlx::query(
-            "UPDATE rsi_meta_upgrades SET status = ?, payload_json = ?, claimed_at = NULL, updated_at = ? WHERE id = ? AND goal_id = ? AND claimed_at IS NOT NULL",
+            "UPDATE rsi_meta_upgrades SET status = ?, payload_json = ?, claimed_at = NULL, updated_at = ? WHERE id = ? AND goal_id = ? AND claimed_at = ?",
         )
         .bind(next.as_str())
         .bind(serde_json::to_string(updated_payload)?)
         .bind(now.to_rfc3339())
         .bind(upgrade_id)
         .bind(goal_id)
+        .bind(claim_token)
         .execute(&self.pool)
         .await?;
         if res.rows_affected() != 1 {
@@ -2382,6 +2407,7 @@ impl RsiRepository {
             ));
         }
         let now_s = now.to_rfc3339();
+        let stale_cutoff = meta_upgrade_stale_cutoff(now);
         let payload_json = serde_json::to_string(updated_payload)?;
         let placeholders = std::iter::repeat_n("?", allowed_from.len())
             .collect::<Vec<_>>()
@@ -2390,13 +2416,14 @@ impl RsiRepository {
         sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
         let tx_res: MissionResult<RsiMetaUpgrade> = async {
             let sql = format!(
-                "UPDATE rsi_meta_upgrades SET status = 'PROMOTED', payload_json = ?, claimed_at = NULL, updated_at = ? WHERE id = ? AND goal_id = ? AND claimed_at IS NULL AND status IN ({placeholders})"
+                "UPDATE rsi_meta_upgrades SET status = 'PROMOTED', payload_json = ?, claimed_at = NULL, updated_at = ? WHERE id = ? AND goal_id = ? AND (claimed_at IS NULL OR claimed_at < ?) AND status IN ({placeholders})"
             );
             let mut q = sqlx::query(&sql)
                 .bind(&payload_json)
                 .bind(&now_s)
                 .bind(upgrade_id)
-                .bind(goal_id);
+                .bind(goal_id)
+                .bind(&stale_cutoff);
             for st in allowed_from {
                 q = q.bind(st.as_str());
             }
@@ -2451,9 +2478,9 @@ impl RsiRepository {
         }
     }
 
-    /// Atomically transitions an unclaimed meta-loop proposal from one of `allowed_from`
-    /// states into `next`, optionally replacing `payload_json`. Returns `InvalidTransition`
-    /// when already terminal or currently claimed by an in-flight `apply`.
+    /// Atomically transitions an unclaimed (or stale-expired) meta-loop proposal from one of
+    /// `allowed_from` states into `next`, optionally replacing `payload_json`. Returns
+    /// `InvalidTransition` when already terminal or actively claimed by an in-flight `apply`.
     pub async fn transition_meta_upgrade_status(
         &self,
         upgrade_id: &str,
@@ -2468,23 +2495,28 @@ impl RsiRepository {
                 "allowed_from must not be empty".into(),
             ));
         }
+        let stale_cutoff = meta_upgrade_stale_cutoff(now);
         let placeholders = std::iter::repeat_n("?", allowed_from.len())
             .collect::<Vec<_>>()
             .join(",");
         let sql = if updated_payload.is_some() {
             format!(
-                "UPDATE rsi_meta_upgrades SET status = ?, payload_json = ?, updated_at = ? WHERE id = ? AND goal_id = ? AND claimed_at IS NULL AND status IN ({placeholders})"
+                "UPDATE rsi_meta_upgrades SET status = ?, payload_json = ?, claimed_at = NULL, updated_at = ? WHERE id = ? AND goal_id = ? AND (claimed_at IS NULL OR claimed_at < ?) AND status IN ({placeholders})"
             )
         } else {
             format!(
-                "UPDATE rsi_meta_upgrades SET status = ?, updated_at = ? WHERE id = ? AND goal_id = ? AND claimed_at IS NULL AND status IN ({placeholders})"
+                "UPDATE rsi_meta_upgrades SET status = ?, claimed_at = NULL, updated_at = ? WHERE id = ? AND goal_id = ? AND (claimed_at IS NULL OR claimed_at < ?) AND status IN ({placeholders})"
             )
         };
         let mut q = sqlx::query(&sql).bind(next.as_str());
         if let Some(payload) = updated_payload {
             q = q.bind(serde_json::to_string(payload)?);
         }
-        q = q.bind(now.to_rfc3339()).bind(upgrade_id).bind(goal_id);
+        q = q
+            .bind(now.to_rfc3339())
+            .bind(upgrade_id)
+            .bind(goal_id)
+            .bind(&stale_cutoff);
         for st in allowed_from {
             q = q.bind(st.as_str());
         }

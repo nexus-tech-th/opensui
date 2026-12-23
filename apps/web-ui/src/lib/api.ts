@@ -542,6 +542,8 @@ interface SendOptions {
   preserveAuthStateOnFailure?: boolean;
   /** World-scoped cancellation: auth operations carry their generation's abort signal. */
   signal?: AbortSignal;
+  /** Optional observer for response headers on successful responses (e.g. kickoff warnings). */
+  onHeaders?: (headers: Headers) => void;
 }
 
 async function send(path: string, config: ApiRuntimeConfig, init?: RequestInit, options: SendOptions = {}): Promise<Response> {
@@ -637,6 +639,7 @@ async function request<T>(path: string, init?: RequestInit, options: SendOptions
     }
     throw error;
   }
+  options.onHeaders?.(response.headers);
   const body = await response.text();
   if (!body) return undefined as T;
   try {
@@ -1454,6 +1457,18 @@ export const api = {
 
   listRsiGoals: () => request<RsiGoalDto[]>('/api/rsi/goals'),
   createRsiGoal: (body: CreateRsiGoalRequest) => post<RsiGoalDto>('/api/rsi/goals', body),
+  createRsiGoalWithWarning: async (
+    body: CreateRsiGoalRequest,
+  ): Promise<{ goal: RsiGoalDto; autopilotWarning: string | null }> => {
+    let autopilotWarning: string | null = null;
+    const goal = await post<RsiGoalDto>('/api/rsi/goals', body, {
+      onHeaders: (headers) => {
+        const raw = headers.get('x-opensui-autopilot-warning')?.trim();
+        if (raw) autopilotWarning = raw;
+      },
+    });
+    return { goal, autopilotWarning };
+  },
   getRsiGoal: (goalId: string) => request<RsiGoalDto>(`/api/rsi/goals/${encodeId(goalId)}`),
   getRsiArchive: (goalId: string) => request<RsiArchiveSnapshotDto>(`/api/rsi/goals/${encodeId(goalId)}/archive`),
   stepRsiGoal: (goalId: string) => post<RsiStepResponseDto>(`/api/rsi/goals/${encodeId(goalId)}/step`),

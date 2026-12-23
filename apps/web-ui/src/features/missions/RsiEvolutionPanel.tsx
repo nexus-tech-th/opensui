@@ -497,7 +497,7 @@ function GoalContractForm({
   defaultRepoPath,
   disabled,
 }: {
-  onCreated: (goal: RsiGoalDto) => void;
+  onCreated: (goal: RsiGoalDto, warning: string | null) => void;
   defaultRepoPath: string;
   disabled: boolean;
 }) {
@@ -568,7 +568,7 @@ function GoalContractForm({
     setBusy(true);
     setError(null);
     try {
-      const created = await api.createRsiGoal({
+      const { goal: created, autopilotWarning } = await api.createRsiGoalWithWarning({
         title: title.trim() || undefined,
         repo_path: repoPath.trim(),
         objective_md: objective.trim(),
@@ -596,7 +596,7 @@ function GoalContractForm({
       setHoldoutCommand('');
       setEvaluatorPaths('');
       setHardInvariants('');
-      onCreated(created);
+      onCreated(created, autopilotWarning);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to create RSI goal');
     } finally {
@@ -716,7 +716,7 @@ function GoalContractForm({
 }
 
 export function RsiEvolutionPanel() {
-  const { state } = useWorkspace();
+  const { state, notify } = useWorkspace();
   const isLive = state.connectionMode === 'live';
   const selectedAgent = state.agents.find((a) => a.id === state.selectedAgentId) ?? state.agents[0];
   const dropletConfig = selectedAgent?.droplet_config ?? FALLBACK_DROPLET;
@@ -869,8 +869,11 @@ export function RsiEvolutionPanel() {
         <GoalContractForm
           defaultRepoPath={defaultRepoPath}
           disabled={!isLive}
-          onCreated={(goal) => {
+          onCreated={(goal, warning) => {
             setComposerOpen(false);
+            if (warning) {
+              notify(`Auto-Pilot kickoff warning: ${warning}`, 'info');
+            }
             void refreshLive(goal.id);
           }}
         />

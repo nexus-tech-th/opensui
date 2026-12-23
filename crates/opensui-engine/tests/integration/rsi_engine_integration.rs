@@ -3188,3 +3188,167 @@ async fn rsi_p1_promote_git_missing_sha_holdout_regression_symlink_and_routing_a
         );
     }
 }
+
+#[tokio::test]
+async fn rsi_p1_meta_upgrade_stale_lease_reclaim_and_owner_token_fencing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let engine = setup_engine(tmp.path(), "unused_lease_secret").await;
+    let goal = engine
+        .create_rsi_goal(CreateRsiGoalParams {
+            repo_path: repo.to_string_lossy().to_string(),
+            title: Some("Lease TTL Test".into()),
+            objective_md: "Reclaim expired claim and fence stale owner tokens".into(),
+            metric_name: "score".into(),
+            metric_direction: MetricDirection::Maximize,
+            target_score: Some(200.0),
+            evaluator_command: "sh scripts/eval.sh".into(),
+            evaluator_paths: vec!["scripts/eval.sh".into()],
+            frozen_tcb_paths: vec![],
+            hard_invariants: vec![],
+            max_generations: 5,
+            parallel_candidates: 1,
+            plateau_patience: 3,
+            max_budget_usd: 10.0,
+            meta_loop_interval: 1,
+            autopilot_enabled: false,
+            holdout_evaluator_command: None,
+            auto_start: false,
+        })
+        .await
+        .unwrap();
+
+    let rsi_repo = opensui_missions::RsiRepository::from_database(engine.db());
+    let now = chrono::Utc::now();
+    rsi_repo
+        .insert_meta_upgrades_atomic(&[
+            opensui_missions::RsiMetaUpgrade {
+                id: "rmu_lease".into(),
+                goal_id: goal.id.clone(),
+                generation: 1,
+                upgrade_kind: RsiMetaUpgradeKind::SkillUpdate,
+                target_ref: "skills/lease".into(),
+                summary: "Lease TTL test".into(),
+                payload: json!({}),
+                holdout_baseline_score: None,
+                holdout_candidate_score: None,
+                status: RsiMetaUpgradeStatus::Proposed,
+                attention_item_id: None,
+                created_at: now,
+                updated_at: now,
+            },
+            opensui_missions::RsiMetaUpgrade {
+                id: "rmu_lease_rej".into(),
+                goal_id: goal.id.clone(),
+                generation: 1,
+                upgrade_kind: RsiMetaUpgradeKind::PlaybookUpdate,
+                target_ref: "playbooks/lease".into(),
+                summary: "Reject expired claim".into(),
+                payload: json!({}),
+                holdout_baseline_score: None,
+                holdout_candidate_score: None,
+                status: RsiMetaUpgradeStatus::Proposed,
+                attention_item_id: None,
+                created_at: now,
+                updated_at: now,
+            },
+        ])
+        .await
+        .unwrap();
+
+    let allowed = [
+        RsiMetaUpgradeStatus::Proposed,
+        RsiMetaUpgradeStatus::Validated,
+        RsiMetaUpgradeStatus::AwaitingHuman,
+    ];
+    let expired_at =
+        now - chrono::Duration::seconds(opensui_missions::META_UPGRADE_CLAIM_TTL_SECS + 60);
+
+    // 1. Old owner grabs a claim (expired timestamp in the past).
+    let (_old_row, old_token) = rsi_repo
+        .claim_meta_upgrade_for_apply("rmu_lease", &goal.id, &allowed, expired_at)
+        .await
+        .unwrap();
+
+    // While still fresh relative to `expired_at + 1s`, a second claim MUST fail.
+    assert!(rsi_repo
+        .claim_meta_upgrade_for_apply(
+            "rmu_lease",
+            &goal.id,
+            &allowed,
+            expired_at + chrono::Duration::seconds(1),
+        )
+        .await
+        .is_err());
+
+    // 2. After TTL elapses (`now`), a new owner MUST be able to reclaim the stale lease.
+    let (_new_row, new_token) = rsi_repo
+        .claim_meta_upgrade_for_apply("rmu_lease", &goal.id, &allowed, now)
+        .await
+        .unwrap();
+    assert_ne!(old_token, new_token);
+
+    // 3. Old stale owner token MUST NOT release or complete the new owner's lease!
+    let released_by_old = rsi_repo
+        .release_meta_upgrade_claim("rmu_lease", &goal.id, &old_token, now)
+        .await
+        .unwrap();
+    assert!(!released_by_old, "stale token must never release new lease");
+    assert!(rsi_repo
+        .complete_claimed_meta_upgrade(
+            "rmu_lease",
+            &goal.id,
+            &old_token,
+            RsiMetaUpgradeStatus::Promoted,
+            &json!({"stale": true}),
+            now,
+        )
+        .await
+        .is_err());
+
+    // 4. New owner token completes cleanly.
+    let completed = rsi_repo
+        .complete_claimed_meta_upgrade(
+            "rmu_lease",
+            &goal.id,
+            &new_token,
+            RsiMetaUpgradeStatus::Proposed,
+            &json!({"reclaimed": true}),
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(completed.payload["reclaimed"], true);
+
+    // 5. Expired lease can also be rejected cleanly without wedging forever.
+    let (_stale_rej, _tok) = rsi_repo
+        .claim_meta_upgrade_for_apply("rmu_lease_rej", &goal.id, &allowed, expired_at)
+        .await
+        .unwrap();
+    let rejected = engine
+        .reject_rsi_meta_upgrade(&goal.id, "rmu_lease_rej")
+        .await
+        .unwrap();
+    assert_eq!(rejected.status, RsiMetaUpgradeStatus::Rejected);
+
+    // 6. VALIDATED -> PROMOTED on SkillUpdate does NOT insert a duplicate learning_candidates row.
+    let validated = engine
+        .apply_rsi_meta_upgrade(&goal.id, "rmu_lease", false)
+        .await
+        .unwrap();
+    assert_eq!(validated.status, RsiMetaUpgradeStatus::Validated);
+    let promoted = engine
+        .apply_rsi_meta_upgrade(&goal.id, "rmu_lease", true)
+        .await
+        .unwrap();
+    assert_eq!(promoted.status, RsiMetaUpgradeStatus::Promoted);
+    let lc_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM learning_candidates")
+        .fetch_one(engine.db().pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        lc_count, 1,
+        "VALIDATED -> PROMOTED must reuse existing learning_candidate_id"
+    );
+}

@@ -1224,12 +1224,18 @@ impl OrchestratorEngine {
             let wiki_dir = opensui_dir.join("wiki");
             let exp_dir = wiki_dir.join("experiments");
             let file_path = exp_dir.join(format!("rsi-{short}.md"));
-            // Reject symlinked wiki directories or files to prevent arbitrary host file reads.
-            for p in [&opensui_dir, &wiki_dir, &exp_dir, &file_path] {
+            // Reject symlinked wiki directories/files and special files (e.g. FIFOs).
+            for (idx, p) in [&opensui_dir, &wiki_dir, &exp_dir, &file_path]
+                .into_iter()
+                .enumerate()
+            {
                 let Ok(meta) = std::fs::symlink_metadata(p) else {
                     return String::new();
                 };
                 if meta.file_type().is_symlink() {
+                    return String::new();
+                }
+                if idx == 3 && !meta.is_file() {
                     return String::new();
                 }
             }
@@ -1823,54 +1829,70 @@ impl OrchestratorEngine {
                             match git_output_strict(wt_path, &["rev-parse", "HEAD"]).await {
                                 Ok(head) if is_strict_hex_sha(head.trim()) => {
                                     let sha = head.trim();
-                                    let _ = repo
-                                        .set_candidate_commit_sha(&cand.id, &goal.id, sha)
-                                        .await;
-                                    match self
-                                        .evaluate_rsi_candidate(
-                                            &goal.id,
+                                    if let Err(err) =
+                                        repo.set_candidate_commit_sha(&cand.id, &goal.id, sha).await
+                                    {
+                                        let safe_err =
+                                            self.redaction().redact_text(&err.to_string());
+                                        self.commit_rsi_worker_failure(
+                                            &goal,
                                             &cand.id,
-                                            Some(wt),
-                                            None,
+                                            "commit_sha_persist_failed",
+                                            &format!(
+                                                "FAILED: unable to persist verified commit_sha: {safe_err}"
+                                            ),
+                                            json!({"error": safe_err}),
                                             cost_usd,
                                         )
                                         .await
-                                    {
-                                        Ok(_) => true,
-                                        Err(err) => {
-                                            let safe_err =
-                                                self.redaction().redact_text(&err.to_string());
-                                            tracing::warn!(
-                                                goal_id = %goal.id,
-                                                candidate_id = %cand.id,
-                                                error = %safe_err,
-                                                "RSI auto-evaluation failed"
-                                            );
-                                            // P2 #4: If evaluate_rsi_candidate failed BEFORE entering
-                                            // EVALUATING, commit a FAILED negative lesson so the
-                                            // generation does not stall forever in RUNNING.
-                                            if let Ok(curr) = repo.get_candidate(&cand.id).await {
-                                                if matches!(
-                                                    curr.status,
-                                                    RsiCandidateStatus::Pending
-                                                        | RsiCandidateStatus::Running
-                                                ) {
-                                                    self.commit_rsi_worker_failure(
-                                                        &goal,
-                                                        &cand.id,
-                                                        "pre_eval_error",
-                                                        &format!(
-                                                            "FAILED: auto-evaluation could not run: {safe_err}"
-                                                        ),
-                                                        json!({"error": safe_err}),
-                                                        cost_usd,
-                                                    )
-                                                    .await
+                                    } else {
+                                        match self
+                                            .evaluate_rsi_candidate(
+                                                &goal.id,
+                                                &cand.id,
+                                                Some(wt),
+                                                None,
+                                                cost_usd,
+                                            )
+                                            .await
+                                        {
+                                            Ok(_) => true,
+                                            Err(err) => {
+                                                let safe_err =
+                                                    self.redaction().redact_text(&err.to_string());
+                                                tracing::warn!(
+                                                    goal_id = %goal.id,
+                                                    candidate_id = %cand.id,
+                                                    error = %safe_err,
+                                                    "RSI auto-evaluation failed"
+                                                );
+                                                // P2 #4: If evaluate_rsi_candidate failed BEFORE entering
+                                                // EVALUATING, commit a FAILED negative lesson so the
+                                                // generation does not stall forever in RUNNING.
+                                                if let Ok(curr) = repo.get_candidate(&cand.id).await
+                                                {
+                                                    if matches!(
+                                                        curr.status,
+                                                        RsiCandidateStatus::Pending
+                                                            | RsiCandidateStatus::Running
+                                                    ) {
+                                                        self.commit_rsi_worker_failure(
+                                                            &goal,
+                                                            &cand.id,
+                                                            "pre_eval_error",
+                                                            &format!(
+                                                                "FAILED: auto-evaluation could not run: {safe_err}"
+                                                            ),
+                                                            json!({"error": safe_err}),
+                                                            cost_usd,
+                                                        )
+                                                        .await
+                                                    } else {
+                                                        false
+                                                    }
                                                 } else {
                                                     false
                                                 }
-                                            } else {
-                                                false
                                             }
                                         }
                                     }
@@ -2730,13 +2752,24 @@ impl OrchestratorEngine {
                 "invalid commit SHA '{commit_sha}'"
             )));
         }
-        // P1 #6: If base_commit_sha is missing, diff against EMPTY_TREE_SHA instead of skipping.
-        let base_sha = goal
+        // P1 #6 & P2 #5: If base_commit_sha is missing, diff against EMPTY_TREE_SHA;
+        // if present, strictly validate hex SHA before passing to git.
+        let base_sha = match goal
             .base_commit_sha
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(EMPTY_TREE_SHA);
+        {
+            Some(sha) => {
+                if !is_strict_hex_sha(sha) {
+                    return Err(EngineError::InvalidState(format!(
+                        "invalid base_commit_sha '{sha}'"
+                    )));
+                }
+                sha
+            }
+            None => EMPTY_TREE_SHA,
+        };
         let diff_bytes = git_output_bytes_strict(
             repo_root,
             &[
@@ -3145,49 +3178,58 @@ impl OrchestratorEngine {
                 )));
             }
         }
-        let refreshed_goal = repo.get_goal(goal_id).await?;
-        let mut candidates = repo.list_candidates_for_goal(goal_id).await?;
-        candidates.sort_by_key(|c| (c.generation, c.created_at));
-        let meta = repo.list_meta_upgrades_for_goal(goal_id).await?;
-        let branch_note = promoted
-            .promoted_branch
-            .as_deref()
-            .map(|b| format!(" on branch `{b}`"))
-            .unwrap_or_default();
-        let sha_note = promoted
-            .promoted_commit_sha
-            .as_deref()
-            .map(|s| format!(" (`{s}`)"))
-            .unwrap_or_default();
-        let holdout_note = promoted
-            .holdout_score
-            .map(|h| format!(", holdout={h:.4}"))
-            .unwrap_or_default();
-        let _ = self
-            .sync_rsi_wiki_page(
-                &refreshed_goal,
-                &candidates,
-                &meta,
-                Some(&format!(
-                    "Human promoted verified winner `{}`{} ({}={}{holdout_note}){branch_note}.",
-                    promoted.id,
-                    sha_note,
-                    refreshed_goal.metric_name,
-                    promoted
-                        .metric_score
-                        .map(|s| format!("{s:.4}"))
-                        .unwrap_or_else(|| "none".into())
-                )),
-            )
-            .await;
-        if let Ok(mission) = self
-            .mission_repo
-            .get_mission(&refreshed_goal.mission_id)
-            .await
-        {
-            self.broadcast_ws(WsServerEvent::MissionUpdated {
-                mission: serde_json::to_value(&mission)?,
-            });
+        // Post-commit Wiki sync and WS broadcast are strictly best-effort so a committed
+        // promotion never returns Err (which could trigger attention reopen).
+        if let Ok(refreshed_goal) = repo.get_goal(goal_id).await {
+            let mut candidates = repo
+                .list_candidates_for_goal(goal_id)
+                .await
+                .unwrap_or_default();
+            candidates.sort_by_key(|c| (c.generation, c.created_at));
+            let meta = repo
+                .list_meta_upgrades_for_goal(goal_id)
+                .await
+                .unwrap_or_default();
+            let branch_note = promoted
+                .promoted_branch
+                .as_deref()
+                .map(|b| format!(" on branch `{b}`"))
+                .unwrap_or_default();
+            let sha_note = promoted
+                .promoted_commit_sha
+                .as_deref()
+                .map(|s| format!(" (`{s}`)"))
+                .unwrap_or_default();
+            let holdout_note = promoted
+                .holdout_score
+                .map(|h| format!(", holdout={h:.4}"))
+                .unwrap_or_default();
+            let _ = self
+                .sync_rsi_wiki_page(
+                    &refreshed_goal,
+                    &candidates,
+                    &meta,
+                    Some(&format!(
+                        "Human promoted verified winner `{}`{} ({}={}{holdout_note}){branch_note}.",
+                        promoted.id,
+                        sha_note,
+                        refreshed_goal.metric_name,
+                        promoted
+                            .metric_score
+                            .map(|s| format!("{s:.4}"))
+                            .unwrap_or_else(|| "none".into())
+                    )),
+                )
+                .await;
+            if let Ok(mission) = self
+                .mission_repo
+                .get_mission(&refreshed_goal.mission_id)
+                .await
+            {
+                if let Ok(val) = serde_json::to_value(&mission) {
+                    self.broadcast_ws(WsServerEvent::MissionUpdated { mission: val });
+                }
+            }
         }
         Ok(promoted)
     }
@@ -3348,8 +3390,8 @@ impl OrchestratorEngine {
                 other => EngineError::Mission(other),
             })?
         } else {
-            // P1 #1: Atomically acquire the apply lease BEFORE running external side-effects.
-            let claimed = repo
+            // P1 #1: Atomically acquire the TTL-bounded owner-fenced apply lease BEFORE running external side-effects.
+            let (claimed, claim_token) = repo
                 .claim_meta_upgrade_for_apply(upgrade_id, goal_id, &allowed_from, now)
                 .await
                 .map_err(|err| match err {
@@ -3392,62 +3434,73 @@ impl OrchestratorEngine {
                         Ok((RsiMetaUpgradeStatus::Promoted, payload))
                     }
                     RsiMetaUpgradeKind::SkillUpdate | RsiMetaUpgradeKind::PlaybookUpdate => {
-                        let kind = if claimed.upgrade_kind == RsiMetaUpgradeKind::SkillUpdate {
-                            LearningCandidateKind::SkillScript
-                        } else {
-                            LearningCandidateKind::PlaybookUpdate
-                        };
-                        let risk = if claimed.upgrade_kind == RsiMetaUpgradeKind::SkillUpdate {
-                            RiskLevel::High
-                        } else {
-                            RiskLevel::Medium
-                        };
-                        let pipeline = LearningPipeline::new(
-                            self.knowledge_repo.clone(),
-                            None,
-                            self.redaction().clone(),
-                        );
-                        let body_md = format!(
-                            "### RSI Meta-Loop Proposal (Gen {})\n\n{}\n\nTarget: `{}`\nGoal: `{}` (`{}`)",
-                            claimed.generation,
-                            claimed.summary,
-                            claimed.target_ref,
-                            goal.id,
-                            goal.metric_name
-                        );
-                        let outcome = pipeline
-                            .propose_candidate(LearningCandidateInput {
-                                learning_event_id: None,
-                                candidate_kind: kind,
-                                scope_kind: ScopeLevel::Repository,
-                                scope_id: goal.repo_path.clone(),
-                                title: format!(
-                                    "RSI {}: {}",
-                                    claimed.upgrade_kind.as_str(),
-                                    goal.metric_name
-                                ),
-                                proposed_body_md: body_md,
-                                rationale: format!(
-                                    "Generated by RSI meta-loop for mission {} goal {} generation {}.",
-                                    goal.mission_id, goal.id, claimed.generation
-                                ),
-                                confidence: 0.75,
-                                risk_level: risk,
-                                target_directive_id: None,
-                            })
-                            .await
-                            .map_err(|e| {
-                                EngineError::InvalidState(
-                                    self.redaction().redact_text(&e.to_string()),
-                                )
-                            })?;
-                        if let Some(obj) = payload.as_object_mut() {
-                            obj.insert("learning_candidate_id".into(), json!(outcome.candidate_id));
-                            obj.insert(
-                                "learning_policy_decision".into(),
-                                json!(outcome.policy_decision.as_str()),
+                        let already_proposed = payload
+                            .get("learning_candidate_id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty());
+                        if !already_proposed {
+                            let kind = if claimed.upgrade_kind == RsiMetaUpgradeKind::SkillUpdate {
+                                LearningCandidateKind::SkillScript
+                            } else {
+                                LearningCandidateKind::PlaybookUpdate
+                            };
+                            let risk = if claimed.upgrade_kind == RsiMetaUpgradeKind::SkillUpdate {
+                                RiskLevel::High
+                            } else {
+                                RiskLevel::Medium
+                            };
+                            let pipeline = LearningPipeline::new(
+                                self.knowledge_repo.clone(),
+                                None,
+                                self.redaction().clone(),
                             );
-                            obj.insert("learning_status".into(), json!(outcome.status));
+                            let body_md = format!(
+                                "### RSI Meta-Loop Proposal (Gen {})\n\n{}\n\nTarget: `{}`\nGoal: `{}` (`{}`)",
+                                claimed.generation,
+                                claimed.summary,
+                                claimed.target_ref,
+                                goal.id,
+                                goal.metric_name
+                            );
+                            let outcome = pipeline
+                                .propose_candidate(LearningCandidateInput {
+                                    learning_event_id: None,
+                                    candidate_kind: kind,
+                                    scope_kind: ScopeLevel::Repository,
+                                    scope_id: goal.repo_path.clone(),
+                                    title: format!(
+                                        "RSI {}: {}",
+                                        claimed.upgrade_kind.as_str(),
+                                        goal.metric_name
+                                    ),
+                                    proposed_body_md: body_md,
+                                    rationale: format!(
+                                        "Generated by RSI meta-loop for mission {} goal {} generation {}.",
+                                        goal.mission_id, goal.id, claimed.generation
+                                    ),
+                                    confidence: 0.75,
+                                    risk_level: risk,
+                                    target_directive_id: None,
+                                })
+                                .await
+                                .map_err(|e| {
+                                    EngineError::InvalidState(
+                                        self.redaction().redact_text(&e.to_string()),
+                                    )
+                                })?;
+                            if let Some(obj) = payload.as_object_mut() {
+                                obj.insert(
+                                    "learning_candidate_id".into(),
+                                    json!(outcome.candidate_id),
+                                );
+                                obj.insert(
+                                    "learning_policy_decision".into(),
+                                    json!(outcome.policy_decision.as_str()),
+                                );
+                                obj.insert("learning_status".into(), json!(outcome.status));
+                            }
+                        }
+                        if let Some(obj) = payload.as_object_mut() {
                             obj.insert("approved_by_human".into(), json!(approved_by_human));
                         }
                         let next_status = if approved_by_human {
@@ -3503,6 +3556,7 @@ impl OrchestratorEngine {
                     repo.complete_claimed_meta_upgrade(
                         upgrade_id,
                         goal_id,
+                        &claim_token,
                         next_status,
                         &safe_payload,
                         Utc::now(),
@@ -3515,21 +3569,23 @@ impl OrchestratorEngine {
                 }
                 Err(err) => {
                     let _ = repo
-                        .release_meta_upgrade_claim(upgrade_id, goal_id, Utc::now())
+                        .release_meta_upgrade_claim(upgrade_id, goal_id, &claim_token, Utc::now())
                         .await;
                     return Err(err);
                 }
             }
         };
-        let refreshed_goal = repo.get_goal(goal_id).await?;
-        if let Ok(mission) = self
-            .mission_repo
-            .get_mission(&refreshed_goal.mission_id)
-            .await
-        {
-            self.broadcast_ws(WsServerEvent::MissionUpdated {
-                mission: serde_json::to_value(&mission)?,
-            });
+        // Post-commit reload & WS broadcast are best-effort so a committed upgrade never returns Err.
+        if let Ok(refreshed_goal) = repo.get_goal(goal_id).await {
+            if let Ok(mission) = self
+                .mission_repo
+                .get_mission(&refreshed_goal.mission_id)
+                .await
+            {
+                if let Ok(val) = serde_json::to_value(&mission) {
+                    self.broadcast_ws(WsServerEvent::MissionUpdated { mission: val });
+                }
+            }
         }
         Ok(transitioned)
     }
@@ -3698,14 +3754,27 @@ impl OrchestratorEngine {
                         let open_in_current = existing
                             .iter()
                             .any(|c| c.generation == goal.current_generation && c.status.is_open());
+                        let mut step_warning: Option<String> = None;
                         let step = if open_in_current {
                             None
                         } else {
-                            Some(self.step_rsi_goal(&goal.id).await?)
+                            match self.step_rsi_goal(&goal.id).await {
+                                Ok(s) => Some(s),
+                                Err(err) => {
+                                    let safe = self.redaction().redact_text(&err.to_string());
+                                    tracing::warn!(
+                                        goal_id = %goal.id,
+                                        error = %safe,
+                                        "resume_with_exploration committed but step failed"
+                                    );
+                                    step_warning = Some(safe);
+                                    None
+                                }
+                            }
                         };
                         let should_dispatch = match &step {
                             Some(s) => !s.plan.should_stop && !s.candidates.is_empty(),
-                            None => true,
+                            None => open_in_current,
                         };
                         let mut dispatch_warning: Option<String> = None;
                         let dispatched = if should_dispatch {
@@ -3725,19 +3794,20 @@ impl OrchestratorEngine {
                         } else {
                             Vec::new()
                         };
-                        let refreshed = repo.get_goal(&goal.id).await?;
+                        let refreshed = repo.get_goal(&goal.id).await.unwrap_or(goal);
                         if let Ok(mission) =
                             self.mission_repo.get_mission(&refreshed.mission_id).await
                         {
-                            self.broadcast_ws(WsServerEvent::MissionUpdated {
-                                mission: serde_json::to_value(&mission)?,
-                            });
+                            if let Ok(val) = serde_json::to_value(&mission) {
+                                self.broadcast_ws(WsServerEvent::MissionUpdated { mission: val });
+                            }
                         }
                         Ok(Some(json!({
                             "action": "resume_with_exploration",
                             "goal_id": goal_id,
                             "goal": refreshed,
                             "step": step,
+                            "step_warning": step_warning,
                             "dispatched": dispatched,
                             "dispatch_warning": dispatch_warning,
                         })))
