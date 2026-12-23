@@ -665,14 +665,20 @@ async fn rsi_p0_eval_dir_containment_and_branch_sha_pinning() {
         .evaluate_rsi_candidate(&goal.id, &cand.id, Some(foreign_wt.to_str().unwrap()), None, 0.0)
         .await
         .unwrap_err();
-    assert!(err_foreign.to_string().contains("different git repository"), "{err_foreign}");
+    assert!(
+        err_foreign.to_string().contains("not a registered git worktree"),
+        "{err_foreign}"
+    );
 
     // (b) `repo_root/sub` decoy subdirectory must be rejected.
     let err_sub = engine
         .evaluate_rsi_candidate(&goal.id, &cand.id, Some(decoy_sub.to_str().unwrap()), None, 0.0)
         .await
         .unwrap_err();
-    assert!(err_sub.to_string().contains("subdirectory"), "{err_sub}");
+    assert!(
+        err_sub.to_string().contains("not a registered git worktree"),
+        "{err_sub}"
+    );
 
     // (c) Mismatched `worktree_branch` and mismatched `commit_sha` must be rejected.
     let c_bad_branch = engine
@@ -731,6 +737,198 @@ async fn rsi_p0_eval_dir_containment_and_branch_sha_pinning() {
         .await
         .unwrap();
     assert_eq!(reloaded.status, RsiCandidateStatus::Pending);
+
+    // (d) Forged `.git` file pointing at `repo/.git` + unmodified evaluator copy must be rejected
+    //     because it is not registered in `git worktree list --porcelain -z`.
+    let fake_wt = tmp.path().join("fake_wt");
+    std::fs::create_dir_all(fake_wt.join("scripts")).unwrap();
+    std::fs::copy(repo.join("scripts/eval.sh"), fake_wt.join("scripts/eval.sh")).unwrap();
+    std::fs::write(
+        fake_wt.join(".git"),
+        format!("gitdir: {}\n", repo.join(".git").display()),
+    )
+    .unwrap();
+    let err_fake_wt = engine
+        .evaluate_rsi_candidate(&goal.id, &cand.id, Some(fake_wt.to_str().unwrap()), None, 0.0)
+        .await
+        .unwrap_err();
+    assert!(
+        err_fake_wt.to_string().contains("not a registered git worktree"),
+        "{err_fake_wt}"
+    );
+
+    // (e) Ancestor directory strictly above a monorepo subdirectory goal must be rejected.
+    let monorepo = tmp.path().join("monorepo");
+    let subpkg = monorepo.join("packages/app");
+    std::fs::create_dir_all(subpkg.join("scripts")).unwrap();
+    std::fs::write(subpkg.join("scripts/eval.sh"), "#!/bin/sh\necho OPENSUI_METRIC=50\n").unwrap();
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["config", "user.name", "OpenSUI Test"],
+        vec!["config", "user.email", "test@opensui.local"],
+        vec!["add", "."],
+        vec!["commit", "-m", "init monorepo"],
+    ] {
+        assert!(std::process::Command::new("git")
+            .current_dir(&monorepo)
+            .args(&args)
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+    let g_sub = engine
+        .create_rsi_goal(CreateRsiGoalParams {
+            repo_path: subpkg.to_string_lossy().to_string(),
+            title: Some("Monorepo Subpkg".into()),
+            objective_md: "Block parent escape".into(),
+            metric_name: "score".into(),
+            metric_direction: MetricDirection::Maximize,
+            target_score: Some(200.0),
+            evaluator_command: "sh scripts/eval.sh".into(),
+            evaluator_paths: vec!["scripts/eval.sh".into()],
+            frozen_tcb_paths: vec![],
+            hard_invariants: vec![],
+            max_generations: 5,
+            parallel_candidates: 1,
+            plateau_patience: 3,
+            max_budget_usd: 10.0,
+            meta_loop_interval: 3,
+        })
+        .await
+        .unwrap();
+    let c_sub = engine
+        .register_rsi_candidate(
+            &g_sub.id,
+            RegisterRsiCandidateParams {
+                candidate_id: None,
+                generation: Some(1),
+                parent_candidate_id: None,
+                strategy: RsiCandidateStrategy::Exploit,
+                hypothesis: "try monorepo root".into(),
+                provider: None,
+                model: None,
+                delegated_task_id: None,
+                worktree_branch: None,
+                commit_sha: None,
+                diff_checkpoint_ref: None,
+            },
+        )
+        .await
+        .unwrap();
+    let err_parent = engine
+        .evaluate_rsi_candidate(&g_sub.id, &c_sub.id, Some(monorepo.to_str().unwrap()), None, 0.0)
+        .await
+        .unwrap_err();
+    assert!(err_parent.to_string().contains("ancestor"), "{err_parent}");
+}
+
+#[tokio::test]
+async fn rsi_p1_insert_candidate_atomic_repo_boundary_guards() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let engine = setup_engine(tmp.path(), "unused").await;
+    let rsi_repo = opensui_missions::RsiRepository::from_database(engine.db());
+
+    let goal = engine
+        .create_rsi_goal(CreateRsiGoalParams {
+            repo_path: repo.to_string_lossy().to_string(),
+            title: Some("Repo Boundary".into()),
+            objective_md: "Enforce invariants inside BEGIN IMMEDIATE".into(),
+            metric_name: "score".into(),
+            metric_direction: MetricDirection::Maximize,
+            target_score: Some(200.0),
+            evaluator_command: "sh scripts/eval.sh".into(),
+            evaluator_paths: vec!["scripts/eval.sh".into()],
+            frozen_tcb_paths: vec![],
+            hard_invariants: vec![],
+            max_generations: 5,
+            parallel_candidates: 1,
+            plateau_patience: 3,
+            max_budget_usd: 10.0,
+            meta_loop_interval: 3,
+        })
+        .await
+        .unwrap();
+
+    // Future generation jump (> current_generation + 1) rejected directly at repo boundary.
+    let jump_err = rsi_repo
+        .insert_candidate(
+            &opensui_missions::RecordRsiCandidateInput {
+                id: "rsc_jump".into(),
+                goal_id: goal.id.clone(),
+                generation: 99,
+                parent_candidate_id: None,
+                strategy: RsiCandidateStrategy::Exploit,
+                hypothesis: "future jump".into(),
+                provider: None,
+                model: None,
+                delegated_task_id: None,
+                worktree_branch: None,
+                commit_sha: None,
+                diff_checkpoint_ref: None,
+            },
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap_err();
+    assert!(jump_err.to_string().contains("future generation"), "{jump_err}");
+
+    // Step to gen 1, evaluate its slot so gen 1 is closed.
+    let step = engine.step_rsi_goal(&goal.id).await.unwrap();
+    let slot_id = step.candidates[0].id.clone();
+    engine
+        .evaluate_rsi_candidate(&goal.id, &slot_id, None, None, 0.1)
+        .await
+        .unwrap();
+
+    // Closed generation insert rejected directly at repo boundary.
+    let closed_err = rsi_repo
+        .insert_candidate(
+            &opensui_missions::RecordRsiCandidateInput {
+                id: "rsc_closed".into(),
+                goal_id: goal.id.clone(),
+                generation: 1,
+                parent_candidate_id: None,
+                strategy: RsiCandidateStrategy::Exploit,
+                hypothesis: "reopen closed gen".into(),
+                provider: None,
+                model: None,
+                delegated_task_id: None,
+                worktree_branch: None,
+                commit_sha: None,
+                diff_checkpoint_ref: None,
+            },
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap_err();
+    assert!(closed_err.to_string().contains("already closed"), "{closed_err}");
+
+    // Non-ACTIVE goal insert rejected directly at repo boundary.
+    engine.set_rsi_goal_paused(&goal.id, true).await.unwrap();
+    let paused_err = rsi_repo
+        .insert_candidate(
+            &opensui_missions::RecordRsiCandidateInput {
+                id: "rsc_paused".into(),
+                goal_id: goal.id.clone(),
+                generation: 2,
+                parent_candidate_id: None,
+                strategy: RsiCandidateStrategy::Exploit,
+                hypothesis: "insert while paused".into(),
+                provider: None,
+                model: None,
+                delegated_task_id: None,
+                worktree_branch: None,
+                commit_sha: None,
+                diff_checkpoint_ref: None,
+            },
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap_err();
+    assert!(paused_err.to_string().contains("PAUSED"), "{paused_err}");
 }
 
 #[tokio::test]

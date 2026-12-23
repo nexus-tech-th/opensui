@@ -1249,6 +1249,28 @@ impl RsiRepository {
         self.get_goal(goal_id).await
     }
 
+    /// Compare-and-swap transition from `ACTIVE` to `next`. Returns `Ok(None)` when the goal
+    /// was concurrently paused or transitioned so callers never overwrite a concurrent pause.
+    pub async fn update_goal_status_if_active(
+        &self,
+        goal_id: &str,
+        next: RsiGoalStatus,
+        now: DateTime<Utc>,
+    ) -> MissionResult<Option<RsiGoal>> {
+        let res = sqlx::query(
+            "UPDATE rsi_goals SET status = ?, updated_at = ? WHERE id = ? AND status = 'ACTIVE'",
+        )
+        .bind(next.as_str())
+        .bind(now.to_rfc3339())
+        .bind(goal_id)
+        .execute(&self.pool)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Ok(None);
+        }
+        Ok(Some(self.get_goal(goal_id).await?))
+    }
+
     pub async fn insert_candidate(
         &self,
         input: &RecordRsiCandidateInput,
@@ -1259,41 +1281,116 @@ impl RsiRepository {
                 "candidate cannot be its own parent".into(),
             ));
         }
-        if let Some(parent_id) = input.parent_candidate_id.as_deref() {
-            let parent = self.get_candidate(parent_id).await?;
-            if parent.goal_id != input.goal_id {
-                return Err(MissionError::Validation(
-                    "parent_candidate_id does not belong to this RSI goal".into(),
-                ));
+        let now_s = now.to_rfc3339();
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        let tx_res: MissionResult<()> = async {
+            let goal_row = sqlx::query("SELECT * FROM rsi_goals WHERE id = ?")
+                .bind(&input.goal_id)
+                .fetch_optional(&mut *conn)
+                .await?
+                .ok_or_else(|| MissionError::NotFound(format!("rsi goal {}", input.goal_id)))?;
+            let goal = decode_goal(&goal_row)?;
+            if goal.status != RsiGoalStatus::Active {
+                return Err(MissionError::InvalidTransition(format!(
+                    "rsi goal {} is {} and cannot register candidates",
+                    goal.id, goal.status
+                )));
+            }
+            if input.generation < goal.current_generation {
+                return Err(MissionError::InvalidTransition(format!(
+                    "cannot register a new candidate for older generation {} (current generation is {})",
+                    input.generation, goal.current_generation
+                )));
+            }
+            let max_allowed_gen = goal.current_generation.saturating_add(1);
+            if input.generation > max_allowed_gen {
+                return Err(MissionError::Validation(format!(
+                    "cannot register a candidate for future generation {} (max allowed is {})",
+                    input.generation, max_allowed_gen
+                )));
+            }
+            if input.generation == goal.current_generation {
+                let gen_total: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM rsi_candidates WHERE goal_id = ? AND generation = ?",
+                )
+                .bind(&goal.id)
+                .bind(i64::from(input.generation))
+                .fetch_one(&mut *conn)
+                .await?;
+                let gen_open: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM rsi_candidates WHERE goal_id = ? AND generation = ? AND status IN ('PENDING','RUNNING','EVALUATING')",
+                )
+                .bind(&goal.id)
+                .bind(i64::from(input.generation))
+                .fetch_one(&mut *conn)
+                .await?;
+                if gen_total > 0 && gen_open == 0 {
+                    return Err(MissionError::InvalidTransition(format!(
+                        "generation {} is already closed; advance to generation {} first",
+                        input.generation,
+                        input.generation.saturating_add(1)
+                    )));
+                }
+            }
+            if let Some(parent_id) = input.parent_candidate_id.as_deref() {
+                let parent_goal: Option<String> =
+                    sqlx::query_scalar("SELECT goal_id FROM rsi_candidates WHERE id = ?")
+                        .bind(parent_id)
+                        .fetch_optional(&mut *conn)
+                        .await?;
+                match parent_goal {
+                    Some(gid) if gid == input.goal_id => {}
+                    Some(_) => {
+                        return Err(MissionError::Validation(
+                            "parent_candidate_id does not belong to this RSI goal".into(),
+                        ));
+                    }
+                    None => {
+                        return Err(MissionError::NotFound(format!(
+                            "parent candidate {parent_id}"
+                        )));
+                    }
+                }
+            }
+            sqlx::query(
+                r#"INSERT INTO rsi_candidates (
+                    id, goal_id, generation, parent_candidate_id, strategy,
+                    hypothesis, provider, model, delegated_task_id,
+                    worktree_branch, commit_sha, diff_checkpoint_ref,
+                    metric_score, invariants_passed, tcb_intact, tcb_violation_detail,
+                    verifier_evidence_json, status, lesson_md, cost_usd,
+                    created_at, completed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 1, NULL, NULL, 'PENDING', NULL, 0.0, ?, NULL)"#,
+            )
+            .bind(&input.id)
+            .bind(&input.goal_id)
+            .bind(i64::from(input.generation))
+            .bind(&input.parent_candidate_id)
+            .bind(input.strategy.as_str())
+            .bind(&input.hypothesis)
+            .bind(&input.provider)
+            .bind(&input.model)
+            .bind(&input.delegated_task_id)
+            .bind(&input.worktree_branch)
+            .bind(&input.commit_sha)
+            .bind(&input.diff_checkpoint_ref)
+            .bind(&now_s)
+            .execute(&mut *conn)
+            .await?;
+            Ok(())
+        }
+        .await;
+        match tx_res {
+            Ok(()) => {
+                sqlx::query("COMMIT").execute(&mut *conn).await?;
+            }
+            Err(err) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                return Err(err);
             }
         }
-        let now_s = now.to_rfc3339();
-        sqlx::query(
-            r#"INSERT INTO rsi_candidates (
-                id, goal_id, generation, parent_candidate_id, strategy,
-                hypothesis, provider, model, delegated_task_id,
-                worktree_branch, commit_sha, diff_checkpoint_ref,
-                metric_score, invariants_passed, tcb_intact, tcb_violation_detail,
-                verifier_evidence_json, status, lesson_md, cost_usd,
-                created_at, completed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 1, NULL, NULL, 'PENDING', NULL, 0.0, ?, NULL)"#,
-        )
-        .bind(&input.id)
-        .bind(&input.goal_id)
-        .bind(i64::from(input.generation))
-        .bind(&input.parent_candidate_id)
-        .bind(input.strategy.as_str())
-        .bind(&input.hypothesis)
-        .bind(&input.provider)
-        .bind(&input.model)
-        .bind(&input.delegated_task_id)
-        .bind(&input.worktree_branch)
-        .bind(&input.commit_sha)
-        .bind(&input.diff_checkpoint_ref)
-        .bind(&now_s)
-        .execute(&self.pool)
-        .await?;
-
+        drop(conn);
         self.get_candidate(&input.id).await
     }
 
@@ -1338,6 +1435,21 @@ impl RsiRepository {
             )));
         }
         self.get_candidate(candidate_id).await
+    }
+
+    pub async fn reset_evaluating_candidate_to_running(
+        &self,
+        candidate_id: &str,
+        goal_id: &str,
+    ) -> MissionResult<()> {
+        sqlx::query(
+            "UPDATE rsi_candidates SET status = 'RUNNING' WHERE id = ? AND goal_id = ? AND status = 'EVALUATING'",
+        )
+        .bind(candidate_id)
+        .bind(goal_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// Best-effort terminal cleanup when evaluation fails unexpectedly after entering EVALUATING,
@@ -1748,33 +1860,6 @@ impl RsiRepository {
                 Err(err)
             }
         }
-    }
-
-    pub async fn insert_meta_upgrade(&self, upgrade: &RsiMetaUpgrade) -> MissionResult<()> {
-        let payload_json = serde_json::to_string(&upgrade.payload)?;
-        sqlx::query(
-            r#"INSERT INTO rsi_meta_upgrades (
-                id, goal_id, generation, upgrade_kind, target_ref,
-                summary, payload_json, holdout_baseline_score, holdout_candidate_score,
-                status, attention_item_id, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
-        )
-        .bind(&upgrade.id)
-        .bind(&upgrade.goal_id)
-        .bind(i64::from(upgrade.generation))
-        .bind(upgrade.upgrade_kind.as_str())
-        .bind(&upgrade.target_ref)
-        .bind(&upgrade.summary)
-        .bind(&payload_json)
-        .bind(upgrade.holdout_baseline_score)
-        .bind(upgrade.holdout_candidate_score)
-        .bind(upgrade.status.as_str())
-        .bind(&upgrade.attention_item_id)
-        .bind(upgrade.created_at.to_rfc3339())
-        .bind(upgrade.updated_at.to_rfc3339())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
     }
 
     pub async fn list_meta_upgrades_for_goal(

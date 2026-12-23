@@ -79,7 +79,51 @@ async fn rsi_http_endpoints_end_to_end_and_security_codes() {
     std::fs::write(dist.join("index.html"), "<!doctype html>").unwrap();
     let router = build_router_with_web_dist(Arc::clone(&engine), Some(dist));
 
-    // Create goal (201).
+    // (a) Reject goal creation when raw registered secret appears in evaluator_command or hard_invariants (400),
+    //     and verify nothing was persisted to SQLite.
+    let (status, body) = req(
+        &router,
+        Method::POST,
+        "/api/rsi/goals",
+        Some(json!({
+            "repo_path": repo_path,
+            "title": "Secret Command",
+            "objective_md": "Should fail closed",
+            "metric_name": "throughput",
+            "metric_direction": "MAXIMIZE",
+            "evaluator_command": format!("OPENSUI_TOKEN={secret} sh scripts/eval.sh"),
+            "evaluator_paths": ["scripts/eval.sh"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(!body.contains(secret));
+    let persisted_after_reject: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM rsi_goals")
+        .fetch_one(engine.db().pool())
+        .await
+        .unwrap();
+    assert_eq!(persisted_after_reject, 0);
+
+    let (status, body) = req(
+        &router,
+        Method::POST,
+        "/api/rsi/goals",
+        Some(json!({
+            "repo_path": repo_path,
+            "title": "Secret Invariant",
+            "objective_md": "Should fail closed",
+            "metric_name": "throughput",
+            "metric_direction": "MAXIMIZE",
+            "evaluator_command": "sh scripts/eval.sh",
+            "evaluator_paths": ["scripts/eval.sh"],
+            "hard_invariants": [format!("TOKEN={secret} true")]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(!body.contains(secret));
+
+    // (b) Create legit goal (201) with secret only in title/objective_md — redacted in DB and HTTP.
     let (status, body) = req(
         &router,
         Method::POST,
@@ -91,7 +135,7 @@ async fn rsi_http_endpoints_end_to_end_and_security_codes() {
             "metric_name": "throughput",
             "metric_direction": "MAXIMIZE",
             "target_score": 100.0,
-            "evaluator_command": format!("OPENSUI_TOKEN={secret} sh scripts/eval.sh"),
+            "evaluator_command": "sh scripts/eval.sh",
             "evaluator_paths": ["scripts/eval.sh"],
             "parallel_candidates": 2,
             "max_generations": 5,
@@ -105,6 +149,12 @@ async fn rsi_http_endpoints_end_to_end_and_security_codes() {
     assert!(!body.contains(secret));
     let goal: Value = serde_json::from_str(&body).unwrap();
     let goal_id = goal["id"].as_str().unwrap().to_string();
+    let stored_obj: String = sqlx::query_scalar("SELECT objective_md FROM rsi_goals WHERE id = ?")
+        .bind(&goal_id)
+        .fetch_one(engine.db().pool())
+        .await
+        .unwrap();
+    assert!(!stored_obj.contains(secret));
 
     // List and get goal — verify secret in evaluator_command is redacted.
     let (status, body) = req(&router, Method::GET, "/api/rsi/goals", None).await;

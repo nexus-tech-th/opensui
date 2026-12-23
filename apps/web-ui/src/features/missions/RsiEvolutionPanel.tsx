@@ -717,6 +717,7 @@ export function RsiEvolutionPanel() {
       setArchive(snap);
     } catch (err) {
       if (!mountedRef.current || seq !== requestSeqRef.current) return;
+      setArchive(null);
       setError(err instanceof Error ? err.message : 'Unable to load RSI goal archive');
     }
   }, []);
@@ -759,7 +760,9 @@ export function RsiEvolutionPanel() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isLive]);
 
-  const activeArchive = isLive ? archive : DEMO_ARCHIVE;
+  const activeArchive = isLive
+    ? (archive?.goal.id === selectedGoalId ? archive : null)
+    : DEMO_ARCHIVE;
   const activeGoal = activeArchive?.goal ?? null;
   const candidates = activeArchive?.candidates ?? [];
   const metaUpgrades = activeArchive?.meta_upgrades ?? [];
@@ -799,6 +802,7 @@ export function RsiEvolutionPanel() {
               onChange={(e) => {
                 const id = e.target.value;
                 setSelectedGoalId(id);
+                setArchive(null);
                 setError(null);
                 if (isLive && id) void loadArchive(id);
               }}

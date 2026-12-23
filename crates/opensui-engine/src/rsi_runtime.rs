@@ -24,6 +24,8 @@ use crate::orchestrator::OrchestratorEngine;
 
 const MAX_CAPTURED_OUTPUT_BYTES: usize = 64 * 1024;
 const DEFAULT_EVAL_TIMEOUT_SECS: u64 = 120;
+/// Git's well-known empty tree object SHA, used as the pinned base when a repo has 0 commits yet.
+const EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const FORGED_EVAL_FIELDS: &[&str] = &[
     "metric_score",
     "invariants_passed",
@@ -233,6 +235,23 @@ async fn git_show_toplevel(dir: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(trimmed).ok()
 }
 
+async fn git_registered_worktrees(repo_root: &Path) -> Result<Vec<PathBuf>, String> {
+    let bytes = git_output_bytes_strict(repo_root, &["worktree", "list", "--porcelain", "-z"]).await?;
+    let mut worktrees = Vec::new();
+    for entry in bytes.split(|b| *b == 0) {
+        if let Some(raw_path) = entry.strip_prefix(b"worktree ") {
+            let s = String::from_utf8_lossy(raw_path);
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                if let Ok(canon) = std::fs::canonicalize(trimmed) {
+                    worktrees.push(canon);
+                }
+            }
+        }
+    }
+    Ok(worktrees)
+}
+
 async fn authorize_eval_dir(
     repo_root: &Path,
     override_dir: Option<&str>,
@@ -262,13 +281,30 @@ async fn authorize_eval_dir(
             if canonical == repo_root {
                 canonical
             } else {
+                // Disallow evaluating a parent directory strictly above repo_root (monorepo escape).
+                if repo_root.starts_with(&canonical) {
+                    return Err(EngineError::PermissionDenied(
+                        "worktree_path may not be an ancestor directory of repo_path".into(),
+                    ));
+                }
                 let Some(repo_common_dir) = repo_common.as_ref() else {
                     return Err(EngineError::PermissionDenied(
                         "non-git RSI goals only permit evaluating the canonical repo_path".into(),
                     ));
                 };
-                // Must be the root of a real git worktree belonging to `repo_root`
-                // (never a subdirectory like `repo_root/sub` and never another repo's worktree).
+                // Must be an exact registered worktree reported by `git worktree list --porcelain -z`
+                // (blocks forged `.git` files containing `gitdir: <repo_root>/.git`!).
+                let registered = git_registered_worktrees(repo_root).await.map_err(|e| {
+                    EngineError::PermissionDenied(format!(
+                        "failed to enumerate registered git worktrees: {e}"
+                    ))
+                })?;
+                if !registered.contains(&canonical) {
+                    return Err(EngineError::PermissionDenied(
+                        "worktree_path is not a registered git worktree of repo_path".into(),
+                    ));
+                }
+                // Defense in depth: also verify --show-toplevel and --git-common-dir.
                 let Some(toplevel) = git_show_toplevel(&canonical).await else {
                     return Err(EngineError::PermissionDenied(
                         "worktree_path is not a valid git worktree".into(),
@@ -484,22 +520,31 @@ async fn collect_git_changed_files(
     // 2. Compare HEAD against the immutable pinned base_commit_sha (catches committed TCB edits
     //    both inside isolated worktrees AND directly on repo_root!).
     if let Some(base_sha) = base_commit_sha.map(str::trim).filter(|s| !s.is_empty()) {
-        let diff_bytes = git_output_bytes_strict(
-            eval_dir,
-            &[
-                "-c",
-                "core.quotePath=false",
-                "diff",
-                "--no-renames",
-                "--name-only",
-                "-z",
-                base_sha,
-                "HEAD",
-            ],
-        )
-        .await?;
-        for p in parse_nul_paths(&diff_bytes) {
-            files.insert(p);
+        // On an unborn repo (0 commits, base_sha == EMPTY_TREE_SHA), skip `diff base HEAD` only
+        // while HEAD still does not exist; once an initial commit lands, diffing against
+        // EMPTY_TREE_SHA catches every file introduced in that commit as well.
+        let head_exists = base_sha != EMPTY_TREE_SHA
+            || git_output_strict(eval_dir, &["rev-parse", "--verify", "HEAD"])
+                .await
+                .is_ok();
+        if head_exists {
+            let diff_bytes = git_output_bytes_strict(
+                eval_dir,
+                &[
+                    "-c",
+                    "core.quotePath=false",
+                    "diff",
+                    "--no-renames",
+                    "--name-only",
+                    "-z",
+                    base_sha,
+                    "HEAD",
+                ],
+            )
+            .await?;
+            for p in parse_nul_paths(&diff_bytes) {
+                files.insert(p);
+            }
         }
     }
     Ok(files.into_iter().collect())
@@ -762,17 +807,35 @@ impl OrchestratorEngine {
             ));
         }
 
+        // Fail closed: never persist raw registered secrets in evaluator_command or hard_invariants.
+        if self.redaction().redact_text(evaluator_command) != evaluator_command {
+            return Err(EngineError::InvalidState(
+                "evaluator_command must not contain raw secrets; reference secrets via vault/environment instead".into(),
+            ));
+        }
+        for inv in &params.hard_invariants {
+            let trimmed_inv = inv.trim();
+            if !trimmed_inv.is_empty() && self.redaction().redact_text(trimmed_inv) != trimmed_inv {
+                return Err(EngineError::InvalidState(
+                    "hard_invariants must not contain raw secrets; reference secrets via vault/environment instead".into(),
+                ));
+            }
+        }
+
         // Fail closed if any evaluator path or frozen_tcb_paths entry is invalid or escaping.
         let evaluator_hashes =
             compute_pinned_hashes(&repo_root, &params.evaluator_paths).map_err(EngineError::Mission)?;
         let evaluator_paths: Vec<String> = evaluator_hashes.keys().cloned().collect();
         let frozen_tcb_paths =
             validate_tcb_prefixes(&params.frozen_tcb_paths).map_err(EngineError::Mission)?;
-        let base_commit_sha = git_output_strict(&repo_root, &["rev-parse", "HEAD"])
-            .await
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let base_commit_sha = if git_common_dir(&repo_root).await.is_some() {
+            match git_output_strict(&repo_root, &["rev-parse", "HEAD"]).await {
+                Ok(sha) if !sha.trim().is_empty() => Some(sha.trim().to_string()),
+                _ => Some(EMPTY_TREE_SHA.to_string()),
+            }
+        } else {
+            None
+        };
 
         let max_generations = params.max_generations.clamp(1, 1000);
         let parallel_candidates = params.parallel_candidates.clamp(1, 16);
@@ -930,12 +993,18 @@ impl OrchestratorEngine {
                 .and_then(|s| RsiGoalStatus::parse(s).ok());
             if goal.status == RsiGoalStatus::Active {
                 if let Some(target_status) = stop_status {
-                    updated_goal = repo
-                        .update_goal_status(goal_id, target_status, Utc::now())
-                        .await?;
-                    attention_item = self
-                        .maybe_emit_goal_stop_attention(&updated_goal, target_status)
-                        .await?;
+                    if let Some(transitioned_goal) = repo
+                        .update_goal_status_if_active(goal_id, target_status, Utc::now())
+                        .await?
+                    {
+                        updated_goal = transitioned_goal;
+                        attention_item = self
+                            .maybe_emit_goal_stop_attention(&updated_goal, target_status)
+                            .await?;
+                    } else {
+                        // Another caller concurrently paused or transitioned this goal; never overwrite it.
+                        updated_goal = repo.get_goal(goal_id).await?;
+                    }
                 }
             }
             return Ok(RsiStepResponse {
@@ -1172,7 +1241,11 @@ impl OrchestratorEngine {
                 },
                 Utc::now(),
             )
-            .await?;
+            .await
+            .map_err(|err| match err {
+                MissionError::InvalidTransition(msg) => EngineError::Conflict(msg),
+                other => EngineError::Mission(other),
+            })?;
         Ok(candidate)
     }
 
@@ -1244,10 +1317,22 @@ impl OrchestratorEngine {
         match inner_res {
             Ok(resp) => Ok(resp),
             Err(err) => {
-                let safe_err = self.redaction().redact_text(&err.to_string());
-                let _ = repo
-                    .fail_evaluating_candidate(candidate_id, goal_id, &safe_err, Utc::now())
-                    .await;
+                // If the goal was paused or transitioned away from ACTIVE while the subprocess ran,
+                // reset the candidate back to RUNNING rather than permanently marking it FAILED.
+                let still_active = repo
+                    .get_goal(goal_id)
+                    .await
+                    .is_ok_and(|g| g.status == RsiGoalStatus::Active);
+                if !still_active {
+                    let _ = repo
+                        .reset_evaluating_candidate_to_running(candidate_id, goal_id)
+                        .await;
+                } else {
+                    let safe_err = self.redaction().redact_text(&err.to_string());
+                    let _ = repo
+                        .fail_evaluating_candidate(candidate_id, goal_id, &safe_err, Utc::now())
+                        .await;
+                }
                 Err(err)
             }
         }
