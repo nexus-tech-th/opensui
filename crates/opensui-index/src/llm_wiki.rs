@@ -16,6 +16,7 @@ const WIKI_DIR_REL: &str = ".opensui/wiki";
 const INDEX_FILENAME: &str = "index.md";
 const LOG_FILENAME: &str = "log.md";
 const MAX_PAGE_KEY_LEN: usize = 128;
+const MAX_SYNC_FILE_BYTES: u64 = 512 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -44,9 +45,9 @@ impl WikiLayer {
         match raw.trim().to_ascii_lowercase().as_str() {
             "code_map" | "codemap" => Ok(Self::CodeMap),
             "llm_compiled" | "llmcompiled" => Ok(Self::LlmCompiled),
-            other => Err(IndexError::InvalidInput(format!(
-                "invalid wiki layer '{other}'; expected CODE_MAP or LLM_COMPILED"
-            ))),
+            _ => Err(IndexError::InvalidInput(
+                "invalid wiki layer; expected CODE_MAP or LLM_COMPILED".to_string(),
+            )),
         }
     }
 }
@@ -98,9 +99,10 @@ impl WikiCategory {
             "entities" => Ok(Self::Entities),
             "experiments" => Ok(Self::Experiments),
             "custom" => Ok(Self::Custom),
-            other => Err(IndexError::InvalidInput(format!(
-                "invalid wiki category '{other}'; expected one of architecture, concepts, entities, experiments, custom"
-            ))),
+            _ => Err(IndexError::InvalidInput(
+                "invalid wiki category; expected one of architecture, concepts, entities, experiments, custom"
+                    .to_string(),
+            )),
         }
     }
 }
@@ -421,12 +423,6 @@ impl LlmWikiManager {
         let redacted_file = redaction.redact_text(&markdown_file);
         write_file_atomic(&wiki_root, &target_file, &redacted_file)?;
 
-        if let Some(prev_rel) = previous_md_path.as_deref() {
-            if prev_rel != rel_md_path {
-                remove_old_wiki_file_if_safe(&canonical_root, &wiki_root, prev_rel);
-            }
-        }
-
         let page_input = WikiPageInput {
             page_key: input.page_key.clone(),
             title: title.clone(),
@@ -441,7 +437,7 @@ impl LlmWikiManager {
         let meta = WikiPageMetaInput {
             wiki_layer: WikiLayer::LlmCompiled,
             category: input.category,
-            markdown_path: Some(rel_md_path),
+            markdown_path: Some(rel_md_path.clone()),
             tags,
             wikilinks,
             updated_by_thread_id: safe_thread_id.clone(),
@@ -451,6 +447,12 @@ impl LlmWikiManager {
         let page_id = repository
             .upsert_wiki_page_with_meta(repo_index_id, &page_input, &meta)
             .await?;
+
+        if let Some(prev_rel) = previous_md_path.as_deref() {
+            if prev_rel != rel_md_path {
+                remove_old_wiki_file_if_safe(&canonical_root, &wiki_root, prev_rel);
+            }
+        }
 
         let summary = redaction.redact_text(&format!(
             "upserted {} page '{}' ({})",
@@ -500,6 +502,7 @@ impl LlmWikiManager {
 
         let mut report = WikiSyncReport::default();
         let mut changed_keys = Vec::new();
+        let mut seen_keys = HashSet::new();
         for category in WikiCategory::ALL {
             let category_dir = wiki_root.join(category.as_str());
             if !category_dir.exists() && fs::symlink_metadata(&category_dir).is_err() {
@@ -536,22 +539,18 @@ impl LlmWikiManager {
                 let entry_path = entry.path();
                 let entry_meta = fs::symlink_metadata(&entry_path)?;
                 if entry_meta.file_type().is_symlink() {
-                    return Err(IndexError::InvalidInput(format!(
-                        "symlink escape rejected for wiki entry '{}/{}'",
-                        category.as_str(),
-                        name
-                    )));
+                    return Err(IndexError::InvalidInput(
+                        "symlink escape rejected for wiki entry under .opensui/wiki".to_string(),
+                    ));
                 }
                 if !entry_meta.file_type().is_file() || !name.ends_with(".md") {
                     continue;
                 }
                 let canonical_file = entry_path.canonicalize()?;
                 if !canonical_file.starts_with(&wiki_root) {
-                    return Err(IndexError::InvalidInput(format!(
-                        "wiki file escapes wiki root: '{}/{}'",
-                        category.as_str(),
-                        name
-                    )));
+                    return Err(IndexError::InvalidInput(
+                        "wiki file escapes wiki root".to_string(),
+                    ));
                 }
 
                 let stem = name.trim_end_matches(".md");
@@ -559,8 +558,18 @@ impl LlmWikiManager {
                     report.skipped_pages += 1;
                     continue;
                 }
-                let raw = fs::read_to_string(&canonical_file)?;
-                let (fm_opt, raw_body) = parse_frontmatter(&raw)?;
+                if entry_meta.len() > MAX_SYNC_FILE_BYTES {
+                    report.skipped_pages += 1;
+                    continue;
+                }
+                let Ok(raw) = fs::read_to_string(&canonical_file) else {
+                    report.skipped_pages += 1;
+                    continue;
+                };
+                let Ok((fm_opt, raw_body)) = parse_frontmatter(&raw) else {
+                    report.skipped_pages += 1;
+                    continue;
+                };
                 let (page_key, title, parsed_category, parsed_layer, purpose, tags, sources, source_head_sha, stale) =
                     if let Some(fm) = fm_opt {
                         let key = if fm.page_key.trim().is_empty() {
@@ -568,7 +577,7 @@ impl LlmWikiManager {
                         } else {
                             fm.page_key.trim().to_string()
                         };
-                        if validate_page_key(&key).is_err() {
+                        if validate_page_key(&key).is_err() || key != stem {
                             report.skipped_pages += 1;
                             continue;
                         }
@@ -626,6 +635,10 @@ impl LlmWikiManager {
                     continue;
                 }
                 if redaction.redact_text(&page_key) != page_key {
+                    report.skipped_pages += 1;
+                    continue;
+                }
+                if !seen_keys.insert(page_key.clone()) {
                     report.skipped_pages += 1;
                     continue;
                 }
@@ -1067,10 +1080,10 @@ impl LlmWikiManager {
         let filename = match special {
             "index" => INDEX_FILENAME,
             "log" => LOG_FILENAME,
-            other => {
-                return Err(IndexError::InvalidInput(format!(
-                    "invalid wiki special file '{other}'; expected 'index' or 'log'"
-                )))
+            _ => {
+                return Err(IndexError::InvalidInput(
+                    "invalid wiki special file; expected 'index' or 'log'".to_string(),
+                ))
             }
         };
         if let Some(wiki_root) = wiki_root_if_exists(&canonical_root)? {
@@ -1139,15 +1152,15 @@ pub fn validate_relative_repo_path(raw: &str) -> IndexResult<String> {
         ));
     }
     if trimmed.contains('\0') || trimmed.contains('\\') {
-        return Err(IndexError::InvalidInput(format!(
-            "invalid source file_path '{trimmed}': backslashes and null bytes are rejected"
-        )));
+        return Err(IndexError::InvalidInput(
+            "invalid source file_path: backslashes and null bytes are rejected".to_string(),
+        ));
     }
     let path = Path::new(trimmed);
     if path.is_absolute() {
-        return Err(IndexError::InvalidInput(format!(
-            "invalid source file_path '{trimmed}': absolute paths are rejected"
-        )));
+        return Err(IndexError::InvalidInput(
+            "invalid source file_path: absolute paths are rejected".to_string(),
+        ));
     }
     let mut parts = Vec::new();
     for component in path.components() {
@@ -1160,9 +1173,9 @@ pub fn validate_relative_repo_path(raw: &str) -> IndexResult<String> {
             }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(IndexError::InvalidInput(format!(
-                    "invalid source file_path '{trimmed}': path escape rejected"
-                )));
+                return Err(IndexError::InvalidInput(
+                    "invalid source file_path: path escape rejected".to_string(),
+                ));
             }
         }
     }
@@ -1477,9 +1490,8 @@ fn parse_frontmatter(raw: &str) -> IndexResult<(Option<WikiFrontmatter>, &str)> 
         return Ok((None, raw));
     };
     let yaml_slice = &rest[..yaml_end];
-    let fm: WikiFrontmatter = serde_yaml::from_str(yaml_slice).map_err(|e| {
-        IndexError::InvalidInput(format!("invalid wiki YAML frontmatter: {e}"))
-    })?;
+    let fm: WikiFrontmatter = serde_yaml::from_str(yaml_slice)
+        .map_err(|_| IndexError::InvalidInput("invalid wiki YAML frontmatter".to_string()))?;
     Ok((Some(fm), &rest[body_start..]))
 }
 
@@ -1626,17 +1638,32 @@ fn render_index_md(
     redaction.redact_text(&out)
 }
 
+fn sanitize_log_field(raw: &str, redaction: &RedactionRegistry) -> String {
+    redaction
+        .redact_text(raw)
+        .replace(['\r', '\n', '|'], " ")
+}
+
 fn format_log_line(entry: &WikiChangeLogEntry, redaction: &RedactionRegistry) -> String {
-    let page = entry.page_key.as_deref().unwrap_or("-");
-    let sha = entry.source_head_sha.as_deref().unwrap_or("-");
-    let thread = entry.source_thread_id.as_deref().unwrap_or("-");
-    let summary = redaction
-        .redact_text(&entry.summary)
-        .replace(['\r', '\n'], " ");
-    format!(
-        "- {} | {} | {} | {} | {} | {}\n",
-        entry.created_at, entry.action, page, sha, thread, summary
-    )
+    let created = sanitize_log_field(&entry.created_at, redaction);
+    let action = sanitize_log_field(&entry.action, redaction);
+    let page = entry
+        .page_key
+        .as_deref()
+        .map(|s| sanitize_log_field(s, redaction))
+        .unwrap_or_else(|| "-".to_string());
+    let sha = entry
+        .source_head_sha
+        .as_deref()
+        .map(|s| sanitize_log_field(s, redaction))
+        .unwrap_or_else(|| "-".to_string());
+    let thread = entry
+        .source_thread_id
+        .as_deref()
+        .map(|s| sanitize_log_field(s, redaction))
+        .unwrap_or_else(|| "-".to_string());
+    let summary = sanitize_log_field(&entry.summary, redaction);
+    format!("- {created} | {action} | {page} | {sha} | {thread} | {summary}\n")
 }
 
 fn render_log_md(entries: &[WikiChangeLogEntry], redaction: &RedactionRegistry) -> String {
@@ -1701,15 +1728,19 @@ fn git_changed_files_since(canonical_root: &Path, old_sha: &str) -> Option<HashS
     let output = Command::new("git")
         .arg("-C")
         .arg(canonical_root)
-        .args(["diff", "--name-only", old_sha])
+        .args(["-c", "core.quotePath=false", "diff", "--name-only", "-z", old_sha])
         .output()
         .ok()?;
     if !output.status.success() {
         return None;
     }
     let mut set = HashSet::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let trimmed = line.trim();
+    for entry in output.stdout.split(|byte| *byte == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let path = String::from_utf8_lossy(entry);
+        let trimmed = path.trim();
         if !trimmed.is_empty() {
             set.insert(trimmed.replace('\\', "/"));
         }
@@ -1816,39 +1847,94 @@ fn update_disk_frontmatter_stale(
             "wiki file escapes wiki root".to_string(),
         ));
     }
-    let fm = WikiFrontmatter {
-        page_key: page.summary.page_key.clone(),
-        title: redaction.redact_text(&page.summary.title),
-        category: page.summary.category.as_str().to_string(),
-        purpose: redaction.redact_text(&page.summary.purpose),
-        layer: page.summary.wiki_layer.frontmatter_str().to_string(),
-        tags: page
-            .summary
-            .tags
-            .iter()
-            .map(|t| redaction.redact_text(t))
-            .collect(),
-        sources: page
-            .sources
-            .iter()
-            .map(|s| {
-                FrontmatterSource::Structured(FrontmatterSourceObj {
-                    file_path: redaction.redact_text(&s.file_path),
-                    symbol_id: s.symbol_id.as_deref().map(|v| redaction.redact_text(v)),
-                    start_line: s.start_line,
-                    end_line: s.end_line,
-                    citation_note: s
-                        .citation_note
-                        .as_deref()
-                        .map(|v| redaction.redact_text(v)),
-                })
-            })
-            .collect(),
-        source_head_sha: redaction.redact_text(&page.summary.source_head_sha),
-        stale: new_stale,
-        updated_at: Utc::now().to_rfc3339(),
+    let (fm, body_to_keep) = if let Ok(existing_raw) = fs::read_to_string(&canonical_target) {
+        if let Ok((Some(mut disk_fm), disk_body)) = parse_frontmatter(&existing_raw) {
+            disk_fm.stale = new_stale;
+            disk_fm.updated_at = Utc::now().to_rfc3339();
+            disk_fm.title = redaction.redact_text(&disk_fm.title);
+            disk_fm.purpose = redaction.redact_text(&disk_fm.purpose);
+            disk_fm.source_head_sha = redaction.redact_text(&disk_fm.source_head_sha);
+            disk_fm.tags = disk_fm
+                .tags
+                .into_iter()
+                .map(|t| redaction.redact_text(&t))
+                .collect();
+            (disk_fm, redaction.redact_text(disk_body))
+        } else {
+            (
+                WikiFrontmatter {
+                    page_key: page.summary.page_key.clone(),
+                    title: redaction.redact_text(&page.summary.title),
+                    category: page.summary.category.as_str().to_string(),
+                    purpose: redaction.redact_text(&page.summary.purpose),
+                    layer: page.summary.wiki_layer.frontmatter_str().to_string(),
+                    tags: page
+                        .summary
+                        .tags
+                        .iter()
+                        .map(|t| redaction.redact_text(t))
+                        .collect(),
+                    sources: page
+                        .sources
+                        .iter()
+                        .map(|s| {
+                            FrontmatterSource::Structured(FrontmatterSourceObj {
+                                file_path: redaction.redact_text(&s.file_path),
+                                symbol_id: s.symbol_id.as_deref().map(|v| redaction.redact_text(v)),
+                                start_line: s.start_line,
+                                end_line: s.end_line,
+                                citation_note: s
+                                    .citation_note
+                                    .as_deref()
+                                    .map(|v| redaction.redact_text(v)),
+                            })
+                        })
+                        .collect(),
+                    source_head_sha: redaction.redact_text(&page.summary.source_head_sha),
+                    stale: new_stale,
+                    updated_at: Utc::now().to_rfc3339(),
+                },
+                redaction.redact_text(&page.body_md),
+            )
+        }
+    } else {
+        (
+            WikiFrontmatter {
+                page_key: page.summary.page_key.clone(),
+                title: redaction.redact_text(&page.summary.title),
+                category: page.summary.category.as_str().to_string(),
+                purpose: redaction.redact_text(&page.summary.purpose),
+                layer: page.summary.wiki_layer.frontmatter_str().to_string(),
+                tags: page
+                    .summary
+                    .tags
+                    .iter()
+                    .map(|t| redaction.redact_text(t))
+                    .collect(),
+                sources: page
+                    .sources
+                    .iter()
+                    .map(|s| {
+                        FrontmatterSource::Structured(FrontmatterSourceObj {
+                            file_path: redaction.redact_text(&s.file_path),
+                            symbol_id: s.symbol_id.as_deref().map(|v| redaction.redact_text(v)),
+                            start_line: s.start_line,
+                            end_line: s.end_line,
+                            citation_note: s
+                                .citation_note
+                                .as_deref()
+                                .map(|v| redaction.redact_text(v)),
+                        })
+                    })
+                    .collect(),
+                source_head_sha: redaction.redact_text(&page.summary.source_head_sha),
+                stale: new_stale,
+                updated_at: Utc::now().to_rfc3339(),
+            },
+            redaction.redact_text(&page.body_md),
+        )
     };
-    let rendered = format_markdown_page(&fm, &redaction.redact_text(&page.body_md))?;
+    let rendered = format_markdown_page(&fm, &body_to_keep)?;
     write_file_atomic(
         canonical_wiki_root,
         &canonical_target,
@@ -1856,11 +1942,31 @@ fn update_disk_frontmatter_stale(
     )
 }
 
+/// Matches alphanumeric characters plus Unicode combining marks (including Thai vowels and
+/// tone marks) so scripts like Thai are not fragmented into single-character tokens.
+pub(crate) fn is_token_char(ch: char) -> bool {
+    ch.is_alphanumeric()
+        || matches!(
+            ch,
+            '\u{0300}'..='\u{036F}'
+                | '\u{0E31}'
+                | '\u{0E34}'..='\u{0E3A}'
+                | '\u{0E47}'..='\u{0E4E}'
+                | '\u{0EB1}'
+                | '\u{0EB4}'..='\u{0EBC}'
+                | '\u{0EC8}'..='\u{0ECD}'
+                | '\u{1AB0}'..='\u{1AFF}'
+                | '\u{1DC0}'..='\u{1DFF}'
+                | '\u{20D0}'..='\u{20FF}'
+                | '\u{FE20}'..='\u{FE2F}'
+        )
+}
+
 fn normalize_title(title: &str) -> String {
     title
         .chars()
         .map(|ch| {
-            if ch.is_alphanumeric() {
+            if is_token_char(ch) {
                 ch.to_lowercase().next().unwrap_or(ch)
             } else {
                 ' '
@@ -1876,7 +1982,7 @@ fn similarity_tokens(text: &str) -> HashSet<String> {
     let mut out = HashSet::new();
     let mut current = String::new();
     for ch in text.chars() {
-        if ch.is_alphanumeric() {
+        if is_token_char(ch) {
             for lc in ch.to_lowercase() {
                 current.push(lc);
             }

@@ -130,6 +130,7 @@ impl RepoScanner {
                 "--untracked-files=all",
                 "--",
                 ".",
+                ":(exclude).opensui/wiki",
             ])
             .output()
             .map_err(|err| IndexError::Git(format!("failed to execute git status: {err}")))?;
@@ -139,10 +140,16 @@ impl RepoScanner {
             ));
         }
 
+        let paths: Vec<String> = parse_porcelain_z_paths(&output.stdout)
+            .into_iter()
+            .filter(|relative| !is_ignored_path(Path::new(relative)))
+            .collect();
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"opensui-index-freshness-git-v1\0");
-        hasher.update(&output.stdout);
-        let paths = parse_porcelain_z_paths(&output.stdout);
+        for relative in &paths {
+            hasher.update(relative.as_bytes());
+            hasher.update(b"\0");
+        }
         let complete = paths.len() <= self.max_signature_entries;
         for relative in paths.iter().take(self.max_signature_entries) {
             add_metadata_signature(&mut hasher, root, relative);
@@ -354,13 +361,22 @@ fn read_prefix(path: &Path, bytes: usize) -> IndexResult<Vec<u8>> {
 }
 
 pub fn is_ignored_path(path: &Path) -> bool {
-    path.components().any(|component| {
-        matches!(
-            component,
-            Component::Normal(name)
-                if matches!(name.to_str(), Some(".git" | "target" | "node_modules"))
-        )
-    })
+    let mut prev_opensui = false;
+    for component in path.components() {
+        if let Component::Normal(name) = component {
+            let s = name.to_str();
+            if matches!(s, Some(".git" | "target" | "node_modules")) {
+                return true;
+            }
+            if prev_opensui && s == Some("wiki") {
+                return true;
+            }
+            prev_opensui = s == Some(".opensui");
+        } else {
+            prev_opensui = false;
+        }
+    }
+    false
 }
 
 pub fn classify_language(path: &str) -> Option<&'static str> {

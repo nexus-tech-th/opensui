@@ -778,3 +778,535 @@ async fn sync_from_disk_preserves_code_map_pages_and_imports_manual_notes() {
     assert_eq!(entity.sources.len(), 1);
     assert_eq!(entity.summary.wikilinks, vec!["architecture-overview"]);
 }
+
+#[tokio::test]
+async fn layer1_refresh_preserves_unsynced_disk_edits_and_marks_stale() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    init_git_fixture(root);
+
+    let redaction = RedactionRegistry::new();
+    let db = Database::connect_in_memory().await.unwrap();
+    let repo = IndexRepository::new(db);
+    let indexer = RepoIndexer::new();
+    let manager = LlmWikiManager::new();
+
+    let indexed = indexer
+        .ensure_repository_index_redacted(&repo, root, None, &redaction)
+        .await
+        .unwrap();
+    manager
+        .upsert_llm_page(
+            &repo,
+            &indexed.report.repo_index_id,
+            root,
+            &indexed.report.head_sha,
+            LlmWikiUpsertInput {
+                page_key: "manual-note".into(),
+                title: "Manual Note".into(),
+                category: WikiCategory::Concepts,
+                purpose: "Tracks src/a.rs".into(),
+                body_md: "Original body.".into(),
+                tags: vec!["notes".into()],
+                sources: vec![WikiSourceInput {
+                    file_path: "src/a.rs".into(),
+                    symbol_id: None,
+                    start_line: 1,
+                    end_line: None,
+                    citation_note: None,
+                }],
+                diagram_mermaid: None,
+                updated_by_thread_id: None,
+            },
+            &redaction,
+        )
+        .await
+        .unwrap();
+
+    // Edit the wiki Markdown directly on disk WITHOUT calling sync_from_disk first,
+    // and also modify the cited source file.
+    let note_path = root.join(".opensui/wiki/concepts/manual-note.md");
+    let updated_disk = fs::read_to_string(&note_path)
+        .unwrap()
+        .replace("Original body.", "Fresh unsynced manual edit.");
+    fs::write(&note_path, updated_disk).unwrap();
+    fs::write(root.join("src/a.rs"), "pub fn alpha() -> u32 { 777 }\n").unwrap();
+    git(root, &["add", "src/a.rs"]);
+    git(root, &["commit", "-m", "edit src/a.rs"]);
+
+    let refreshed = indexer
+        .ensure_repository_index_redacted(&repo, root, None, &redaction)
+        .await
+        .unwrap();
+    WikiGenerator::new()
+        .generate_and_persist(
+            &repo,
+            &refreshed.report.repo_index_id,
+            root,
+            &refreshed.snapshot,
+            &redaction,
+        )
+        .await
+        .unwrap();
+
+    let after_disk = fs::read_to_string(&note_path).unwrap();
+    assert!(
+        after_disk.contains("Fresh unsynced manual edit."),
+        "manual disk edit must survive Layer 1 refresh: {after_disk}"
+    );
+    assert!(
+        after_disk.contains("stale: true"),
+        "frontmatter stale flag must update: {after_disk}"
+    );
+    let page = repo
+        .get_wiki_page(&refreshed.report.repo_index_id, "manual-note")
+        .await
+        .unwrap();
+    assert!(page.summary.stale);
+    assert!(page.body_md.contains("Fresh unsynced manual edit."));
+}
+
+#[tokio::test]
+async fn wiki_writes_preserve_cache_hit_and_freshness_in_git_and_non_git_repos() {
+    use opensui_index::is_ignored_path;
+
+    assert!(is_ignored_path(Path::new(".opensui/wiki/index.md")));
+    assert!(is_ignored_path(Path::new(".opensui/wiki/concepts/a.md")));
+    assert!(!is_ignored_path(Path::new(".opensui/wiki.json")));
+    assert!(!is_ignored_path(Path::new(".opensui/environment.yaml")));
+
+    for is_git in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        if is_git {
+            init_git_fixture(root);
+        } else {
+            fs::create_dir_all(root.join("src")).unwrap();
+            fs::write(root.join("Cargo.toml"), "[package]\nname = \"nogit\"\n").unwrap();
+            fs::write(root.join("src/a.rs"), "pub fn alpha() -> u32 { 1 }\n").unwrap();
+        }
+
+        let redaction = RedactionRegistry::new();
+        let db = Database::connect_in_memory().await.unwrap();
+        let repo = IndexRepository::new(db);
+        let indexer = RepoIndexer::new();
+        let manager = LlmWikiManager::new();
+
+        let first = indexer
+            .ensure_repository_index_redacted(&repo, root, None, &redaction)
+            .await
+            .unwrap();
+        assert!(!first.report.cache_hit);
+
+        manager
+            .upsert_llm_page(
+                &repo,
+                &first.report.repo_index_id,
+                root,
+                &first.report.head_sha,
+                LlmWikiUpsertInput {
+                    page_key: "cache-safe".into(),
+                    title: "Cache Safe Note".into(),
+                    category: WikiCategory::Concepts,
+                    purpose: "Should not self-stale".into(),
+                    body_md: "Links [[architecture-overview]].".into(),
+                    tags: vec!["cache".into()],
+                    sources: vec![WikiSourceInput {
+                        file_path: "src/a.rs".into(),
+                        symbol_id: None,
+                        start_line: 1,
+                        end_line: None,
+                        citation_note: None,
+                    }],
+                    diagram_mermaid: None,
+                    updated_by_thread_id: None,
+                },
+                &redaction,
+            )
+            .await
+            .unwrap();
+
+        let second = indexer
+            .ensure_repository_index_redacted(&repo, root, None, &redaction)
+            .await
+            .unwrap();
+        assert!(
+            second.report.cache_hit,
+            "writing .opensui/wiki must preserve RepoIndexer cache hit (is_git={is_git})"
+        );
+
+        let lint = manager
+            .lint_wiki(
+                &repo,
+                &second.report.repo_index_id,
+                root,
+                &second.report.head_sha,
+                None,
+                &redaction,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            lint.stale_count, 0,
+            "page must remain fresh after wiki upsert + lint (is_git={is_git})"
+        );
+
+        WikiGenerator::new()
+            .generate_and_persist(
+                &repo,
+                &second.report.repo_index_id,
+                root,
+                &second.snapshot,
+                &redaction,
+            )
+            .await
+            .unwrap();
+        let page = repo
+            .get_wiki_page(&second.report.repo_index_id, "cache-safe")
+            .await
+            .unwrap();
+        assert!(
+            !page.summary.stale,
+            "page must remain fresh after Layer 1 refresh (is_git={is_git})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sync_skips_malformed_oversized_mismatched_and_duplicate_files_safely() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    init_git_fixture(root);
+
+    let redaction = RedactionRegistry::new();
+    let db = Database::connect_in_memory().await.unwrap();
+    let repo = IndexRepository::new(db);
+    let indexed = RepoIndexer::new()
+        .ensure_repository_index_redacted(&repo, root, None, &redaction)
+        .await
+        .unwrap();
+
+    fs::create_dir_all(root.join(".opensui/wiki/concepts")).unwrap();
+    fs::create_dir_all(root.join(".opensui/wiki/entities")).unwrap();
+
+    // Valid page.
+    fs::write(
+        root.join(".opensui/wiki/concepts/good-note.md"),
+        "---\npage_key: good-note\ntitle: Good Note\npurpose: Valid\n---\n\nHealthy content.\n",
+    )
+    .unwrap();
+    // Malformed YAML frontmatter (must NOT abort sync!).
+    fs::write(
+        root.join(".opensui/wiki/concepts/broken-yaml.md"),
+        "---\npage_key: [unclosed\ntitle: Oops\n---\n\nBody.\n",
+    )
+    .unwrap();
+    // Mismatched page_key vs file stem.
+    fs::write(
+        root.join(".opensui/wiki/concepts/wrong-stem.md"),
+        "---\npage_key: other-key\ntitle: Mismatch\n---\n\nBody.\n",
+    )
+    .unwrap();
+    // Duplicate key across another category directory (`concepts` comes before `entities` or alphabetical).
+    fs::write(
+        root.join(".opensui/wiki/entities/good-note.md"),
+        "---\npage_key: good-note\ntitle: Duplicate\n---\n\nDuplicate body.\n",
+    )
+    .unwrap();
+    // Oversized file (> 512 KiB).
+    fs::write(
+        root.join(".opensui/wiki/concepts/huge-note.md"),
+        "a".repeat(520 * 1024),
+    )
+    .unwrap();
+
+    let manager = LlmWikiManager::new();
+    let sync = manager
+        .sync_from_disk(
+            &repo,
+            &indexed.report.repo_index_id,
+            root,
+            &indexed.report.head_sha,
+            &redaction,
+        )
+        .await
+        .unwrap();
+    assert_eq!(sync.synced_pages, 1);
+    assert_eq!(sync.skipped_pages, 4);
+
+    let hits = repo
+        .search_wiki_pages(&indexed.report.repo_index_id, "Healthy", None, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].page_key, "good-note");
+
+    let lint = manager
+        .lint_wiki(
+            &repo,
+            &indexed.report.repo_index_id,
+            root,
+            &indexed.report.head_sha,
+            None,
+            &redaction,
+        )
+        .await
+        .unwrap();
+    assert_eq!(lint.checked_pages, 1);
+}
+
+#[tokio::test]
+async fn thai_git_diff_path_triggers_staleness_and_combining_marks_stay_intact() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    init_git_fixture(root);
+
+    let thai_rel = "src/คู่มือ.rs";
+    fs::write(root.join(thai_rel), "pub fn thai_fn() -> u32 { 1 }\n").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "add thai source"]);
+
+    let redaction = RedactionRegistry::new();
+    let db = Database::connect_in_memory().await.unwrap();
+    let repo = IndexRepository::new(db);
+    let indexer = RepoIndexer::new();
+    let manager = LlmWikiManager::new();
+
+    let indexed = indexer
+        .ensure_repository_index_redacted(&repo, root, None, &redaction)
+        .await
+        .unwrap();
+    manager
+        .upsert_llm_page(
+            &repo,
+            &indexed.report.repo_index_id,
+            root,
+            &indexed.report.head_sha,
+            LlmWikiUpsertInput {
+                page_key: "thai-guide-note".into(),
+                title: "คู่มือระบบน้ำ".into(),
+                category: WikiCategory::Concepts,
+                purpose: "เอกสารภาษาไทย".into(),
+                body_md: "อธิบายระบบน้ำและฐานข้อมูล".into(),
+                tags: vec!["คู่มือ".into()],
+                sources: vec![WikiSourceInput {
+                    file_path: thai_rel.into(),
+                    symbol_id: None,
+                    start_line: 1,
+                    end_line: None,
+                    citation_note: None,
+                }],
+                diagram_mermaid: None,
+                updated_by_thread_id: Some("thr_1\n|injected".into()),
+            },
+            &redaction,
+        )
+        .await
+        .unwrap();
+
+    // Verify FTS5 finds full Thai token with combining marks intact.
+    let thai_hits = repo
+        .search_wiki_pages(&indexed.report.repo_index_id, "คู่มือระบบน้ำ", None, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(thai_hits.len(), 1);
+    assert_eq!(thai_hits[0].page_key, "thai-guide-note");
+
+    // Verify log.md sanitized newlines and pipes in source_thread_id.
+    let log_md = fs::read_to_string(root.join(".opensui/wiki/log.md")).unwrap();
+    assert!(!log_md.contains("|injected"));
+
+    // Modify Thai source file and confirm zero-LLM stale detection catches it via -z & quotePath=false.
+    fs::write(root.join(thai_rel), "pub fn thai_fn() -> u32 { 2 }\n").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "update thai source"]);
+
+    let refreshed = indexer
+        .ensure_repository_index_redacted(&repo, root, None, &redaction)
+        .await
+        .unwrap();
+    let stale_report = manager
+        .refresh_llm_stale_flags(
+            &repo,
+            &refreshed.report.repo_index_id,
+            root,
+            &refreshed.report.head_sha,
+            &redaction,
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_report.stale_llm_pages, 1);
+
+    let page = repo
+        .get_wiki_page(&refreshed.report.repo_index_id, "thai-guide-note")
+        .await
+        .unwrap();
+    assert!(page.summary.stale, "non-ASCII Thai git path change must mark page stale");
+}
+
+#[tokio::test]
+async fn deleting_wiki_page_cleans_fts_and_relocating_category_removes_old_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    init_git_fixture(root);
+
+    let redaction = RedactionRegistry::new();
+    let db = Database::connect_in_memory().await.unwrap();
+    let repo = IndexRepository::new(db.clone());
+    let indexed = RepoIndexer::new()
+        .ensure_repository_index_redacted(&repo, root, None, &redaction)
+        .await
+        .unwrap();
+    let manager = LlmWikiManager::new();
+
+    let page = manager
+        .upsert_llm_page(
+            &repo,
+            &indexed.report.repo_index_id,
+            root,
+            &indexed.report.head_sha,
+            LlmWikiUpsertInput {
+                page_key: "move-me".into(),
+                title: "Move Me".into(),
+                category: WikiCategory::Concepts,
+                purpose: "Initial location".into(),
+                body_md: "UniqueTokenForDeleteTest".into(),
+                tags: vec![],
+                sources: vec![],
+                diagram_mermaid: None,
+                updated_by_thread_id: None,
+            },
+            &redaction,
+        )
+        .await
+        .unwrap();
+    assert!(root.join(".opensui/wiki/concepts/move-me.md").exists());
+
+    // Relocate category concepts -> entities: old file removed after DB upsert commits.
+    manager
+        .upsert_llm_page(
+            &repo,
+            &indexed.report.repo_index_id,
+            root,
+            &indexed.report.head_sha,
+            LlmWikiUpsertInput {
+                page_key: "move-me".into(),
+                title: "Move Me".into(),
+                category: WikiCategory::Entities,
+                purpose: "New location".into(),
+                body_md: "UniqueTokenForDeleteTest".into(),
+                tags: vec![],
+                sources: vec![],
+                diagram_mermaid: None,
+                updated_by_thread_id: None,
+            },
+            &redaction,
+        )
+        .await
+        .unwrap();
+    assert!(!root.join(".opensui/wiki/concepts/move-me.md").exists());
+    assert!(root.join(".opensui/wiki/entities/move-me.md").exists());
+
+    // Verify deleting wiki_pages row triggers trg_wiki_pages_fts_delete.
+    let fts_before: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM wiki_pages_fts WHERE wiki_page_id = ?")
+            .bind(&page.summary.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(fts_before, 1);
+
+    sqlx::query("DELETE FROM wiki_pages WHERE id = ?")
+        .bind(&page.summary.id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+    let fts_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM wiki_pages_fts WHERE wiki_page_id = ?")
+            .bind(&page.summary.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(fts_after, 0);
+
+    // Verify direct error messages do not echo raw secret-shaped paths.
+    let secret = "raw_secret_path_leak_99999";
+    let err = manager
+        .upsert_llm_page(
+            &repo,
+            &indexed.report.repo_index_id,
+            root,
+            &indexed.report.head_sha,
+            LlmWikiUpsertInput {
+                page_key: "safe-key".into(),
+                title: "Safe".into(),
+                category: WikiCategory::Concepts,
+                purpose: "Safe".into(),
+                body_md: "Safe".into(),
+                tags: vec![],
+                sources: vec![WikiSourceInput {
+                    file_path: format!("../{secret}"),
+                    symbol_id: None,
+                    start_line: 1,
+                    end_line: None,
+                    citation_note: None,
+                }],
+                diagram_mermaid: None,
+                updated_by_thread_id: None,
+            },
+            &redaction,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        !err.to_string().contains(secret),
+        "error message leaked raw path: {err}"
+    );
+}
+
+#[tokio::test]
+async fn migration_0032_backfills_preexisting_wiki_pages_into_fts() {
+    let db = Database::connect_in_memory().await.unwrap();
+    let now = chrono::Utc::now().to_rfc3339();
+    // Simulate a pre-0032 row missing from FTS5, then verify the backfill SQL in 0032 works idempotently.
+    sqlx::query(
+        "INSERT INTO repo_indexes (id, local_path, default_branch, indexed_branch, head_sha, status, created_at, updated_at) VALUES ('ri_bf', '/tmp/bf', 'main', 'main', 'abc1234', 'READY', ?, ?)",
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO wiki_pages (id, repo_index_id, page_key, title, purpose, body_md, generated_by, source_head_sha, stale, generated_at) VALUES ('wp_bf', 'ri_bf', 'legacy-bf', 'Legacy Backfill', 'Old row', 'BackfillNeedleToken', 'heuristic-zero-llm', 'abc1234', 0, ?)",
+    )
+    .bind(&now)
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    sqlx::query(
+        r#"
+        INSERT INTO wiki_pages_fts (
+            wiki_page_id, repo_index_id, page_key, title, category, tags, body_md
+        )
+        SELECT p.id, p.repo_index_id, p.page_key, p.title, 'architecture', '', p.body_md
+        FROM wiki_pages p
+        WHERE NOT EXISTS (
+            SELECT 1 FROM wiki_pages_fts f WHERE f.wiki_page_id = p.id
+        );
+        "#,
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    let repo = IndexRepository::new(db);
+    let hits = repo
+        .search_wiki_pages("ri_bf", "BackfillNeedleToken", None, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].page_key, "legacy-bf");
+}

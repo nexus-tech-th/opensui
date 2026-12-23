@@ -174,7 +174,20 @@ async fn mcp_wiki_tools_enforce_workspace_plan_mode_and_routine_policy() {
         json!({ "page_id": other_page_id }),
     )
     .await;
-    assert!(matches!(denied_read, Err(McpError::PermissionDenied(_))));
+    let missing_read = ControlPlaneBackend::wiki_read(
+        engine.as_ref(),
+        &orch,
+        json!({ "page_id": "wiki_nonexistent_id" }),
+    )
+    .await;
+    assert!(
+        matches!(denied_read, Err(McpError::InvalidParams(ref msg)) if msg.contains("not found")),
+        "cross-workspace page_id must return uniform NotFound: {denied_read:?}"
+    );
+    assert!(
+        matches!(missing_read, Err(McpError::InvalidParams(ref msg)) if msg.contains("not found")),
+        "missing page_id must return NotFound: {missing_read:?}"
+    );
 
     let denied_search = ControlPlaneBackend::wiki_search(
         engine.as_ref(),

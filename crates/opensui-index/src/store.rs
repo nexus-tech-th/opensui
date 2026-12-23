@@ -8,8 +8,8 @@ use sqlx::Row;
 use crate::context_pack::ContextPack;
 use crate::error::{IndexError, IndexResult};
 use crate::llm_wiki::{
-    extract_wikilinks, WikiCategory, WikiChangeLogEntry, WikiLayer, WikiPageMetaInput,
-    WikiSearchResult,
+    extract_wikilinks, is_token_char, WikiCategory, WikiChangeLogEntry, WikiLayer,
+    WikiPageMetaInput, WikiSearchResult,
 };
 use crate::types::{
     FileInventory, InvalidationReport, ModuleEdge, Recipe, RecipeKind, RepoChunk, RepoFreshness,
@@ -1674,7 +1674,7 @@ fn sanitized_wiki_fts_query(query: &str) -> Option<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     for ch in query.chars() {
-        if ch.is_alphanumeric() {
+        if is_token_char(ch) {
             current.push(ch);
         } else if !current.is_empty() {
             tokens.push(std::mem::take(&mut current));

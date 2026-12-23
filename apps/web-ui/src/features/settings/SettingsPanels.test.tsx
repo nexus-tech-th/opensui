@@ -285,8 +285,9 @@ describe('living repo wiki viewer', () => {
     expect(screen.getAllByText('Code Map').length).toBeGreaterThan(0);
     expect(screen.getAllByText('LLM Wiki').length).toBeGreaterThan(0);
 
-    // Category filter isolates experiments.
+    // Category filter isolates experiments and includes Custom pill.
     const catGroup = screen.getByRole('group', { name: 'Wiki categories' });
+    expect(within(catGroup).getByRole('button', { name: 'Custom' })).toBeTruthy();
     fireEvent.click(within(catGroup).getByRole('button', { name: 'Experiments' }));
     expect(screen.queryByRole('button', { name: /Architecture Code Map/ })).toBeNull();
     expect(screen.getByRole('button', { name: /Backoff lesson/ })).toBeTruthy();

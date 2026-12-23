@@ -31,6 +31,21 @@ CREATE VIRTUAL TABLE IF NOT EXISTS wiki_pages_fts USING fts5(
     tokenize = 'unicode61'
 );
 
+CREATE TRIGGER IF NOT EXISTS trg_wiki_pages_fts_delete
+AFTER DELETE ON wiki_pages
+BEGIN
+    DELETE FROM wiki_pages_fts WHERE wiki_page_id = OLD.id;
+END;
+
+INSERT INTO wiki_pages_fts (
+    wiki_page_id, repo_index_id, page_key, title, category, tags, body_md
+)
+SELECT p.id, p.repo_index_id, p.page_key, p.title, 'architecture', '', p.body_md
+FROM wiki_pages p
+WHERE NOT EXISTS (
+    SELECT 1 FROM wiki_pages_fts f WHERE f.wiki_page_id = p.id
+);
+
 CREATE TABLE IF NOT EXISTS wiki_change_log (
     id TEXT PRIMARY KEY,
     repo_index_id TEXT NOT NULL REFERENCES repo_indexes(id) ON DELETE CASCADE,

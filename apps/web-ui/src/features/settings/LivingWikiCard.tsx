@@ -139,6 +139,7 @@ const CATEGORY_FILTERS: Array<{ id: 'all' | WikiCategory; label: string }> = [
   { id: 'concepts', label: 'Concepts' },
   { id: 'entities', label: 'Entities' },
   { id: 'experiments', label: 'Experiments' },
+  { id: 'custom', label: 'Custom' },
 ];
 
 const CATEGORY_OPTIONS: Array<{ id: WikiCategory; label: string }> = [
@@ -369,6 +370,7 @@ export function LivingWikiCard() {
   const [copiedReference, setCopiedReference] = useState<string | null>(null);
 
   const [searchQuery, setSearchQuery] = useState('');
+  const [searchNonce, setSearchNonce] = useState(0);
   const [searchResults, setSearchResults] = useState<WikiPageSummaryDto[] | null>(null);
   const [searching, setSearching] = useState(false);
   const [categoryFilter, setCategoryFilter] = useState<'all' | WikiCategory>('all');
@@ -387,7 +389,11 @@ export function LivingWikiCard() {
   const regenerateRequest = useRef(0);
   const searchRequest = useRef(0);
   const catalogRequest = useRef(0);
+  const lintRequest = useRef(0);
+  const saveRequest = useRef(0);
+  const activeRepoPath = useRef('');
   const repoPath = (typedPath ?? selectedPath).trim();
+  activeRepoPath.current = repoPath;
   const ready = isAbsoluteWorkspacePath(repoPath);
   const live = state.connectionMode === 'live';
   const demo = state.connectionMode === 'demo';
@@ -482,9 +488,14 @@ export function LivingWikiCard() {
     regenerateRequest.current += 1;
     searchRequest.current += 1;
     catalogRequest.current += 1;
+    lintRequest.current += 1;
+    saveRequest.current += 1;
     setLoadingPages(false);
     setLoadingDetail(false);
+    setLoadingCatalog(false);
     setRegenerating(false);
+    setLinting(false);
+    setSavingNote(false);
     setDetail(null);
     setDetailError(null);
     setSelectedPageId(null);
@@ -554,7 +565,7 @@ export function LivingWikiCard() {
       });
     }, 180);
     return () => window.clearTimeout(timer);
-  }, [canRead, categoryFilter, demo, demoDetails, demoPages, ready, repoPath, searchQuery]);
+  }, [canRead, categoryFilter, demo, demoDetails, demoPages, ready, repoPath, searchNonce, searchQuery]);
 
   const displayedPages = useMemo(() => {
     const base = searchResults ?? pages;
@@ -579,9 +590,9 @@ export function LivingWikiCard() {
     setError(null);
     try {
       const result = await api.regenerateWiki(targetPath);
-      if (regenToken !== regenerateRequest.current) return;
-      setPages(result.pages);
+      if (regenToken !== regenerateRequest.current || activeRepoPath.current !== targetPath) return;
       notify(`Living wiki regenerated with ${result.page_count} page${result.page_count === 1 ? '' : 's'}.`, 'success');
+      if (searchQuery.trim()) setSearchNonce((n) => n + 1);
       await loadPages(true);
     } catch (regenerateError) {
       if (regenToken !== regenerateRequest.current) return;
@@ -629,18 +640,23 @@ export function LivingWikiCard() {
       notify('Demo wiki lint finished.', 'info');
       return;
     }
+    const targetPath = repoPath;
+    const token = ++lintRequest.current;
     setLinting(true);
     try {
-      const report = await api.lintWiki(repoPath);
+      const report = await api.lintWiki(targetPath);
+      if (token !== lintRequest.current || activeRepoPath.current !== targetPath) return;
       setLintReport(report);
       notify(`Wiki lint found ${report.issues.length} issue${report.issues.length === 1 ? '' : 's'}.`, report.issues.length ? 'info' : 'success');
+      if (searchQuery.trim()) setSearchNonce((n) => n + 1);
       await loadPages(false);
     } catch (lintError) {
+      if (token !== lintRequest.current || activeRepoPath.current !== targetPath) return;
       const message = errorMessage(lintError, 'Unable to lint the wiki.');
       setError(message);
       notify(message, 'error');
     } finally {
-      setLinting(false);
+      if (token === lintRequest.current) setLinting(false);
     }
   };
 
@@ -704,10 +720,12 @@ export function LivingWikiCard() {
       setEditorError('Enter an absolute repository path before saving.');
       return;
     }
+    const targetPath = repoPath;
+    const token = ++saveRequest.current;
     setSavingNote(true);
     try {
       const saved = await api.upsertWikiPage({
-        repo_path: repoPath,
+        repo_path: targetPath,
         page_key: key,
         title,
         category: editor.category,
@@ -716,16 +734,20 @@ export function LivingWikiCard() {
         tags,
         sources,
       });
+      if (token !== saveRequest.current || activeRepoPath.current !== targetPath) return;
       setDetail(saved);
       setSelectedPageId(saved.id);
       setEditor(null);
       setViewMode('pages');
+      if (searchQuery.trim()) setSearchNonce((n) => n + 1);
+      else setSearchResults(null);
       notify(`Saved LLM wiki note ${saved.page_key}.`, 'success');
       await loadPages(false);
     } catch (saveError) {
+      if (token !== saveRequest.current || activeRepoPath.current !== targetPath) return;
       setEditorError(errorMessage(saveError, 'Unable to save the wiki note.'));
     } finally {
-      setSavingNote(false);
+      if (token === saveRequest.current) setSavingNote(false);
     }
   };
 

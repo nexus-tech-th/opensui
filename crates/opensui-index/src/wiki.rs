@@ -284,6 +284,18 @@ impl WikiGenerator {
         redaction: &RedactionRegistry,
     ) -> IndexResult<WikiGenerationReport> {
         let repo_root = repo_root.as_ref();
+        let manager = LlmWikiManager::new();
+        // Sync manual/LLM edits from `.opensui/wiki/` before collecting Layer 2 keys or
+        // running zero-LLM stale detection so Layer 1 refreshes never clobber disk edits.
+        let _ = manager
+            .sync_from_disk(
+                repository,
+                repo_index_id,
+                repo_root,
+                &snapshot.scan.head_sha,
+                redaction,
+            )
+            .await?;
         let config = WikiSteeringConfig::load_or_default(repo_root)?;
         let plans = order_plans(WikiPlanner::plan(Some(&config), &snapshot.scan.files)?)?;
         let llm_keys = repository.list_llm_page_keys(repo_index_id).await?;
@@ -312,7 +324,7 @@ impl WikiGenerator {
             .clear_wiki_stale_flags(repo_index_id, &page_keys)
             .await?;
 
-        let stale_report = LlmWikiManager::new()
+        let stale_report = manager
             .refresh_llm_stale_flags(
                 repository,
                 repo_index_id,
