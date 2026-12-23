@@ -156,7 +156,7 @@ async fn rsi_http_endpoints_end_to_end_and_security_codes() {
         .unwrap();
     assert!(!stored_obj.contains(secret));
 
-    // List and get goal — verify secret in evaluator_command is redacted.
+    // List and get goal — verify secrets in title/objective_md are redacted.
     let (status, body) = req(&router, Method::GET, "/api/rsi/goals", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(!body.contains(secret), "secret leaked in list goals: {body}");

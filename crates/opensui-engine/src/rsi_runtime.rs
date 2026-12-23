@@ -240,12 +240,21 @@ async fn git_registered_worktrees(repo_root: &Path) -> Result<Vec<PathBuf>, Stri
     let mut worktrees = Vec::new();
     for entry in bytes.split(|b| *b == 0) {
         if let Some(raw_path) = entry.strip_prefix(b"worktree ") {
-            let s = String::from_utf8_lossy(raw_path);
-            let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                if let Ok(canon) = std::fs::canonicalize(trimmed) {
-                    worktrees.push(canon);
-                }
+            if raw_path.is_empty() {
+                continue;
+            }
+            #[cfg(unix)]
+            let path = {
+                use std::os::unix::ffi::OsStrExt;
+                PathBuf::from(std::ffi::OsStr::from_bytes(raw_path))
+            };
+            #[cfg(not(unix))]
+            let path = match std::str::from_utf8(raw_path) {
+                Ok(s) => PathBuf::from(s),
+                Err(_) => continue,
+            };
+            if let Ok(canon) = std::fs::canonicalize(&path) {
+                worktrees.push(canon);
             }
         }
     }
@@ -1317,12 +1326,19 @@ impl OrchestratorEngine {
         match inner_res {
             Ok(resp) => Ok(resp),
             Err(err) => {
-                // If the goal was paused or transitioned away from ACTIVE while the subprocess ran,
-                // reset the candidate back to RUNNING rather than permanently marking it FAILED.
-                let still_active = repo
-                    .get_goal(goal_id)
-                    .await
-                    .is_ok_and(|g| g.status == RsiGoalStatus::Active);
+                // If the goal was paused or transitioned away from ACTIVE while the subprocess ran
+                // (even if subsequently resumed before this recovery check), reset the candidate
+                // back to RUNNING rather than permanently marking it FAILED.
+                let goal_was_inactive = matches!(
+                    &err,
+                    EngineError::Mission(opensui_missions::MissionError::InvalidTransition(msg))
+                        if msg.contains("cannot commit evaluations")
+                );
+                let still_active = !goal_was_inactive
+                    && repo
+                        .get_goal(goal_id)
+                        .await
+                        .is_ok_and(|g| g.status == RsiGoalStatus::Active);
                 if !still_active {
                     let _ = repo
                         .reset_evaluating_candidate_to_running(candidate_id, goal_id)
