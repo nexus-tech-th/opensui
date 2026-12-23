@@ -1,4 +1,6 @@
+import { useEffect, useMemo, useState } from 'react';
 import { CloudOff, RefreshCw } from 'lucide-react';
+import { api } from '../../lib/api';
 import { useOfflineStatus } from '../../lib/offline-outbox';
 import { UnlockCard } from '../../features/auth/UnlockCard';
 import { ApplicationsView } from '../../features/applications/ApplicationsView';
@@ -9,8 +11,10 @@ import { ProjectsView } from '../../features/projects/ProjectsView';
 import { QuotaDashboard } from '../../features/quota-dashboard/QuotaDashboard';
 import { SettingsView } from '../../features/settings/SettingsView';
 import { useWorkspace } from '../../state/workspace';
+import type { TurnCheckpoint } from '../../types/protocol';
 import { EmptyState } from '../ui/EmptyState';
 import { ErrorBoundary } from '../ErrorBoundary';
+import { WorkspaceInspectorPane } from '../workspace-inspector';
 import { ChatHeader } from './ChatHeader';
 import { ChatStream } from './ChatStream';
 import { Composer } from './Composer';
@@ -44,6 +48,100 @@ function OfflineBanner() {
   );
 }
 
+function ChatWorkspaceStage() {
+  const { state, resolveAttention, setActiveView } = useWorkspace();
+  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [checkpoints, setCheckpoints] = useState<TurnCheckpoint[]>([]);
+
+  const activeThread = useMemo(
+    () => state.threads.find((thread) => thread.id === state.selectedThreadId) ?? null,
+    [state.selectedThreadId, state.threads],
+  );
+  const activeThreadId = activeThread?.id ?? null;
+  const delegatedTasks = useMemo(
+    () => (activeThreadId ? state.delegationsByThread[activeThreadId] ?? [] : []),
+    [activeThreadId, state.delegationsByThread],
+  );
+  const threadAttention = useMemo(
+    () =>
+      activeThreadId
+        ? state.attention.filter((item) => item.thread_id === activeThreadId)
+        : [],
+    [activeThreadId, state.attention],
+  );
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.repeat || event.isComposing || event.defaultPrevented) return;
+      if (!(event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey) return;
+      if (event.key.toLowerCase() !== 'i') return;
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      event.preventDefault();
+      setInspectorOpen((prev) => !prev);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  useEffect(() => {
+    setCheckpoints([]);
+    if (!inspectorOpen || !activeThreadId || state.connectionMode !== 'live') {
+      return;
+    }
+    let cancelled = false;
+    void api
+      .listCheckpoints(activeThreadId)
+      .then((rows) => {
+        if (!cancelled) setCheckpoints(rows);
+      })
+      .catch(() => {
+        if (!cancelled) setCheckpoints([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeThreadId, inspectorOpen, state.connectionMode]);
+
+  return (
+    <div className="flex min-h-0 flex-1 overflow-hidden">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        <ChatHeader
+          inspectorOpen={inspectorOpen}
+          onToggleInspector={() => setInspectorOpen((prev) => !prev)}
+        />
+        <ChatStream />
+        <Composer />
+      </div>
+      <WorkspaceInspectorPane
+        key={activeThreadId ?? 'no-thread'}
+        open={inspectorOpen}
+        onClose={() => setInspectorOpen(false)}
+        thread={activeThread}
+        checkpoints={checkpoints}
+        delegatedTasks={delegatedTasks}
+        attentionItems={threadAttention}
+        onOpenPrGuide={() => setActiveView('attention')}
+        onApproveAttention={(item) => {
+          if (item.kind === 'DIFF_APPROVAL' || item.kind === 'COMMAND_APPROVAL') {
+            void resolveAttention(item, 'approve');
+          } else {
+            setActiveView('attention');
+          }
+        }}
+      />
+    </div>
+  );
+}
+
 function ActiveView() {
   const { state } = useWorkspace();
   switch (state.activeView) {
@@ -64,13 +162,7 @@ function ActiveView() {
     case 'settings':
       return <SettingsView />;
     default:
-      return (
-        <>
-          <ChatHeader />
-          <ChatStream />
-          <Composer />
-        </>
-      );
+      return <ChatWorkspaceStage />;
   }
 }
 
