@@ -7400,12 +7400,9 @@ impl OrchestratorEngine {
             WorkState::Failed => AttemptStatus::Failed,
             _ => return Ok(None),
         };
-        self.reconcile_mission_for_task(
-            &task.id,
-            outcome,
-            task.summary.as_deref().unwrap_or_default(),
-        )
-        .await?;
+        let summary = task.summary.as_deref().unwrap_or_default();
+        self.reconcile_mission_for_task(&task.id, outcome, summary)
+            .await?;
         if task.delivered_at.is_none() {
             return self.queue_completed_children(&task.parent_thread_id).await;
         }
@@ -7427,6 +7424,18 @@ impl OrchestratorEngine {
         }
         self.path_locks.release(repo_key, task_id);
         let wake = self.reconcile_terminal_delegation(&task).await?;
+        let outcome = match task.work_state {
+            WorkState::ResultAvailable => opensui_missions::AttemptStatus::Completed,
+            WorkState::Cancelled => opensui_missions::AttemptStatus::Cancelled,
+            WorkState::Failed => opensui_missions::AttemptStatus::Failed,
+            _ => opensui_missions::AttemptStatus::Failed,
+        };
+        self.handle_rsi_delegated_task_terminal(
+            &task.id,
+            outcome,
+            task.summary.as_deref().unwrap_or_default(),
+        )
+        .await;
         self.emit_ws(WsServerEvent::DelegationUpdated { task: task.clone() });
         let child_thread = self.db.get_thread(&task.child_thread_id).await?;
         let tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
@@ -7575,6 +7584,12 @@ impl OrchestratorEngine {
             &safe_summary,
         )
         .await?;
+        self.handle_rsi_delegated_task_terminal(
+            task_id,
+            opensui_missions::AttemptStatus::Failed,
+            &safe_summary,
+        )
+        .await;
         self.emit_ws(WsServerEvent::DelegationUpdated { task: failed });
         self.try_deliver_parent_wake(&task.parent_thread_id, wake)
             .await?;
@@ -7658,6 +7673,12 @@ impl OrchestratorEngine {
                         safe_summary,
                     )
                     .await?;
+                    self.handle_rsi_delegated_task_terminal(
+                        task_id,
+                        opensui_missions::AttemptStatus::Failed,
+                        safe_summary,
+                    )
+                    .await;
                     self.emit_ws(WsServerEvent::DelegationUpdated { task: failed });
                     self.try_deliver_parent_wake(&task.parent_thread_id, wake)
                         .await?;
@@ -7876,6 +7897,12 @@ Reasons: {}",
                         &safe_summary,
                     )
                     .await?;
+                    self.handle_rsi_delegated_task_terminal(
+                        task_id,
+                        opensui_missions::AttemptStatus::Failed,
+                        &safe_summary,
+                    )
+                    .await;
                     self.emit_ws(WsServerEvent::DelegationUpdated { task: failed });
                     self.set_agent_status(&agent.id, AgentStatus::NeedsYou, &child_thread.id)
                         .await?;
@@ -7980,6 +8007,12 @@ Reasons: {}",
             &safe_summary,
         )
         .await?;
+        self.handle_rsi_delegated_task_terminal(
+            task_id,
+            opensui_missions::AttemptStatus::Completed,
+            &safe_summary,
+        )
+        .await;
 
         self.try_deliver_parent_wake(&updated.parent_thread_id, wake)
             .await?;
@@ -8060,6 +8093,11 @@ Reasons: {}",
             ) {
                 self.reconcile_terminal_delegation(&task).await?;
                 if task.work_state == WorkState::Cancelled {
+                    self.fail_rsi_candidate_for_cancelled_task(
+                        &task.id,
+                        task.summary.as_deref().unwrap_or("cancelled"),
+                    )
+                    .await;
                     // Recovery path for cancellation written before the cancellation signal
                     // existed: a late-running turn on this daemon must still be interrupted.
                     self.cancel_active_turn(&task.child_thread_id);
@@ -8108,6 +8146,8 @@ Reasons: {}",
                     opensui_missions::AttemptStatus::Cancelled,
                     &safe_msg,
                 )
+                .await;
+            self.fail_rsi_candidate_for_cancelled_task(&task.id, &safe_msg)
                 .await;
             if let Err(err) = &reconcile_result {
                 tracing::warn!(

@@ -330,4 +330,138 @@ async fn rsi_http_endpoints_end_to_end_and_security_codes() {
     assert_eq!(archive["candidates"].as_array().unwrap().len(), 2);
     assert!(!archive["provider_stats"].as_array().unwrap().is_empty());
     assert!(archive["next_plan"].is_object());
+
+    // Phase 4: autopilot toggle endpoint (200).
+    let (status, body) = req(
+        &router,
+        Method::POST,
+        &format!("/api/rsi/goals/{goal_id}/autopilot"),
+        Some(json!({ "enabled": false, "kickoff": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let ap: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(ap["goal"]["autopilot_enabled"], false);
+
+    // Phase 4: meta-upgrade apply/reject + CORE_PR_PROPOSAL 403 human gate + Needs You resolve E2E.
+    let now_s = chrono::Utc::now().to_rfc3339();
+    for (id, kind, target, summary, payload_json, status_str) in [
+        (
+            "rmu_http_pr",
+            "CORE_PR_PROPOSAL",
+            "opensui/rsi-http",
+            "Approve via human gate",
+            "{}",
+            "AWAITING_HUMAN",
+        ),
+        (
+            "rmu_http_rej",
+            "ROUTING_PRIOR",
+            "router:http",
+            "Reject routing prior",
+            r#"{"provider":"codex","model":"gpt-5"}"#,
+            "PROPOSED",
+        ),
+    ] {
+        sqlx::query(
+            r#"INSERT INTO rsi_meta_upgrades (
+                id, goal_id, generation, upgrade_kind, target_ref,
+                summary, payload_json, holdout_baseline_score, holdout_candidate_score,
+                status, attention_item_id, created_at, updated_at
+            ) VALUES (?, ?, 1, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ?)"#,
+        )
+        .bind(id)
+        .bind(&goal_id)
+        .bind(kind)
+        .bind(target)
+        .bind(summary)
+        .bind(payload_json)
+        .bind(status_str)
+        .bind(&now_s)
+        .bind(&now_s)
+        .execute(engine.db().pool())
+        .await
+        .unwrap();
+    }
+
+    // Non-human apply of CORE_PR_PROPOSAL -> 403 FORBIDDEN.
+    let (status, body) = req(
+        &router,
+        Method::POST,
+        &format!("/api/rsi/goals/{goal_id}/meta-upgrades/rmu_http_pr/apply"),
+        Some(json!({ "approved_by_human": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // Resolve via one-tap Needs You attention endpoint!
+    let agent_id = goal["agent_id"].as_str().unwrap();
+    let att = engine
+        .db()
+        .create_attention_item_with_context(
+            agent_id,
+            None,
+            None,
+            opensui_protocol::AttentionKind::DiffApproval,
+            "RSI Meta-Loop Proposal",
+            "Approve core PR",
+            &["Approve & promote".into(), "Reject proposal".into()],
+            Some(json!({
+                "type": "rsi_meta_upgrade",
+                "goal_id": goal_id,
+                "meta_upgrade_id": "rmu_http_pr",
+            })),
+        )
+        .await
+        .unwrap();
+    let (status, body) = req(
+        &router,
+        Method::POST,
+        &format!("/api/attention/{}/resolve", att.id),
+        Some(json!({ "choice": "Invalid choice" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let (status, body) = req(
+        &router,
+        Method::POST,
+        &format!("/api/attention/{}/resolve", att.id),
+        Some(json!({ "choice": "Approve & promote" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let resolved: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(resolved["rsi_action"]["action"], "meta_upgrade_promoted");
+    assert_eq!(resolved["rsi_action"]["meta_upgrade"]["status"], "PROMOTED");
+
+    // Double-resolve must conflict (409) and never re-execute.
+    let (status, _) = req(
+        &router,
+        Method::POST,
+        &format!("/api/attention/{}/resolve", att.id),
+        Some(json!({ "choice": "Approve & promote" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Reject endpoint works (200) and double-reject conflicts (409).
+    let (status, body) = req(
+        &router,
+        Method::POST,
+        &format!("/api/rsi/goals/{goal_id}/meta-upgrades/rmu_http_rej/reject"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rej: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(rej["status"], "REJECTED");
+    let (status, _) = req(
+        &router,
+        Method::POST,
+        &format!("/api/rsi/goals/{goal_id}/meta-upgrades/rmu_http_rej/reject"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
 }

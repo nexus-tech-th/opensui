@@ -148,6 +148,10 @@ pub struct RsiGoal {
     pub max_budget_usd: f64,
     pub spent_budget_usd: f64,
     pub meta_loop_interval: u32,
+    pub autopilot_enabled: bool,
+    pub holdout_evaluator_command: Option<String>,
+    pub preferred_provider: Option<String>,
+    pub preferred_model: Option<String>,
     pub status: RsiGoalStatus,
     pub best_candidate_id: Option<String>,
     pub best_score: Option<f64>,
@@ -171,6 +175,9 @@ pub struct RsiCandidate {
     pub worktree_branch: Option<String>,
     pub commit_sha: Option<String>,
     pub diff_checkpoint_ref: Option<String>,
+    pub promoted_branch: Option<String>,
+    pub promoted_commit_sha: Option<String>,
+    pub holdout_score: Option<f64>,
     pub metric_score: Option<f64>,
     pub invariants_passed: bool,
     pub tcb_intact: bool,
@@ -221,6 +228,8 @@ pub struct CreateRsiGoalInput {
     pub plateau_patience: u32,
     pub max_budget_usd: f64,
     pub meta_loop_interval: u32,
+    pub autopilot_enabled: bool,
+    pub holdout_evaluator_command: Option<String>,
 }
 
 /// Metadata a caller (orchestrator or API) may register for a candidate.
@@ -445,6 +454,11 @@ fn sha256_hex(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{byte:02x}");
     }
     out
+}
+
+/// Verifies that `bytes` match an expected SHA-256 hex digest (case-insensitive).
+pub fn verify_bytes_sha256(bytes: &[u8], expected_hex: &str) -> bool {
+    sha256_hex(bytes).eq_ignore_ascii_case(expected_hex)
 }
 
 fn resolve_no_symlink_file(canonical_root: &Path, rel: &str) -> MissionResult<PathBuf> {
@@ -1061,7 +1075,15 @@ pub fn compute_meta_loop_proposals(
                     top.mean_cost_usd,
                     goal.metric_name
                 ),
-                payload: json!({ "provider_stats": stats }),
+                payload: json!({
+                    "provider": top.provider,
+                    "model": top.model,
+                    "kept_rate": top.kept_rate,
+                    "kept_count": top.kept_count,
+                    "total_candidates": top.total_candidates,
+                    "mean_cost_usd": top.mean_cost_usd,
+                    "provider_stats": stats,
+                }),
                 holdout_baseline_score: baseline_score,
                 holdout_candidate_score: goal.best_score,
                 status: RsiMetaUpgradeStatus::Proposed,
@@ -1194,10 +1216,11 @@ impl RsiRepository {
                 frozen_tcb_paths_json, hard_invariants_json,
                 max_generations, parallel_candidates, plateau_patience,
                 max_budget_usd, spent_budget_usd, meta_loop_interval,
+                autopilot_enabled, holdout_evaluator_command, preferred_provider, preferred_model,
                 status, best_candidate_id, best_score,
                 current_generation, stagnant_generations,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, 'ACTIVE', NULL, NULL, 0, 0, ?, ?)"#,
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, ?, NULL, NULL, 'ACTIVE', NULL, NULL, 0, 0, ?, ?)"#,
         )
         .bind(&input.id)
         .bind(&input.mission_id)
@@ -1218,6 +1241,8 @@ impl RsiRepository {
         .bind(i64::from(input.plateau_patience))
         .bind(input.max_budget_usd)
         .bind(i64::from(input.meta_loop_interval))
+        .bind(i64::from(input.autopilot_enabled))
+        .bind(&input.holdout_evaluator_command)
         .bind(&now_s)
         .bind(&now_s)
         .execute(&self.pool)
@@ -1288,6 +1313,196 @@ impl RsiRepository {
             return Ok(None);
         }
         Ok(Some(self.get_goal(goal_id).await?))
+    }
+
+    pub async fn set_goal_autopilot(
+        &self,
+        goal_id: &str,
+        enabled: bool,
+        now: DateTime<Utc>,
+    ) -> MissionResult<RsiGoal> {
+        let res =
+            sqlx::query("UPDATE rsi_goals SET autopilot_enabled = ?, updated_at = ? WHERE id = ?")
+                .bind(i64::from(enabled))
+                .bind(now.to_rfc3339())
+                .bind(goal_id)
+                .execute(&self.pool)
+                .await?;
+        if res.rows_affected() == 0 {
+            return Err(MissionError::NotFound(format!("rsi goal {goal_id}")));
+        }
+        self.get_goal(goal_id).await
+    }
+
+    pub async fn set_goal_preferred_route(
+        &self,
+        goal_id: &str,
+        provider: &str,
+        model: &str,
+        now: DateTime<Utc>,
+    ) -> MissionResult<RsiGoal> {
+        let res = sqlx::query(
+            "UPDATE rsi_goals SET preferred_provider = ?, preferred_model = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(provider)
+        .bind(model)
+        .bind(now.to_rfc3339())
+        .bind(goal_id)
+        .execute(&self.pool)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(MissionError::NotFound(format!("rsi goal {goal_id}")));
+        }
+        self.get_goal(goal_id).await
+    }
+
+    /// Atomically claims a `PENDING` candidate slot for auto-pilot dispatch so concurrent
+    /// dispatchers can never double-spawn the same slot.
+    pub async fn claim_pending_candidate_for_dispatch(
+        &self,
+        candidate_id: &str,
+        goal_id: &str,
+    ) -> MissionResult<bool> {
+        let res = sqlx::query(
+            r#"UPDATE rsi_candidates
+               SET status = 'RUNNING'
+               WHERE id = ? AND goal_id = ? AND status = 'PENDING'
+                 AND delegated_task_id IS NULL
+                 AND EXISTS (
+                     SELECT 1 FROM rsi_goals g
+                     WHERE g.id = ? AND g.status = 'ACTIVE' AND g.autopilot_enabled = 1
+                 )"#,
+        )
+        .bind(candidate_id)
+        .bind(goal_id)
+        .bind(goal_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    /// Releases a claimed candidate slot back to `PENDING` if spawning failed before any
+    /// delegated task was linked.
+    pub async fn release_claimed_candidate_to_pending(
+        &self,
+        candidate_id: &str,
+        goal_id: &str,
+    ) -> MissionResult<()> {
+        sqlx::query(
+            "UPDATE rsi_candidates SET status = 'PENDING' WHERE id = ? AND goal_id = ? AND status = 'RUNNING' AND delegated_task_id IS NULL",
+        )
+        .bind(candidate_id)
+        .bind(goal_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Persists delegated task metadata onto a candidate without regressing its lifecycle status
+    /// (safe even if an ultra-fast async worker completed and already moved to EVALUATING/KEPT).
+    pub async fn bind_candidate_dispatch(
+        &self,
+        candidate_id: &str,
+        goal_id: &str,
+        delegated_task_id: &str,
+        worktree_branch: Option<&str>,
+        provider: Option<&str>,
+        model: Option<&str>,
+    ) -> MissionResult<RsiCandidate> {
+        sqlx::query(
+            r#"UPDATE rsi_candidates
+               SET delegated_task_id = COALESCE(delegated_task_id, ?),
+                   worktree_branch = COALESCE(worktree_branch, ?),
+                   provider = COALESCE(provider, ?),
+                   model = COALESCE(model, ?)
+               WHERE id = ? AND goal_id = ?"#,
+        )
+        .bind(delegated_task_id)
+        .bind(worktree_branch)
+        .bind(provider)
+        .bind(model)
+        .bind(candidate_id)
+        .bind(goal_id)
+        .execute(&self.pool)
+        .await?;
+        self.get_candidate(candidate_id).await
+    }
+
+    pub async fn set_candidate_commit_sha(
+        &self,
+        candidate_id: &str,
+        goal_id: &str,
+        commit_sha: &str,
+    ) -> MissionResult<()> {
+        sqlx::query(
+            "UPDATE rsi_candidates SET commit_sha = ? WHERE id = ? AND goal_id = ? AND status IN ('PENDING','RUNNING','EVALUATING')",
+        )
+        .bind(commit_sha)
+        .bind(candidate_id)
+        .bind(goal_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// O(1) indexed lookup of the RSI candidate bound to a delegated task. Falls back to the
+    /// deterministic `client_request_id` (`rsi:<goal_id>:g<gen>:<cand_id>`) so an ultra-fast
+    /// child worker can never finish before the post-spawn linkage UPDATE commits.
+    pub async fn find_candidate_by_delegated_task(
+        &self,
+        delegated_task_id: &str,
+    ) -> MissionResult<Option<RsiCandidate>> {
+        if let Some(row) = sqlx::query("SELECT * FROM rsi_candidates WHERE delegated_task_id = ?")
+            .bind(delegated_task_id)
+            .fetch_optional(&self.pool)
+            .await?
+        {
+            return Ok(Some(decode_candidate(&row)?));
+        }
+
+        let Some(meta) = sqlx::query(
+            r#"SELECT dt.client_request_id, t.worktree_branch, t.provider, t.model
+               FROM delegated_tasks dt
+               LEFT JOIN threads t ON t.id = dt.child_thread_id
+               WHERE dt.id = ?"#,
+        )
+        .bind(delegated_task_id)
+        .fetch_optional(&self.pool)
+        .await?
+        else {
+            return Ok(None);
+        };
+        let Some(request_id) = meta.get::<Option<String>, _>("client_request_id") else {
+            return Ok(None);
+        };
+        let Some((goal_id, cand_id)) = parse_rsi_client_request_id(&request_id) else {
+            return Ok(None);
+        };
+        let row = sqlx::query("SELECT * FROM rsi_candidates WHERE id = ? AND goal_id = ?")
+            .bind(cand_id)
+            .bind(goal_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let mut candidate = decode_candidate(&row)?;
+        if candidate.delegated_task_id.is_none() {
+            let worktree_branch: Option<String> = meta.get("worktree_branch");
+            let provider: Option<String> = meta.get("provider");
+            let model: Option<String> = meta.get("model");
+            candidate = self
+                .bind_candidate_dispatch(
+                    &candidate.id,
+                    &candidate.goal_id,
+                    delegated_task_id,
+                    worktree_branch.as_deref(),
+                    provider.as_deref(),
+                    model.as_deref(),
+                )
+                .await?;
+        }
+        Ok(Some(candidate))
     }
 
     pub async fn insert_candidate(
@@ -1798,6 +2013,26 @@ impl RsiRepository {
         candidate_id: &str,
         now: DateTime<Utc>,
     ) -> MissionResult<RsiCandidate> {
+        self.promote_candidate_with_details(goal_id, candidate_id, None, None, None, now)
+            .await
+    }
+
+    pub async fn promote_candidate_with_details(
+        &self,
+        goal_id: &str,
+        candidate_id: &str,
+        promoted_branch: Option<&str>,
+        promoted_commit_sha: Option<&str>,
+        holdout_score: Option<f64>,
+        now: DateTime<Utc>,
+    ) -> MissionResult<RsiCandidate> {
+        if let Some(score) = holdout_score {
+            if !score.is_finite() {
+                return Err(MissionError::Validation(
+                    "holdout_score must be finite".into(),
+                ));
+            }
+        }
         let now_s = now.to_rfc3339();
         let existing = self.get_candidate(candidate_id).await?;
         if existing.goal_id != goal_id {
@@ -1815,8 +2050,17 @@ impl RsiRepository {
             )));
         }
         let res = sqlx::query(
-            "UPDATE rsi_candidates SET status = 'PROMOTED', completed_at = COALESCE(completed_at, ?) WHERE id = ? AND goal_id = ? AND status = 'KEPT' AND tcb_intact = 1 AND invariants_passed = 1",
+            r#"UPDATE rsi_candidates
+               SET status = 'PROMOTED',
+                   promoted_branch = COALESCE(?, promoted_branch),
+                   promoted_commit_sha = COALESCE(?, promoted_commit_sha),
+                   holdout_score = COALESCE(?, holdout_score),
+                   completed_at = COALESCE(completed_at, ?)
+               WHERE id = ? AND goal_id = ? AND status = 'KEPT' AND tcb_intact = 1 AND invariants_passed = 1"#,
         )
+        .bind(promoted_branch)
+        .bind(promoted_commit_sha)
+        .bind(holdout_score)
         .bind(&now_s)
         .bind(candidate_id)
         .bind(goal_id)
@@ -1931,6 +2175,85 @@ impl RsiRepository {
         .await?;
         Ok(())
     }
+
+    pub async fn get_meta_upgrade(&self, upgrade_id: &str) -> MissionResult<RsiMetaUpgrade> {
+        let row = sqlx::query("SELECT * FROM rsi_meta_upgrades WHERE id = ?")
+            .bind(upgrade_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| MissionError::NotFound(format!("rsi meta upgrade {upgrade_id}")))?;
+        decode_meta_upgrade(&row)
+    }
+
+    /// Atomically transitions a meta-loop proposal from one of `allowed_from` states into `next`,
+    /// optionally replacing `payload_json`. Returns `InvalidTransition` when already terminal.
+    pub async fn transition_meta_upgrade_status(
+        &self,
+        upgrade_id: &str,
+        goal_id: &str,
+        allowed_from: &[RsiMetaUpgradeStatus],
+        next: RsiMetaUpgradeStatus,
+        updated_payload: Option<&Value>,
+        now: DateTime<Utc>,
+    ) -> MissionResult<RsiMetaUpgrade> {
+        if allowed_from.is_empty() {
+            return Err(MissionError::Validation(
+                "allowed_from must not be empty".into(),
+            ));
+        }
+        let placeholders = std::iter::repeat_n("?", allowed_from.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = if updated_payload.is_some() {
+            format!(
+                "UPDATE rsi_meta_upgrades SET status = ?, payload_json = ?, updated_at = ? WHERE id = ? AND goal_id = ? AND status IN ({placeholders})"
+            )
+        } else {
+            format!(
+                "UPDATE rsi_meta_upgrades SET status = ?, updated_at = ? WHERE id = ? AND goal_id = ? AND status IN ({placeholders})"
+            )
+        };
+        let mut q = sqlx::query(&sql).bind(next.as_str());
+        if let Some(payload) = updated_payload {
+            q = q.bind(serde_json::to_string(payload)?);
+        }
+        q = q.bind(now.to_rfc3339()).bind(upgrade_id).bind(goal_id);
+        for st in allowed_from {
+            q = q.bind(st.as_str());
+        }
+        let res = q.execute(&self.pool).await?;
+        if res.rows_affected() == 0 {
+            let existing = self.get_meta_upgrade(upgrade_id).await?;
+            if existing.goal_id != goal_id {
+                return Err(MissionError::NotFound(format!(
+                    "rsi meta upgrade {upgrade_id} not found in goal {goal_id}"
+                )));
+            }
+            return Err(MissionError::InvalidTransition(format!(
+                "meta upgrade {upgrade_id} cannot transition from {} to {}",
+                existing.status, next
+            )));
+        }
+        self.get_meta_upgrade(upgrade_id).await
+    }
+}
+
+/// Parses a deterministic RSI worker `client_request_id` (`rsi:<goal_id>:g<gen>:<cand_id>`).
+pub fn parse_rsi_client_request_id(request_id: &str) -> Option<(&str, &str)> {
+    let rest = request_id.strip_prefix("rsi:")?;
+    let mut parts = rest.split(':');
+    let goal_id = parts.next()?;
+    let gen_part = parts.next()?;
+    let cand_id = parts.next()?;
+    if parts.next().is_some()
+        || goal_id.is_empty()
+        || cand_id.is_empty()
+        || !gen_part.starts_with('g')
+        || gen_part[1..].parse::<u32>().is_err()
+    {
+        return None;
+    }
+    Some((goal_id, cand_id))
 }
 
 fn parse_dt(raw: &str) -> DateTime<Utc> {
@@ -1961,6 +2284,10 @@ fn decode_goal(row: &sqlx::sqlite::SqliteRow) -> MissionResult<RsiGoal> {
         max_budget_usd: row.get("max_budget_usd"),
         spent_budget_usd: row.get("spent_budget_usd"),
         meta_loop_interval: u32::try_from(row.get::<i64, _>("meta_loop_interval")).unwrap_or(3),
+        autopilot_enabled: row.get::<i64, _>("autopilot_enabled") != 0,
+        holdout_evaluator_command: row.get("holdout_evaluator_command"),
+        preferred_provider: row.get("preferred_provider"),
+        preferred_model: row.get("preferred_model"),
         status: RsiGoalStatus::parse(&row.get::<String, _>("status"))?,
         best_candidate_id: row.get("best_candidate_id"),
         best_score: row.get("best_score"),
@@ -1987,6 +2314,9 @@ fn decode_candidate(row: &sqlx::sqlite::SqliteRow) -> MissionResult<RsiCandidate
         worktree_branch: row.get("worktree_branch"),
         commit_sha: row.get("commit_sha"),
         diff_checkpoint_ref: row.get("diff_checkpoint_ref"),
+        promoted_branch: row.get("promoted_branch"),
+        promoted_commit_sha: row.get("promoted_commit_sha"),
+        holdout_score: row.get("holdout_score"),
         metric_score: row.get("metric_score"),
         invariants_passed: row.get::<i64, _>("invariants_passed") != 0,
         tcb_intact: row.get::<i64, _>("tcb_intact") != 0,
@@ -2048,6 +2378,10 @@ mod tests {
             max_budget_usd: 10.0,
             spent_budget_usd: 0.0,
             meta_loop_interval: 2,
+            autopilot_enabled: true,
+            holdout_evaluator_command: None,
+            preferred_provider: None,
+            preferred_model: None,
             status: RsiGoalStatus::Active,
             best_candidate_id: None,
             best_score: None,
@@ -2080,6 +2414,9 @@ mod tests {
             worktree_branch: Some("opensui/cand".into()),
             commit_sha: Some("abc123".into()),
             diff_checkpoint_ref: None,
+            promoted_branch: None,
+            promoted_commit_sha: None,
+            holdout_score: None,
             metric_score: score,
             invariants_passed: status.is_elite(),
             tcb_intact: status != RsiCandidateStatus::BlockedTcbViolation,

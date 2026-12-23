@@ -114,9 +114,11 @@ import type {
   RouterRouteRequest,
   RegisterRsiCandidateRequest,
   RsiArchiveSnapshotDto,
+  RsiAutopilotResponseDto,
   RsiCandidateDto,
   RsiEvaluateResponseDto,
   RsiGoalDto,
+  RsiMetaUpgradeDto,
   RsiStepResponseDto,
   RunPlaybookRequest,
   ResolvePendingChannelActionRequest,
@@ -1455,6 +1457,8 @@ export const api = {
   getRsiGoal: (goalId: string) => request<RsiGoalDto>(`/api/rsi/goals/${encodeId(goalId)}`),
   getRsiArchive: (goalId: string) => request<RsiArchiveSnapshotDto>(`/api/rsi/goals/${encodeId(goalId)}/archive`),
   stepRsiGoal: (goalId: string) => post<RsiStepResponseDto>(`/api/rsi/goals/${encodeId(goalId)}/step`),
+  setRsiAutopilot: (goalId: string, body: { enabled?: boolean; kickoff?: boolean }) =>
+    post<RsiAutopilotResponseDto>(`/api/rsi/goals/${encodeId(goalId)}/autopilot`, body),
   pauseRsiGoal: (goalId: string) => post<RsiGoalDto>(`/api/rsi/goals/${encodeId(goalId)}/pause`),
   resumeRsiGoal: (goalId: string) => post<RsiGoalDto>(`/api/rsi/goals/${encodeId(goalId)}/resume`),
   registerRsiCandidate: (goalId: string, body: RegisterRsiCandidateRequest) =>
@@ -1466,6 +1470,19 @@ export const api = {
   ) => post<RsiEvaluateResponseDto>(`/api/rsi/goals/${encodeId(goalId)}/candidates/${encodeId(candidateId)}/evaluate`, body),
   promoteRsiCandidate: (goalId: string, candidateId: string) =>
     post<RsiCandidateDto>(`/api/rsi/goals/${encodeId(goalId)}/promote/${encodeId(candidateId)}`),
+  applyRsiMetaUpgrade: (
+    goalId: string,
+    upgradeId: string,
+    body: { approved_by_human?: boolean } = {},
+  ) =>
+    post<RsiMetaUpgradeDto>(
+      `/api/rsi/goals/${encodeId(goalId)}/meta-upgrades/${encodeId(upgradeId)}/apply`,
+      body,
+    ),
+  rejectRsiMetaUpgrade: (goalId: string, upgradeId: string) =>
+    post<RsiMetaUpgradeDto>(
+      `/api/rsi/goals/${encodeId(goalId)}/meta-upgrades/${encodeId(upgradeId)}/reject`,
+    ),
 
   listPlaybooks: () => request<PlaybookSummaryDto[]>('/api/playbooks'),
   createPlaybook: (body: CreatePlaybookRequest) => post<PlaybookSummaryDto>('/api/playbooks', body),

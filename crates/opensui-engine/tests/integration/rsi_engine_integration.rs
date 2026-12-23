@@ -90,6 +90,9 @@ async fn rsi_tcb_guard_blocks_pre_and_post_tampering_and_frozen_vault_edits() {
             plateau_patience: 3,
             max_budget_usd: 10.0,
             meta_loop_interval: 3,
+            autopilot_enabled: false,
+            holdout_evaluator_command: None,
+            auto_start: false,
         })
         .await
         .unwrap();
@@ -199,6 +202,9 @@ async fn rsi_tcb_guard_blocks_pre_and_post_tampering_and_frozen_vault_edits() {
             plateau_patience: 3,
             max_budget_usd: 10.0,
             meta_loop_interval: 3,
+            autopilot_enabled: false,
+            holdout_evaluator_command: None,
+            auto_start: false,
         })
         .await
         .unwrap();
@@ -285,6 +291,9 @@ async fn rsi_invariants_wiki_meta_loop_promotion_and_redaction_end_to_end() {
             plateau_patience: 2,
             max_budget_usd: 5.0,
             meta_loop_interval: 2,
+            autopilot_enabled: false,
+            holdout_evaluator_command: None,
+            auto_start: false,
         })
         .await
         .unwrap();
@@ -486,6 +495,9 @@ async fn rsi_target_reached_budget_exhausted_mcp_auth_and_prompt_size() {
             plateau_patience: 3,
             max_budget_usd: 1.0,
             meta_loop_interval: 3,
+            autopilot_enabled: false,
+            holdout_evaluator_command: None,
+            auto_start: false,
         })
         .await
         .unwrap();
@@ -535,6 +547,9 @@ async fn rsi_target_reached_budget_exhausted_mcp_auth_and_prompt_size() {
             plateau_patience: 5,
             max_budget_usd: 0.5,
             meta_loop_interval: 3,
+            autopilot_enabled: false,
+            holdout_evaluator_command: None,
+            auto_start: false,
         })
         .await
         .unwrap();
@@ -693,6 +708,9 @@ async fn rsi_p0_eval_dir_containment_and_branch_sha_pinning() {
             plateau_patience: 3,
             max_budget_usd: 10.0,
             meta_loop_interval: 3,
+            autopilot_enabled: false,
+            holdout_evaluator_command: None,
+            auto_start: false,
         })
         .await
         .unwrap();
@@ -883,6 +901,9 @@ async fn rsi_p0_eval_dir_containment_and_branch_sha_pinning() {
             plateau_patience: 3,
             max_budget_usd: 10.0,
             meta_loop_interval: 3,
+            autopilot_enabled: false,
+            holdout_evaluator_command: None,
+            auto_start: false,
         })
         .await
         .unwrap();
@@ -943,6 +964,9 @@ async fn rsi_p1_insert_candidate_atomic_repo_boundary_guards() {
             plateau_patience: 3,
             max_budget_usd: 10.0,
             meta_loop_interval: 3,
+            autopilot_enabled: false,
+            holdout_evaluator_command: None,
+            auto_start: false,
         })
         .await
         .unwrap();
@@ -1076,6 +1100,9 @@ async fn rsi_p0_pinned_base_sha_rename_tcb_and_unicode_paths() {
             plateau_patience: 3,
             max_budget_usd: 10.0,
             meta_loop_interval: 3,
+            autopilot_enabled: false,
+            holdout_evaluator_command: None,
+            auto_start: false,
         })
         .await
         .unwrap();
@@ -1132,6 +1159,9 @@ async fn rsi_p0_pinned_base_sha_rename_tcb_and_unicode_paths() {
             plateau_patience: 3,
             max_budget_usd: 10.0,
             meta_loop_interval: 3,
+            autopilot_enabled: false,
+            holdout_evaluator_command: None,
+            auto_start: false,
         })
         .await
         .unwrap();
@@ -1194,6 +1224,9 @@ async fn rsi_p0_pinned_base_sha_rename_tcb_and_unicode_paths() {
             plateau_patience: 3,
             max_budget_usd: 10.0,
             meta_loop_interval: 3,
+            autopilot_enabled: false,
+            holdout_evaluator_command: None,
+            auto_start: false,
         })
         .await
         .unwrap();
@@ -1266,6 +1299,9 @@ async fn rsi_p1_cross_workspace_mcp_auth_uniform_error_and_state_gates() {
             plateau_patience: 3,
             max_budget_usd: 10.0,
             meta_loop_interval: 3,
+            autopilot_enabled: false,
+            holdout_evaluator_command: None,
+            auto_start: false,
         })
         .await
         .unwrap();
@@ -1441,6 +1477,9 @@ async fn rsi_p1_cas_step_atomic_metal_loop_strict_tcb_and_budget_overflow() {
             plateau_patience: 3,
             max_budget_usd: 10.0,
             meta_loop_interval: 1,
+            autopilot_enabled: false,
+            holdout_evaluator_command: None,
+            auto_start: false,
         })
         .await
         .is_err());
@@ -1462,6 +1501,9 @@ async fn rsi_p1_cas_step_atomic_metal_loop_strict_tcb_and_budget_overflow() {
             plateau_patience: 3,
             max_budget_usd: 10.0,
             meta_loop_interval: 1,
+            autopilot_enabled: false,
+            holdout_evaluator_command: None,
+            auto_start: false,
         })
         .await
         .unwrap();
@@ -1559,4 +1601,707 @@ async fn rsi_p1_cas_step_atomic_metal_loop_strict_tcb_and_budget_overflow() {
         overflow_err.to_string().contains("overflow"),
         "{overflow_err}"
     );
+}
+
+#[tokio::test]
+async fn rsi_autopilot_full_loop_commits_evaluates_advances_and_reaches_target() {
+    use opensui_acp::{MockProviderAdapter, ProviderTurnResponse, TokenUsage};
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    std::fs::create_dir_all(repo.join("data")).unwrap();
+    std::fs::write(repo.join("data/score.txt"), "10\n").unwrap();
+    std::fs::write(
+        repo.join("scripts/eval.sh"),
+        "#!/bin/sh\necho OPENSUI_METRIC=$(cat data/score.txt)\n",
+    )
+    .unwrap();
+    for args in [
+        vec!["add", "."],
+        vec!["commit", "-m", "add mutable score target"],
+    ] {
+        assert!(std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(&args)
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+
+    let providers = ProviderRegistry::new();
+    providers.register(Arc::new(MockProviderAdapter::new(
+        "mock",
+        "Mock RSI Worker",
+        vec!["mock-model".into()],
+        Arc::new(|req| {
+            if req.profile == RuntimeInstructionsProfile::Worker {
+                let score_path = req.working_dir.join("data/score.txt");
+                let current: i32 = std::fs::read_to_string(&score_path)
+                    .unwrap_or_else(|_| "0".into())
+                    .trim()
+                    .parse()
+                    .unwrap_or(0);
+                let next = if current < 50 { 55 } else { 105 };
+                std::fs::write(&score_path, format!("{next}\n")).unwrap();
+                for args in [
+                    vec!["config", "user.name", "RSI Worker"],
+                    vec!["config", "user.email", "worker@opensui.local"],
+                    vec!["add", "data/score.txt"],
+                    vec!["commit", "-m", "improve score"],
+                ] {
+                    let out = std::process::Command::new("git")
+                        .current_dir(&req.working_dir)
+                        .args(&args)
+                        .output()
+                        .unwrap();
+                    assert!(
+                        out.status.success(),
+                        "worker git {:?} failed: {}",
+                        args,
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
+                return Ok(ProviderTurnResponse {
+                    provider_session_id: "sess_rsi_worker".into(),
+                    assistant_text: format!("Improved score from {current} to {next}."),
+                    usage: TokenUsage {
+                        uncached_input_tokens: 32,
+                        cached_input_tokens: 0,
+                        output_tokens: 32,
+                        reasoning_tokens: 0,
+                    },
+                    resumed_existing_session: false,
+                    structured_output: None,
+                    metadata: json!({"mock": true}),
+                });
+            }
+            Ok(ProviderTurnResponse {
+                provider_session_id: "sess_rsi_orch".into(),
+                assistant_text: "Acknowledged worker completion.".into(),
+                usage: TokenUsage {
+                    uncached_input_tokens: 16,
+                    cached_input_tokens: 0,
+                    output_tokens: 16,
+                    reasoning_tokens: 0,
+                },
+                resumed_existing_session: false,
+                structured_output: None,
+                metadata: json!({"mock": true}),
+            })
+        }),
+    )));
+
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = OrchestratorEngine::new(
+        db,
+        providers,
+        tmp.path().join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+
+    // Create goal with autopilot_enabled=true and auto_start=true -> drives Gen 1 -> Gen 2 -> TARGET_REACHED!
+    let goal = engine
+        .create_rsi_goal_with_autopilot(CreateRsiGoalParams {
+            repo_path: repo.to_string_lossy().to_string(),
+            title: Some("24/7 Auto-Pilot".into()),
+            objective_md: "Reach 100 throughput autonomously".into(),
+            metric_name: "throughput".into(),
+            metric_direction: MetricDirection::Maximize,
+            target_score: Some(100.0),
+            evaluator_command: "sh scripts/eval.sh".into(),
+            evaluator_paths: vec!["scripts/eval.sh".into()],
+            frozen_tcb_paths: vec![],
+            hard_invariants: vec![],
+            max_generations: 4,
+            parallel_candidates: 1,
+            plateau_patience: 3,
+            max_budget_usd: 10.0,
+            meta_loop_interval: 2,
+            autopilot_enabled: true,
+            holdout_evaluator_command: None,
+            auto_start: true,
+        })
+        .await
+        .unwrap();
+
+    // Wait reactively for autonomous Gen 1 -> Gen 2 -> TARGET_REACHED + Needs You alert
+    // (the alert is emitted after Wiki experiment synthesis and meta-loop persistence).
+    let mut final_goal = goal.clone();
+    let mut stop_item_opt = None;
+    for _ in 0..120 {
+        final_goal = engine.get_rsi_goal(&goal.id).await.unwrap();
+        if final_goal.status == RsiGoalStatus::TargetReached {
+            let open = engine.db().list_open_attention_items().await.unwrap();
+            stop_item_opt = open.into_iter().find(|a| {
+                a.context
+                    .as_ref()
+                    .and_then(|c| c.get("type"))
+                    .and_then(|v| v.as_str())
+                    == Some("rsi_goal_stop")
+                    && a.context
+                        .as_ref()
+                        .and_then(|c| c.get("goal_id"))
+                        .and_then(|v| v.as_str())
+                        == Some(goal.id.as_str())
+            });
+            if stop_item_opt.is_some() {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        final_goal.status,
+        RsiGoalStatus::TargetReached,
+        "expected autonomous loop to reach target, got {:?}",
+        engine.get_rsi_archive(&goal.id).await.unwrap()
+    );
+    assert_eq!(final_goal.current_generation, 2);
+    assert_eq!(final_goal.best_score, Some(105.0));
+
+    let archive = engine.get_rsi_archive(&goal.id).await.unwrap();
+    assert_eq!(archive.candidates.len(), 2);
+    assert!(archive
+        .candidates
+        .iter()
+        .all(|c| c.status == RsiCandidateStatus::Kept && c.commit_sha.is_some()));
+
+    // Verify Needs You attention item was raised with rsi_goal_stop + best_candidate_id.
+    let stop_item = stop_item_opt.expect("expected rsi_goal_stop attention item");
+    let winner_id = stop_item
+        .context
+        .as_ref()
+        .unwrap()
+        .get("best_candidate_id")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        Some(winner_id.as_str()),
+        final_goal.best_candidate_id.as_deref()
+    );
+
+    // Verify Phase 2 LLM Wiki auto-ingestion contains both generations.
+    let wiki_md = std::fs::read_to_string(repo.join(".opensui/wiki/experiments").join(format!(
+        "rsi-{}.md",
+        opensui_missions::rsi_short_id(&goal.id)
+    )))
+    .unwrap();
+    assert!(wiki_md.contains("105.0000"), "{wiki_md}");
+    assert!(wiki_md.contains("55.0000"), "{wiki_md}");
+
+    // Verify repo_root working tree was NEVER mutated by the isolated worktree workers.
+    assert_eq!(
+        std::fs::read_to_string(repo.join("data/score.txt"))
+            .unwrap()
+            .trim(),
+        "10"
+    );
+
+    // One-tap Needs You resolution: "Promote winner" creates a real Git branch!
+    let resolved = engine
+        .resolve_operator_attention(&stop_item.id, json!({ "choice": "Promote winner" }))
+        .await
+        .unwrap();
+    let action = engine
+        .resolve_rsi_attention_action(&resolved, &json!({ "choice": "Promote winner" }))
+        .await
+        .unwrap()
+        .expect("promote action");
+    assert_eq!(action["action"], "promote_winner");
+    let promoted = engine
+        .get_rsi_archive(&goal.id)
+        .await
+        .unwrap()
+        .candidates
+        .into_iter()
+        .find(|c| c.id == winner_id)
+        .unwrap();
+    assert_eq!(promoted.status, RsiCandidateStatus::Promoted);
+    let branch = promoted.promoted_branch.expect("promoted branch");
+    assert!(branch.starts_with("opensui/rsi-winner-"), "{branch}");
+    let rev = std::process::Command::new("git")
+        .current_dir(&repo)
+        .args(["rev-parse", "--verify", &branch])
+        .output()
+        .unwrap();
+    assert!(rev.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&rev.stdout).trim(),
+        promoted.promoted_commit_sha.as_deref().unwrap()
+    );
+    // Still untouched repo_root!
+    assert_eq!(
+        std::fs::read_to_string(repo.join("data/score.txt"))
+            .unwrap()
+            .trim(),
+        "10"
+    );
+    // Double-resolving fails cleanly (single-winner idempotence).
+    assert!(engine
+        .resolve_operator_attention(&stop_item.id, json!({ "choice": "Promote winner" }))
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn rsi_git_promotion_enforces_holdout_gate_and_creates_clean_branch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    std::fs::create_dir_all(repo.join("data")).unwrap();
+    std::fs::write(repo.join("data/score.txt"), "20\n").unwrap();
+    std::fs::write(repo.join("data/holdout_ok.txt"), "no\n").unwrap();
+    std::fs::write(
+        repo.join("scripts/eval.sh"),
+        "#!/bin/sh\necho OPENSUI_METRIC=$(cat data/score.txt)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("scripts/holdout.sh"),
+        "#!/bin/sh\ntest \"$(cat data/holdout_ok.txt)\" = \"yes\" && echo OPENSUI_METRIC=91.5\n",
+    )
+    .unwrap();
+    for args in [vec!["add", "."], vec!["commit", "-m", "add holdout"]] {
+        assert!(std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(&args)
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+
+    let secret = "rsi_holdout_secret_444";
+    let engine = setup_engine(tmp.path(), secret).await;
+
+    // Secret in holdout_evaluator_command must be rejected cleanly.
+    assert!(engine
+        .create_rsi_goal(CreateRsiGoalParams {
+            repo_path: repo.to_string_lossy().to_string(),
+            title: Some("Bad Holdout".into()),
+            objective_md: "reject secret".into(),
+            metric_name: "score".into(),
+            metric_direction: MetricDirection::Maximize,
+            target_score: Some(200.0),
+            evaluator_command: "sh scripts/eval.sh".into(),
+            evaluator_paths: vec!["scripts/eval.sh".into()],
+            frozen_tcb_paths: vec![],
+            hard_invariants: vec![],
+            max_generations: 5,
+            parallel_candidates: 1,
+            plateau_patience: 3,
+            max_budget_usd: 10.0,
+            meta_loop_interval: 3,
+            autopilot_enabled: false,
+            holdout_evaluator_command: Some(format!("TOKEN={secret} sh scripts/holdout.sh")),
+            auto_start: false,
+        })
+        .await
+        .is_err());
+
+    let goal = engine
+        .create_rsi_goal(CreateRsiGoalParams {
+            repo_path: repo.to_string_lossy().to_string(),
+            title: Some("Holdout Gate Test".into()),
+            objective_md: "Reject overfit candidates".into(),
+            metric_name: "score".into(),
+            metric_direction: MetricDirection::Maximize,
+            target_score: Some(200.0),
+            evaluator_command: "sh scripts/eval.sh".into(),
+            evaluator_paths: vec!["scripts/eval.sh".into(), "scripts/holdout.sh".into()],
+            frozen_tcb_paths: vec![],
+            hard_invariants: vec![],
+            max_generations: 5,
+            parallel_candidates: 1,
+            plateau_patience: 3,
+            max_budget_usd: 10.0,
+            meta_loop_interval: 3,
+            autopilot_enabled: false,
+            holdout_evaluator_command: Some("sh scripts/holdout.sh".into()),
+            auto_start: false,
+        })
+        .await
+        .unwrap();
+
+    // Create a worktree commit that improves primary metric (80) but fails holdout.
+    let wt_fail = tmp.path().join("wt_fail");
+    assert!(std::process::Command::new("git")
+        .current_dir(&repo)
+        .args([
+            "worktree",
+            "add",
+            "-b",
+            "cand-fail",
+            wt_fail.to_str().unwrap(),
+            "HEAD"
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    std::fs::write(wt_fail.join("data/score.txt"), "80\n").unwrap();
+    for args in [
+        vec!["add", "data/score.txt"],
+        vec!["commit", "-m", "overfit"],
+    ] {
+        assert!(std::process::Command::new("git")
+            .current_dir(&wt_fail)
+            .args(&args)
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+    let fail_sha = String::from_utf8_lossy(
+        &std::process::Command::new("git")
+            .current_dir(&wt_fail)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    let c_fail = engine
+        .register_rsi_candidate(
+            &goal.id,
+            RegisterRsiCandidateParams {
+                candidate_id: None,
+                generation: Some(1),
+                parent_candidate_id: None,
+                strategy: RsiCandidateStrategy::Exploit,
+                hypothesis: "overfit tweak".into(),
+                provider: Some("mock".into()),
+                model: Some("m".into()),
+                delegated_task_id: None,
+                worktree_branch: Some("cand-fail".into()),
+                commit_sha: Some(fail_sha),
+                diff_checkpoint_ref: None,
+            },
+        )
+        .await
+        .unwrap();
+    let eval_fail = engine
+        .evaluate_rsi_candidate(
+            &goal.id,
+            &c_fail.id,
+            Some(wt_fail.to_str().unwrap()),
+            None,
+            0.1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(eval_fail.candidate.status, RsiCandidateStatus::Kept);
+    assert!(engine
+        .promote_rsi_candidate(&goal.id, &c_fail.id)
+        .await
+        .is_err());
+    let still_kept = engine
+        .get_rsi_archive(&goal.id)
+        .await
+        .unwrap()
+        .candidates
+        .into_iter()
+        .find(|c| c.id == c_fail.id)
+        .unwrap();
+    assert_eq!(still_kept.status, RsiCandidateStatus::Kept);
+    assert!(still_kept.promoted_branch.is_none());
+
+    // Now create a worktree commit that passes BOTH primary metric (95) AND holdout (91.5).
+    let wt_pass = tmp.path().join("wt_pass");
+    assert!(std::process::Command::new("git")
+        .current_dir(&repo)
+        .args([
+            "worktree",
+            "add",
+            "-b",
+            "cand-pass",
+            wt_pass.to_str().unwrap(),
+            "HEAD"
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    std::fs::write(wt_pass.join("data/score.txt"), "95\n").unwrap();
+    std::fs::write(wt_pass.join("data/holdout_ok.txt"), "yes\n").unwrap();
+    for args in [vec!["add", "data"], vec!["commit", "-m", "generalizable"]] {
+        assert!(std::process::Command::new("git")
+            .current_dir(&wt_pass)
+            .args(&args)
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+    let pass_sha = String::from_utf8_lossy(
+        &std::process::Command::new("git")
+            .current_dir(&wt_pass)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    let c_pass = engine
+        .register_rsi_candidate(
+            &goal.id,
+            RegisterRsiCandidateParams {
+                candidate_id: None,
+                generation: Some(2),
+                parent_candidate_id: None,
+                strategy: RsiCandidateStrategy::Explore,
+                hypothesis: "generalizable win".into(),
+                provider: Some("mock".into()),
+                model: Some("m".into()),
+                delegated_task_id: None,
+                worktree_branch: Some("cand-pass".into()),
+                commit_sha: Some(pass_sha.clone()),
+                diff_checkpoint_ref: None,
+            },
+        )
+        .await
+        .unwrap();
+    let eval_pass = engine
+        .evaluate_rsi_candidate(
+            &goal.id,
+            &c_pass.id,
+            Some(wt_pass.to_str().unwrap()),
+            None,
+            0.1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(eval_pass.candidate.status, RsiCandidateStatus::Kept);
+
+    let promoted = engine
+        .promote_rsi_candidate(&goal.id, &c_pass.id)
+        .await
+        .unwrap();
+    assert_eq!(promoted.status, RsiCandidateStatus::Promoted);
+    assert_eq!(promoted.holdout_score, Some(91.5));
+    assert_eq!(
+        promoted.promoted_commit_sha.as_deref(),
+        Some(pass_sha.as_str())
+    );
+    let branch = promoted.promoted_branch.expect("promoted branch");
+    let rev = std::process::Command::new("git")
+        .current_dir(&repo)
+        .args(["rev-parse", "--verify", &branch])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&rev.stdout).trim(), pass_sha);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("data/score.txt"))
+            .unwrap()
+            .trim(),
+        "20"
+    );
+}
+
+#[tokio::test]
+async fn rsi_meta_loop_apply_all_kinds_and_human_gate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let secret = "rsi_meta_secret_token_888";
+    let engine = setup_engine(tmp.path(), secret).await;
+
+    let goal = engine
+        .create_rsi_goal(CreateRsiGoalParams {
+            repo_path: repo.to_string_lossy().to_string(),
+            title: Some("Meta Apply Test".into()),
+            objective_md: "Verify concrete meta-loop side-effects".into(),
+            metric_name: "throughput".into(),
+            metric_direction: MetricDirection::Maximize,
+            target_score: Some(200.0),
+            evaluator_command: "sh scripts/eval.sh".into(),
+            evaluator_paths: vec!["scripts/eval.sh".into()],
+            frozen_tcb_paths: vec![],
+            hard_invariants: vec![],
+            max_generations: 5,
+            parallel_candidates: 2,
+            plateau_patience: 3,
+            max_budget_usd: 10.0,
+            meta_loop_interval: 1,
+            autopilot_enabled: false,
+            holdout_evaluator_command: None,
+            auto_start: false,
+        })
+        .await
+        .unwrap();
+
+    let now = chrono::Utc::now();
+    let rsi_repo = opensui_missions::RsiRepository::from_database(engine.db());
+    let proposals = vec![
+        opensui_missions::RsiMetaUpgrade {
+            id: "rmu_wiki".into(),
+            goal_id: goal.id.clone(),
+            generation: 1,
+            upgrade_kind: RsiMetaUpgradeKind::WikiExperimentLesson,
+            target_ref: "experiments/test".into(),
+            summary: format!("Lesson with redacted {secret}"),
+            payload: json!({"note": "good"}),
+            holdout_baseline_score: Some(10.0),
+            holdout_candidate_score: Some(50.0),
+            status: RsiMetaUpgradeStatus::Validated,
+            attention_item_id: None,
+            created_at: now,
+            updated_at: now,
+        },
+        opensui_missions::RsiMetaUpgrade {
+            id: "rmu_route".into(),
+            goal_id: goal.id.clone(),
+            generation: 1,
+            upgrade_kind: RsiMetaUpgradeKind::RoutingPrior,
+            target_ref: "router:test".into(),
+            summary: "Prefer claude-code/sonnet".into(),
+            payload: json!({"provider": "claude-code", "model": "claude-sonnet-5-5"}),
+            holdout_baseline_score: Some(10.0),
+            holdout_candidate_score: Some(50.0),
+            status: RsiMetaUpgradeStatus::Proposed,
+            attention_item_id: None,
+            created_at: now,
+            updated_at: now,
+        },
+        opensui_missions::RsiMetaUpgrade {
+            id: "rmu_skill".into(),
+            goal_id: goal.id.clone(),
+            generation: 1,
+            upgrade_kind: RsiMetaUpgradeKind::SkillUpdate,
+            target_ref: "skills/test".into(),
+            summary: format!("Skill update summary {secret}"),
+            payload: json!({}),
+            holdout_baseline_score: None,
+            holdout_candidate_score: None,
+            status: RsiMetaUpgradeStatus::Proposed,
+            attention_item_id: None,
+            created_at: now,
+            updated_at: now,
+        },
+        opensui_missions::RsiMetaUpgrade {
+            id: "rmu_core_pr".into(),
+            goal_id: goal.id.clone(),
+            generation: 1,
+            upgrade_kind: RsiMetaUpgradeKind::CorePrProposal,
+            target_ref: "opensui/rsi-winner".into(),
+            summary: "Core PR needs human approval".into(),
+            payload: json!({}),
+            holdout_baseline_score: Some(10.0),
+            holdout_candidate_score: Some(50.0),
+            status: RsiMetaUpgradeStatus::AwaitingHuman,
+            attention_item_id: None,
+            created_at: now,
+            updated_at: now,
+        },
+        opensui_missions::RsiMetaUpgrade {
+            id: "rmu_reject_me".into(),
+            goal_id: goal.id.clone(),
+            generation: 1,
+            upgrade_kind: RsiMetaUpgradeKind::PlaybookUpdate,
+            target_ref: "playbooks/test".into(),
+            summary: "Reject this proposal".into(),
+            payload: json!({}),
+            holdout_baseline_score: None,
+            holdout_candidate_score: None,
+            status: RsiMetaUpgradeStatus::Proposed,
+            attention_item_id: None,
+            created_at: now,
+            updated_at: now,
+        },
+    ];
+    rsi_repo
+        .insert_meta_upgrades_atomic(&proposals)
+        .await
+        .unwrap();
+
+    // 1. WIKI_EXPERIMENT_LESSON -> writes redacted Wiki page + PROMOTED.
+    let wiki_applied = engine
+        .apply_rsi_meta_upgrade(&goal.id, "rmu_wiki", false)
+        .await
+        .unwrap();
+    assert_eq!(wiki_applied.status, RsiMetaUpgradeStatus::Promoted);
+    let page_key = wiki_applied.payload["wiki_page_key"].as_str().unwrap();
+    let md = std::fs::read_to_string(
+        repo.join(".opensui/wiki/experiments")
+            .join(format!("{page_key}.md")),
+    )
+    .unwrap();
+    assert!(
+        !md.contains(secret),
+        "secret leaked into meta wiki page: {md}"
+    );
+
+    // 2. ROUTING_PRIOR -> persists preferred_provider/preferred_model onto rsi_goals!
+    let route_applied = engine
+        .apply_rsi_meta_upgrade(&goal.id, "rmu_route", false)
+        .await
+        .unwrap();
+    assert_eq!(route_applied.status, RsiMetaUpgradeStatus::Promoted);
+    let reloaded = engine.get_rsi_goal(&goal.id).await.unwrap();
+    assert_eq!(reloaded.preferred_provider.as_deref(), Some("claude-code"));
+    assert_eq!(
+        reloaded.preferred_model.as_deref(),
+        Some("claude-sonnet-5-5")
+    );
+
+    // 3. SKILL_UPDATE -> creates durable redacted learning_candidates row in opensui-knowledge.
+    let skill_applied = engine
+        .apply_rsi_meta_upgrade(&goal.id, "rmu_skill", false)
+        .await
+        .unwrap();
+    assert_eq!(skill_applied.status, RsiMetaUpgradeStatus::Validated);
+    let lc_id = skill_applied.payload["learning_candidate_id"]
+        .as_str()
+        .unwrap();
+    let lc_body: String =
+        sqlx::query_scalar("SELECT proposed_body_md FROM learning_candidates WHERE id = ?")
+            .bind(lc_id)
+            .fetch_one(engine.db().pool())
+            .await
+            .unwrap();
+    assert!(!lc_body.contains(secret));
+
+    // 4. CORE_PR_PROPOSAL -> strictly blocked without human approval (PermissionDenied).
+    let denied = engine
+        .apply_rsi_meta_upgrade(&goal.id, "rmu_core_pr", false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(denied, opensui_engine::EngineError::PermissionDenied(_)),
+        "{denied}"
+    );
+    let pr_applied = engine
+        .apply_rsi_meta_upgrade(&goal.id, "rmu_core_pr", true)
+        .await
+        .unwrap();
+    assert_eq!(pr_applied.status, RsiMetaUpgradeStatus::Promoted);
+    // Double-apply conflicts cleanly.
+    assert!(matches!(
+        engine
+            .apply_rsi_meta_upgrade(&goal.id, "rmu_core_pr", true)
+            .await
+            .unwrap_err(),
+        opensui_engine::EngineError::Conflict(_)
+    ));
+
+    // 5. Reject works atomically and rejects re-apply.
+    let rejected = engine
+        .reject_rsi_meta_upgrade(&goal.id, "rmu_reject_me")
+        .await
+        .unwrap();
+    assert_eq!(rejected.status, RsiMetaUpgradeStatus::Rejected);
+    assert!(engine
+        .apply_rsi_meta_upgrade(&goal.id, "rmu_reject_me", true)
+        .await
+        .is_err());
 }

@@ -197,7 +197,8 @@ describe('RsiEvolutionPanel', () => {
     fireEvent.change(screen.getByLabelText(/Objective/i), { target: { value: 'Cut p99 latency' } });
     fireEvent.change(screen.getByLabelText(/Metric name/i), { target: { value: 'p99_ms' } });
     fireEvent.change(screen.getByLabelText(/Direction/i), { target: { value: 'MINIMIZE' } });
-    fireEvent.change(screen.getByLabelText(/Evaluator command/i), { target: { value: 'sh bench.sh' } });
+    fireEvent.change(screen.getByLabelText(/^Evaluator command/i), { target: { value: 'sh bench.sh' } });
+    fireEvent.change(screen.getByLabelText(/^Holdout evaluator command/i), { target: { value: 'sh holdout.sh' } });
     fireEvent.change(screen.getByLabelText(/Pinned evaluator paths/i), { target: { value: 'bench.sh, check.sh' } });
     fireEvent.click(screen.getByRole('button', { name: /Create RSI Goal/i }));
 
@@ -207,7 +208,10 @@ describe('RsiEvolutionPanel', () => {
       metric_name: 'p99_ms',
       metric_direction: 'MINIMIZE',
       evaluator_command: 'sh bench.sh',
+      holdout_evaluator_command: 'sh holdout.sh',
       evaluator_paths: ['bench.sh', 'check.sh'],
+      autopilot_enabled: true,
+      auto_start: true,
     });
   });
 
@@ -252,7 +256,7 @@ describe('RsiEvolutionPanel', () => {
     fireEvent.change(screen.getByLabelText(/Repository path/i), { target: { value: '/home/dev/code/service-api' } });
     fireEvent.change(screen.getByLabelText(/Objective/i), { target: { value: 'Cut latency' } });
     fireEvent.change(screen.getByLabelText(/Metric name/i), { target: { value: 'p99_ms' } });
-    fireEvent.change(screen.getByLabelText(/Evaluator command/i), { target: { value: 'sh bench.sh' } });
+    fireEvent.change(screen.getByLabelText(/^Evaluator command/i), { target: { value: 'sh bench.sh' } });
     fireEvent.change(screen.getByLabelText(/Pinned evaluator paths/i), { target: { value: 'bench.sh' } });
     fireEvent.change(screen.getByLabelText(/Budget \(USD\)/i), { target: { value: '0' } });
     const form = screen.getByRole('form', { name: /Create RSI goal contract/i });
@@ -260,5 +264,70 @@ describe('RsiEvolutionPanel', () => {
 
     expect(await screen.findByText(/Budget \(USD\) must be a finite number greater than 0/i)).toBeTruthy();
     expect(daemon.callsTo('POST', '/api/rsi/goals')).toHaveLength(0);
+  });
+
+  it('supports Phase 4 Auto-Pilot toggle/kickoff, routing prior/branch badges, and meta-loop apply/reject', async () => {
+    const goal = sampleGoal({
+      autopilot_enabled: true,
+      preferred_provider: 'claude-code',
+      preferred_model: 'claude-sonnet-5-5',
+      holdout_evaluator_command: 'sh scripts/holdout.sh',
+    });
+    const archive = sampleArchive(goal);
+    archive.candidates[2] = {
+      ...archive.candidates[2],
+      promoted_branch: 'opensui/rsi-winner-live1-base',
+      promoted_commit_sha: '000111222333',
+      holdout_score: 79.5,
+    };
+    daemon.on('GET /api/rsi/goals', () => json([goal]));
+    daemon.on('GET /api/rsi/goals/rsi_live_1/archive', () => json(archive));
+    daemon.on('POST /api/rsi/goals/rsi_live_1/autopilot', () =>
+      json({ goal: { ...goal, autopilot_enabled: false }, stepped: null, dispatched: [] }),
+    );
+    daemon.on('POST /api/rsi/goals/rsi_live_1/meta-upgrades/rmu_1/apply', () =>
+      json({ ...archive.meta_upgrades[0], status: 'PROMOTED' }),
+    );
+    daemon.on('POST /api/rsi/goals/rsi_live_1/meta-upgrades/rmu_1/reject', () =>
+      json({ ...archive.meta_upgrades[0], status: 'REJECTED' }),
+    );
+
+    const harness = renderWithWorkspace(<RsiEvolutionView />);
+    await harness.ready('live');
+
+    expect(await screen.findByText(/Prior: claude-code\/claude-sonnet-5-5/)).toBeTruthy();
+    expect(screen.getByText(/opensui\/rsi-winner-live1-base @ 0001112/)).toBeTruthy();
+    expect(screen.getByText(/Holdout 79.50/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: /Auto-Pilot ON/i }));
+    await waitFor(() =>
+      expect(daemon.callsTo('POST', '/api/rsi/goals/rsi_live_1/autopilot')).toHaveLength(1),
+    );
+    expect(daemon.callsTo('POST', '/api/rsi/goals/rsi_live_1/autopilot')[0].body).toMatchObject({
+      enabled: false,
+      kickoff: false,
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Kickoff/i }));
+    await waitFor(() =>
+      expect(daemon.callsTo('POST', '/api/rsi/goals/rsi_live_1/autopilot')).toHaveLength(2),
+    );
+    expect(daemon.callsTo('POST', '/api/rsi/goals/rsi_live_1/autopilot')[1].body).toMatchObject({
+      enabled: true,
+      kickoff: true,
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /^Apply$/i }));
+    await waitFor(() =>
+      expect(daemon.callsTo('POST', '/api/rsi/goals/rsi_live_1/meta-upgrades/rmu_1/apply')).toHaveLength(1),
+    );
+    expect(
+      daemon.callsTo('POST', '/api/rsi/goals/rsi_live_1/meta-upgrades/rmu_1/apply')[0].body,
+    ).toMatchObject({ approved_by_human: true });
+
+    fireEvent.click(screen.getByRole('button', { name: /^Reject$/i }));
+    await waitFor(() =>
+      expect(daemon.callsTo('POST', '/api/rsi/goals/rsi_live_1/meta-upgrades/rmu_1/reject')).toHaveLength(1),
+    );
   });
 });

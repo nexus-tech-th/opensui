@@ -1,15 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   Award,
+  Bot,
   CheckCircle2,
   CircleAlert,
+  GitBranch,
   PauseCircle,
   Play,
   Plus,
+  Rocket,
   ShieldCheck,
   ShieldX,
   Sparkles,
   StepForward,
+  XCircle,
 } from 'lucide-react';
 import { DropletView } from '../../components/sui-droplet-3d';
 import { api } from '../../lib/api';
@@ -65,6 +69,10 @@ const DEMO_ARCHIVE: RsiArchiveSnapshotDto = {
     max_budget_usd: 12.0,
     spent_budget_usd: 3.45,
     meta_loop_interval: 2,
+    autopilot_enabled: true,
+    holdout_evaluator_command: 'sh scripts/holdout_wal.sh',
+    preferred_provider: 'claude-code',
+    preferred_model: 'claude-sonnet-5-5',
     status: 'ACTIVE',
     best_candidate_id: 'rsc_demo_3',
     best_score: 1042.5,
@@ -159,6 +167,9 @@ const DEMO_ARCHIVE: RsiArchiveSnapshotDto = {
       worktree_branch: 'opensui/rsi-gen1-base',
       commit_sha: '11aa22b',
       diff_checkpoint_ref: null,
+      promoted_branch: 'opensui/rsi-winner-demo001-demo1',
+      promoted_commit_sha: '11aa22b',
+      holdout_score: 861.5,
       metric_score: 867.0,
       invariants_passed: true,
       tcb_intact: true,
@@ -497,8 +508,10 @@ function GoalContractForm({
   const [direction, setDirection] = useState<RsiMetricDirection>('MAXIMIZE');
   const [targetScore, setTargetScore] = useState('');
   const [evaluatorCommand, setEvaluatorCommand] = useState('');
+  const [holdoutCommand, setHoldoutCommand] = useState('');
   const [evaluatorPaths, setEvaluatorPaths] = useState('');
   const [hardInvariants, setHardInvariants] = useState('');
+  const [autopilotEnabled, setAutopilotEnabled] = useState(true);
   const [parallelCandidates, setParallelCandidates] = useState('2');
   const [maxGenerations, setMaxGenerations] = useState('10');
   const [budgetUsd, setBudgetUsd] = useState('10');
@@ -563,11 +576,14 @@ function GoalContractForm({
         metric_direction: direction,
         target_score: targetNum,
         evaluator_command: evaluatorCommand.trim(),
+        holdout_evaluator_command: holdoutCommand.trim() || null,
         evaluator_paths: parsedEvalPaths,
         hard_invariants: hardInvariants
           .split('\n')
           .map((s) => s.trim())
           .filter(Boolean),
+        autopilot_enabled: autopilotEnabled,
+        auto_start: autopilotEnabled,
         parallel_candidates: parsedParallel,
         max_generations: parsedMaxGens,
         max_budget_usd: parsedBudget,
@@ -577,6 +593,7 @@ function GoalContractForm({
       setObjective('');
       setMetricName('');
       setEvaluatorCommand('');
+      setHoldoutCommand('');
       setEvaluatorPaths('');
       setHardInvariants('');
       onCreated(created);
@@ -651,8 +668,21 @@ function GoalContractForm({
           <input value={evaluatorPaths} onChange={(e) => setEvaluatorPaths(e.target.value)} placeholder="scripts/eval.sh, scripts/check.sh" className="field font-mono md:text-[12.5px]!" />
         </label>
         <label className="field-label md:col-span-2">
+          Holdout evaluator command <span className="font-normal text-ink-3">(optional anti-overfitting gate before promotion)</span>
+          <input value={holdoutCommand} onChange={(e) => setHoldoutCommand(e.target.value)} placeholder="sh scripts/holdout.sh" className="field font-mono md:text-[12.5px]!" />
+        </label>
+        <label className="field-label md:col-span-2">
           Hard invariants <span className="font-normal text-ink-3">(one command per line, optional)</span>
           <textarea value={hardInvariants} onChange={(e) => setHardInvariants(e.target.value)} rows={2} placeholder="cargo test -p opensui-db" className="field resize-y font-mono md:text-[12px]!" />
+        </label>
+        <label className="flex items-center gap-2 text-xs text-ink-2 md:col-span-2">
+          <input
+            type="checkbox"
+            checked={autopilotEnabled}
+            onChange={(e) => setAutopilotEnabled(e.target.checked)}
+            className="size-4 accent-sky-500"
+          />
+          <span>Enable 24/7 Auto-Pilot (automatically dispatch isolated worktree workers and advance generations)</span>
         </label>
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 md:col-span-2">
           <label className="field-label">
@@ -890,6 +920,15 @@ export function RsiEvolutionPanel() {
                       {activeCandidates.length} orbiting
                     </span>
                   )}
+                  <span className="chip" data-tone={activeGoal.autopilot_enabled ? 'good' : 'idle'}>
+                    <Bot className="mr-1 size-3" />
+                    Auto-Pilot {activeGoal.autopilot_enabled ? 'ON' : 'OFF'}
+                  </span>
+                  {activeGoal.preferred_provider && activeGoal.preferred_model && (
+                    <span className="chip font-mono text-[10.5px]!" data-tone="iris" title="Durable routing prior applied by meta-loop">
+                      Prior: {activeGoal.preferred_provider}/{activeGoal.preferred_model}
+                    </span>
+                  )}
                 </div>
                 <h3 className="mt-2 break-words text-base font-semibold text-ink">
                   {activeGoal.metric_name} ({activeGoal.metric_direction === 'MAXIMIZE' ? '↑ maximize' : '↓ minimize'})
@@ -929,11 +968,40 @@ export function RsiEvolutionPanel() {
                 <button
                   type="button"
                   disabled={!isLive || busyAction !== null || activeGoal.status !== 'ACTIVE'}
+                  onClick={() => void runAction('autopilot:toggle', async () => {
+                    await api.setRsiAutopilot(activeGoal.id, {
+                      enabled: !activeGoal.autopilot_enabled,
+                      kickoff: false,
+                    });
+                    await refreshLive(activeGoal.id);
+                  })}
+                  className="outline-button disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  <Bot className="size-4" />
+                  {activeGoal.autopilot_enabled ? 'Auto-Pilot ON' : 'Auto-Pilot OFF'}
+                </button>
+                <button
+                  type="button"
+                  disabled={!isLive || busyAction !== null || activeGoal.status !== 'ACTIVE'}
+                  onClick={() => void runAction('autopilot:kickoff', async () => {
+                    await api.setRsiAutopilot(activeGoal.id, {
+                      enabled: true,
+                      kickoff: true,
+                    });
+                    await refreshLive(activeGoal.id);
+                  })}
+                  className="cute-button disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  <Rocket className="size-4" /> Kickoff
+                </button>
+                <button
+                  type="button"
+                  disabled={!isLive || busyAction !== null || activeGoal.status !== 'ACTIVE'}
                   onClick={() => void runAction('step', async () => {
                     await api.stepRsiGoal(activeGoal.id);
                     await refreshLive(activeGoal.id);
                   })}
-                  className="cute-button disabled:cursor-not-allowed disabled:opacity-60"
+                  className="outline-button disabled:cursor-not-allowed disabled:opacity-60"
                 >
                   <StepForward className="size-4" /> Step generation
                 </button>
@@ -1002,6 +1070,22 @@ export function RsiEvolutionPanel() {
                           )}
                         </div>
                         <p className="mt-1 break-words text-[13px] font-medium text-ink">{cand.hypothesis}</p>
+                        {(cand.promoted_branch || cand.promoted_commit_sha || (cand.holdout_score !== null && cand.holdout_score !== undefined)) && (
+                          <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                            {cand.promoted_branch && (
+                              <span className="chip font-mono text-[10.5px]!" data-tone="good">
+                                <GitBranch className="mr-1 size-3" />
+                                {cand.promoted_branch}
+                                {cand.promoted_commit_sha ? ` @ ${cand.promoted_commit_sha.slice(0, 7)}` : ''}
+                              </span>
+                            )}
+                            {cand.holdout_score !== null && cand.holdout_score !== undefined && (
+                              <span className="chip font-mono text-[10.5px]!" data-tone="accent">
+                                Holdout {fmtScore(cand.holdout_score)}
+                              </span>
+                            )}
+                          </div>
+                        )}
                         {(cand.lesson_md || cand.tcb_violation_detail) && (
                           <p className={cx('mt-0.5 break-words text-xs', cand.tcb_intact ? 'text-ink-2' : 'text-bad')}>
                             {cand.tcb_violation_detail ?? cand.lesson_md}
@@ -1048,19 +1132,55 @@ export function RsiEvolutionPanel() {
               <p className="p-4 text-xs text-ink-3">Meta-loop proposals appear automatically once a scheduled generation completes.</p>
             ) : (
               <ul className="divide-y divide-line">
-                {metaUpgrades.map((up) => (
-                  <li key={up.id} className="px-4 py-3">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="chip font-mono text-[10.5px]!">Gen {up.generation}</span>
-                      <span className="chip">{up.upgrade_kind.replaceAll('_', ' ')}</span>
-                      <span className="chip" data-tone={metaTone(up.status)}>
-                        {up.status === 'AWAITING_HUMAN' ? 'Needs You' : up.status.replaceAll('_', ' ')}
-                      </span>
-                      <span className="font-mono text-[11px] text-ink-3">{up.target_ref}</span>
-                    </div>
-                    <p className="mt-1 break-words text-[13px] text-ink">{up.summary}</p>
-                  </li>
-                ))}
+                {metaUpgrades.map((up) => {
+                  const canDecide =
+                    up.status === 'PROPOSED'
+                    || up.status === 'VALIDATED'
+                    || up.status === 'AWAITING_HUMAN';
+                  return (
+                    <li key={up.id} className="grid gap-2 px-4 py-3 md:grid-cols-[minmax(0,1fr)_auto] md:items-center">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="chip font-mono text-[10.5px]!">Gen {up.generation}</span>
+                          <span className="chip">{up.upgrade_kind.replaceAll('_', ' ')}</span>
+                          <span className="chip" data-tone={metaTone(up.status)}>
+                            {up.status === 'AWAITING_HUMAN' ? 'Needs You' : up.status.replaceAll('_', ' ')}
+                          </span>
+                          <span className="font-mono text-[11px] text-ink-3">{up.target_ref}</span>
+                        </div>
+                        <p className="mt-1 break-words text-[13px] text-ink">{up.summary}</p>
+                      </div>
+                      {canDecide && (
+                        <div className="flex flex-wrap items-center gap-2 md:justify-end">
+                          <button
+                            type="button"
+                            disabled={!isLive || busyAction !== null}
+                            onClick={() => void runAction(`meta:apply:${up.id}`, async () => {
+                              await api.applyRsiMetaUpgrade(activeGoal.id, up.id, {
+                                approved_by_human: true,
+                              });
+                              await refreshLive(activeGoal.id);
+                            })}
+                            className="cute-button h-8 px-2.5 text-xs disabled:cursor-not-allowed disabled:opacity-60"
+                          >
+                            <CheckCircle2 className="size-3.5" /> Apply
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!isLive || busyAction !== null}
+                            onClick={() => void runAction(`meta:reject:${up.id}`, async () => {
+                              await api.rejectRsiMetaUpgrade(activeGoal.id, up.id);
+                              await refreshLive(activeGoal.id);
+                            })}
+                            className="outline-button h-8 px-2.5 text-xs disabled:cursor-not-allowed disabled:opacity-60"
+                          >
+                            <XCircle className="size-3.5" /> Reject
+                          </button>
+                        </div>
+                      )}
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </section>

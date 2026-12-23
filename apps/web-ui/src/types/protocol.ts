@@ -2212,6 +2212,10 @@ export interface RsiGoalDto {
   max_budget_usd: number;
   spent_budget_usd: number;
   meta_loop_interval: number;
+  autopilot_enabled?: boolean;
+  holdout_evaluator_command?: string | null;
+  preferred_provider?: string | null;
+  preferred_model?: string | null;
   status: RsiGoalStatus;
   best_candidate_id: string | null;
   best_score: number | null;
@@ -2234,6 +2238,9 @@ export interface RsiCandidateDto {
   worktree_branch: string | null;
   commit_sha: string | null;
   diff_checkpoint_ref: string | null;
+  promoted_branch?: string | null;
+  promoted_commit_sha?: string | null;
+  holdout_score?: number | null;
   metric_score: number | null;
   invariants_passed: boolean;
   tcb_intact: boolean;
@@ -2314,6 +2321,9 @@ export interface CreateRsiGoalRequest {
   plateau_patience?: number;
   max_budget_usd?: number;
   meta_loop_interval?: number;
+  autopilot_enabled?: boolean;
+  holdout_evaluator_command?: string | null;
+  auto_start?: boolean;
 }
 
 export interface RegisterRsiCandidateRequest {
@@ -2335,6 +2345,12 @@ export interface RsiStepResponseDto {
   plan: RsiParentSelectionPlanDto;
   candidates: RsiCandidateDto[];
   attention_item?: AttentionItem | null;
+}
+
+export interface RsiAutopilotResponseDto {
+  goal: RsiGoalDto;
+  stepped?: RsiStepResponseDto | null;
+  dispatched: RsiCandidateDto[];
 }
 
 export interface RsiEvaluateResponseDto {

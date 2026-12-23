@@ -1067,6 +1067,10 @@ pub fn build_router_with_access(
         .route("/api/rsi/goals/{goal_id}", get(get_rsi_goal))
         .route("/api/rsi/goals/{goal_id}/archive", get(get_rsi_archive))
         .route("/api/rsi/goals/{goal_id}/step", post(step_rsi_goal))
+        .route(
+            "/api/rsi/goals/{goal_id}/autopilot",
+            post(set_rsi_autopilot),
+        )
         .route("/api/rsi/goals/{goal_id}/pause", post(pause_rsi_goal))
         .route("/api/rsi/goals/{goal_id}/resume", post(resume_rsi_goal))
         .route(
@@ -1080,6 +1084,14 @@ pub fn build_router_with_access(
         .route(
             "/api/rsi/goals/{goal_id}/promote/{candidate_id}",
             post(promote_rsi_candidate),
+        )
+        .route(
+            "/api/rsi/goals/{goal_id}/meta-upgrades/{upgrade_id}/apply",
+            post(apply_rsi_meta_upgrade),
+        )
+        .route(
+            "/api/rsi/goals/{goal_id}/meta-upgrades/{upgrade_id}/reject",
+            post(reject_rsi_meta_upgrade),
         )
         .route("/api/playbooks", get(list_playbooks).post(create_playbook))
         .route("/api/playbooks/{playbook_id}/run", post(run_playbook))
@@ -2440,9 +2452,23 @@ async fn resolve_attention(
     }
     let redacted = state.engine.redaction().redact_json(&payload);
     let mut existing_kind: Option<AttentionKind> = None;
+    let mut existing_rsi_item: Option<opensui_protocol::AttentionItem> = None;
     let mut pairing_session_id: Option<String> = None;
     if let Ok(existing) = state.engine.db().get_attention_item(&attention_id).await {
         existing_kind = Some(existing.kind);
+        let ctx_type = existing
+            .context
+            .as_ref()
+            .and_then(|c| c.get("type"))
+            .and_then(Value::as_str);
+        if matches!(
+            ctx_type,
+            Some("rsi_goal_stop" | "rsi_goal_status" | "rsi_meta_upgrade")
+        ) {
+            opensui_engine::OrchestratorEngine::validate_rsi_attention_choice(&existing, &payload)
+                .map_err(|e| rsi_api_err(&state, e))?;
+            existing_rsi_item = Some(existing.clone());
+        }
         pairing_session_id = existing
             .context
             .as_ref()
@@ -2612,6 +2638,25 @@ async fn resolve_attention(
                 false,
             )
         };
+    let mut rsi_action_resolution: Option<Value> = None;
+    if existing_rsi_item.is_some() {
+        match state
+            .engine
+            .resolve_rsi_attention_action(&item, &redacted)
+            .await
+        {
+            Ok(Some(val)) => {
+                rsi_action_resolution = Some(state.engine.redaction().redact_json(&val));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                if !err.is_conflict() {
+                    let _ = state.engine.reopen_rsi_attention_item(&attention_id).await;
+                }
+                return Err(rsi_api_err(&state, err));
+            }
+        }
+    }
     if !handled_by_pairing_actor {
         state.engine.invalidate_pairing_session_if_rejected(&item);
     }
@@ -2680,6 +2725,9 @@ async fn resolve_attention(
         if let Some(thread_id) = resolution_thread_id {
             object.insert("thread_id".into(), json!(thread_id));
         }
+    }
+    if let (Some(object), Some(rsi_action)) = (response.as_object_mut(), rsi_action_resolution) {
+        object.insert("rsi_action".into(), rsi_action);
     }
     Ok(Json(response))
 }
@@ -3147,7 +3195,7 @@ async fn create_rsi_goal(
         })?;
     let goal = state
         .engine
-        .create_rsi_goal(params)
+        .create_rsi_goal_with_autopilot(params)
         .await
         .map_err(|e| rsi_api_err(&state, e))?;
     Ok((StatusCode::CREATED, redacted_rsi_json(&state, goal)))
@@ -3184,6 +3232,32 @@ async fn step_rsi_goal(
     state
         .engine
         .step_rsi_goal(&goal_id)
+        .await
+        .map(|v| redacted_rsi_json(&state, v))
+        .map_err(|e| rsi_api_err(&state, e))
+}
+
+async fn set_rsi_autopilot(
+    State(state): State<AppState>,
+    Path(goal_id): Path<String>,
+    body: Option<Json<Value>>,
+) -> ApiResult<impl IntoResponse> {
+    let payload = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    let params: opensui_engine::rsi_runtime::RsiAutopilotParams = serde_json::from_value(payload)
+        .map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            state
+                .engine
+                .redaction()
+                .redact_text(&format!("invalid autopilot payload: {e}")),
+        )
+    })?;
+    let enabled = params.enabled.unwrap_or(true);
+    let kickoff = params.kickoff.unwrap_or(false);
+    state
+        .engine
+        .set_rsi_autopilot(&goal_id, enabled, kickoff)
         .await
         .map(|v| redacted_rsi_json(&state, v))
         .map_err(|e| rsi_api_err(&state, e))
@@ -3277,6 +3351,42 @@ async fn promote_rsi_candidate(
     state
         .engine
         .promote_rsi_candidate(&goal_id, &candidate_id)
+        .await
+        .map(|v| redacted_rsi_json(&state, v))
+        .map_err(|e| rsi_api_err(&state, e))
+}
+
+async fn apply_rsi_meta_upgrade(
+    State(state): State<AppState>,
+    Path((goal_id, upgrade_id)): Path<(String, String)>,
+    body: Option<Json<Value>>,
+) -> ApiResult<impl IntoResponse> {
+    let payload = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    let params: opensui_engine::rsi_runtime::ApplyRsiMetaUpgradeParams =
+        serde_json::from_value(payload).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                state
+                    .engine
+                    .redaction()
+                    .redact_text(&format!("invalid meta-upgrade apply payload: {e}")),
+            )
+        })?;
+    state
+        .engine
+        .apply_rsi_meta_upgrade(&goal_id, &upgrade_id, params.approved_by_human)
+        .await
+        .map(|v| redacted_rsi_json(&state, v))
+        .map_err(|e| rsi_api_err(&state, e))
+}
+
+async fn reject_rsi_meta_upgrade(
+    State(state): State<AppState>,
+    Path((goal_id, upgrade_id)): Path<(String, String)>,
+) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .reject_rsi_meta_upgrade(&goal_id, &upgrade_id)
         .await
         .map(|v| redacted_rsi_json(&state, v))
         .map_err(|e| rsi_api_err(&state, e))
