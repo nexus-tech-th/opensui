@@ -104,11 +104,17 @@ export interface ModelTarget {
   reasoning_effort: string;
 }
 
+export type DelegationStrategy = 'DELEGATE_FIRST' | 'BALANCED' | 'DIRECT';
+
 export interface DelegationPolicy {
   max_concurrent_children: number;
   allowed_providers: string[];
   permission_ceiling: AccessPolicy;
   enforce_cross_provider_review: boolean;
+  /** Optional for backward compatibility with older daemons; defaults to `DELEGATE_FIRST`. */
+  strategy?: DelegationStrategy;
+  /** Optional for backward compatibility with older daemons; defaults to `1200` (clamped `256..=16384`). */
+  max_child_summary_chars?: number;
 }
 
 export interface Agent {

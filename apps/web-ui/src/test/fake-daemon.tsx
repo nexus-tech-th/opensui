@@ -64,6 +64,8 @@ export function agent(overrides: Partial<Agent> = {}): Agent {
       allowed_providers: ['claude-code'],
       permission_ceiling: 'ASK_FIRST',
       enforce_cross_provider_review: true,
+      strategy: 'DELEGATE_FIRST',
+      max_child_summary_chars: 1_200,
     },
     access_policy: 'ASK_FIRST',
     busy_message_mode: 'QUEUE',

@@ -7,6 +7,7 @@ import {
   MISSION_KINDS,
   MISSION_STATUSES,
   type AccessPolicy,
+  type DelegationStrategy,
   type InstalledApplication,
   type UpdateApplicationRequest,
   type ConnectDeviceDto,
@@ -227,6 +228,37 @@ export const ACCESS_POLICY_LABELS: Record<AccessPolicy, { label: string; hint: s
 
 export function accessPolicyLabel(policy: AccessPolicy | string): string {
   return ACCESS_POLICY_LABELS[policy as AccessPolicy]?.label ?? titleCase(policy);
+}
+
+export const DELEGATION_STRATEGIES: DelegationStrategy[] = ['DELEGATE_FIRST', 'BALANCED', 'DIRECT'];
+export const DEFAULT_MAX_CHILD_SUMMARY_CHARS = 1_200;
+export const MIN_MAX_CHILD_SUMMARY_CHARS = 256;
+export const MAX_MAX_CHILD_SUMMARY_CHARS = 16_384;
+
+export const DELEGATION_STRATEGY_LABELS: Record<DelegationStrategy, { label: string; hint: string }> = {
+  DELEGATE_FIRST: {
+    label: 'Delegate First (Thin Orchestrator)',
+    hint: 'Delegates exploration, multi-file edits, tests, and reviews to child workers by default so parent context stays clean.',
+  },
+  BALANCED: {
+    label: 'Balanced',
+    hint: 'Handles small or tightly coupled edits directly; delegates parallel, cross-provider, or large tasks.',
+  },
+  DIRECT: {
+    label: 'Direct',
+    hint: 'Prefers handling tasks directly unless explicitly asked to delegate.',
+  },
+};
+
+export function normalizeDelegationStrategy(value: unknown): DelegationStrategy {
+  if (value === 'BALANCED' || value === 'DIRECT' || value === 'DELEGATE_FIRST') return value;
+  return 'DELEGATE_FIRST';
+}
+
+export function clampMaxChildSummaryChars(value: unknown): number {
+  const num = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(num)) return DEFAULT_MAX_CHILD_SUMMARY_CHARS;
+  return Math.min(MAX_MAX_CHILD_SUMMARY_CHARS, Math.max(MIN_MAX_CHILD_SUMMARY_CHARS, Math.round(num)));
 }
 
 /* ---------------------------------------------------------------------------------------------- */

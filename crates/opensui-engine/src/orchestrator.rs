@@ -1423,9 +1423,65 @@ fn corrective_prompt(
     )
 }
 
-fn render_child_wake(parent: &str, children: &[DelegatedTask]) -> (String, String) {
+const CHILD_SUMMARY_TRUNCATION_MARKER: &str =
+    "\n...[truncated to preserve orchestrator context; use thread_read on child_thread_id if raw detail is needed]";
+const MAX_CHILD_OUTPUT_JSON_MIN_CHARS: usize = 4_096;
+
+fn truncate_chars_utf8_with_marker(input: &str, max_chars: usize, marker: &str) -> String {
+    if input.chars().count() <= max_chars {
+        return input.to_string();
+    }
+    let marker_chars = marker.chars().count();
+    if max_chars <= marker_chars {
+        return input.chars().take(max_chars).collect();
+    }
+    let keep_chars = max_chars - marker_chars;
+    let prefix: String = input.chars().take(keep_chars).collect();
+    format!("{prefix}{marker}")
+}
+
+/// Redact before and after UTF-8 char-boundary truncation so secrets can never leak
+/// even across a truncation boundary or via partial secret slicing.
+fn sanitize_and_bound_child_summary(
+    raw: &str,
+    max_chars: usize,
+    redaction: &RedactionRegistry,
+) -> String {
+    let max_chars = clamp_max_child_summary_chars(max_chars);
+    let redacted = redaction.redact_text(raw);
+    let bounded =
+        truncate_chars_utf8_with_marker(&redacted, max_chars, CHILD_SUMMARY_TRUNCATION_MARKER);
+    redaction.redact_text(&bounded)
+}
+
+fn sanitize_and_bound_child_output_json(
+    output: &serde_json::Value,
+    max_summary_chars: usize,
+    redaction: &RedactionRegistry,
+) -> String {
+    let max_output_chars =
+        clamp_max_child_summary_chars(max_summary_chars).max(MAX_CHILD_OUTPUT_JSON_MIN_CHARS);
+    let redacted_value = redaction.redact_json(output);
+    let serialized = serde_json::to_string(&redacted_value).unwrap_or_else(|_| "{}".to_string());
+    let redacted_text = redaction.redact_text(&serialized);
+    let bounded = truncate_chars_utf8_with_marker(
+        &redacted_text,
+        max_output_chars,
+        CHILD_SUMMARY_TRUNCATION_MARKER,
+    );
+    redaction.redact_text(&bounded)
+}
+
+fn render_child_wake_bounded(
+    parent: &str,
+    children: &[DelegatedTask],
+    max_summary_chars: usize,
+    redaction: &RedactionRegistry,
+) -> (String, String) {
     let mut body = String::from("## Delegated Subagent Completion Wakeup\n");
     for child in children {
+        let raw_summary = child.summary.as_deref().unwrap_or("(no summary)");
+        let summary = sanitize_and_bound_child_summary(raw_summary, max_summary_chars, redaction);
         body.push_str(&format!(
             "\n### [{}] {} ({})\n- Task ID: `{}` | Child Thread: `{}`\n- Summary: {}\n",
             child.work_state.as_str(),
@@ -1433,10 +1489,12 @@ fn render_child_wake(parent: &str, children: &[DelegatedTask]) -> (String, Strin
             child.role.as_str(),
             child.id,
             child.child_thread_id,
-            child.summary.as_deref().unwrap_or("(no summary)")
+            summary
         ));
         if let Some(output) = &child.output_json {
-            body.push_str(&format!("- Structured Output: `{output}`\n"));
+            let rendered_output =
+                sanitize_and_bound_child_output_json(output, max_summary_chars, redaction);
+            body.push_str(&format!("- Structured Output: `{rendered_output}`\n"));
         }
     }
     let ids: Vec<_> = children.iter().map(|child| child.id.as_str()).collect();
@@ -1445,6 +1503,16 @@ fn render_child_wake(parent: &str, children: &[DelegatedTask]) -> (String, Strin
         blake3::hash(ids.join(",").as_bytes())
     );
     (body, key)
+}
+
+#[cfg(test)]
+fn render_child_wake(parent: &str, children: &[DelegatedTask]) -> (String, String) {
+    render_child_wake_bounded(
+        parent,
+        children,
+        DEFAULT_MAX_CHILD_SUMMARY_CHARS,
+        &RedactionRegistry::new(),
+    )
 }
 
 struct PairingClaimCancellationGuard {
@@ -5052,13 +5120,22 @@ impl OrchestratorEngine {
                     Some(parent) => {
                         let slot = self.turn_slot(parent);
                         let lease = slot.lease.clone().try_lock_owned().ok();
+                        let max_summary_chars = self.parent_max_child_summary_chars(parent).await;
+                        let redaction = self.redaction();
                         let materialized = self
                             .db
                             .materialize_completed_child_wake(
                                 effect,
                                 parent,
                                 lease.is_some(),
-                                |children| render_child_wake(parent, children),
+                                |children| {
+                                    render_child_wake_bounded(
+                                        parent,
+                                        children,
+                                        max_summary_chars,
+                                        redaction,
+                                    )
+                                },
                             )
                             .await?;
                         match (materialized, lease) {
@@ -5686,6 +5763,7 @@ impl OrchestratorEngine {
             caller: caller_profile,
             access_policy: effective_access_policy,
             interaction_mode: thread.interaction_mode,
+            delegation_strategy: agent.delegation_policy.strategy,
             standing_instructions: (!agent.standing_instructions.trim().is_empty())
                 .then(|| agent.standing_instructions.clone()),
             target_paths: child_task
@@ -7358,6 +7436,16 @@ impl OrchestratorEngine {
         Ok(())
     }
 
+    async fn parent_max_child_summary_chars(&self, parent_thread_id: &str) -> usize {
+        let Ok(parent_thread) = self.db.get_thread(parent_thread_id).await else {
+            return DEFAULT_MAX_CHILD_SUMMARY_CHARS;
+        };
+        let Ok(agent) = self.db.get_agent(&parent_thread.agent_id).await else {
+            return DEFAULT_MAX_CHILD_SUMMARY_CHARS;
+        };
+        agent.delegation_policy.clamped_max_child_summary_chars()
+    }
+
     /// Finish a delegation, treating an already-terminal result conflict as the winning
     /// terminal transition. `None` means settlement of the pre-existing terminal outcome
     /// has completed and the caller must not write another result or failure projection.
@@ -7369,9 +7457,26 @@ impl OrchestratorEngine {
         summary: &str,
         retries: Option<u32>,
     ) -> EngineResult<Option<(DelegatedTask, Option<OutboxEffect>)>> {
+        let max_summary_chars = match self.db.get_delegated_task(task_id).await {
+            Ok(task) => {
+                self.parent_max_child_summary_chars(&task.parent_thread_id)
+                    .await
+            }
+            Err(_) => DEFAULT_MAX_CHILD_SUMMARY_CHARS,
+        };
+        let redaction = self.redaction();
+        let bounded_summary = sanitize_and_bound_child_summary(summary, max_summary_chars, redaction);
         match self
             .db
-            .finish_delegation_and_reserve_wake(task_id, state, summary, retries, render_child_wake)
+            .finish_delegation_and_reserve_wake(
+                task_id,
+                state,
+                &bounded_summary,
+                retries,
+                |parent, children| {
+                    render_child_wake_bounded(parent, children, max_summary_chars, redaction)
+                },
+            )
             .await
         {
             Ok(finished) => Ok(Some(finished)),
@@ -7410,6 +7515,7 @@ impl OrchestratorEngine {
             return Ok(());
         };
         self.path_locks.release(repo_key, task_id);
+        let safe_summary = failed.summary.as_deref().unwrap_or(&summary).to_string();
         let _ = self
             .db
             .append_event(
@@ -7427,7 +7533,7 @@ impl OrchestratorEngine {
                     Some(task_id),
                     AttentionKind::BuildBlocker,
                     &format!("Delegated task failed: {}", failed.title),
-                    &summary,
+                    &safe_summary,
                     &[
                         "Inspect failure".into(),
                         "Retry task".into(),
@@ -7440,8 +7546,12 @@ impl OrchestratorEngine {
                 self.queue_attention_notifications(&att).await;
             }
         }
-        self.reconcile_mission_for_task(task_id, opensui_missions::AttemptStatus::Failed, &summary)
-            .await?;
+        self.reconcile_mission_for_task(
+            task_id,
+            opensui_missions::AttemptStatus::Failed,
+            &safe_summary,
+        )
+        .await?;
         self.emit_ws(WsServerEvent::DelegationUpdated { task: failed });
         self.try_deliver_parent_wake(&task.parent_thread_id, wake)
             .await?;
@@ -7518,10 +7628,11 @@ impl OrchestratorEngine {
                         return Ok(());
                     };
                     self.path_locks.release(repo_key, task_id);
+                    let safe_summary = failed.summary.as_deref().unwrap_or(&err_summary);
                     self.reconcile_mission_for_task(
                         task_id,
                         opensui_missions::AttemptStatus::Failed,
-                        &err_summary,
+                        safe_summary,
                     )
                     .await?;
                     self.emit_ws(WsServerEvent::DelegationUpdated { task: failed });
@@ -7717,6 +7828,7 @@ Reasons: {}",
                         return Ok(());
                     };
                     self.path_locks.release(repo_key, task_id);
+                    let safe_summary = failed.summary.as_deref().unwrap_or(&summary).to_string();
                     let att = self
                         .db
                         .create_attention_item(
@@ -7725,7 +7837,7 @@ Reasons: {}",
                             Some(task_id),
                             AttentionKind::BuildBlocker,
                             &format!("Verification failed: {}", task.title),
-                            &summary,
+                            &safe_summary,
                             &[
                                 "Retry with backup provider".into(),
                                 "Inspect worktree & takeover".into(),
@@ -7738,7 +7850,7 @@ Reasons: {}",
                     self.reconcile_mission_for_task(
                         task_id,
                         opensui_missions::AttemptStatus::Failed,
-                        &summary,
+                        &safe_summary,
                     )
                     .await?;
                     self.emit_ws(WsServerEvent::DelegationUpdated { task: failed });
@@ -7835,13 +7947,14 @@ Reasons: {}",
                 }),
             )
             .await?;
+        let safe_summary = updated.summary.as_deref().unwrap_or(summary).to_string();
         self.emit_ws(WsServerEvent::DelegationUpdated {
             task: updated.clone(),
         });
         self.reconcile_mission_for_task(
             task_id,
             opensui_missions::AttemptStatus::Completed,
-            summary,
+            &safe_summary,
         )
         .await?;
 
@@ -7883,9 +7996,13 @@ Reasons: {}",
     }
 
     async fn queue_completed_children(&self, parent: &str) -> EngineResult<Option<OutboxEffect>> {
+        let max_summary_chars = self.parent_max_child_summary_chars(parent).await;
+        let redaction = self.redaction();
         Ok(self
             .db
-            .enqueue_completed_child_wake(parent, |children| render_child_wake(parent, children))
+            .enqueue_completed_child_wake(parent, |children| {
+                render_child_wake_bounded(parent, children, max_summary_chars, redaction)
+            })
             .await?)
     }
 
@@ -7940,14 +8057,19 @@ Reasons: {}",
                 "Cancelled: {}",
                 reason.unwrap_or("requested by orchestrator")
             );
+            let max_summary_chars = agent.delegation_policy.clamped_max_child_summary_chars();
+            let redaction = self.redaction();
+            let safe_msg = sanitize_and_bound_child_summary(&msg, max_summary_chars, redaction);
             let (updated, _) = self
                 .db
                 .finish_delegation_and_reserve_wake(
                     &task.id,
                     WorkState::Cancelled,
-                    &msg,
+                    &safe_msg,
                     None,
-                    render_child_wake,
+                    |parent, children| {
+                        render_child_wake_bounded(parent, children, max_summary_chars, redaction)
+                    },
                 )
                 .await?;
             // The terminal state is durable at this point. Signal the child outside the
@@ -7961,7 +8083,7 @@ Reasons: {}",
                 .reconcile_mission_for_task(
                     &task.id,
                     opensui_missions::AttemptStatus::Cancelled,
-                    &msg,
+                    &safe_msg,
                 )
                 .await;
             if let Err(err) = &reconcile_result {

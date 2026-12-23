@@ -8,8 +8,9 @@ use opensui_engine::prompts::{
 };
 use opensui_engine::OrchestratorEngine;
 use opensui_protocol::{
-    AccessPolicy, BusyMessageMode, CreateAgentRequest, CreatedBy, DelegationPolicy, ExecutionRole,
-    InteractionMode, PromptProfile, SuiDropletConfig, TurnContextDeltaKind,
+    AccessPolicy, BusyMessageMode, CreateAgentRequest, CreatedBy, DelegateTaskRequest,
+    DelegationMode, DelegationPolicy, DelegationRole, DelegationStrategy, ExecutionRole,
+    InteractionMode, IsolationMode, PromptProfile, SuiDropletConfig, TurnContextDeltaKind,
 };
 use opensui_vault::RedactionRegistry;
 
@@ -24,6 +25,7 @@ fn compile_profile(
             caller: McpCallerProfile::new(tools.iter().map(|tool| tool.to_string())),
             access_policy: AccessPolicy::AskFirst,
             interaction_mode: InteractionMode::Default,
+            delegation_strategy: DelegationStrategy::default(),
             standing_instructions: None,
             target_paths: vec!["src/lib.rs".into()],
             verify_command: Some("cargo test".into()),
@@ -347,4 +349,321 @@ fn turn_context_deltas_enforce_per_delta_and_total_byte_caps() {
         "closing nonce delimiter must survive large escaped webhook truncation: tail={}",
         &webhook.content[webhook.content.len().saturating_sub(240)..]
     );
+}
+
+#[test]
+fn orchestrator_role_contract_respects_all_delegation_strategies_and_capability_gate() {
+    let compiler = PromptCompiler::new(RedactionRegistry::new());
+    let tools = McpCallerProfile::new(["delegate_task", "ask_user", "submit_output"]);
+
+    for strategy in [
+        DelegationStrategy::DelegateFirst,
+        DelegationStrategy::Balanced,
+        DelegationStrategy::Direct,
+    ] {
+        let package = compiler
+            .compile(PromptCompileInput {
+                profile: PromptProfile::PersistentTeammateOrchestrator,
+                caller: tools.clone(),
+                delegation_strategy: strategy,
+                ..PromptCompileInput::default()
+            })
+            .unwrap();
+        for section in &package.sections {
+            assert!(
+                section.content.len() <= MAX_PROMPT_SECTION_BYTES,
+                "{strategy:?} section {} exceeded cap: {}",
+                section.key,
+                section.content.len()
+            );
+        }
+        let role = &package
+            .sections
+            .iter()
+            .find(|s| s.key == "role-contract")
+            .unwrap()
+            .content;
+        match strategy {
+            DelegationStrategy::DelegateFirst => {
+                assert!(role.contains("Thin Orchestrator"));
+                assert!(role.contains("delegate_task"));
+                assert!(role.contains("isolation: \"worktree\""));
+                assert!(role.contains("submit_output"));
+                assert!(!role.contains("Solve small or tightly coupled work directly."));
+            }
+            DelegationStrategy::Balanced => {
+                assert!(role.contains("Solve small or tightly coupled work directly."));
+                assert!(!role.contains("Thin Orchestrator"));
+            }
+            DelegationStrategy::Direct => {
+                assert!(role.contains("Handle tasks directly by default"));
+                assert!(!role.contains("Thin Orchestrator"));
+            }
+        }
+    }
+
+    // Without delegate_task capability, no delegate_task directives may be emitted.
+    let no_delegate = compiler
+        .compile(PromptCompileInput {
+            profile: PromptProfile::PersistentTeammateOrchestrator,
+            caller: McpCallerProfile::new(["ask_user"]),
+            delegation_strategy: DelegationStrategy::DelegateFirst,
+            ..PromptCompileInput::default()
+        })
+        .unwrap();
+    let role_no_delegate = &no_delegate
+        .sections
+        .iter()
+        .find(|s| s.key == "role-contract")
+        .unwrap()
+        .content;
+    assert!(!role_no_delegate.contains("delegate_task"));
+    assert!(!role_no_delegate.contains("Thin Orchestrator"));
+    assert!(!role_no_delegate.contains("delegated brief"));
+
+    // Worker profiles emphasize concise reporting to protect parent context hygiene.
+    for profile in [
+        PromptProfile::DelegatedWorkerWorktree,
+        PromptProfile::DelegatedWorkerShared,
+    ] {
+        let pkg = compile_profile(profile, &["submit_output"]);
+        let role = &pkg
+            .sections
+            .iter()
+            .find(|s| s.key == "role-contract")
+            .unwrap()
+            .content;
+        assert!(role.contains("concise, high-signal report"), "{profile:?}");
+        assert!(role.contains("parent context hygiene"), "{profile:?}");
+    }
+}
+
+#[tokio::test]
+async fn execute_turn_wires_agent_delegation_strategy_into_system_prompt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let db = Database::connect_file(tmp.path().join("state.sqlite"))
+        .await
+        .unwrap();
+    let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+    let captured_clone = Arc::clone(&captured);
+    let providers = ProviderRegistry::new();
+    providers.register(Arc::new(MockProviderAdapter::new(
+        "claude-code",
+        "Mock",
+        vec!["mock".into()],
+        Arc::new(move |req| {
+            captured_clone
+                .lock()
+                .unwrap()
+                .push(req.system_instructions.clone());
+            Ok(ProviderTurnResponse {
+                provider_session_id: "s1".into(),
+                assistant_text: "ok".into(),
+                usage: TokenUsage::default(),
+                resumed_existing_session: false,
+                structured_output: None,
+                metadata: serde_json::json!({}),
+            })
+        }),
+    )));
+    let engine = OrchestratorEngine::new(
+        db,
+        providers,
+        tmp.path().join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+    let agent = engine
+        .create_agent(CreateAgentRequest {
+            name: "Kaze".into(),
+            role_title: "Orchestrator".into(),
+            execution_role: ExecutionRole::Orchestrator,
+            workspace_path: repo.to_string_lossy().to_string(),
+            standing_instructions: String::new(),
+            droplet_config: SuiDropletConfig::default(),
+            primary_provider: "claude-code".into(),
+            primary_provider_instance_id: None,
+            primary_model: "mock".into(),
+            reasoning_effort: "high".into(),
+            backup_models: vec![],
+            delegation_policy: DelegationPolicy {
+                strategy: DelegationStrategy::Direct,
+                ..DelegationPolicy::default()
+            },
+            access_policy: AccessPolicy::AskFirst,
+            busy_message_mode: BusyMessageMode::Queue,
+            handoff_token_cap: 4_000,
+            auto_compact_threshold_pct: 90,
+        })
+        .await
+        .unwrap();
+    let thread = engine
+        .create_root_thread(&agent.id, "strategy", Some(&repo.to_string_lossy()))
+        .await
+        .unwrap();
+    engine
+        .execute_turn(&thread.id, "hello", CreatedBy::User, true)
+        .await
+        .unwrap();
+    let sys = captured.lock().unwrap().pop().unwrap();
+    assert!(sys.contains("Handle tasks directly by default"));
+    assert!(!sys.contains("Thin Orchestrator"));
+}
+
+#[tokio::test]
+async fn finalize_subagent_task_bounds_utf8_thai_summary_and_redacts_secrets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let repo_path = repo.to_string_lossy().to_string();
+    let secret = "opensui-thai-boundary-secret-424242";
+    let ghp = "ghp_1234567890abcdefghijklmnopqrstuv9999";
+
+    let redaction = RedactionRegistry::new();
+    redaction.register_secret(secret);
+    let providers = ProviderRegistry::new();
+    let secret_clone = secret.to_string();
+    let ghp_clone = ghp.to_string();
+    providers.register(Arc::new(MockProviderAdapter::new(
+        "mock",
+        "Mock",
+        vec!["mock-model".into()],
+        Arc::new(move |_req| {
+            // Place secrets right across the 256-char boundary and deep in the tail of Thai text.
+            let prefix = "น้องหยดน้ำ".repeat(22); // 220 Unicode scalar values (multi-byte UTF-8)
+            let body = format!(
+                "{prefix}{secret_clone}{}{ghp_clone}",
+                "สวัสดี".repeat(120)
+            );
+            Ok(ProviderTurnResponse {
+                provider_session_id: "child-s1".into(),
+                assistant_text: body,
+                usage: TokenUsage::default(),
+                resumed_existing_session: false,
+                structured_output: None,
+                metadata: serde_json::json!({}),
+            })
+        }),
+    )));
+
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = OrchestratorEngine::new(
+        db,
+        providers,
+        tmp.path().join("worktrees"),
+        redaction,
+        None,
+    );
+    let agent = engine
+        .create_agent(CreateAgentRequest {
+            name: "Mizu".into(),
+            role_title: "Orchestrator".into(),
+            execution_role: ExecutionRole::Orchestrator,
+            workspace_path: repo_path.clone(),
+            standing_instructions: String::new(),
+            droplet_config: SuiDropletConfig::default(),
+            primary_provider: "mock".into(),
+            primary_provider_instance_id: None,
+            primary_model: "mock-model".into(),
+            reasoning_effort: "high".into(),
+            backup_models: vec![],
+            delegation_policy: DelegationPolicy {
+                max_child_summary_chars: 120, // deliberately below minimum so clamp -> 256 is verified
+                ..DelegationPolicy::default()
+            },
+            access_policy: AccessPolicy::WorkspaceOnly,
+            busy_message_mode: BusyMessageMode::Queue,
+            handoff_token_cap: 4_000,
+            auto_compact_threshold_pct: 90,
+        })
+        .await
+        .unwrap();
+    let parent = engine
+        .create_root_thread(&agent.id, "parent", Some(&repo_path))
+        .await
+        .unwrap();
+    let task = engine
+        .spawn_delegated_task(
+            &parent.id,
+            DelegateTaskRequest {
+                client_request_id: None,
+                title: "Thai summary worker".into(),
+                task: "Return long Thai output".into(),
+                role: DelegationRole::Research,
+                target: None,
+                isolation: IsolationMode::Shared,
+                base_ref: None,
+                target_paths: vec![],
+                verify_command: None,
+                max_retries: 0,
+                requested_access_policy: None,
+                output_schema: None,
+                mode: DelegationMode::Async,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Pre-populate structured output so we verify it stays preserved cleanly for the parent.
+    let worker_tok = engine.mcp_sessions().issue_token(
+        &task.child_thread_id,
+        &agent.id,
+        opensui_protocol::RuntimeInstructionsProfile::Worker,
+        AccessPolicy::WorkspaceOnly,
+    );
+    let mcp = opensui_mcp::McpServer::new(engine.mcp_sessions().clone(), engine.clone());
+    let submit_resp = mcp
+        .handle_rpc(
+            &worker_tok,
+            opensui_mcp::JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(serde_json::json!(1)),
+                method: "tools/call".into(),
+                params: serde_json::json!({
+                    "name": "submit_output",
+                    "arguments": {
+                        "output": {
+                            "verdict": "ok",
+                            "secret": secret,
+                        }
+                    }
+                }),
+            },
+        )
+        .await;
+    assert!(submit_resp.error.is_none());
+
+    engine
+        .run_delegated_child_closed_loop(&task.id, &repo_path)
+        .await
+        .unwrap();
+
+    let finished = engine.db().get_delegated_task(&task.id).await.unwrap();
+    let summary = finished.summary.expect("child summary");
+    assert!(
+        summary.chars().count() <= 256,
+        "summary exceeded clamped 256-char bound: {} chars",
+        summary.chars().count()
+    );
+    assert!(summary.contains("truncated to preserve orchestrator context"));
+    assert!(summary.contains("thread_read"));
+    assert!(!summary.contains(secret));
+    assert!(!summary.contains("opensui-thai-boundary-secret"));
+    assert!(!summary.contains(ghp));
+    assert!(!summary.contains("ghp_123456"));
+    assert!(summary.contains("น้องหยดน้ำ"));
+
+    // Parent wakeup message must carry the bounded summary and preserved redacted structured output.
+    let parent_msgs = engine.db().list_latest_messages(&parent.id, 20).await.unwrap();
+    let wakeup = parent_msgs
+        .iter()
+        .find(|m| m.created_by == CreatedBy::SubagentWakeup)
+        .expect("parent subagent wakeup message");
+    assert!(wakeup.content.contains("truncated to preserve orchestrator context"));
+    assert!(wakeup.content.contains("\"verdict\":\"ok\""));
+    assert!(!wakeup.content.contains(secret));
+    assert!(!wakeup.content.contains(ghp));
+    assert!(wakeup.content.contains("[REDACTED"));
 }
