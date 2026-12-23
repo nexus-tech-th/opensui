@@ -493,6 +493,7 @@ export function LivingWikiCard() {
     setLoadingPages(false);
     setLoadingDetail(false);
     setLoadingCatalog(false);
+    setSearching(false);
     setRegenerating(false);
     setLinting(false);
     setSavingNote(false);

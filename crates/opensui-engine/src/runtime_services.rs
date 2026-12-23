@@ -388,7 +388,9 @@ impl OrchestratorEngine {
         if let Some(id) = page_id {
             let page = self.index_repo.get_wiki_page_by_id(id).await?;
             if page.summary.repo_index_id != indexed.report.repo_index_id {
-                return Err(EngineError::NotFound(format!("wiki page {id}")));
+                return Err(EngineError::Index(opensui_index::IndexError::NotFound(
+                    format!("wiki page {id}"),
+                )));
             }
             return Ok(stored_wiki_page_json(&page));
         }

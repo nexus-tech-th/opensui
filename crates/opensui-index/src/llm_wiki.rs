@@ -1478,14 +1478,17 @@ fn parse_frontmatter(raw: &str) -> IndexResult<(Option<WikiFrontmatter>, &str)> 
     let Some(rest) = normalized_start else {
         return Ok((None, raw));
     };
-    let closing = rest
-        .find("\n---\n")
-        .map(|idx| (idx, idx + 5))
-        .or_else(|| rest.find("\n---\r\n").map(|idx| (idx, idx + 6)))
-        .or_else(|| {
-            rest.strip_suffix("\n---")
-                .map(|prefix| (prefix.len(), rest.len()))
-        });
+    let closing = [
+        rest.find("\n---\n").map(|idx| (idx, idx + 5)),
+        rest.find("\n---\r\n").map(|idx| (idx, idx + 6)),
+    ]
+    .into_iter()
+    .flatten()
+    .min_by_key(|(idx, _)| *idx)
+    .or_else(|| {
+        rest.strip_suffix("\n---")
+            .map(|prefix| (prefix.len(), rest.len()))
+    });
     let Some((yaml_end, body_start)) = closing else {
         return Ok((None, raw));
     };
@@ -1859,43 +1862,28 @@ fn update_disk_frontmatter_stale(
                 .into_iter()
                 .map(|t| redaction.redact_text(&t))
                 .collect();
+            disk_fm.sources = disk_fm
+                .sources
+                .into_iter()
+                .map(|s| match s {
+                    FrontmatterSource::Structured(mut obj) => {
+                        obj.file_path = redaction.redact_text(&obj.file_path);
+                        obj.symbol_id = obj.symbol_id.as_deref().map(|v| redaction.redact_text(v));
+                        obj.citation_note = obj
+                            .citation_note
+                            .as_deref()
+                            .map(|v| redaction.redact_text(v));
+                        FrontmatterSource::Structured(obj)
+                    }
+                    FrontmatterSource::Compact(raw) => {
+                        FrontmatterSource::Compact(redaction.redact_text(&raw))
+                    }
+                })
+                .collect();
             (disk_fm, redaction.redact_text(disk_body))
         } else {
-            (
-                WikiFrontmatter {
-                    page_key: page.summary.page_key.clone(),
-                    title: redaction.redact_text(&page.summary.title),
-                    category: page.summary.category.as_str().to_string(),
-                    purpose: redaction.redact_text(&page.summary.purpose),
-                    layer: page.summary.wiki_layer.frontmatter_str().to_string(),
-                    tags: page
-                        .summary
-                        .tags
-                        .iter()
-                        .map(|t| redaction.redact_text(t))
-                        .collect(),
-                    sources: page
-                        .sources
-                        .iter()
-                        .map(|s| {
-                            FrontmatterSource::Structured(FrontmatterSourceObj {
-                                file_path: redaction.redact_text(&s.file_path),
-                                symbol_id: s.symbol_id.as_deref().map(|v| redaction.redact_text(v)),
-                                start_line: s.start_line,
-                                end_line: s.end_line,
-                                citation_note: s
-                                    .citation_note
-                                    .as_deref()
-                                    .map(|v| redaction.redact_text(v)),
-                            })
-                        })
-                        .collect(),
-                    source_head_sha: redaction.redact_text(&page.summary.source_head_sha),
-                    stale: new_stale,
-                    updated_at: Utc::now().to_rfc3339(),
-                },
-                redaction.redact_text(&page.body_md),
-            )
+            // Preserve user's disk content intact if frontmatter was concurrently edited/removed.
+            return Ok(());
         }
     } else {
         (
