@@ -44,19 +44,22 @@ fn init_repo(path: &Path) {
 async fn fixture() -> (tempfile::TempDir, Arc<OrchestratorEngine>, axum::Router) {
     let tmp = tempfile::tempdir().unwrap();
     init_repo(&tmp.path().join("repo"));
-    std::env::set_var("OPENSUI_DAEMON_TOKEN", TOKEN);
     let db = Database::connect_file(tmp.path().join("state.sqlite"))
         .await
         .unwrap();
     let providers = ProviderRegistry::new();
     providers.register(Arc::new(MockProviderAdapter::echo("claude-code")));
     providers.register(Arc::new(MockProviderAdapter::echo("codex")));
-    let engine = OrchestratorEngine::new(
+    let engine = OrchestratorEngine::new_with_security(
         db,
         providers,
         tmp.path().join("worktrees"),
         RedactionRegistry::new(),
         None,
+        None,
+        None,
+        None,
+        Some(TOKEN.to_string()),
     );
     let registry_dir = tmp.path().join("acp-registry");
     std::fs::create_dir_all(&registry_dir).unwrap();

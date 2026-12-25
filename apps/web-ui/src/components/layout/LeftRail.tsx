@@ -24,7 +24,7 @@ export const NAV_ITEMS: NavItem[] = [
   { key: 'home', label: 'Chats', short: 'Chats', icon: MessageCircle, mobile: true },
   { key: 'attention', label: 'Needs You', short: 'Needs You', icon: Inbox, mobile: true },
   { key: 'projects', label: 'Team projects', short: 'Projects', icon: FolderKanban, mobile: true },
-  { key: 'missions', label: 'Missions & playbooks', short: 'Missions', icon: Target, also: ['playbooks'], mobile: true },
+  { key: 'missions', label: 'Missions & playbooks', short: 'Missions', icon: Target, also: ['playbooks', 'rsi'], mobile: true },
   { key: 'apps', label: 'Applications', short: 'Apps', icon: Blocks, mobile: false },
   { key: 'quota', label: 'Quota & usage', short: 'Quota', icon: BarChart3, mobile: false },
   { key: 'connect', label: 'Connect & security', short: 'Connect', icon: Smartphone, mobile: false },

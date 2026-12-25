@@ -19,7 +19,7 @@ import {
 
 describe('mission contract', () => {
   it('uses exactly the canonical UPPERCASE kinds, each with a friendly label', () => {
-    expect([...MISSION_KINDS]).toEqual(['GREENFIELD_BUILD', 'PARITY_SYNC', 'BACKLOG_SWEEP', 'PR_WATCH', 'DEPENDENCY_UPGRADE', 'CUSTOM']);
+    expect([...MISSION_KINDS]).toEqual(['GREENFIELD_BUILD', 'PARITY_SYNC', 'BACKLOG_SWEEP', 'PR_WATCH', 'DEPENDENCY_UPGRADE', 'RECURSIVE_SELF_IMPROVEMENT', 'CUSTOM']);
     for (const kind of MISSION_KINDS) {
       expect(MISSION_KIND_LABELS[kind].label.length).toBeGreaterThan(3);
       expect(missionKindLabel(kind)).toBe(MISSION_KIND_LABELS[kind].label);

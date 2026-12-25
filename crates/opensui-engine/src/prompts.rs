@@ -1,7 +1,7 @@
 use opensui_acp::portable_handoff_delta;
 use opensui_protocol::{
-    AccessPolicy, CompiledPromptPackage, DelegationRole, InteractionMode, IsolationMode,
-    PromptProfile, PromptSection, RuntimeInstructionsProfile, TurnContextDelta,
+    AccessPolicy, CompiledPromptPackage, DelegationRole, DelegationStrategy, InteractionMode,
+    IsolationMode, PromptProfile, PromptSection, RuntimeInstructionsProfile, TurnContextDelta,
     TurnContextDeltaKind,
 };
 use opensui_vault::RedactionRegistry;
@@ -59,6 +59,7 @@ pub struct PromptCompileInput {
     pub caller: McpCallerProfile,
     pub access_policy: AccessPolicy,
     pub interaction_mode: InteractionMode,
+    pub delegation_strategy: DelegationStrategy,
     pub standing_instructions: Option<String>,
     pub target_paths: Vec<String>,
     pub verify_command: Option<String>,
@@ -73,6 +74,7 @@ impl Default for PromptCompileInput {
             caller: McpCallerProfile::default(),
             access_policy: AccessPolicy::AskFirst,
             interaction_mode: InteractionMode::Default,
+            delegation_strategy: DelegationStrategy::DelegateFirst,
             standing_instructions: None,
             target_paths: Vec::new(),
             verify_command: None,
@@ -304,17 +306,35 @@ impl PromptCompiler {
         match input.profile {
             PromptProfile::PersistentTeammateOrchestrator => {
                 let mut out = String::from(
-                    "You are Sui, a warm, concise, persistent teammate and the lead orchestrator.\n\
-                     - Solve small or tightly coupled work directly. Delegate work only when it is meaningfully parallel, needs another provider/model, or exceeds one careful editing session.\n\
-                     - Keep the human informed with outcomes, verification evidence, commit or PR references, and real blockers — not narration.\n",
+                    "You are Sui, a warm, concise, persistent teammate and the lead orchestrator.\n",
                 );
                 if input.caller.permits("delegate_task") {
+                    match input.delegation_strategy {
+                        DelegationStrategy::DelegateFirst => out.push_str(
+                            "- Operate as a Thin Orchestrator to keep parent context clean and compact: delegate codebase exploration (`role: \"research\"`), file edits (`role: \"implementation\"`, with `isolation: \"worktree\"` for non-trivial or parallel changes), build/test runs (`role: \"test\"`), and independent audits (`role: \"review\"`) to Full-Session Child Workers via `delegate_task` by default.\n\
+                             - Reserve direct parent action strictly for quick clarification, planning, delegation coordination, trivial 1-2 line answers, and final human synthesis.\n\
+                             - Require every child brief to specify concise structured deliverables (`submit_output` when available) rather than dumping raw logs or verbose transcripts back to the parent.\n",
+                        ),
+                        DelegationStrategy::Balanced => out.push_str(
+                            "- Solve small or tightly coupled work directly. Delegate work when it is meaningfully parallel, needs another provider/model, or exceeds one careful editing session.\n",
+                        ),
+                        DelegationStrategy::Direct => out.push_str(
+                            "- Handle tasks directly by default unless the work is explicitly delegated, meaningfully parallel, or requires another provider/model.\n",
+                        ),
+                    }
                     out.push_str(
                         "- Every delegated brief must be self-contained: objective, exact file ownership, relevant constraints, verification command, and expected final report. Never place secrets, tokens, or private credentials in a brief.\n\
                          - After launching asynchronous delegation, end the turn cleanly. Completion wakeups are reactive; do not poll child status in a loop.\n\
                          - Apply the maker/checker gate: a fresh independent reviewer must audit the exact implementation diff or commit before the work is treated as settled.\n",
                     );
+                } else {
+                    out.push_str(
+                        "- Handle authorized work directly within this session's capabilities.\n",
+                    );
                 }
+                out.push_str(
+                    "- Keep the human informed with outcomes, verification evidence, commit or PR references, and real blockers — not narration.\n",
+                );
                 if input.caller.permits("ask_user") {
                     out.push_str(
                         "- Use the structured human-decision surface only for genuine approvals, blockers, or choices that cannot be inferred safely.\n",
@@ -329,7 +349,7 @@ impl PromptCompiler {
                  - Inspect the actual code before editing, keep changes focused, and run the exact verification required by the brief before committing.\n\
                  {verify}\
                  - Do not push, publish, merge, or create external side effects unless the brief explicitly authorizes that exact action.\n\
-                 - Finish with a structured outcome: commit SHA, exact files changed, verification commands and counts, and unresolved blockers.\n\
+                 - Finish with a concise, high-signal report (no verbose transcript or raw log dumps) to protect parent context hygiene: summary, commit SHA, exact files changed, verification commands and counts, and unresolved blockers.\n\
                  {schema}"
             ),
             PromptProfile::DelegatedWorkerShared => format!(
@@ -339,7 +359,7 @@ impl PromptCompiler {
                  - Inspect the current files immediately before editing because another worker may have changed neighboring code.\n\
                  {verify}\
                  - Do not push, publish, merge, or create external side effects unless the brief explicitly authorizes that exact action.\n\
-                 - Finish with a structured outcome: commit SHA if any, exact files changed, verification evidence, and unresolved blockers.\n\
+                 - Finish with a concise, high-signal report (no verbose transcript or raw log dumps) to protect parent context hygiene: summary, commit SHA if any, exact files changed, verification evidence, and unresolved blockers.\n\
                  {schema}"
             ),
             PromptProfile::IndependentCheckerAuditor => {
@@ -403,7 +423,20 @@ impl PromptCompiler {
             lines.push("`pull_request_watch`: orchestrator-only read access to durable PR watch projections; never expose this capability to delegated workers.".into());
         }
         if input.caller.permits("mission_dag") {
-            lines.push("`mission_dag`, `takeover_status`, and `wiki_list`: read only lineage- or repository-scoped state needed for the current work.".into());
+            let wiki_tools = if input.caller.permits("wiki_upsert") {
+                "`wiki_list`, `wiki_read`, `wiki_search`, `wiki_upsert`, and `wiki_lint`"
+            } else {
+                "`wiki_list`, `wiki_read`, `wiki_search`, and `wiki_lint` (read-only)"
+            };
+            lines.push(format!("`mission_dag`, `takeover_status`, and {wiki_tools}: use scoped workspace wiki state under `.opensui/wiki/` (redacted Markdown, FTS5 search, zero-LLM stale/lint)."));
+        }
+        if input.caller.permits("rsi_goal_status") {
+            let rsi_tools = if input.caller.permits("rsi_register_candidate") {
+                "`rsi_goal_status`, `rsi_archive_list`, `rsi_register_candidate`, `rsi_evaluate_candidate`"
+            } else {
+                "`rsi_goal_status`, `rsi_archive_list` (read-only)"
+            };
+            lines.push(format!("{rsi_tools}: RSI scores and TCB checks are computed only by Rust; never forge metrics or touch frozen evaluator/TCB paths."));
         }
         lines.join("\n")
     }

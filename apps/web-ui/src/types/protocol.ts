@@ -104,11 +104,17 @@ export interface ModelTarget {
   reasoning_effort: string;
 }
 
+export type DelegationStrategy = 'DELEGATE_FIRST' | 'BALANCED' | 'DIRECT';
+
 export interface DelegationPolicy {
   max_concurrent_children: number;
   allowed_providers: string[];
   permission_ceiling: AccessPolicy;
   enforce_cross_provider_review: boolean;
+  /** Optional for backward compatibility with older daemons; defaults to `DELEGATE_FIRST`. */
+  strategy?: DelegationStrategy;
+  /** Optional for backward compatibility with older daemons; defaults to `1200` (clamped `256..=16384`). */
+  max_child_summary_chars?: number;
 }
 
 export interface Agent {
@@ -679,6 +685,7 @@ export const MISSION_KINDS = [
   'BACKLOG_SWEEP',
   'PR_WATCH',
   'DEPENDENCY_UPGRADE',
+  'RECURSIVE_SELF_IMPROVEMENT',
   'CUSTOM',
 ] as const;
 
@@ -1305,6 +1312,10 @@ export interface RepoIndexScanResponseDto {
   [key: string]: unknown;
 }
 
+export type WikiLayer = 'CODE_MAP' | 'LLM_COMPILED';
+
+export type WikiCategory = 'architecture' | 'concepts' | 'entities' | 'experiments' | 'custom';
+
 export interface WikiPageSummaryDto {
   id: string;
   repo_index_id?: string;
@@ -1317,6 +1328,13 @@ export interface WikiPageSummaryDto {
   stale?: boolean;
   generated_at?: string;
   source_count?: number;
+  wiki_layer?: WikiLayer;
+  category?: WikiCategory;
+  markdown_path?: string | null;
+  tags?: string[];
+  wikilinks?: string[];
+  updated_by_thread_id?: string | null;
+  updated_at?: string | null;
   [key: string]: unknown;
 }
 
@@ -1328,6 +1346,8 @@ export interface WikiPagesResponseDto {
 export interface WikiRegenerateResponseDto {
   repo_index_id: string;
   page_count: number;
+  preserved_llm_page_count?: number;
+  stale_llm_page_count?: number;
   pages: WikiPageSummaryDto[];
 }
 
@@ -1344,6 +1364,88 @@ export interface WikiPageDetailDto extends WikiPageSummaryDto {
   markdown?: string;
   diagram_mermaid?: string | null;
   sources?: WikiPageSourceDto[];
+}
+
+export interface WikiSearchResultDto {
+  id: string;
+  repo_index_id: string;
+  page_key: string;
+  title: string;
+  purpose: string;
+  wiki_layer: WikiLayer;
+  category: WikiCategory;
+  markdown_path?: string | null;
+  tags: string[];
+  wikilinks: string[];
+  stale: boolean;
+  snippet: string;
+  rank: number;
+  generated_at: string;
+}
+
+export interface WikiSearchResponseDto {
+  repo_index_id: string;
+  query: string;
+  results: WikiSearchResultDto[];
+}
+
+export interface WikiUpsertRequestDto {
+  repo_path: string;
+  page_key: string;
+  title: string;
+  category: WikiCategory;
+  purpose: string;
+  body_md: string;
+  tags?: string[];
+  sources?: Array<string | WikiPageSourceDto>;
+  diagram_mermaid?: string | null;
+}
+
+export type WikiLintIssueKind =
+  | 'broken_wikilink'
+  | 'orphan_page'
+  | 'stale_page'
+  | 'missing_source_file'
+  | 'duplicate_page_candidate';
+
+export interface WikiLintIssueDto {
+  kind: WikiLintIssueKind;
+  severity: string;
+  page_key: string;
+  detail: string;
+  target?: string | null;
+}
+
+export interface WikiLintReportDto {
+  repo_index_id: string;
+  checked_pages: number;
+  llm_page_count: number;
+  code_map_page_count: number;
+  stale_count: number;
+  newly_marked_stale: number;
+  issues: WikiLintIssueDto[];
+  generated_at: string;
+}
+
+export interface WikiChangeLogEntryDto {
+  id: string;
+  repo_index_id: string;
+  action: string;
+  page_key?: string | null;
+  summary: string;
+  source_thread_id?: string | null;
+  source_head_sha?: string | null;
+  created_at: string;
+}
+
+export interface WikiCatalogResponseDto {
+  repo_index_id: string;
+  index_md: string;
+  log_md: string;
+  category_counts: Record<string, number>;
+  layer_counts: Record<string, number>;
+  stale_count: number;
+  recent_log: WikiChangeLogEntryDto[];
 }
 
 export interface QuotaProbeAccountDto {
@@ -2046,4 +2148,217 @@ export interface ResolvePendingChannelActionRequest {
 export interface ResolvePendingChannelActionResponse {
   action: PendingChannelActionRecord;
   thread_id?: string | null;
+}
+
+/* ---------------------------------------------------------------------------------------------- */
+/* Phase 3: Native Recursive Self-Improvement (RSI) Evolution Engine                              */
+/* ---------------------------------------------------------------------------------------------- */
+
+export type RsiMetricDirection = 'MAXIMIZE' | 'MINIMIZE';
+
+export type RsiGoalStatus =
+  | 'ACTIVE'
+  | 'PAUSED'
+  | 'TARGET_REACHED'
+  | 'PLATEAU_ESCALATED'
+  | 'BUDGET_EXHAUSTED'
+  | 'COMPLETED'
+  | 'FAILED';
+
+export type RsiCandidateStrategy = 'EXPLOIT' | 'EXPLORE' | 'META_UPGRADE';
+
+export type RsiCandidateStatus =
+  | 'PENDING'
+  | 'RUNNING'
+  | 'EVALUATING'
+  | 'KEPT'
+  | 'DISCARDED'
+  | 'FAILED'
+  | 'BLOCKED_TCB_VIOLATION'
+  | 'PROMOTED';
+
+export type RsiMetaUpgradeKind =
+  | 'WIKI_EXPERIMENT_LESSON'
+  | 'SKILL_UPDATE'
+  | 'PLAYBOOK_UPDATE'
+  | 'ROUTING_PRIOR'
+  | 'CORE_PR_PROPOSAL';
+
+export type RsiMetaUpgradeStatus =
+  | 'PROPOSED'
+  | 'VALIDATED'
+  | 'PROMOTED'
+  | 'REJECTED'
+  | 'AWAITING_HUMAN';
+
+export interface RsiGoalDto {
+  id: string;
+  mission_id: string;
+  agent_id: string;
+  repo_path: string;
+  base_commit_sha?: string | null;
+  objective_md: string;
+  metric_name: string;
+  metric_direction: RsiMetricDirection;
+  target_score: number | null;
+  evaluator_command: string;
+  evaluator_paths: string[];
+  evaluator_hashes: Record<string, string>;
+  frozen_tcb_paths: string[];
+  hard_invariants: string[];
+  max_generations: number;
+  parallel_candidates: number;
+  plateau_patience: number;
+  max_budget_usd: number;
+  spent_budget_usd: number;
+  meta_loop_interval: number;
+  autopilot_enabled?: boolean;
+  holdout_evaluator_command?: string | null;
+  preferred_provider?: string | null;
+  preferred_model?: string | null;
+  status: RsiGoalStatus;
+  best_candidate_id: string | null;
+  best_score: number | null;
+  current_generation: number;
+  stagnant_generations: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RsiCandidateDto {
+  id: string;
+  goal_id: string;
+  generation: number;
+  parent_candidate_id: string | null;
+  strategy: RsiCandidateStrategy;
+  hypothesis: string;
+  provider: string | null;
+  model: string | null;
+  delegated_task_id: string | null;
+  worktree_branch: string | null;
+  commit_sha: string | null;
+  diff_checkpoint_ref: string | null;
+  promoted_branch?: string | null;
+  promoted_commit_sha?: string | null;
+  holdout_score?: number | null;
+  metric_score: number | null;
+  invariants_passed: boolean;
+  tcb_intact: boolean;
+  tcb_violation_detail: string | null;
+  verifier_evidence: unknown | null;
+  status: RsiCandidateStatus;
+  lesson_md: string | null;
+  cost_usd: number;
+  created_at: string;
+  completed_at: string | null;
+}
+
+export interface RsiMetaUpgradeDto {
+  id: string;
+  goal_id: string;
+  generation: number;
+  upgrade_kind: RsiMetaUpgradeKind;
+  target_ref: string;
+  summary: string;
+  payload: unknown;
+  holdout_baseline_score: number | null;
+  holdout_candidate_score: number | null;
+  status: RsiMetaUpgradeStatus;
+  attention_item_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RsiProviderEfficiencyStatDto {
+  provider: string;
+  model: string;
+  total_candidates: number;
+  kept_count: number;
+  discarded_count: number;
+  failed_count: number;
+  blocked_tcb_count: number;
+  kept_rate: number;
+  mean_score_delta: number | null;
+  total_cost_usd: number;
+  mean_cost_usd: number;
+}
+
+export interface RsiParentSelectionSlotDto {
+  slot_index: number;
+  strategy: RsiCandidateStrategy;
+  parent_candidate_id: string | null;
+  rationale: string;
+}
+
+export interface RsiParentSelectionPlanDto {
+  next_generation: number;
+  should_stop: boolean;
+  stop_reason: string | null;
+  slots: RsiParentSelectionSlotDto[];
+}
+
+export interface RsiArchiveSnapshotDto {
+  goal: RsiGoalDto;
+  candidates: RsiCandidateDto[];
+  meta_upgrades: RsiMetaUpgradeDto[];
+  provider_stats: RsiProviderEfficiencyStatDto[];
+  next_plan: RsiParentSelectionPlanDto;
+}
+
+export interface CreateRsiGoalRequest {
+  repo_path: string;
+  title?: string;
+  objective_md: string;
+  metric_name: string;
+  metric_direction: RsiMetricDirection;
+  target_score?: number | null;
+  evaluator_command: string;
+  evaluator_paths: string[];
+  frozen_tcb_paths?: string[];
+  hard_invariants?: string[];
+  max_generations?: number;
+  parallel_candidates?: number;
+  plateau_patience?: number;
+  max_budget_usd?: number;
+  meta_loop_interval?: number;
+  autopilot_enabled?: boolean;
+  holdout_evaluator_command?: string | null;
+  auto_start?: boolean;
+}
+
+export interface RegisterRsiCandidateRequest {
+  candidate_id?: string;
+  generation?: number;
+  parent_candidate_id?: string | null;
+  strategy?: RsiCandidateStrategy;
+  hypothesis: string;
+  provider?: string;
+  model?: string;
+  delegated_task_id?: string;
+  worktree_branch?: string;
+  commit_sha?: string;
+  diff_checkpoint_ref?: string;
+}
+
+export interface RsiStepResponseDto {
+  goal: RsiGoalDto;
+  plan: RsiParentSelectionPlanDto;
+  candidates: RsiCandidateDto[];
+  attention_item?: AttentionItem | null;
+}
+
+export interface RsiAutopilotResponseDto {
+  goal: RsiGoalDto;
+  stepped?: RsiStepResponseDto | null;
+  dispatched: RsiCandidateDto[];
+}
+
+export interface RsiEvaluateResponseDto {
+  goal: RsiGoalDto;
+  candidate: RsiCandidateDto;
+  transitioned_goal_status?: RsiGoalStatus | null;
+  meta_upgrades_created: RsiMetaUpgradeDto[];
+  attention_item?: AttentionItem | null;
+  wiki_page_key: string;
+  wiki_sync_warning?: string | null;
 }

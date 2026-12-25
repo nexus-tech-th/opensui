@@ -1423,9 +1423,65 @@ fn corrective_prompt(
     )
 }
 
-fn render_child_wake(parent: &str, children: &[DelegatedTask]) -> (String, String) {
+const CHILD_SUMMARY_TRUNCATION_MARKER: &str =
+    "\n...[truncated to preserve orchestrator context; use thread_read on child_thread_id if raw detail is needed]";
+const MAX_CHILD_OUTPUT_JSON_MIN_CHARS: usize = 4_096;
+
+fn truncate_chars_utf8_with_marker(input: &str, max_chars: usize, marker: &str) -> String {
+    if input.chars().count() <= max_chars {
+        return input.to_string();
+    }
+    let marker_chars = marker.chars().count();
+    if max_chars <= marker_chars {
+        return input.chars().take(max_chars).collect();
+    }
+    let keep_chars = max_chars - marker_chars;
+    let prefix: String = input.chars().take(keep_chars).collect();
+    format!("{prefix}{marker}")
+}
+
+/// Redact before and after UTF-8 char-boundary truncation so secrets can never leak
+/// even across a truncation boundary or via partial secret slicing.
+fn sanitize_and_bound_child_summary(
+    raw: &str,
+    max_chars: usize,
+    redaction: &RedactionRegistry,
+) -> String {
+    let max_chars = clamp_max_child_summary_chars(max_chars);
+    let redacted = redaction.redact_text(raw);
+    let bounded =
+        truncate_chars_utf8_with_marker(&redacted, max_chars, CHILD_SUMMARY_TRUNCATION_MARKER);
+    redaction.redact_text(&bounded)
+}
+
+fn sanitize_and_bound_child_output_json(
+    output: &serde_json::Value,
+    max_summary_chars: usize,
+    redaction: &RedactionRegistry,
+) -> String {
+    let max_output_chars =
+        clamp_max_child_summary_chars(max_summary_chars).max(MAX_CHILD_OUTPUT_JSON_MIN_CHARS);
+    let redacted_value = redaction.redact_json(output);
+    let serialized = serde_json::to_string(&redacted_value).unwrap_or_else(|_| "{}".to_string());
+    let redacted_text = redaction.redact_text(&serialized);
+    let bounded = truncate_chars_utf8_with_marker(
+        &redacted_text,
+        max_output_chars,
+        CHILD_SUMMARY_TRUNCATION_MARKER,
+    );
+    redaction.redact_text(&bounded)
+}
+
+fn render_child_wake_bounded(
+    parent: &str,
+    children: &[DelegatedTask],
+    max_summary_chars: usize,
+    redaction: &RedactionRegistry,
+) -> (String, String) {
     let mut body = String::from("## Delegated Subagent Completion Wakeup\n");
     for child in children {
+        let raw_summary = child.summary.as_deref().unwrap_or("(no summary)");
+        let summary = sanitize_and_bound_child_summary(raw_summary, max_summary_chars, redaction);
         body.push_str(&format!(
             "\n### [{}] {} ({})\n- Task ID: `{}` | Child Thread: `{}`\n- Summary: {}\n",
             child.work_state.as_str(),
@@ -1433,10 +1489,12 @@ fn render_child_wake(parent: &str, children: &[DelegatedTask]) -> (String, Strin
             child.role.as_str(),
             child.id,
             child.child_thread_id,
-            child.summary.as_deref().unwrap_or("(no summary)")
+            summary
         ));
         if let Some(output) = &child.output_json {
-            body.push_str(&format!("- Structured Output: `{output}`\n"));
+            let rendered_output =
+                sanitize_and_bound_child_output_json(output, max_summary_chars, redaction);
+            body.push_str(&format!("- Structured Output: `{rendered_output}`\n"));
         }
     }
     let ids: Vec<_> = children.iter().map(|child| child.id.as_str()).collect();
@@ -1445,6 +1503,16 @@ fn render_child_wake(parent: &str, children: &[DelegatedTask]) -> (String, Strin
         blake3::hash(ids.join(",").as_bytes())
     );
     (body, key)
+}
+
+#[cfg(test)]
+fn render_child_wake(parent: &str, children: &[DelegatedTask]) -> (String, String) {
+    render_child_wake_bounded(
+        parent,
+        children,
+        DEFAULT_MAX_CHILD_SUMMARY_CHARS,
+        &RedactionRegistry::new(),
+    )
 }
 
 struct PairingClaimCancellationGuard {
@@ -2908,7 +2976,29 @@ impl OrchestratorEngine {
         let followup_wake = if delegation_baseline.driver_task_id.is_none() {
             match delegation_baseline.owning_task.as_ref() {
                 Some(task) if work_state_is_terminal(task.work_state) => {
-                    let prompt = render_delegated_followup_wake(task, safe_reply);
+                    let max_chars = match self
+                        .db
+                        .get_thread_in_transaction(&mut tx, &task.parent_thread_id)
+                        .await
+                    {
+                        Ok(parent_thread) => match self
+                            .db
+                            .get_agent_in_transaction(&mut tx, &parent_thread.agent_id)
+                            .await
+                        {
+                            Ok(parent_agent) => parent_agent
+                                .delegation_policy
+                                .clamped_max_child_summary_chars(),
+                            Err(_) => opensui_protocol::DEFAULT_MAX_CHILD_SUMMARY_CHARS,
+                        },
+                        Err(_) => opensui_protocol::DEFAULT_MAX_CHILD_SUMMARY_CHARS,
+                    };
+                    let bounded_reply = sanitize_and_bound_child_summary(
+                        safe_reply,
+                        max_chars,
+                        self.vault.redaction(),
+                    );
+                    let prompt = render_delegated_followup_wake(task, &bounded_reply);
                     let key = format!("delegated-followup:{}:{}", task.id, assistant_msg.id);
                     let effect = match self
                         .db
@@ -5052,13 +5142,22 @@ impl OrchestratorEngine {
                     Some(parent) => {
                         let slot = self.turn_slot(parent);
                         let lease = slot.lease.clone().try_lock_owned().ok();
+                        let max_summary_chars = self.parent_max_child_summary_chars(parent).await;
+                        let redaction = self.redaction();
                         let materialized = self
                             .db
                             .materialize_completed_child_wake(
                                 effect,
                                 parent,
                                 lease.is_some(),
-                                |children| render_child_wake(parent, children),
+                                |children| {
+                                    render_child_wake_bounded(
+                                        parent,
+                                        children,
+                                        max_summary_chars,
+                                        redaction,
+                                    )
+                                },
                             )
                             .await?;
                         match (materialized, lease) {
@@ -5686,6 +5785,7 @@ impl OrchestratorEngine {
             caller: caller_profile,
             access_policy: effective_access_policy,
             interaction_mode: thread.interaction_mode,
+            delegation_strategy: agent.delegation_policy.strategy,
             standing_instructions: (!agent.standing_instructions.trim().is_empty())
                 .then(|| agent.standing_instructions.clone()),
             target_paths: child_task
@@ -7300,12 +7400,9 @@ impl OrchestratorEngine {
             WorkState::Failed => AttemptStatus::Failed,
             _ => return Ok(None),
         };
-        self.reconcile_mission_for_task(
-            &task.id,
-            outcome,
-            task.summary.as_deref().unwrap_or_default(),
-        )
-        .await?;
+        let summary = task.summary.as_deref().unwrap_or_default();
+        self.reconcile_mission_for_task(&task.id, outcome, summary)
+            .await?;
         if task.delivered_at.is_none() {
             return self.queue_completed_children(&task.parent_thread_id).await;
         }
@@ -7327,6 +7424,20 @@ impl OrchestratorEngine {
         }
         self.path_locks.release(repo_key, task_id);
         let wake = self.reconcile_terminal_delegation(&task).await?;
+        let outcome = match task.work_state {
+            WorkState::ResultAvailable => opensui_missions::AttemptStatus::Completed,
+            WorkState::Cancelled => opensui_missions::AttemptStatus::Cancelled,
+            WorkState::Failed => opensui_missions::AttemptStatus::Failed,
+            _ => opensui_missions::AttemptStatus::Failed,
+        };
+        let task_summary = task.summary.as_deref().unwrap_or_default();
+        if outcome == opensui_missions::AttemptStatus::Cancelled {
+            self.fail_rsi_candidate_for_cancelled_task(&task.id, task_summary)
+                .await;
+        } else {
+            self.handle_rsi_delegated_task_terminal(&task.id, outcome, task_summary)
+                .await;
+        }
         self.emit_ws(WsServerEvent::DelegationUpdated { task: task.clone() });
         let child_thread = self.db.get_thread(&task.child_thread_id).await?;
         let tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
@@ -7358,6 +7469,16 @@ impl OrchestratorEngine {
         Ok(())
     }
 
+    async fn parent_max_child_summary_chars(&self, parent_thread_id: &str) -> usize {
+        let Ok(parent_thread) = self.db.get_thread(parent_thread_id).await else {
+            return DEFAULT_MAX_CHILD_SUMMARY_CHARS;
+        };
+        let Ok(agent) = self.db.get_agent(&parent_thread.agent_id).await else {
+            return DEFAULT_MAX_CHILD_SUMMARY_CHARS;
+        };
+        agent.delegation_policy.clamped_max_child_summary_chars()
+    }
+
     /// Finish a delegation, treating an already-terminal result conflict as the winning
     /// terminal transition. `None` means settlement of the pre-existing terminal outcome
     /// has completed and the caller must not write another result or failure projection.
@@ -7369,9 +7490,27 @@ impl OrchestratorEngine {
         summary: &str,
         retries: Option<u32>,
     ) -> EngineResult<Option<(DelegatedTask, Option<OutboxEffect>)>> {
+        let max_summary_chars = match self.db.get_delegated_task(task_id).await {
+            Ok(task) => {
+                self.parent_max_child_summary_chars(&task.parent_thread_id)
+                    .await
+            }
+            Err(_) => DEFAULT_MAX_CHILD_SUMMARY_CHARS,
+        };
+        let redaction = self.redaction();
+        let bounded_summary =
+            sanitize_and_bound_child_summary(summary, max_summary_chars, redaction);
         match self
             .db
-            .finish_delegation_and_reserve_wake(task_id, state, summary, retries, render_child_wake)
+            .finish_delegation_and_reserve_wake(
+                task_id,
+                state,
+                &bounded_summary,
+                retries,
+                |parent, children| {
+                    render_child_wake_bounded(parent, children, max_summary_chars, redaction)
+                },
+            )
             .await
         {
             Ok(finished) => Ok(Some(finished)),
@@ -7410,6 +7549,7 @@ impl OrchestratorEngine {
             return Ok(());
         };
         self.path_locks.release(repo_key, task_id);
+        let safe_summary = failed.summary.as_deref().unwrap_or(&summary).to_string();
         let _ = self
             .db
             .append_event(
@@ -7427,7 +7567,7 @@ impl OrchestratorEngine {
                     Some(task_id),
                     AttentionKind::BuildBlocker,
                     &format!("Delegated task failed: {}", failed.title),
-                    &summary,
+                    &safe_summary,
                     &[
                         "Inspect failure".into(),
                         "Retry task".into(),
@@ -7440,8 +7580,18 @@ impl OrchestratorEngine {
                 self.queue_attention_notifications(&att).await;
             }
         }
-        self.reconcile_mission_for_task(task_id, opensui_missions::AttemptStatus::Failed, &summary)
-            .await?;
+        self.reconcile_mission_for_task(
+            task_id,
+            opensui_missions::AttemptStatus::Failed,
+            &safe_summary,
+        )
+        .await?;
+        self.handle_rsi_delegated_task_terminal(
+            task_id,
+            opensui_missions::AttemptStatus::Failed,
+            &safe_summary,
+        )
+        .await;
         self.emit_ws(WsServerEvent::DelegationUpdated { task: failed });
         self.try_deliver_parent_wake(&task.parent_thread_id, wake)
             .await?;
@@ -7518,12 +7668,19 @@ impl OrchestratorEngine {
                         return Ok(());
                     };
                     self.path_locks.release(repo_key, task_id);
+                    let safe_summary = failed.summary.as_deref().unwrap_or(&err_summary);
                     self.reconcile_mission_for_task(
                         task_id,
                         opensui_missions::AttemptStatus::Failed,
-                        &err_summary,
+                        safe_summary,
                     )
                     .await?;
+                    self.handle_rsi_delegated_task_terminal(
+                        task_id,
+                        opensui_missions::AttemptStatus::Failed,
+                        safe_summary,
+                    )
+                    .await;
                     self.emit_ws(WsServerEvent::DelegationUpdated { task: failed });
                     self.try_deliver_parent_wake(&task.parent_thread_id, wake)
                         .await?;
@@ -7689,8 +7846,8 @@ Reasons: {}",
                         }
                     }
                     let summary = format!(
-                        "{}\n\n[Verification Passed] `{}` exited 0 in {}ms (retries: {}).",
-                        reply.content, outcome.command, outcome.duration_ms, attempt
+                        "[Verification Passed] `{}` exited 0 in {}ms (retries: {}).\n\n{}",
+                        outcome.command, outcome.duration_ms, attempt, reply.content
                     );
                     self.finalize_subagent_task(task_id, repo_key, &summary, attempt)
                         .await?;
@@ -7717,6 +7874,7 @@ Reasons: {}",
                         return Ok(());
                     };
                     self.path_locks.release(repo_key, task_id);
+                    let safe_summary = failed.summary.as_deref().unwrap_or(&summary).to_string();
                     let att = self
                         .db
                         .create_attention_item(
@@ -7725,7 +7883,7 @@ Reasons: {}",
                             Some(task_id),
                             AttentionKind::BuildBlocker,
                             &format!("Verification failed: {}", task.title),
-                            &summary,
+                            &safe_summary,
                             &[
                                 "Retry with backup provider".into(),
                                 "Inspect worktree & takeover".into(),
@@ -7738,9 +7896,15 @@ Reasons: {}",
                     self.reconcile_mission_for_task(
                         task_id,
                         opensui_missions::AttemptStatus::Failed,
-                        &summary,
+                        &safe_summary,
                     )
                     .await?;
+                    self.handle_rsi_delegated_task_terminal(
+                        task_id,
+                        opensui_missions::AttemptStatus::Failed,
+                        &safe_summary,
+                    )
+                    .await;
                     self.emit_ws(WsServerEvent::DelegationUpdated { task: failed });
                     self.set_agent_status(&agent.id, AgentStatus::NeedsYou, &child_thread.id)
                         .await?;
@@ -7835,15 +7999,22 @@ Reasons: {}",
                 }),
             )
             .await?;
+        let safe_summary = updated.summary.as_deref().unwrap_or(summary).to_string();
         self.emit_ws(WsServerEvent::DelegationUpdated {
             task: updated.clone(),
         });
         self.reconcile_mission_for_task(
             task_id,
             opensui_missions::AttemptStatus::Completed,
-            summary,
+            &safe_summary,
         )
         .await?;
+        self.handle_rsi_delegated_task_terminal(
+            task_id,
+            opensui_missions::AttemptStatus::Completed,
+            &safe_summary,
+        )
+        .await;
 
         self.try_deliver_parent_wake(&updated.parent_thread_id, wake)
             .await?;
@@ -7883,9 +8054,13 @@ Reasons: {}",
     }
 
     async fn queue_completed_children(&self, parent: &str) -> EngineResult<Option<OutboxEffect>> {
+        let max_summary_chars = self.parent_max_child_summary_chars(parent).await;
+        let redaction = self.redaction();
         Ok(self
             .db
-            .enqueue_completed_child_wake(parent, |children| render_child_wake(parent, children))
+            .enqueue_completed_child_wake(parent, |children| {
+                render_child_wake_bounded(parent, children, max_summary_chars, redaction)
+            })
             .await?)
     }
 
@@ -7920,6 +8095,11 @@ Reasons: {}",
             ) {
                 self.reconcile_terminal_delegation(&task).await?;
                 if task.work_state == WorkState::Cancelled {
+                    self.fail_rsi_candidate_for_cancelled_task(
+                        &task.id,
+                        task.summary.as_deref().unwrap_or("cancelled"),
+                    )
+                    .await;
                     // Recovery path for cancellation written before the cancellation signal
                     // existed: a late-running turn on this daemon must still be interrupted.
                     self.cancel_active_turn(&task.child_thread_id);
@@ -7940,14 +8120,19 @@ Reasons: {}",
                 "Cancelled: {}",
                 reason.unwrap_or("requested by orchestrator")
             );
+            let max_summary_chars = agent.delegation_policy.clamped_max_child_summary_chars();
+            let redaction = self.redaction();
+            let safe_msg = sanitize_and_bound_child_summary(&msg, max_summary_chars, redaction);
             let (updated, _) = self
                 .db
                 .finish_delegation_and_reserve_wake(
                     &task.id,
                     WorkState::Cancelled,
-                    &msg,
+                    &safe_msg,
                     None,
-                    render_child_wake,
+                    |parent, children| {
+                        render_child_wake_bounded(parent, children, max_summary_chars, redaction)
+                    },
                 )
                 .await?;
             // The terminal state is durable at this point. Signal the child outside the
@@ -7961,8 +8146,10 @@ Reasons: {}",
                 .reconcile_mission_for_task(
                     &task.id,
                     opensui_missions::AttemptStatus::Cancelled,
-                    &msg,
+                    &safe_msg,
                 )
+                .await;
+            self.fail_rsi_candidate_for_cancelled_task(&task.id, &safe_msg)
                 .await;
             if let Err(err) = &reconcile_result {
                 tracing::warn!(
@@ -9754,6 +9941,78 @@ impl ControlPlaneBackend for OrchestratorEngine {
             .await
             .map(|v| self.redaction().redact_json(&v))
     }
+    async fn wiki_read(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        self.mcp_wiki_read_impl(caller, args)
+            .await
+            .map(|v| self.redaction().redact_json(&v))
+    }
+    async fn wiki_search(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        self.mcp_wiki_search_impl(caller, args)
+            .await
+            .map(|v| self.redaction().redact_json(&v))
+    }
+    async fn wiki_upsert(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        self.mcp_wiki_upsert_impl(caller, args)
+            .await
+            .map(|v| self.redaction().redact_json(&v))
+    }
+    async fn wiki_lint(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        self.mcp_wiki_lint_impl(caller, args)
+            .await
+            .map(|v| self.redaction().redact_json(&v))
+    }
+    async fn rsi_goal_status(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        self.mcp_rsi_goal_status_impl(caller, args)
+            .await
+            .map(|v| self.redaction().redact_json(&v))
+    }
+    async fn rsi_archive_list(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        self.mcp_rsi_archive_list_impl(caller, args)
+            .await
+            .map(|v| self.redaction().redact_json(&v))
+    }
+    async fn rsi_register_candidate(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        self.mcp_rsi_register_candidate_impl(caller, args)
+            .await
+            .map(|v| self.redaction().redact_json(&v))
+    }
+    async fn rsi_evaluate_candidate(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        self.mcp_rsi_evaluate_candidate_impl(caller, args)
+            .await
+            .map(|v| self.redaction().redact_json(&v))
+    }
     async fn pull_request_watch(
         &self,
         caller: &SessionClaims,
@@ -10028,6 +10287,62 @@ impl ControlPlaneBackend for EngineMcpBackend {
         args: serde_json::Value,
     ) -> Result<serde_json::Value, McpError> {
         ControlPlaneBackend::wiki_list(self.0.as_ref(), caller, args).await
+    }
+    async fn wiki_read(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        ControlPlaneBackend::wiki_read(self.0.as_ref(), caller, args).await
+    }
+    async fn wiki_search(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        ControlPlaneBackend::wiki_search(self.0.as_ref(), caller, args).await
+    }
+    async fn wiki_upsert(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        ControlPlaneBackend::wiki_upsert(self.0.as_ref(), caller, args).await
+    }
+    async fn wiki_lint(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        ControlPlaneBackend::wiki_lint(self.0.as_ref(), caller, args).await
+    }
+    async fn rsi_goal_status(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        ControlPlaneBackend::rsi_goal_status(self.0.as_ref(), caller, args).await
+    }
+    async fn rsi_archive_list(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        ControlPlaneBackend::rsi_archive_list(self.0.as_ref(), caller, args).await
+    }
+    async fn rsi_register_candidate(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        ControlPlaneBackend::rsi_register_candidate(self.0.as_ref(), caller, args).await
+    }
+    async fn rsi_evaluate_candidate(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        ControlPlaneBackend::rsi_evaluate_candidate(self.0.as_ref(), caller, args).await
     }
     async fn pull_request_watch(
         &self,
@@ -10414,6 +10729,44 @@ impl OrchestratorEngine {
         Ok(value)
     }
 
+    async fn authorize_optional_workspace_path(
+        &self,
+        caller: &SessionClaims,
+        repo_path: Option<&str>,
+    ) -> Result<std::path::PathBuf, McpError> {
+        if let Some(explicit) = repo_path.filter(|s| !s.trim().is_empty()) {
+            return self.authorize_workspace_path(caller, explicit).await;
+        }
+        let thread = self
+            .db
+            .get_thread(&caller.thread_id)
+            .await
+            .map_err(|e| McpError::Internal(e.to_string()))?;
+        let agent = self
+            .db
+            .get_agent(&thread.agent_id)
+            .await
+            .map_err(|e| McpError::Internal(e.to_string()))?;
+        let default_raw = thread
+            .repo_path
+            .clone()
+            .or(thread.worktree_path.clone())
+            .unwrap_or(agent.workspace_path.clone());
+        self.authorize_workspace_path(caller, &default_raw).await
+    }
+
+    fn map_wiki_engine_err(&self, err: EngineError) -> McpError {
+        let msg = self.redaction().redact_text(&err.to_string());
+        match err {
+            EngineError::PermissionDenied(_) => McpError::PermissionDenied(msg),
+            EngineError::Index(opensui_index::IndexError::InvalidInput(_))
+            | EngineError::InvalidState(_) => McpError::InvalidParams(msg),
+            EngineError::Index(opensui_index::IndexError::NotFound(_))
+            | EngineError::NotFound(_) => McpError::InvalidParams(msg),
+            _ => McpError::Internal(msg),
+        }
+    }
+
     async fn mcp_wiki_list_impl(
         &self,
         caller: &SessionClaims,
@@ -10426,7 +10779,227 @@ impl OrchestratorEngine {
         let canonical = self.authorize_workspace_path(caller, repo_path).await?;
         self.list_wiki(&canonical.to_string_lossy())
             .await
-            .map_err(|e| McpError::Internal(e.to_string()))
+            .map_err(|e| self.map_wiki_engine_err(e))
+    }
+
+    async fn mcp_wiki_read_impl(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        let repo_path = args.get("repo_path").and_then(|v| v.as_str());
+        let page_key = args.get("page_key").and_then(|v| v.as_str());
+        let page_id = args.get("page_id").and_then(|v| v.as_str());
+        let special = args.get("special").and_then(|v| v.as_str());
+        let canonical = self
+            .authorize_optional_workspace_path(caller, repo_path)
+            .await?;
+        self.read_wiki_for_repo(&canonical.to_string_lossy(), page_key, page_id, special)
+            .await
+            .map_err(|e| self.map_wiki_engine_err(e))
+    }
+
+    async fn mcp_wiki_search_impl(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        let query = args
+            .get("query")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| McpError::InvalidParams("query is required".into()))?;
+        let repo_path = args.get("repo_path").and_then(|v| v.as_str());
+        let category = args.get("category").and_then(|v| v.as_str());
+        let layer = args.get("layer").and_then(|v| v.as_str());
+        let limit = args
+            .get("limit")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(20)
+            .clamp(1, 100) as usize;
+        let canonical = self
+            .authorize_optional_workspace_path(caller, repo_path)
+            .await?;
+        self.search_wiki(&canonical.to_string_lossy(), query, category, layer, limit)
+            .await
+            .map_err(|e| self.map_wiki_engine_err(e))
+    }
+
+    async fn mcp_wiki_upsert_impl(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        if caller.interaction_mode == InteractionMode::Plan {
+            return Err(McpError::PermissionDenied(
+                "tool 'wiki_upsert' mutates control-plane or execution state and is disabled in Plan mode".into(),
+            ));
+        }
+        if caller.profile == RuntimeInstructionsProfile::Routine {
+            return Err(McpError::PermissionDenied(
+                "tool 'wiki_upsert' is not permitted for Routine sessions".into(),
+            ));
+        }
+        let repo_path = args.get("repo_path").and_then(|v| v.as_str());
+        let canonical = self
+            .authorize_optional_workspace_path(caller, repo_path)
+            .await?;
+        self.upsert_llm_wiki_page(&canonical.to_string_lossy(), &args, Some(&caller.thread_id))
+            .await
+            .map_err(|e| self.map_wiki_engine_err(e))
+    }
+
+    async fn mcp_wiki_lint_impl(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        let repo_path = args.get("repo_path").and_then(|v| v.as_str());
+        let canonical = self
+            .authorize_optional_workspace_path(caller, repo_path)
+            .await?;
+        self.lint_wiki(&canonical.to_string_lossy(), Some(&caller.thread_id))
+            .await
+            .map_err(|e| self.map_wiki_engine_err(e))
+    }
+
+    fn map_rsi_engine_err(&self, err: EngineError) -> McpError {
+        let msg = self.redaction().redact_text(&err.to_string());
+        match err {
+            EngineError::PermissionDenied(_) => McpError::PermissionDenied(msg),
+            e if e.is_invalid_input() || e.is_not_found() => McpError::InvalidParams(msg),
+            _ => McpError::Internal(msg),
+        }
+    }
+
+    async fn mcp_load_authorized_rsi_goal(
+        &self,
+        caller: &SessionClaims,
+        goal_id: &str,
+    ) -> Result<opensui_missions::RsiGoal, McpError> {
+        let not_found = || McpError::InvalidParams("rsi goal not found".into());
+        let goal = self.get_rsi_goal(goal_id).await.map_err(|_| not_found())?;
+        // Authorize BOTH mission lineage AND workspace path containment; return a uniform
+        // error shape on missing vs unauthorized goals to prevent existence probing.
+        self.mcp_authorize_mission(caller, &goal.mission_id)
+            .await
+            .map_err(|_| not_found())?;
+        self.authorize_workspace_path(caller, &goal.repo_path)
+            .await
+            .map_err(|_| not_found())?;
+        Ok(goal)
+    }
+
+    async fn mcp_rsi_goal_status_impl(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        let goal_id = args
+            .get("goal_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| McpError::InvalidParams("goal_id is required".into()))?;
+        let goal = self.mcp_load_authorized_rsi_goal(caller, goal_id).await?;
+        serde_json::to_value(goal).map_err(|e| McpError::Internal(e.to_string()))
+    }
+
+    async fn mcp_rsi_archive_list_impl(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        let goal_id = args
+            .get("goal_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| McpError::InvalidParams("goal_id is required".into()))?;
+        let _goal = self.mcp_load_authorized_rsi_goal(caller, goal_id).await?;
+        let archive = self
+            .get_rsi_archive(goal_id)
+            .await
+            .map_err(|e| self.map_rsi_engine_err(e))?;
+        serde_json::to_value(archive).map_err(|e| McpError::Internal(e.to_string()))
+    }
+
+    async fn mcp_rsi_register_candidate_impl(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        if caller.profile != RuntimeInstructionsProfile::Orchestrator {
+            return Err(McpError::PermissionDenied(
+                "tool 'rsi_register_candidate' is orchestrator-only".into(),
+            ));
+        }
+        if caller.interaction_mode == InteractionMode::Plan {
+            return Err(McpError::PermissionDenied(
+                "tool 'rsi_register_candidate' mutates control-plane or execution state and is disabled in Plan mode".into(),
+            ));
+        }
+        crate::rsi_runtime::reject_forged_evaluation_fields(&args)
+            .map_err(|e| self.map_rsi_engine_err(e))?;
+        let goal_id = args
+            .get("goal_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| McpError::InvalidParams("goal_id is required".into()))?
+            .to_string();
+        let _goal = self.mcp_load_authorized_rsi_goal(caller, &goal_id).await?;
+        let mut stripped = args;
+        if let Some(obj) = stripped.as_object_mut() {
+            obj.remove("goal_id");
+        }
+        let params: crate::rsi_runtime::RegisterRsiCandidateParams =
+            serde_json::from_value(stripped)
+                .map_err(|e| McpError::InvalidParams(format!("invalid candidate payload: {e}")))?;
+        let candidate = self
+            .register_rsi_candidate(&goal_id, params)
+            .await
+            .map_err(|e| self.map_rsi_engine_err(e))?;
+        serde_json::to_value(candidate).map_err(|e| McpError::Internal(e.to_string()))
+    }
+
+    async fn mcp_rsi_evaluate_candidate_impl(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        if caller.profile != RuntimeInstructionsProfile::Orchestrator {
+            return Err(McpError::PermissionDenied(
+                "tool 'rsi_evaluate_candidate' is orchestrator-only".into(),
+            ));
+        }
+        if caller.interaction_mode == InteractionMode::Plan {
+            return Err(McpError::PermissionDenied(
+                "tool 'rsi_evaluate_candidate' mutates control-plane or execution state and is disabled in Plan mode".into(),
+            ));
+        }
+        let goal_id = args
+            .get("goal_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| McpError::InvalidParams("goal_id is required".into()))?;
+        let candidate_id = args
+            .get("candidate_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| McpError::InvalidParams("candidate_id is required".into()))?;
+        let worktree_path = args.get("worktree_path").and_then(|v| v.as_str());
+        let changed_files: Option<Vec<String>> = match args.get("changed_files") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => Some(serde_json::from_value(v.clone()).map_err(|_| {
+                McpError::InvalidParams("`changed_files` must be an array of strings".into())
+            })?),
+        };
+        let cost_usd = crate::rsi_runtime::parse_optional_cost_usd(args.get("cost_usd"))
+            .map_err(|e| self.map_rsi_engine_err(e))?;
+        let _goal = self.mcp_load_authorized_rsi_goal(caller, goal_id).await?;
+        let outcome = self
+            .evaluate_rsi_candidate(
+                goal_id,
+                candidate_id,
+                worktree_path,
+                changed_files,
+                cost_usd,
+            )
+            .await
+            .map_err(|e| self.map_rsi_engine_err(e))?;
+        serde_json::to_value(outcome).map_err(|e| McpError::Internal(e.to_string()))
     }
 
     async fn mcp_pull_request_watch_impl(

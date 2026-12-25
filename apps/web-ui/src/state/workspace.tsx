@@ -41,6 +41,7 @@ import {
   pairingDeviceId,
 } from '../lib/pairing';
 import {
+  clampMaxChildSummaryChars,
   firstAvailableProvider,
   isAbsoluteWorkspacePath,
   isQueuedReply,
@@ -138,6 +139,8 @@ export interface SummonInput {
   workspacePath: string;
   projectId?: string | null;
   accessPolicy: AccessPolicy;
+  delegationStrategy?: Agent['delegation_policy']['strategy'];
+  maxChildSummaryChars?: number;
   reasoningEffort?: string;
   backupModels?: ModelTarget[];
   primaryProviderInstanceId?: string | null;
@@ -1525,6 +1528,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           // Children can never exceed their parent, so the ceiling starts at the parent's own policy.
           permission_ceiling: input.accessPolicy,
           enforce_cross_provider_review: true,
+          strategy: input.delegationStrategy ?? 'DELEGATE_FIRST',
+          max_child_summary_chars: clampMaxChildSummaryChars(input.maxChildSummaryChars),
         },
         access_policy: input.accessPolicy,
         busy_message_mode: 'QUEUE',
@@ -1611,6 +1616,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
             if (patch.standing_instructions !== undefined && reply.standing_instructions !== patch.standing_instructions) unsupported.push('standing instructions');
             if (patch.backup_models !== undefined && JSON.stringify(reply.backup_models ?? []) !== JSON.stringify(patch.backup_models)) unsupported.push('backup failover models');
             if (patch.primary_provider_instance_id !== undefined && (reply.primary_provider_instance_id ?? null) !== patch.primary_provider_instance_id) unsupported.push('primary provider instance');
+            if (patch.delegation_policy?.strategy !== undefined && reply.delegation_policy?.strategy !== patch.delegation_policy.strategy) unsupported.push('delegation strategy');
+            if (patch.delegation_policy?.max_child_summary_chars !== undefined && reply.delegation_policy?.max_child_summary_chars !== patch.delegation_policy.max_child_summary_chars) unsupported.push('child summary limit');
             if (unsupported.length > 0) {
               notify(`The daemon ignored ${unsupported.join(', ')}. Upgrade the daemon before relying on those edits.`, 'error');
               return false;

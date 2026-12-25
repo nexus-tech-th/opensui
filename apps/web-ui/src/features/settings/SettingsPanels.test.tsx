@@ -187,6 +187,155 @@ describe('living repo wiki viewer', () => {
     expect(await screen.findByText(/12 files · 34 symbols · 8 edges/)).toBeTruthy();
   });
 
+  it('supports search, category filters, lint report, catalog/log toggle, and LLM wiki upsert', async () => {
+    const pages: WikiPageSummaryDto[] = [
+      {
+        ...architecture(),
+        wiki_layer: 'CODE_MAP',
+        category: 'architecture',
+      },
+      {
+        id: 'page_exp',
+        repo_index_id: 'idx_fake',
+        page_key: 'backoff-lesson',
+        title: 'Backoff lesson',
+        purpose: 'Learned from rate limits',
+        generated_at: '2026-11-28T09:50:00.000Z',
+        source_count: 1,
+        wiki_layer: 'LLM_COMPILED',
+        category: 'experiments',
+        tags: ['rsi', 'quota'],
+        stale: true,
+      },
+    ];
+    daemon.on('GET /api/index/wiki', () => json({ repo_index_id: 'idx_fake', pages }));
+    daemon.on('GET /api/index/wiki/page_arch', () => json({
+      ...pages[0],
+      body_md: 'Architecture body.',
+      sources: [],
+    }));
+    daemon.on('GET /api/wiki/search', () => json({
+      repo_index_id: 'idx_fake',
+      query: 'backoff',
+      results: [{
+        ...pages[1],
+        wiki_layer: 'LLM_COMPILED',
+        category: 'experiments',
+        tags: ['rsi', 'quota'],
+        wikilinks: [],
+        stale: true,
+        snippet: 'Learned from rate limits',
+        rank: -1.2,
+      }],
+    }));
+    daemon.on('POST /api/wiki/lint', () => json({
+      repo_index_id: 'idx_fake',
+      checked_pages: 2,
+      llm_page_count: 1,
+      code_map_page_count: 1,
+      stale_count: 1,
+      newly_marked_stale: 0,
+      issues: [{
+        kind: 'broken_wikilink',
+        severity: 'error',
+        page_key: 'backoff-lesson',
+        detail: 'broken wikilink [[missing-page]]',
+        target: 'missing-page',
+      }],
+      generated_at: '2026-11-29T00:00:00.000Z',
+    }));
+    daemon.on('GET /api/wiki/catalog', () => json({
+      repo_index_id: 'idx_fake',
+      index_md: '# OpenSUI Living Wiki Catalog\n\n- [[backoff-lesson]] — Learned from rate limits [llm_compiled] [stale]',
+      log_md: '# OpenSUI Wiki Change Log\n\n- 2026-11-29 | LINT | - | abc | - | checked 2 pages',
+      category_counts: { architecture: 1, experiments: 1 },
+      layer_counts: { CODE_MAP: 1, LLM_COMPILED: 1 },
+      stale_count: 1,
+      recent_log: [{
+        id: 'wlog_1',
+        repo_index_id: 'idx_fake',
+        action: 'LINT',
+        page_key: null,
+        summary: 'checked 2 pages',
+        created_at: '2026-11-29T00:00:00.000Z',
+      }],
+    }));
+    daemon.on('POST /api/wiki/upsert', (req) => {
+      const body = req.body as Record<string, unknown>;
+      return json({
+        id: 'page_new_llm',
+        repo_index_id: 'idx_fake',
+        page_key: body.page_key,
+        title: body.title,
+        category: body.category,
+        purpose: body.purpose,
+        body_md: body.body_md,
+        wiki_layer: 'LLM_COMPILED',
+        tags: body.tags,
+        sources: [],
+        stale: false,
+      });
+    });
+
+    await renderLive(<SettingsView />);
+    fireEvent.click(screen.getByRole('tab', { name: 'Workspace & memory' }));
+    await screen.findByRole('button', { name: /Backoff lesson/ });
+
+    // Layer badges render honestly.
+    expect(screen.getAllByText('Code Map').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('LLM Wiki').length).toBeGreaterThan(0);
+
+    // Category filter isolates experiments and includes Custom pill.
+    const catGroup = screen.getByRole('group', { name: 'Wiki categories' });
+    expect(within(catGroup).getByRole('button', { name: 'Custom' })).toBeTruthy();
+    fireEvent.click(within(catGroup).getByRole('button', { name: 'Experiments' }));
+    expect(screen.queryByRole('button', { name: /Architecture Code Map/ })).toBeNull();
+    expect(screen.getByRole('button', { name: /Backoff lesson/ })).toBeTruthy();
+    fireEvent.click(within(catGroup).getByRole('button', { name: 'All' }));
+
+    // Search hits /api/wiki/search.
+    fireEvent.change(screen.getByLabelText('Search wiki'), { target: { value: 'backoff' } });
+    await waitFor(() => expect(daemon.callsTo('GET', '/api/wiki/search')).toHaveLength(1));
+    expect(daemon.callsTo('GET', '/api/wiki/search')[0].path).toContain('q=backoff');
+
+    // Lint report renders structured issues.
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Lint wiki' }));
+    });
+    await screen.findByText(/broken wikilink \[\[missing-page\]\]/);
+    expect(screen.getByText('Broken link')).toBeTruthy();
+
+    // Catalog / Log toggle hits /api/wiki/catalog.
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'index.md' }));
+    });
+    await waitFor(() => expect(daemon.callsTo('GET', '/api/wiki/catalog')).toHaveLength(1));
+    await screen.findByLabelText('Wiki catalog index.md');
+    fireEvent.click(screen.getByRole('button', { name: 'log.md' }));
+    await screen.findByText('checked 2 pages');
+
+    // New LLM wiki note modal submits POST /api/wiki/upsert.
+    fireEvent.click(screen.getByRole('button', { name: 'New note' }));
+    const dialog = screen.getByRole('dialog', { name: 'New LLM wiki note' });
+    fireEvent.change(within(dialog).getByLabelText('Title'), { target: { value: 'Retry Policy' } });
+    fireEvent.change(within(dialog).getByLabelText('Purpose'), { target: { value: 'Documents backoff retries' } });
+    fireEvent.change(within(dialog).getByLabelText('Tags (comma-separated)'), { target: { value: 'retry, quota' } });
+    fireEvent.change(within(dialog).getByLabelText('Markdown body'), { target: { value: 'Use jittered backoff.' } });
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Save note' }));
+    });
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/wiki/upsert')).toHaveLength(1));
+    expect(daemon.callsTo('POST', '/api/wiki/upsert')[0].body).toMatchObject({
+      repo_path: '/home/dev/code/service-api',
+      page_key: 'retry-policy',
+      title: 'Retry Policy',
+      category: 'concepts',
+      purpose: 'Documents backoff retries',
+      tags: ['retry', 'quota'],
+    });
+    await screen.findByRole('heading', { name: 'Retry Policy' });
+  });
+
   it('strips quotes from backend-emitted Mermaid labels, avoids ReDoS, and handles deep chains iteratively', () => {
     const backendGraph = parseMermaidFlowchart([
       'flowchart LR',

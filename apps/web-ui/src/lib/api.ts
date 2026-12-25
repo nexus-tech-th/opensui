@@ -36,6 +36,7 @@ import type {
   CreateLineChannelRequest,
   CreateMemoryNoteRequest,
   CreateMissionRequest,
+  CreateRsiGoalRequest,
   CreateNotificationWebhookRequest,
   CreatePlaybookRequest,
   CreateProjectRequest,
@@ -111,6 +112,14 @@ import type {
   RestoreCheckpointResponseDto,
   RouterDecisionDto,
   RouterRouteRequest,
+  RegisterRsiCandidateRequest,
+  RsiArchiveSnapshotDto,
+  RsiAutopilotResponseDto,
+  RsiCandidateDto,
+  RsiEvaluateResponseDto,
+  RsiGoalDto,
+  RsiMetaUpgradeDto,
+  RsiStepResponseDto,
   RunPlaybookRequest,
   ResolvePendingChannelActionRequest,
   ResolvePendingChannelActionResponse,
@@ -135,9 +144,13 @@ import type {
   UpdateLineChannelRequest,
   UpdateProjectRequest,
   ValidateDirResponse,
+  WikiCatalogResponseDto,
+  WikiLintReportDto,
   WikiPageDetailDto,
   WikiPagesResponseDto,
   WikiRegenerateResponseDto,
+  WikiSearchResponseDto,
+  WikiUpsertRequestDto,
 } from '../types/protocol';
 import {
   apiUrl,
@@ -529,6 +542,8 @@ interface SendOptions {
   preserveAuthStateOnFailure?: boolean;
   /** World-scoped cancellation: auth operations carry their generation's abort signal. */
   signal?: AbortSignal;
+  /** Optional observer for response headers on successful responses (e.g. kickoff warnings). */
+  onHeaders?: (headers: Headers) => void;
 }
 
 async function send(path: string, config: ApiRuntimeConfig, init?: RequestInit, options: SendOptions = {}): Promise<Response> {
@@ -624,6 +639,7 @@ async function request<T>(path: string, init?: RequestInit, options: SendOptions
     }
     throw error;
   }
+  options.onHeaders?.(response.headers);
   const body = await response.text();
   if (!body) return undefined as T;
   try {
@@ -1439,6 +1455,50 @@ export const api = {
   getMissionDag: (missionId: string) => request<MissionDagDto>(`/api/missions/${encodeId(missionId)}/dag`),
   tickMission: (missionId: string) => postOrQueue<MissionTickResponseDto>(`/api/missions/${encodeId(missionId)}/tick`),
 
+  listRsiGoals: () => request<RsiGoalDto[]>('/api/rsi/goals'),
+  createRsiGoal: (body: CreateRsiGoalRequest) => post<RsiGoalDto>('/api/rsi/goals', body),
+  createRsiGoalWithWarning: async (
+    body: CreateRsiGoalRequest,
+  ): Promise<{ goal: RsiGoalDto; autopilotWarning: string | null }> => {
+    let autopilotWarning: string | null = null;
+    const goal = await post<RsiGoalDto>('/api/rsi/goals', body, {
+      onHeaders: (headers) => {
+        const raw = headers.get('x-opensui-autopilot-warning')?.trim();
+        if (raw) autopilotWarning = raw;
+      },
+    });
+    return { goal, autopilotWarning };
+  },
+  getRsiGoal: (goalId: string) => request<RsiGoalDto>(`/api/rsi/goals/${encodeId(goalId)}`),
+  getRsiArchive: (goalId: string) => request<RsiArchiveSnapshotDto>(`/api/rsi/goals/${encodeId(goalId)}/archive`),
+  stepRsiGoal: (goalId: string) => post<RsiStepResponseDto>(`/api/rsi/goals/${encodeId(goalId)}/step`),
+  setRsiAutopilot: (goalId: string, body: { enabled?: boolean; kickoff?: boolean }) =>
+    post<RsiAutopilotResponseDto>(`/api/rsi/goals/${encodeId(goalId)}/autopilot`, body),
+  pauseRsiGoal: (goalId: string) => post<RsiGoalDto>(`/api/rsi/goals/${encodeId(goalId)}/pause`),
+  resumeRsiGoal: (goalId: string) => post<RsiGoalDto>(`/api/rsi/goals/${encodeId(goalId)}/resume`),
+  registerRsiCandidate: (goalId: string, body: RegisterRsiCandidateRequest) =>
+    post<RsiCandidateDto>(`/api/rsi/goals/${encodeId(goalId)}/candidates`, body),
+  evaluateRsiCandidate: (
+    goalId: string,
+    candidateId: string,
+    body: { worktree_path?: string; changed_files?: string[]; cost_usd?: number } = {},
+  ) => post<RsiEvaluateResponseDto>(`/api/rsi/goals/${encodeId(goalId)}/candidates/${encodeId(candidateId)}/evaluate`, body),
+  promoteRsiCandidate: (goalId: string, candidateId: string) =>
+    post<RsiCandidateDto>(`/api/rsi/goals/${encodeId(goalId)}/promote/${encodeId(candidateId)}`),
+  applyRsiMetaUpgrade: (
+    goalId: string,
+    upgradeId: string,
+    body: { approved_by_human?: boolean } = {},
+  ) =>
+    post<RsiMetaUpgradeDto>(
+      `/api/rsi/goals/${encodeId(goalId)}/meta-upgrades/${encodeId(upgradeId)}/apply`,
+      body,
+    ),
+  rejectRsiMetaUpgrade: (goalId: string, upgradeId: string) =>
+    post<RsiMetaUpgradeDto>(
+      `/api/rsi/goals/${encodeId(goalId)}/meta-upgrades/${encodeId(upgradeId)}/reject`,
+    ),
+
   listPlaybooks: () => request<PlaybookSummaryDto[]>('/api/playbooks'),
   createPlaybook: (body: CreatePlaybookRequest) => post<PlaybookSummaryDto>('/api/playbooks', body),
   runPlaybook: (playbookId: string, payload: RunPlaybookRequest = {}) =>
@@ -1470,6 +1530,18 @@ export const api = {
   regenerateWiki: (repoPath?: string) =>
     post<WikiRegenerateResponseDto>('/api/index/wiki/regenerate', repoPath ? { repo_path: repoPath } : {}),
   getWikiPage: (pageId: string) => request<WikiPageDetailDto>(`/api/index/wiki/${encodeId(pageId)}`),
+  searchWiki: (params: { repoPath: string; q: string; category?: string | null; layer?: string | null; limit?: number }) =>
+    request<WikiSearchResponseDto>(`/api/wiki/search${query({
+      repo_path: params.repoPath,
+      q: params.q,
+      category: params.category ?? null,
+      layer: params.layer ?? null,
+      limit: params.limit != null ? String(params.limit) : null,
+    })}`),
+  upsertWikiPage: (body: WikiUpsertRequestDto) => post<WikiPageDetailDto>('/api/wiki/upsert', body),
+  lintWiki: (repoPath: string) => post<WikiLintReportDto>('/api/wiki/lint', { repo_path: repoPath }),
+  getWikiCatalog: (repoPath: string) =>
+    request<WikiCatalogResponseDto>(`/api/wiki/catalog${query({ repo_path: repoPath })}`),
 
   getQuotaLimits: () => request<QuotaLimitsResponse>('/api/quota/limits'),
   getQuotaCosts: () => request<QuotaCostsResponse>('/api/quota/costs'),

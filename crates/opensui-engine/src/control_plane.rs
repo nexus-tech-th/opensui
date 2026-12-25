@@ -267,6 +267,7 @@ fn canonical_mission_kind(value: &str) -> &'static str {
         "BACKLOG_SWEEP" | "BACKLOG_DRAIN" | "REPO_MAINTENANCE" => "BACKLOG_SWEEP",
         "PR_WATCH" | "ZERO_TOKEN_WATCH" => "PR_WATCH",
         "DEPENDENCY_UPGRADE" => "DEPENDENCY_UPGRADE",
+        "RSI" | "RECURSIVE_SELF_IMPROVEMENT" => "RECURSIVE_SELF_IMPROVEMENT",
         _ => "CUSTOM",
     }
 }
@@ -279,6 +280,7 @@ fn parse_mission_kind(input: &str) -> EngineResult<MissionKind> {
         "BACKLOG_SWEEP" | "BACKLOG_DRAIN" | "REPO_MAINTENANCE" => "BACKLOG_SWEEP",
         "PR_WATCH" | "ZERO_TOKEN_WATCH" => "PR_WATCH",
         "DEPENDENCY_UPGRADE" => "DEPENDENCY_UPGRADE",
+        "RSI" | "RECURSIVE_SELF_IMPROVEMENT" => "RECURSIVE_SELF_IMPROVEMENT",
         "CUSTOM" => "CUSTOM",
         // Legacy database spellings remain accepted input, but are projected canonically.
         "CONTINUOUS_MAINTENANCE" | "INCIDENT_TRIAGE" | "COGNITION_MAINTENANCE" => "CUSTOM",
@@ -501,11 +503,12 @@ impl OrchestratorEngine {
                 }
             }
         }
+        let safe_title = self.redaction().redact_text(title.trim());
         let mission = Mission {
             id: opensui_missions::new_id("mis"),
             kind: parse_mission_kind(mode)?,
-            name: title.trim().to_string(),
-            goal_prompt: self.redaction().redact_text(goal.unwrap_or(title)),
+            name: safe_title.clone(),
+            goal_prompt: self.redaction().redact_text(goal.unwrap_or(&safe_title)),
             owner_agent_id: owner_agent_id.clone(),
             orchestrator_thread_id: None,
             status: MissionStatus::Active,

@@ -10,6 +10,7 @@ pub mod playbook_gates;
 pub mod projects_channels;
 pub mod prompts;
 pub mod provider_control;
+pub mod rsi_runtime;
 pub mod runtime_services;
 pub mod vault_recovery;
 pub mod verifier;

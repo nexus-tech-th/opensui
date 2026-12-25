@@ -1063,6 +1063,36 @@ pub fn build_router_with_access(
         .route("/api/missions/{mission_id}/resume", post(resume_mission))
         .route("/api/missions/{mission_id}/dag", get(get_mission_dag))
         .route("/api/missions/{mission_id}/tick", post(tick_mission))
+        .route("/api/rsi/goals", get(list_rsi_goals).post(create_rsi_goal))
+        .route("/api/rsi/goals/{goal_id}", get(get_rsi_goal))
+        .route("/api/rsi/goals/{goal_id}/archive", get(get_rsi_archive))
+        .route("/api/rsi/goals/{goal_id}/step", post(step_rsi_goal))
+        .route(
+            "/api/rsi/goals/{goal_id}/autopilot",
+            post(set_rsi_autopilot),
+        )
+        .route("/api/rsi/goals/{goal_id}/pause", post(pause_rsi_goal))
+        .route("/api/rsi/goals/{goal_id}/resume", post(resume_rsi_goal))
+        .route(
+            "/api/rsi/goals/{goal_id}/candidates",
+            post(register_rsi_candidate),
+        )
+        .route(
+            "/api/rsi/goals/{goal_id}/candidates/{candidate_id}/evaluate",
+            post(evaluate_rsi_candidate),
+        )
+        .route(
+            "/api/rsi/goals/{goal_id}/promote/{candidate_id}",
+            post(promote_rsi_candidate),
+        )
+        .route(
+            "/api/rsi/goals/{goal_id}/meta-upgrades/{upgrade_id}/apply",
+            post(apply_rsi_meta_upgrade),
+        )
+        .route(
+            "/api/rsi/goals/{goal_id}/meta-upgrades/{upgrade_id}/reject",
+            post(reject_rsi_meta_upgrade),
+        )
         .route("/api/playbooks", get(list_playbooks).post(create_playbook))
         .route("/api/playbooks/{playbook_id}/run", post(run_playbook))
         .route("/api/quota/limits", get(quota_limits))
@@ -1076,6 +1106,10 @@ pub fn build_router_with_access(
         .route("/api/index/scan", post(scan_repo_index))
         .route("/api/index/wiki", get(list_wiki))
         .route("/api/wiki/pages", get(list_wiki))
+        .route("/api/wiki/search", get(search_wiki))
+        .route("/api/wiki/upsert", post(upsert_wiki))
+        .route("/api/wiki/lint", post(lint_wiki))
+        .route("/api/wiki/catalog", get(get_wiki_catalog))
         .route("/api/index/wiki/regenerate", post(regenerate_wiki))
         .route("/api/index/wiki/refresh", post(regenerate_wiki))
         .route("/api/wiki/refresh", post(regenerate_wiki))
@@ -1658,7 +1692,7 @@ fn attach_tauri_cors_headers(resp: &mut Response, origin: &str) {
         .insert(header::VARY, header::HeaderValue::from_static("Origin"));
     resp.headers_mut().insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        header::HeaderValue::from_static(BOOT_ID_HEADER),
+        header::HeaderValue::from_static("x-opensui-boot-id, x-opensui-autopilot-warning"),
     );
 }
 
@@ -2418,9 +2452,23 @@ async fn resolve_attention(
     }
     let redacted = state.engine.redaction().redact_json(&payload);
     let mut existing_kind: Option<AttentionKind> = None;
+    let mut existing_rsi_item: Option<opensui_protocol::AttentionItem> = None;
     let mut pairing_session_id: Option<String> = None;
     if let Ok(existing) = state.engine.db().get_attention_item(&attention_id).await {
         existing_kind = Some(existing.kind);
+        let ctx_type = existing
+            .context
+            .as_ref()
+            .and_then(|c| c.get("type"))
+            .and_then(Value::as_str);
+        if matches!(
+            ctx_type,
+            Some("rsi_goal_stop" | "rsi_goal_status" | "rsi_meta_upgrade")
+        ) {
+            opensui_engine::OrchestratorEngine::validate_rsi_attention_choice(&existing, &payload)
+                .map_err(|e| rsi_api_err(&state, e))?;
+            existing_rsi_item = Some(existing.clone());
+        }
         pairing_session_id = existing
             .context
             .as_ref()
@@ -2590,6 +2638,25 @@ async fn resolve_attention(
                 false,
             )
         };
+    let mut rsi_action_resolution: Option<Value> = None;
+    if existing_rsi_item.is_some() {
+        match state
+            .engine
+            .resolve_rsi_attention_action(&item, &redacted)
+            .await
+        {
+            Ok(Some(val)) => {
+                rsi_action_resolution = Some(state.engine.redaction().redact_json(&val));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                if !err.is_conflict() {
+                    let _ = state.engine.reopen_rsi_attention_item(&attention_id).await;
+                }
+                return Err(rsi_api_err(&state, err));
+            }
+        }
+    }
     if !handled_by_pairing_actor {
         state.engine.invalidate_pairing_session_if_rejected(&item);
     }
@@ -2658,6 +2725,9 @@ async fn resolve_attention(
         if let Some(thread_id) = resolution_thread_id {
             object.insert("thread_id".into(), json!(thread_id));
         }
+    }
+    if let (Some(object), Some(rsi_action)) = (response.as_object_mut(), rsi_action_resolution) {
+        object.insert("rsi_action".into(), rsi_action);
     }
     Ok(Json(response))
 }
@@ -3080,6 +3150,261 @@ async fn tick_mission(
         .map_err(|e| api_err(&state, e))
 }
 
+fn rsi_api_err(state: &AppState, err: EngineError) -> (StatusCode, String) {
+    let redacted = state.engine.redaction().redact_text(&err.to_string());
+    if err.is_invalid_input() {
+        (StatusCode::BAD_REQUEST, redacted)
+    } else if err.is_not_found() {
+        (StatusCode::NOT_FOUND, redacted)
+    } else if matches!(err, EngineError::PermissionDenied(_)) {
+        (StatusCode::FORBIDDEN, redacted)
+    } else if err.is_conflict() {
+        (StatusCode::CONFLICT, redacted)
+    } else {
+        api_err(state, err)
+    }
+}
+
+fn redacted_rsi_json(state: &AppState, value: impl serde::Serialize) -> Json<Value> {
+    let raw = serde_json::to_value(value).unwrap_or(Value::Null);
+    Json(state.engine.redaction().redact_json(&raw))
+}
+
+async fn list_rsi_goals(State(state): State<AppState>) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .list_rsi_goals()
+        .await
+        .map(|v| redacted_rsi_json(&state, v))
+        .map_err(|e| rsi_api_err(&state, e))
+}
+
+async fn create_rsi_goal(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<impl IntoResponse> {
+    let params: opensui_engine::rsi_runtime::CreateRsiGoalParams = serde_json::from_value(body)
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                state
+                    .engine
+                    .redaction()
+                    .redact_text(&format!("invalid RSI goal payload: {e}")),
+            )
+        })?;
+    let (goal, kickoff_warning) = state
+        .engine
+        .create_rsi_goal_with_autopilot_report(params)
+        .await
+        .map_err(|e| rsi_api_err(&state, e))?;
+    let mut response = (StatusCode::CREATED, redacted_rsi_json(&state, goal)).into_response();
+    if let Some(warning) = kickoff_warning {
+        let single_line: String = warning
+            .chars()
+            .filter(|c| c.is_ascii() && !c.is_ascii_control())
+            .take(512)
+            .collect();
+        if let Ok(val) = axum::http::HeaderValue::from_str(&single_line) {
+            response
+                .headers_mut()
+                .insert("x-opensui-autopilot-warning", val);
+        }
+    }
+    Ok(response)
+}
+
+async fn get_rsi_goal(
+    State(state): State<AppState>,
+    Path(goal_id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .get_rsi_goal(&goal_id)
+        .await
+        .map(|v| redacted_rsi_json(&state, v))
+        .map_err(|e| rsi_api_err(&state, e))
+}
+
+async fn get_rsi_archive(
+    State(state): State<AppState>,
+    Path(goal_id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .get_rsi_archive(&goal_id)
+        .await
+        .map(|v| redacted_rsi_json(&state, v))
+        .map_err(|e| rsi_api_err(&state, e))
+}
+
+async fn step_rsi_goal(
+    State(state): State<AppState>,
+    Path(goal_id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .step_rsi_goal(&goal_id)
+        .await
+        .map(|v| redacted_rsi_json(&state, v))
+        .map_err(|e| rsi_api_err(&state, e))
+}
+
+async fn set_rsi_autopilot(
+    State(state): State<AppState>,
+    Path(goal_id): Path<String>,
+    body: Option<Json<Value>>,
+) -> ApiResult<impl IntoResponse> {
+    let payload = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    let params: opensui_engine::rsi_runtime::RsiAutopilotParams = serde_json::from_value(payload)
+        .map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            state
+                .engine
+                .redaction()
+                .redact_text(&format!("invalid autopilot payload: {e}")),
+        )
+    })?;
+    let enabled = params.enabled.unwrap_or(true);
+    let kickoff = params.kickoff.unwrap_or(false);
+    state
+        .engine
+        .set_rsi_autopilot(&goal_id, enabled, kickoff)
+        .await
+        .map(|v| redacted_rsi_json(&state, v))
+        .map_err(|e| rsi_api_err(&state, e))
+}
+
+async fn pause_rsi_goal(
+    State(state): State<AppState>,
+    Path(goal_id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .set_rsi_goal_paused(&goal_id, true)
+        .await
+        .map(|v| redacted_rsi_json(&state, v))
+        .map_err(|e| rsi_api_err(&state, e))
+}
+
+async fn resume_rsi_goal(
+    State(state): State<AppState>,
+    Path(goal_id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .set_rsi_goal_paused(&goal_id, false)
+        .await
+        .map(|v| redacted_rsi_json(&state, v))
+        .map_err(|e| rsi_api_err(&state, e))
+}
+
+async fn register_rsi_candidate(
+    State(state): State<AppState>,
+    Path(goal_id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult<impl IntoResponse> {
+    opensui_engine::rsi_runtime::reject_forged_evaluation_fields(&body)
+        .map_err(|e| rsi_api_err(&state, e))?;
+    let params: opensui_engine::rsi_runtime::RegisterRsiCandidateParams =
+        serde_json::from_value(body).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                state
+                    .engine
+                    .redaction()
+                    .redact_text(&format!("invalid candidate payload: {e}")),
+            )
+        })?;
+    let candidate = state
+        .engine
+        .register_rsi_candidate(&goal_id, params)
+        .await
+        .map_err(|e| rsi_api_err(&state, e))?;
+    Ok((StatusCode::CREATED, redacted_rsi_json(&state, candidate)))
+}
+
+async fn evaluate_rsi_candidate(
+    State(state): State<AppState>,
+    Path((goal_id, candidate_id)): Path<(String, String)>,
+    body: Option<Json<Value>>,
+) -> ApiResult<impl IntoResponse> {
+    let payload = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    let worktree_path = payload.get("worktree_path").and_then(Value::as_str);
+    let changed_files: Option<Vec<String>> = match payload.get("changed_files") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(serde_json::from_value(v.clone()).map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                "changed_files must be an array of strings".to_string(),
+            )
+        })?),
+    };
+    let cost_usd = opensui_engine::rsi_runtime::parse_optional_cost_usd(payload.get("cost_usd"))
+        .map_err(|e| rsi_api_err(&state, e))?;
+    state
+        .engine
+        .evaluate_rsi_candidate(
+            &goal_id,
+            &candidate_id,
+            worktree_path,
+            changed_files,
+            cost_usd,
+        )
+        .await
+        .map(|v| redacted_rsi_json(&state, v))
+        .map_err(|e| rsi_api_err(&state, e))
+}
+
+async fn promote_rsi_candidate(
+    State(state): State<AppState>,
+    Path((goal_id, candidate_id)): Path<(String, String)>,
+) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .promote_rsi_candidate(&goal_id, &candidate_id)
+        .await
+        .map(|v| redacted_rsi_json(&state, v))
+        .map_err(|e| rsi_api_err(&state, e))
+}
+
+async fn apply_rsi_meta_upgrade(
+    State(state): State<AppState>,
+    Path((goal_id, upgrade_id)): Path<(String, String)>,
+    body: Option<Json<Value>>,
+) -> ApiResult<impl IntoResponse> {
+    let payload = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    let params: opensui_engine::rsi_runtime::ApplyRsiMetaUpgradeParams =
+        serde_json::from_value(payload).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                state
+                    .engine
+                    .redaction()
+                    .redact_text(&format!("invalid meta-upgrade apply payload: {e}")),
+            )
+        })?;
+    state
+        .engine
+        .apply_rsi_meta_upgrade(&goal_id, &upgrade_id, params.approved_by_human)
+        .await
+        .map(|v| redacted_rsi_json(&state, v))
+        .map_err(|e| rsi_api_err(&state, e))
+}
+
+async fn reject_rsi_meta_upgrade(
+    State(state): State<AppState>,
+    Path((goal_id, upgrade_id)): Path<(String, String)>,
+) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .reject_rsi_meta_upgrade(&goal_id, &upgrade_id)
+        .await
+        .map(|v| redacted_rsi_json(&state, v))
+        .map_err(|e| rsi_api_err(&state, e))
+}
+
 async fn run_playbook(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -3165,9 +3490,35 @@ async fn probe_quota(State(state): State<AppState>) -> ApiResult<impl IntoRespon
         .map_err(|e| api_err(&state, e))
 }
 
+fn wiki_api_err(state: &AppState, err: EngineError) -> (StatusCode, String) {
+    let redacted = state.engine.redaction().redact_text(&err.to_string());
+    if err.is_invalid_input() {
+        (StatusCode::BAD_REQUEST, redacted)
+    } else if err.is_not_found() {
+        (StatusCode::NOT_FOUND, redacted)
+    } else if matches!(err, EngineError::PermissionDenied(_)) {
+        (StatusCode::FORBIDDEN, redacted)
+    } else {
+        api_err(state, err)
+    }
+}
+
 #[derive(Deserialize)]
 struct WikiQuery {
     repo_path: String,
+}
+
+#[derive(Deserialize)]
+struct WikiSearchQuery {
+    repo_path: String,
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    layer: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
 async fn list_wiki(
@@ -3179,7 +3530,71 @@ async fn list_wiki(
         .list_wiki(&query.repo_path)
         .await
         .map(Json)
-        .map_err(|e| api_err(&state, e))
+        .map_err(|e| wiki_api_err(&state, e))
+}
+
+async fn search_wiki(
+    State(state): State<AppState>,
+    Query(query): Query<WikiSearchQuery>,
+) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .search_wiki(
+            &query.repo_path,
+            &query.q,
+            query.category.as_deref(),
+            query.layer.as_deref(),
+            query.limit.unwrap_or(20).clamp(1, 100),
+        )
+        .await
+        .map(Json)
+        .map_err(|e| wiki_api_err(&state, e))
+}
+
+async fn upsert_wiki(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<impl IntoResponse> {
+    let repo_path = body
+        .get("repo_path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or((StatusCode::BAD_REQUEST, "repo_path is required".to_string()))?;
+    state
+        .engine
+        .upsert_llm_wiki_page(repo_path, &body, None)
+        .await
+        .map(Json)
+        .map_err(|e| wiki_api_err(&state, e))
+}
+
+async fn lint_wiki(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<impl IntoResponse> {
+    let repo_path = body
+        .get("repo_path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or((StatusCode::BAD_REQUEST, "repo_path is required".to_string()))?;
+    state
+        .engine
+        .lint_wiki(repo_path, None)
+        .await
+        .map(Json)
+        .map_err(|e| wiki_api_err(&state, e))
+}
+
+async fn get_wiki_catalog(
+    State(state): State<AppState>,
+    Query(query): Query<WikiQuery>,
+) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .get_wiki_catalog(&query.repo_path)
+        .await
+        .map(Json)
+        .map_err(|e| wiki_api_err(&state, e))
 }
 
 async fn scan_repo_index(
@@ -3208,7 +3623,7 @@ async fn regenerate_wiki(
         .regenerate_wiki(repo_path)
         .await
         .map(Json)
-        .map_err(|e| api_err(&state, e))
+        .map_err(|e| wiki_api_err(&state, e))
 }
 
 async fn get_wiki_page(
@@ -3220,7 +3635,7 @@ async fn get_wiki_page(
         .get_wiki_page(&id)
         .await
         .map(Json)
-        .map_err(|e| api_err(&state, e))
+        .map_err(|e| wiki_api_err(&state, e))
 }
 
 async fn regenerate_pr_guide(

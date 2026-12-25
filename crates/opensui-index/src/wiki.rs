@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{IndexError, IndexResult};
 use crate::indexer::IndexSnapshot;
+use crate::llm_wiki::LlmWikiManager;
 use crate::store::{IndexRepository, WikiPageInput, WikiSourceInput};
 use crate::types::{FileInventory, ModuleEdge, Recipe, Symbol};
 
@@ -168,6 +169,9 @@ impl WikiPlanner {
             if file.is_generated || file.is_vendored || file.is_binary {
                 continue;
             }
+            if file.path.starts_with(".opensui/wiki/") {
+                continue;
+            }
             if let Some(set) = &exclude_set {
                 if set.is_match(&file.path) {
                     continue;
@@ -220,6 +224,8 @@ pub struct GeneratedWikiPage {
 pub struct WikiGenerationReport {
     pub page_count: usize,
     pub pages: Vec<GeneratedWikiPage>,
+    pub preserved_llm_page_count: usize,
+    pub stale_llm_page_count: usize,
 }
 
 struct PageEvidence<'a> {
@@ -266,9 +272,9 @@ impl WikiGenerator {
         self
     }
 
-    /// Generate and persist all planned wiki pages in parent-first order. Existing rows are
-    /// upserted, their stale bits are cleared, and every returned page can be fetched through
-    /// `IndexRepository::list_wiki_pages` / `get_wiki_page`.
+    /// Generate and persist all planned Layer 1 `CODE_MAP` wiki pages in parent-first order.
+    /// Existing Layer 2 `LLM_COMPILED` pages are preserved untouched, and their `stale` flags
+    /// are refreshed zero-LLM against the current repository state.
     pub async fn generate_and_persist(
         &self,
         repository: &IndexRepository,
@@ -277,12 +283,31 @@ impl WikiGenerator {
         snapshot: &IndexSnapshot,
         redaction: &RedactionRegistry,
     ) -> IndexResult<WikiGenerationReport> {
+        let repo_root = repo_root.as_ref();
+        let manager = LlmWikiManager::new();
+        // Sync manual/LLM edits from `.opensui/wiki/` before collecting Layer 2 keys or
+        // running zero-LLM stale detection so Layer 1 refreshes never clobber disk edits.
+        let _ = manager
+            .sync_from_disk(
+                repository,
+                repo_index_id,
+                repo_root,
+                &snapshot.scan.head_sha,
+                redaction,
+            )
+            .await?;
         let config = WikiSteeringConfig::load_or_default(repo_root)?;
         let plans = order_plans(WikiPlanner::plan(Some(&config), &snapshot.scan.files)?)?;
+        let llm_keys = repository.list_llm_page_keys(repo_index_id).await?;
         let mut pages = Vec::with_capacity(plans.len());
         let mut page_keys = Vec::with_capacity(plans.len());
+        let mut preserved_llm_page_count = 0usize;
 
         for plan in &plans {
+            if llm_keys.contains(&plan.page_key) {
+                preserved_llm_page_count += 1;
+                continue;
+            }
             let input = self.render_page(repo_index_id, &config, plan, snapshot, redaction);
             let source_count = input.sources.len();
             let title = input.title.clone();
@@ -299,9 +324,21 @@ impl WikiGenerator {
             .clear_wiki_stale_flags(repo_index_id, &page_keys)
             .await?;
 
+        let stale_report = manager
+            .refresh_llm_stale_flags(
+                repository,
+                repo_index_id,
+                repo_root,
+                &snapshot.scan.head_sha,
+                redaction,
+            )
+            .await?;
+
         Ok(WikiGenerationReport {
             page_count: pages.len(),
             pages,
+            preserved_llm_page_count,
+            stale_llm_page_count: stale_report.stale_llm_pages,
         })
     }
 

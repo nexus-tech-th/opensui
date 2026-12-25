@@ -146,7 +146,15 @@ pub fn tools_for_profile(profile: RuntimeInstructionsProfile) -> Vec<String> {
             "mission_status",
             "mission_dag",
             "takeover_status",
+            "rsi_goal_status",
+            "rsi_archive_list",
+            "rsi_register_candidate",
+            "rsi_evaluate_candidate",
             "wiki_list",
+            "wiki_read",
+            "wiki_search",
+            "wiki_upsert",
+            "wiki_lint",
             "pull_request_watch",
             "quota_probe",
             "context_pack_get",
@@ -178,7 +186,13 @@ pub fn tools_for_profile(profile: RuntimeInstructionsProfile) -> Vec<String> {
             "mission_status",
             "mission_dag",
             "takeover_status",
+            "rsi_goal_status",
+            "rsi_archive_list",
             "wiki_list",
+            "wiki_read",
+            "wiki_search",
+            "wiki_upsert",
+            "wiki_lint",
             "context_pack_get",
             "directive_search",
             "quota_status",
@@ -194,7 +208,12 @@ pub fn tools_for_profile(profile: RuntimeInstructionsProfile) -> Vec<String> {
             "ask_user",
             "mission_status",
             "mission_dag",
+            "rsi_goal_status",
+            "rsi_archive_list",
             "wiki_list",
+            "wiki_read",
+            "wiki_search",
+            "wiki_lint",
             "context_pack_get",
             "directive_search",
             "quota_status",
@@ -224,6 +243,73 @@ mod tests {
         let routine = tools_for_profile(RuntimeInstructionsProfile::Routine);
         assert!(routine.iter().any(|tool| tool == "app_list"));
         assert!(!routine.iter().any(|tool| tool == "app_call_tool"));
+    }
+
+    #[test]
+    fn wiki_tools_are_read_only_for_routine_profile() {
+        for profile in [
+            RuntimeInstructionsProfile::Orchestrator,
+            RuntimeInstructionsProfile::Worker,
+        ] {
+            let tools = tools_for_profile(profile);
+            for expected in [
+                "wiki_list",
+                "wiki_read",
+                "wiki_search",
+                "wiki_upsert",
+                "wiki_lint",
+            ] {
+                assert!(
+                    tools.iter().any(|tool| tool == expected),
+                    "missing {expected}"
+                );
+            }
+        }
+        let routine = tools_for_profile(RuntimeInstructionsProfile::Routine);
+        for expected in ["wiki_list", "wiki_read", "wiki_search", "wiki_lint"] {
+            assert!(
+                routine.iter().any(|tool| tool == expected),
+                "missing {expected}"
+            );
+        }
+        assert!(
+            !routine.iter().any(|tool| tool == "wiki_upsert"),
+            "Routine profile must not receive wiki_upsert"
+        );
+    }
+
+    #[test]
+    fn rsi_tools_are_orchestrator_only_for_mutations() {
+        let orch = tools_for_profile(RuntimeInstructionsProfile::Orchestrator);
+        for expected in [
+            "rsi_goal_status",
+            "rsi_archive_list",
+            "rsi_register_candidate",
+            "rsi_evaluate_candidate",
+        ] {
+            assert!(
+                orch.iter().any(|tool| tool == expected),
+                "missing {expected}"
+            );
+        }
+        for profile in [
+            RuntimeInstructionsProfile::Worker,
+            RuntimeInstructionsProfile::Routine,
+        ] {
+            let tools = tools_for_profile(profile);
+            for expected in ["rsi_goal_status", "rsi_archive_list"] {
+                assert!(
+                    tools.iter().any(|tool| tool == expected),
+                    "missing {expected}"
+                );
+            }
+            for forbidden in ["rsi_register_candidate", "rsi_evaluate_candidate"] {
+                assert!(
+                    !tools.iter().any(|tool| tool == forbidden),
+                    "{profile:?} must not receive {forbidden}"
+                );
+            }
+        }
     }
 
     #[test]

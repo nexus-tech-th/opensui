@@ -97,3 +97,14 @@ opensui-connect = { path = "crates/opensui-connect" }
 opensui-notify = { path = "crates/opensui-notify" }
 opensui-server = { path = "crates/opensui-server" }
 opensui-relay = { path = "crates/opensui-relay" }
+
+# Keep dev/test build artifacts lean (70-85% smaller binaries & faster linking) while
+# preserving full file:line backtraces for workspace crates.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+strip = "symbols"

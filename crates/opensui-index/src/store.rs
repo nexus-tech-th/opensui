@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use chrono::Utc;
@@ -7,6 +7,10 @@ use sqlx::Row;
 
 use crate::context_pack::ContextPack;
 use crate::error::{IndexError, IndexResult};
+use crate::llm_wiki::{
+    extract_wikilinks, is_token_char, WikiCategory, WikiChangeLogEntry, WikiLayer,
+    WikiPageMetaInput, WikiSearchResult,
+};
 use crate::types::{
     FileInventory, InvalidationReport, ModuleEdge, Recipe, RecipeKind, RepoChunk, RepoFreshness,
     Symbol, SymbolKind,
@@ -99,6 +103,13 @@ pub struct WikiPageSummary {
     pub stale: bool,
     pub generated_at: String,
     pub source_count: usize,
+    pub wiki_layer: WikiLayer,
+    pub category: WikiCategory,
+    pub markdown_path: Option<String>,
+    pub tags: Vec<String>,
+    pub wikilinks: Vec<String>,
+    pub updated_by_thread_id: Option<String>,
+    pub updated_at: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -500,9 +511,12 @@ impl IndexRepository {
             SELECT p.id, p.repo_index_id, p.page_key, p.title, p.purpose,
                    parent.page_key AS parent_page_key, p.generated_by, p.source_head_sha,
                    p.stale, p.generated_at,
+                   m.wiki_layer, m.category, m.markdown_path, m.tags_json,
+                   m.wikilinks_json, m.updated_by_thread_id, m.updated_at,
                    (SELECT COUNT(*) FROM wiki_page_sources s WHERE s.wiki_page_id = p.id) AS source_count
             FROM wiki_pages p
             LEFT JOIN wiki_pages parent ON parent.id = p.parent_page_id
+            LEFT JOIN wiki_page_meta m ON m.wiki_page_id = p.id
             WHERE p.repo_index_id = ?
             ORDER BY p.page_key ASC
             "#,
@@ -515,6 +529,89 @@ impl IndexRepository {
             .collect()
     }
 
+    pub async fn list_wiki_pages_with_sources(
+        &self,
+        repo_index_id: &str,
+    ) -> IndexResult<Vec<StoredWikiPage>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT p.id, p.repo_index_id, p.page_key, p.title, p.purpose,
+                   parent.page_key AS parent_page_key, p.generated_by, p.source_head_sha,
+                   p.stale, p.generated_at, p.body_md, p.diagram_mermaid,
+                   m.wiki_layer, m.category, m.markdown_path, m.tags_json,
+                   m.wikilinks_json, m.updated_by_thread_id, m.updated_at,
+                   (SELECT COUNT(*) FROM wiki_page_sources s WHERE s.wiki_page_id = p.id) AS source_count
+            FROM wiki_pages p
+            LEFT JOIN wiki_pages parent ON parent.id = p.parent_page_id
+            LEFT JOIN wiki_page_meta m ON m.wiki_page_id = p.id
+            WHERE p.repo_index_id = ?
+            ORDER BY p.page_key ASC
+            "#,
+        )
+        .bind(repo_index_id)
+        .fetch_all(self.db.pool())
+        .await?;
+
+        let source_rows = sqlx::query(
+            r#"
+            SELECT s.wiki_page_id, s.file_path, s.symbol_id, s.start_line, s.end_line, s.citation_note
+            FROM wiki_page_sources s
+            JOIN wiki_pages p ON p.id = s.wiki_page_id
+            WHERE p.repo_index_id = ?
+            ORDER BY s.file_path ASC, s.start_line ASC
+            "#,
+        )
+        .bind(repo_index_id)
+        .fetch_all(self.db.pool())
+        .await?;
+        let mut sources_by_page: HashMap<String, Vec<StoredWikiSource>> = HashMap::new();
+        for source in source_rows {
+            let page_id: String = source.try_get("wiki_page_id")?;
+            sources_by_page
+                .entry(page_id)
+                .or_default()
+                .push(StoredWikiSource {
+                    file_path: source.try_get("file_path")?,
+                    symbol_id: source.try_get("symbol_id")?,
+                    start_line: source.try_get::<i64, _>("start_line")? as usize,
+                    end_line: source
+                        .try_get::<Option<i64>, _>("end_line")?
+                        .map(|line| line as usize),
+                    citation_note: source.try_get("citation_note")?,
+                });
+        }
+
+        let mut pages = Vec::with_capacity(rows.len());
+        for row in rows {
+            let summary = row_to_wiki_summary(&row)?;
+            let body_md: String = row.try_get("body_md")?;
+            let diagram_mermaid: Option<String> = row.try_get("diagram_mermaid")?;
+            let sources = sources_by_page.remove(&summary.id).unwrap_or_default();
+            pages.push(StoredWikiPage {
+                summary,
+                body_md,
+                diagram_mermaid,
+                sources,
+            });
+        }
+        Ok(pages)
+    }
+
+    pub async fn list_llm_page_keys(&self, repo_index_id: &str) -> IndexResult<HashSet<String>> {
+        let rows = sqlx::query_scalar::<_, String>(
+            r#"
+            SELECT p.page_key
+            FROM wiki_pages p
+            JOIN wiki_page_meta m ON m.wiki_page_id = p.id
+            WHERE p.repo_index_id = ? AND m.wiki_layer = 'LLM_COMPILED'
+            "#,
+        )
+        .bind(repo_index_id)
+        .fetch_all(self.db.pool())
+        .await?;
+        Ok(rows.into_iter().collect())
+    }
+
     pub async fn get_wiki_page(
         &self,
         repo_index_id: &str,
@@ -525,9 +622,12 @@ impl IndexRepository {
             SELECT p.id, p.repo_index_id, p.page_key, p.title, p.purpose,
                    parent.page_key AS parent_page_key, p.generated_by, p.source_head_sha,
                    p.stale, p.generated_at, p.body_md, p.diagram_mermaid,
+                   m.wiki_layer, m.category, m.markdown_path, m.tags_json,
+                   m.wikilinks_json, m.updated_by_thread_id, m.updated_at,
                    (SELECT COUNT(*) FROM wiki_page_sources s WHERE s.wiki_page_id = p.id) AS source_count
             FROM wiki_pages p
             LEFT JOIN wiki_pages parent ON parent.id = p.parent_page_id
+            LEFT JOIN wiki_page_meta m ON m.wiki_page_id = p.id
             WHERE p.repo_index_id = ? AND p.page_key = ?
             "#,
         )
@@ -545,9 +645,12 @@ impl IndexRepository {
             SELECT p.id, p.repo_index_id, p.page_key, p.title, p.purpose,
                    parent.page_key AS parent_page_key, p.generated_by, p.source_head_sha,
                    p.stale, p.generated_at, p.body_md, p.diagram_mermaid,
+                   m.wiki_layer, m.category, m.markdown_path, m.tags_json,
+                   m.wikilinks_json, m.updated_by_thread_id, m.updated_at,
                    (SELECT COUNT(*) FROM wiki_page_sources s WHERE s.wiki_page_id = p.id) AS source_count
             FROM wiki_pages p
             LEFT JOIN wiki_pages parent ON parent.id = p.parent_page_id
+            LEFT JOIN wiki_page_meta m ON m.wiki_page_id = p.id
             WHERE p.id = ?
             "#,
         )
@@ -987,19 +1090,60 @@ impl IndexRepository {
         Ok(result.rows_affected() as usize)
     }
 
+    pub async fn set_wiki_pages_stale_batch(
+        &self,
+        page_ids: &[String],
+        stale: bool,
+    ) -> IndexResult<usize> {
+        if page_ids.is_empty() {
+            return Ok(0);
+        }
+        let placeholders = std::iter::repeat_n("?", page_ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!("UPDATE wiki_pages SET stale = ? WHERE id IN ({placeholders})");
+        let mut query = sqlx::query(&sql).bind(i64::from(stale));
+        for id in page_ids {
+            query = query.bind(id);
+        }
+        let result = query.execute(self.db.pool()).await?;
+        Ok(result.rows_affected() as usize)
+    }
+
     pub async fn upsert_wiki_page(
         &self,
         repo_index_id: &str,
         input: &WikiPageInput,
     ) -> IndexResult<String> {
+        let meta = WikiPageMetaInput {
+            wiki_layer: WikiLayer::CodeMap,
+            category: WikiCategory::Architecture,
+            markdown_path: None,
+            tags: Vec::new(),
+            wikilinks: extract_wikilinks(&input.body_md),
+            updated_by_thread_id: None,
+            stale: false,
+        };
+        self.upsert_wiki_page_with_meta(repo_index_id, input, &meta)
+            .await
+    }
+
+    pub async fn upsert_wiki_page_with_meta(
+        &self,
+        repo_index_id: &str,
+        input: &WikiPageInput,
+        meta: &WikiPageMetaInput,
+    ) -> IndexResult<String> {
         let now = Utc::now().to_rfc3339();
+        let mut tx = self.db.pool().begin().await?;
+
         let parent_page_id = if let Some(parent_key) = &input.parent_page_key {
             sqlx::query_scalar::<_, String>(
                 "SELECT id FROM wiki_pages WHERE repo_index_id = ? AND page_key = ?",
             )
             .bind(repo_index_id)
             .bind(parent_key)
-            .fetch_optional(self.db.pool())
+            .fetch_optional(&mut *tx)
             .await?
         } else {
             None
@@ -1010,7 +1154,7 @@ impl IndexRepository {
         )
         .bind(repo_index_id)
         .bind(&input.page_key)
-        .fetch_optional(self.db.pool())
+        .fetch_optional(&mut *tx)
         .await?;
 
         let page_id = if let Some(id) = existing {
@@ -1018,7 +1162,7 @@ impl IndexRepository {
                 r#"
                 UPDATE wiki_pages
                 SET title = ?, purpose = ?, parent_page_id = ?, body_md = ?, diagram_mermaid = ?,
-                    generated_by = ?, source_head_sha = ?, stale = 0, generated_at = ?
+                    generated_by = ?, source_head_sha = ?, stale = ?, generated_at = ?
                 WHERE id = ?
                 "#,
             )
@@ -1029,13 +1173,14 @@ impl IndexRepository {
             .bind(&input.diagram_mermaid)
             .bind(&input.generated_by)
             .bind(&input.source_head_sha)
+            .bind(i64::from(meta.stale))
             .bind(&now)
             .bind(&id)
-            .execute(self.db.pool())
+            .execute(&mut *tx)
             .await?;
             sqlx::query("DELETE FROM wiki_page_sources WHERE wiki_page_id = ?")
                 .bind(&id)
-                .execute(self.db.pool())
+                .execute(&mut *tx)
                 .await?;
             id
         } else {
@@ -1045,7 +1190,7 @@ impl IndexRepository {
                 INSERT INTO wiki_pages (
                     id, repo_index_id, page_key, title, purpose, parent_page_id, body_md,
                     diagram_mermaid, generated_by, source_head_sha, stale, generated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 "#,
             )
             .bind(&id)
@@ -1058,8 +1203,9 @@ impl IndexRepository {
             .bind(&input.diagram_mermaid)
             .bind(&input.generated_by)
             .bind(&input.source_head_sha)
+            .bind(i64::from(meta.stale))
             .bind(&now)
-            .execute(self.db.pool())
+            .execute(&mut *tx)
             .await?;
             id
         };
@@ -1078,10 +1224,261 @@ impl IndexRepository {
             .bind(source.start_line as i64)
             .bind(source.end_line.map(|v| v as i64))
             .bind(&source.citation_note)
-            .execute(self.db.pool())
+            .execute(&mut *tx)
             .await?;
         }
+
+        let tags_json = serde_json::to_string(&meta.tags)?;
+        let wikilinks_json = serde_json::to_string(&meta.wikilinks)?;
+        sqlx::query(
+            r#"
+            INSERT INTO wiki_page_meta (
+                wiki_page_id, wiki_layer, category, markdown_path, tags_json,
+                wikilinks_json, updated_by_thread_id, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(wiki_page_id) DO UPDATE SET
+                wiki_layer = excluded.wiki_layer,
+                category = excluded.category,
+                markdown_path = excluded.markdown_path,
+                tags_json = excluded.tags_json,
+                wikilinks_json = excluded.wikilinks_json,
+                updated_by_thread_id = excluded.updated_by_thread_id,
+                updated_at = excluded.updated_at
+            "#,
+        )
+        .bind(&page_id)
+        .bind(meta.wiki_layer.as_str())
+        .bind(meta.category.as_str())
+        .bind(&meta.markdown_path)
+        .bind(&tags_json)
+        .bind(&wikilinks_json)
+        .bind(&meta.updated_by_thread_id)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query("DELETE FROM wiki_pages_fts WHERE wiki_page_id = ?")
+            .bind(&page_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            r#"
+            INSERT INTO wiki_pages_fts (
+                wiki_page_id, repo_index_id, page_key, title, category, tags, body_md
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&page_id)
+        .bind(repo_index_id)
+        .bind(&input.page_key)
+        .bind(&input.title)
+        .bind(meta.category.as_str())
+        .bind(meta.tags.join(" "))
+        .bind(&input.body_md)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
         Ok(page_id)
+    }
+
+    pub async fn search_wiki_pages(
+        &self,
+        repo_index_id: &str,
+        query: &str,
+        category: Option<WikiCategory>,
+        layer: Option<WikiLayer>,
+        limit: usize,
+    ) -> IndexResult<Vec<WikiSearchResult>> {
+        let clamped_limit = limit.clamp(1, 100) as i64;
+        let trimmed = query.trim();
+
+        if trimmed.is_empty() {
+            let mut sql = String::from(
+                r#"
+                SELECT p.id, p.repo_index_id, p.page_key, p.title, p.purpose, p.stale,
+                       p.generated_at, p.body_md,
+                       m.wiki_layer, m.category, m.markdown_path, m.tags_json, m.wikilinks_json
+                FROM wiki_pages p
+                LEFT JOIN wiki_page_meta m ON m.wiki_page_id = p.id
+                WHERE p.repo_index_id = ?
+                "#,
+            );
+            if category.is_some() {
+                sql.push_str(" AND COALESCE(m.category, 'architecture') = ?");
+            }
+            if layer.is_some() {
+                sql.push_str(" AND COALESCE(m.wiki_layer, 'CODE_MAP') = ?");
+            }
+            sql.push_str(
+                " ORDER BY COALESCE(m.updated_at, p.generated_at) DESC, p.page_key ASC LIMIT ?",
+            );
+            let mut q = sqlx::query(&sql).bind(repo_index_id);
+            if let Some(cat) = category {
+                q = q.bind(cat.as_str());
+            }
+            if let Some(l) = layer {
+                q = q.bind(l.as_str());
+            }
+            let rows = q.bind(clamped_limit).fetch_all(self.db.pool()).await?;
+            return rows
+                .into_iter()
+                .map(|row| row_to_wiki_search_result(&row, None, 0.0))
+                .collect();
+        }
+
+        let Some(fts_query) = sanitized_wiki_fts_query(trimmed) else {
+            return Ok(Vec::new());
+        };
+
+        let mut sql = String::from(
+            r#"
+            SELECT p.id, p.repo_index_id, p.page_key, p.title, p.purpose, p.stale,
+                   p.generated_at, p.body_md,
+                   m.wiki_layer, m.category, m.markdown_path, m.tags_json, m.wikilinks_json,
+                   snippet(wiki_pages_fts, 6, '', '', '…', 20) AS snippet,
+                   bm25(wiki_pages_fts) AS rank
+            FROM wiki_pages_fts
+            JOIN wiki_pages p ON p.id = wiki_pages_fts.wiki_page_id
+            LEFT JOIN wiki_page_meta m ON m.wiki_page_id = p.id
+            WHERE wiki_pages_fts MATCH ? AND wiki_pages_fts.repo_index_id = ?
+            "#,
+        );
+        if category.is_some() {
+            sql.push_str(" AND COALESCE(m.category, 'architecture') = ?");
+        }
+        if layer.is_some() {
+            sql.push_str(" AND COALESCE(m.wiki_layer, 'CODE_MAP') = ?");
+        }
+        sql.push_str(" ORDER BY rank ASC, p.page_key ASC LIMIT ?");
+
+        let mut q = sqlx::query(&sql).bind(&fts_query).bind(repo_index_id);
+        if let Some(cat) = category {
+            q = q.bind(cat.as_str());
+        }
+        if let Some(l) = layer {
+            q = q.bind(l.as_str());
+        }
+        let rows = q.bind(clamped_limit).fetch_all(self.db.pool()).await?;
+        if !rows.is_empty() {
+            return rows
+                .into_iter()
+                .map(|row| {
+                    let snippet: String = row.try_get("snippet").unwrap_or_default();
+                    let rank: f64 = row.try_get("rank").unwrap_or(0.0);
+                    row_to_wiki_search_result(&row, Some(snippet), rank)
+                })
+                .collect();
+        }
+
+        // Fallback for non-ASCII substrings (e.g. Thai text written without spaces) where
+        // SQLite unicode61 indexes a whole phrase as a single token.
+        if !trimmed.is_ascii() {
+            let pattern = like_pattern(trimmed);
+            let mut fallback_sql = String::from(
+                r#"
+                SELECT p.id, p.repo_index_id, p.page_key, p.title, p.purpose, p.stale,
+                       p.generated_at, p.body_md,
+                       m.wiki_layer, m.category, m.markdown_path, m.tags_json, m.wikilinks_json
+                FROM wiki_pages p
+                LEFT JOIN wiki_page_meta m ON m.wiki_page_id = p.id
+                WHERE p.repo_index_id = ?
+                  AND (
+                      p.page_key LIKE ? ESCAPE '\'
+                      OR p.title LIKE ? ESCAPE '\'
+                      OR p.purpose LIKE ? ESCAPE '\'
+                      OR p.body_md LIKE ? ESCAPE '\'
+                      OR COALESCE(m.tags_json, '') LIKE ? ESCAPE '\'
+                  )
+                "#,
+            );
+            if category.is_some() {
+                fallback_sql.push_str(" AND COALESCE(m.category, 'architecture') = ?");
+            }
+            if layer.is_some() {
+                fallback_sql.push_str(" AND COALESCE(m.wiki_layer, 'CODE_MAP') = ?");
+            }
+            fallback_sql.push_str(
+                " ORDER BY COALESCE(m.updated_at, p.generated_at) DESC, p.page_key ASC LIMIT ?",
+            );
+            let mut fq = sqlx::query(&fallback_sql)
+                .bind(repo_index_id)
+                .bind(&pattern)
+                .bind(&pattern)
+                .bind(&pattern)
+                .bind(&pattern)
+                .bind(&pattern);
+            if let Some(cat) = category {
+                fq = fq.bind(cat.as_str());
+            }
+            if let Some(l) = layer {
+                fq = fq.bind(l.as_str());
+            }
+            let fallback_rows = fq.bind(clamped_limit).fetch_all(self.db.pool()).await?;
+            return fallback_rows
+                .into_iter()
+                .map(|row| row_to_wiki_search_result(&row, None, 0.0))
+                .collect();
+        }
+
+        Ok(Vec::new())
+    }
+
+    pub async fn append_wiki_change_log(&self, entry: &WikiChangeLogEntry) -> IndexResult<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO wiki_change_log (
+                id, repo_index_id, action, page_key, summary,
+                source_thread_id, source_head_sha, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&entry.id)
+        .bind(&entry.repo_index_id)
+        .bind(&entry.action)
+        .bind(&entry.page_key)
+        .bind(&entry.summary)
+        .bind(&entry.source_thread_id)
+        .bind(&entry.source_head_sha)
+        .bind(&entry.created_at)
+        .execute(self.db.pool())
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_wiki_change_log(
+        &self,
+        repo_index_id: &str,
+        limit: usize,
+    ) -> IndexResult<Vec<WikiChangeLogEntry>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, repo_index_id, action, page_key, summary,
+                   source_thread_id, source_head_sha, created_at
+            FROM wiki_change_log
+            WHERE repo_index_id = ?
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT ?
+            "#,
+        )
+        .bind(repo_index_id)
+        .bind(limit.clamp(1, 500) as i64)
+        .fetch_all(self.db.pool())
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(WikiChangeLogEntry {
+                id: row.try_get("id")?,
+                repo_index_id: row.try_get("repo_index_id")?,
+                action: row.try_get("action")?,
+                page_key: row.try_get("page_key")?,
+                summary: row.try_get("summary")?,
+                source_thread_id: row.try_get("source_thread_id")?,
+                source_head_sha: row.try_get("source_head_sha")?,
+                created_at: row.try_get("created_at")?,
+            });
+        }
+        Ok(out)
     }
 
     pub async fn insert_context_pack(&self, pack: &ContextPack) -> IndexResult<()> {
@@ -1176,6 +1573,31 @@ fn row_to_stored_repo_index(row: sqlx::sqlite::SqliteRow) -> IndexResult<StoredR
 }
 
 fn row_to_wiki_summary(row: &sqlx::sqlite::SqliteRow) -> IndexResult<WikiPageSummary> {
+    let layer_raw: Option<String> = row.try_get("wiki_layer").ok().flatten();
+    let category_raw: Option<String> = row.try_get("category").ok().flatten();
+    let markdown_path: Option<String> = row.try_get("markdown_path").ok().flatten();
+    let tags_json: Option<String> = row.try_get("tags_json").ok().flatten();
+    let wikilinks_json: Option<String> = row.try_get("wikilinks_json").ok().flatten();
+    let updated_by_thread_id: Option<String> = row.try_get("updated_by_thread_id").ok().flatten();
+    let updated_at: Option<String> = row.try_get("updated_at").ok().flatten();
+
+    let wiki_layer = layer_raw
+        .as_deref()
+        .and_then(|v| WikiLayer::parse(v).ok())
+        .unwrap_or(WikiLayer::CodeMap);
+    let category = category_raw
+        .as_deref()
+        .and_then(|v| WikiCategory::parse(v).ok())
+        .unwrap_or(WikiCategory::Architecture);
+    let tags: Vec<String> = tags_json
+        .as_deref()
+        .and_then(|v| serde_json::from_str(v).ok())
+        .unwrap_or_default();
+    let wikilinks: Vec<String> = wikilinks_json
+        .as_deref()
+        .and_then(|v| serde_json::from_str(v).ok())
+        .unwrap_or_default();
+
     Ok(WikiPageSummary {
         id: row.try_get("id")?,
         repo_index_id: row.try_get("repo_index_id")?,
@@ -1188,5 +1610,110 @@ fn row_to_wiki_summary(row: &sqlx::sqlite::SqliteRow) -> IndexResult<WikiPageSum
         stale: row.try_get::<i64, _>("stale")? != 0,
         generated_at: row.try_get("generated_at")?,
         source_count: row.try_get::<i64, _>("source_count")?.max(0) as usize,
+        wiki_layer,
+        category,
+        markdown_path,
+        tags,
+        wikilinks,
+        updated_by_thread_id,
+        updated_at,
     })
+}
+
+fn row_to_wiki_search_result(
+    row: &sqlx::sqlite::SqliteRow,
+    fts_snippet: Option<String>,
+    rank: f64,
+) -> IndexResult<WikiSearchResult> {
+    let layer_raw: Option<String> = row.try_get("wiki_layer").ok().flatten();
+    let category_raw: Option<String> = row.try_get("category").ok().flatten();
+    let markdown_path: Option<String> = row.try_get("markdown_path").ok().flatten();
+    let tags_json: Option<String> = row.try_get("tags_json").ok().flatten();
+    let wikilinks_json: Option<String> = row.try_get("wikilinks_json").ok().flatten();
+    let body_md: String = row.try_get("body_md").unwrap_or_default();
+    let purpose: String = row.try_get("purpose")?;
+
+    let snippet = fts_snippet
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            let preview = body_md
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty() && !l.starts_with('#'))
+                .unwrap_or(&purpose);
+            truncate_chars(preview, 160)
+        });
+
+    Ok(WikiSearchResult {
+        id: row.try_get("id")?,
+        repo_index_id: row.try_get("repo_index_id")?,
+        page_key: row.try_get("page_key")?,
+        title: row.try_get("title")?,
+        purpose,
+        wiki_layer: layer_raw
+            .as_deref()
+            .and_then(|v| WikiLayer::parse(v).ok())
+            .unwrap_or(WikiLayer::CodeMap),
+        category: category_raw
+            .as_deref()
+            .and_then(|v| WikiCategory::parse(v).ok())
+            .unwrap_or(WikiCategory::Architecture),
+        markdown_path,
+        tags: tags_json
+            .as_deref()
+            .and_then(|v| serde_json::from_str(v).ok())
+            .unwrap_or_default(),
+        wikilinks: wikilinks_json
+            .as_deref()
+            .and_then(|v| serde_json::from_str(v).ok())
+            .unwrap_or_default(),
+        stale: row.try_get::<i64, _>("stale")? != 0,
+        snippet,
+        rank,
+        generated_at: row.try_get("generated_at")?,
+    })
+}
+
+fn sanitized_wiki_fts_query(query: &str) -> Option<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    for ch in query.chars() {
+        if is_token_char(ch) {
+            current.push(ch);
+        } else if !current.is_empty() {
+            tokens.push(std::mem::take(&mut current));
+        }
+        if tokens.len() >= 16 {
+            break;
+        }
+    }
+    if !current.is_empty() && tokens.len() < 16 {
+        tokens.push(current);
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+    Some(
+        tokens
+            .into_iter()
+            .map(|token| format!("\"{}\"*", token.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(" AND "),
+    )
+}
+
+fn like_pattern(query: &str) -> String {
+    let escaped = query
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("%{escaped}%")
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let truncated: String = text.chars().take(max_chars).collect();
+    format!("{}…", truncated.trim_end())
 }

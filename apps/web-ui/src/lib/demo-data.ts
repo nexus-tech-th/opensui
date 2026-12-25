@@ -71,6 +71,8 @@ function policy(access: AccessPolicy = 'ASK_FIRST') {
     allowed_providers: ['claude-code', 'codex', 'gemini', 'opencode', 'mock'],
     permission_ceiling: access,
     enforce_cross_provider_review: true,
+    strategy: 'DELEGATE_FIRST' as const,
+    max_child_summary_chars: 1_200,
   };
 }
 

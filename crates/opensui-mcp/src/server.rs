@@ -259,6 +259,123 @@ impl McpServer {
             "mission_dag" => self.backend.mission_dag(caller, args).await,
             "takeover_status" => self.backend.takeover_status(caller, args).await,
             "wiki_list" => self.backend.wiki_list(caller, args).await,
+            "wiki_read" => {
+                let repo_path = opt_str(&args, "repo_path")?;
+                let page_key = opt_str(&args, "page_key")?;
+                let page_id = opt_str(&args, "page_id")?;
+                let special = opt_str(&args, "special")?;
+                if let Some(kind) = special {
+                    if !matches!(kind, "index" | "log") {
+                        return Err(McpError::InvalidParams(
+                            "`special` must be 'index' or 'log'".into(),
+                        ));
+                    }
+                }
+                if page_key.is_none() && page_id.is_none() && special.is_none() {
+                    return Err(McpError::InvalidParams(
+                        "provide one of `page_key`, `page_id`, or `special`".into(),
+                    ));
+                }
+                let normalized = json!({
+                    "repo_path": repo_path,
+                    "page_key": page_key,
+                    "page_id": page_id,
+                    "special": special,
+                });
+                self.backend.wiki_read(caller, normalized).await
+            }
+            "wiki_search" => {
+                let query = req_str(&args, "query")?;
+                let repo_path = opt_str(&args, "repo_path")?;
+                let category = opt_str(&args, "category")?;
+                let layer = opt_str(&args, "layer")?;
+                let limit = clamped_i64_arg(&args, "limit", 20, 1, 100)?;
+                let normalized = json!({
+                    "repo_path": repo_path,
+                    "query": query,
+                    "category": category,
+                    "layer": layer,
+                    "limit": limit,
+                });
+                self.backend.wiki_search(caller, normalized).await
+            }
+            "wiki_upsert" => {
+                let repo_path = opt_str(&args, "repo_path")?;
+                let page_key = req_str(&args, "page_key")?;
+                let title = req_str(&args, "title")?;
+                let category = req_str(&args, "category")?;
+                let purpose = req_str(&args, "purpose")?;
+                let body_md = req_str(&args, "body_md")?;
+                let diagram_mermaid = opt_str(&args, "diagram_mermaid")?;
+                let tags: Vec<String> = match args.get("tags") {
+                    None | Some(serde_json::Value::Null) => Vec::new(),
+                    Some(value) => serde_json::from_value(value.clone()).map_err(|_| {
+                        McpError::InvalidParams("`tags` must be an array of strings".into())
+                    })?,
+                };
+                let sources = match args.get("sources") {
+                    None | Some(serde_json::Value::Null) => json!([]),
+                    Some(value) if value.is_array() => value.clone(),
+                    Some(_) => {
+                        return Err(McpError::InvalidParams("`sources` must be an array".into()));
+                    }
+                };
+                let normalized = json!({
+                    "repo_path": repo_path,
+                    "page_key": page_key,
+                    "title": title,
+                    "category": category,
+                    "purpose": purpose,
+                    "body_md": body_md,
+                    "tags": tags,
+                    "sources": sources,
+                    "diagram_mermaid": diagram_mermaid,
+                });
+                self.backend.wiki_upsert(caller, normalized).await
+            }
+            "wiki_lint" => {
+                let normalized = json!({ "repo_path": opt_str(&args, "repo_path")? });
+                self.backend.wiki_lint(caller, normalized).await
+            }
+            "rsi_goal_status" => {
+                let goal_id = req_str(&args, "goal_id")?;
+                self.backend
+                    .rsi_goal_status(caller, json!({ "goal_id": goal_id }))
+                    .await
+            }
+            "rsi_archive_list" => {
+                let goal_id = req_str(&args, "goal_id")?;
+                self.backend
+                    .rsi_archive_list(caller, json!({ "goal_id": goal_id }))
+                    .await
+            }
+            "rsi_register_candidate" => {
+                let goal_id = req_str(&args, "goal_id")?;
+                let _hypothesis = req_str(&args, "hypothesis")?;
+                if let Some(obj) = args.as_object() {
+                    for forbidden in [
+                        "metric_score",
+                        "invariants_passed",
+                        "tcb_intact",
+                        "tcb_violation_detail",
+                        "verifier_evidence",
+                        "status",
+                    ] {
+                        if obj.contains_key(forbidden) {
+                            return Err(McpError::InvalidParams(format!(
+                                "field `{forbidden}` is control-plane-owned and forbidden in rsi_register_candidate"
+                            )));
+                        }
+                    }
+                }
+                let _ = goal_id;
+                self.backend.rsi_register_candidate(caller, args).await
+            }
+            "rsi_evaluate_candidate" => {
+                let _goal_id = req_str(&args, "goal_id")?;
+                let _candidate_id = req_str(&args, "candidate_id")?;
+                self.backend.rsi_evaluate_candidate(caller, args).await
+            }
             "pull_request_watch" => self.backend.pull_request_watch(caller, args).await,
             "quota_probe" => self.backend.quota_probe(caller, args).await,
             "project_list" => self.backend.project_list(caller).await,
@@ -410,6 +527,9 @@ fn plan_mode_denies_tool(name: &str) -> bool {
             | "channel_post"
             | "project_request_confirmation"
             | "request_secret"
+            | "wiki_upsert"
+            | "rsi_register_candidate"
+            | "rsi_evaluate_candidate"
             | "pull_request_watch"
             | "quota_probe"
             | "app_call_tool"
@@ -590,6 +710,116 @@ fn catalog_definitions() -> Vec<serde_json::Value> {
             "name": "wiki_list",
             "description": "List generated living-wiki pages only for the indexed repository or lineage visible to this session.",
             "inputSchema": { "type": "object", "required": ["repo_path"], "properties": { "repo_path": { "type": "string" } } }
+        }),
+        json!({
+            "name": "wiki_read",
+            "description": "Read a workspace-contained wiki page (by page_key or page_id) or the special catalog/log file (index or log).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo_path": { "type": "string" },
+                    "page_key": { "type": "string" },
+                    "page_id": { "type": "string" },
+                    "special": { "type": "string", "enum": ["index", "log"] }
+                }
+            }
+        }),
+        json!({
+            "name": "wiki_search",
+            "description": "Full-text search Layer 1 code-map and Layer 2 LLM-compiled wiki pages in the caller workspace.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "repo_path": { "type": "string" },
+                    "query": { "type": "string" },
+                    "category": { "type": "string", "enum": ["architecture", "concepts", "entities", "experiments", "custom"] },
+                    "layer": { "type": "string", "enum": ["CODE_MAP", "LLM_COMPILED"] },
+                    "limit": { "type": "integer" }
+                }
+            }
+        }),
+        json!({
+            "name": "wiki_upsert",
+            "description": "Create or update a redacted Git-backed LLM-compiled wiki page under .opensui/wiki/<category>/<page_key>.md. Disabled in Plan mode and Routine profiles.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["page_key", "title", "category", "purpose", "body_md"],
+                "properties": {
+                    "repo_path": { "type": "string" },
+                    "page_key": { "type": "string" },
+                    "title": { "type": "string" },
+                    "category": { "type": "string", "enum": ["architecture", "concepts", "entities", "experiments", "custom"] },
+                    "purpose": { "type": "string" },
+                    "body_md": { "type": "string" },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "sources": { "type": "array" },
+                    "diagram_mermaid": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "wiki_lint",
+            "description": "Run zero-LLM wiki lint and stale detection (broken wikilinks, orphans, stale pages, missing source files, duplicate candidates).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "repo_path": { "type": "string" } }
+            }
+        }),
+        json!({
+            "name": "rsi_goal_status",
+            "description": "Read-only status for a lineage-scoped Recursive Self-Improvement (RSI) goal, pinned evaluator contract, and best verified score.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["goal_id"],
+                "properties": { "goal_id": { "type": "string" } }
+            }
+        }),
+        json!({
+            "name": "rsi_archive_list",
+            "description": "Read-only lineage archive, provider efficiency stats, meta-loop proposals, and next exploit/explore plan for an RSI goal.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["goal_id"],
+                "properties": { "goal_id": { "type": "string" } }
+            }
+        }),
+        json!({
+            "name": "rsi_register_candidate",
+            "description": "Orchestrator-only. Register a candidate hypothesis/branch for an RSI goal. Scores, invariants, and TCB integrity are NEVER accepted from the caller.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["goal_id", "hypothesis"],
+                "properties": {
+                    "goal_id": { "type": "string" },
+                    "candidate_id": { "type": "string" },
+                    "generation": { "type": "integer" },
+                    "hypothesis": { "type": "string" },
+                    "strategy": { "type": "string", "enum": ["EXPLOIT", "EXPLORE", "META_UPGRADE"] },
+                    "parent_candidate_id": { "type": "string" },
+                    "provider": { "type": "string" },
+                    "model": { "type": "string" },
+                    "delegated_task_id": { "type": "string" },
+                    "worktree_branch": { "type": "string" },
+                    "commit_sha": { "type": "string" },
+                    "diff_checkpoint_ref": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "rsi_evaluate_candidate",
+            "description": "Orchestrator-only. Verify frozen TCB/evaluator hashes, run hard invariants and pinned evaluator inside Rust control plane, commit verified score, and ingest lesson into LLM Wiki.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["goal_id", "candidate_id"],
+                "properties": {
+                    "goal_id": { "type": "string" },
+                    "candidate_id": { "type": "string" },
+                    "worktree_path": { "type": "string" },
+                    "changed_files": { "type": "array", "items": { "type": "string" } },
+                    "cost_usd": { "type": "number" }
+                }
+            }
         }),
         json!({
             "name": "pull_request_watch",
@@ -859,6 +1089,66 @@ mod tests {
             _args: serde_json::Value,
         ) -> Result<serde_json::Value, McpError> {
             Self::unsupported()
+        }
+
+        async fn wiki_read(
+            &self,
+            _caller: &SessionClaims,
+            args: serde_json::Value,
+        ) -> Result<serde_json::Value, McpError> {
+            self.record("wiki_read", args)
+        }
+
+        async fn wiki_search(
+            &self,
+            _caller: &SessionClaims,
+            args: serde_json::Value,
+        ) -> Result<serde_json::Value, McpError> {
+            self.record("wiki_search", args)
+        }
+
+        async fn wiki_upsert(
+            &self,
+            _caller: &SessionClaims,
+            args: serde_json::Value,
+        ) -> Result<serde_json::Value, McpError> {
+            self.record("wiki_upsert", args)
+        }
+
+        async fn wiki_lint(
+            &self,
+            _caller: &SessionClaims,
+            args: serde_json::Value,
+        ) -> Result<serde_json::Value, McpError> {
+            self.record("wiki_lint", args)
+        }
+        async fn rsi_goal_status(
+            &self,
+            _caller: &SessionClaims,
+            args: serde_json::Value,
+        ) -> Result<serde_json::Value, McpError> {
+            self.record("rsi_goal_status", args)
+        }
+        async fn rsi_archive_list(
+            &self,
+            _caller: &SessionClaims,
+            args: serde_json::Value,
+        ) -> Result<serde_json::Value, McpError> {
+            self.record("rsi_archive_list", args)
+        }
+        async fn rsi_register_candidate(
+            &self,
+            _caller: &SessionClaims,
+            args: serde_json::Value,
+        ) -> Result<serde_json::Value, McpError> {
+            self.record("rsi_register_candidate", args)
+        }
+        async fn rsi_evaluate_candidate(
+            &self,
+            _caller: &SessionClaims,
+            args: serde_json::Value,
+        ) -> Result<serde_json::Value, McpError> {
+            self.record("rsi_evaluate_candidate", args)
         }
 
         async fn pull_request_watch(
@@ -1294,5 +1584,141 @@ mod tests {
             .unwrap_or_default()
             .contains("Plan mode"));
         assert_eq!(backend.call_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn wiki_tools_validate_dispatch_and_block_upsert_in_plan_mode() {
+        let (server, token, backend) = test_server();
+        let bad_read = call_tool(&server, &token, "wiki_read", json!({})).await;
+        assert_eq!(bad_read.get("isError"), Some(&json!(true)));
+
+        let bad_special = call_tool(
+            &server,
+            &token,
+            "wiki_read",
+            json!({"special": "../secret"}),
+        )
+        .await;
+        assert_eq!(bad_special.get("isError"), Some(&json!(true)));
+
+        let read_ok = call_tool(&server, &token, "wiki_read", json!({"special": "index"})).await;
+        assert!(read_ok.get("isError").is_none());
+
+        let search_ok = call_tool(
+            &server,
+            &token,
+            "wiki_search",
+            json!({"query": "sqlite", "limit": 999}),
+        )
+        .await;
+        assert!(search_ok.get("isError").is_none());
+        assert_eq!(search_ok["structuredContent"]["args"]["limit"], 100);
+
+        let lint_ok = call_tool(&server, &token, "wiki_lint", json!({})).await;
+        assert!(lint_ok.get("isError").is_none());
+        assert_eq!(backend.call_count(), 3);
+
+        let sessions = McpSessionRegistry::new();
+        let plan_backend = StubBackend::default();
+        let plan_token = sessions.issue_token_with_mode(
+            "thr_plan",
+            "agt_plan",
+            RuntimeInstructionsProfile::Worker,
+            AccessPolicy::WorkspaceOnly,
+            InteractionMode::Plan,
+        );
+        let plan_server = McpServer::new(sessions, Arc::new(plan_backend.clone()));
+        let denied = call_tool(
+            &plan_server,
+            &plan_token,
+            "wiki_upsert",
+            json!({
+                "page_key": "note",
+                "title": "Note",
+                "category": "concepts",
+                "purpose": "Purpose",
+                "body_md": "Body"
+            }),
+        )
+        .await;
+        assert_eq!(denied.get("isError"), Some(&json!(true)));
+        assert!(denied["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Plan mode"));
+        assert_eq!(plan_backend.call_count(), 0);
+
+        let allowed_read = call_tool(
+            &plan_server,
+            &plan_token,
+            "wiki_read",
+            json!({"special": "log"}),
+        )
+        .await;
+        assert!(allowed_read.get("isError").is_none());
+        assert_eq!(plan_backend.call_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn rsi_mcp_tools_block_plan_mode_and_forged_scores() {
+        let sessions = McpSessionRegistry::new();
+        let backend = StubBackend::default();
+        let orch_token = sessions.issue_token(
+            "thr_orch",
+            "agt_orch",
+            RuntimeInstructionsProfile::Orchestrator,
+            AccessPolicy::AskFirst,
+        );
+        let plan_token = sessions.issue_token_with_mode(
+            "thr_plan",
+            "agt_orch",
+            RuntimeInstructionsProfile::Orchestrator,
+            AccessPolicy::AskFirst,
+            InteractionMode::Plan,
+        );
+        let server = McpServer::new(sessions, Arc::new(backend.clone()));
+
+        let forged = call_tool(
+            &server,
+            &orch_token,
+            "rsi_register_candidate",
+            json!({
+                "goal_id": "rsi_1",
+                "hypothesis": "cheat",
+                "metric_score": 999999.0
+            }),
+        )
+        .await;
+        assert_eq!(forged.get("isError"), Some(&json!(true)));
+        assert_eq!(backend.call_count(), 0);
+
+        let plan_reg = call_tool(
+            &server,
+            &plan_token,
+            "rsi_register_candidate",
+            json!({ "goal_id": "rsi_1", "hypothesis": "legit" }),
+        )
+        .await;
+        assert_eq!(plan_reg.get("isError"), Some(&json!(true)));
+
+        let plan_eval = call_tool(
+            &server,
+            &plan_token,
+            "rsi_evaluate_candidate",
+            json!({ "goal_id": "rsi_1", "candidate_id": "rsc_1" }),
+        )
+        .await;
+        assert_eq!(plan_eval.get("isError"), Some(&json!(true)));
+        assert_eq!(backend.call_count(), 0);
+
+        let plan_read = call_tool(
+            &server,
+            &plan_token,
+            "rsi_goal_status",
+            json!({ "goal_id": "rsi_1" }),
+        )
+        .await;
+        assert!(plan_read.get("isError").is_none());
+        assert_eq!(backend.call_count(), 1);
     }
 }

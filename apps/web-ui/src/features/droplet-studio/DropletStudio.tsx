@@ -10,7 +10,19 @@ import { api } from '../../lib/api';
 import { defaultDroplet } from '../../lib/demo-data';
 import { handleHorizontalTabKeys } from '../../lib/tab-navigation';
 import { cx, isActiveStatus } from '../../lib/utils';
-import { ACCESS_POLICIES, ACCESS_POLICY_LABELS, firstAvailableProvider, isAbsoluteWorkspacePath } from '../../lib/wire';
+import {
+  ACCESS_POLICIES,
+  ACCESS_POLICY_LABELS,
+  DEFAULT_MAX_CHILD_SUMMARY_CHARS,
+  DELEGATION_STRATEGIES,
+  DELEGATION_STRATEGY_LABELS,
+  MAX_MAX_CHILD_SUMMARY_CHARS,
+  MIN_MAX_CHILD_SUMMARY_CHARS,
+  clampMaxChildSummaryChars,
+  firstAvailableProvider,
+  isAbsoluteWorkspacePath,
+  normalizeDelegationStrategy,
+} from '../../lib/wire';
 import { useWorkspace } from '../../state/workspace';
 import {
   AGENT_STATUSES,
@@ -18,6 +30,7 @@ import {
   type AccessPolicy,
   type Agent,
   type AgentStatus,
+  type DelegationStrategy,
   type DropletEyewear,
   type DropletHeadgear,
   type DropletMaterial,
@@ -138,6 +151,8 @@ export function buildAgentPatch(
     provider: string;
     model: string;
     access: AccessPolicy;
+    delegationStrategy?: DelegationStrategy;
+    maxChildSummaryChars?: number;
     workspacePath?: string;
     instructions?: string;
     effort?: string;
@@ -158,6 +173,20 @@ export function buildAgentPatch(
   if (next.effort && next.effort !== agent.reasoning_effort) patch.reasoning_effort = next.effort;
   if (next.backupModels && !sameModelTargets(next.backupModels, agent.backup_models ?? [])) patch.backup_models = next.backupModels;
   if (next.access !== agent.access_policy) patch.access_policy = next.access;
+  const currentStrategy = normalizeDelegationStrategy(agent.delegation_policy?.strategy);
+  const currentMaxChildSummary = clampMaxChildSummaryChars(agent.delegation_policy?.max_child_summary_chars);
+  const nextStrategy = next.delegationStrategy ?? currentStrategy;
+  const nextMaxChildSummary =
+    next.maxChildSummaryChars !== undefined
+      ? clampMaxChildSummaryChars(next.maxChildSummaryChars)
+      : currentMaxChildSummary;
+  if (nextStrategy !== currentStrategy || nextMaxChildSummary !== currentMaxChildSummary) {
+    patch.delegation_policy = {
+      ...agent.delegation_policy,
+      strategy: nextStrategy,
+      max_child_summary_chars: nextMaxChildSummary,
+    };
+  }
   return patch;
 }
 
@@ -314,6 +343,12 @@ function StudioDialog() {
   const [selectedProjectId, setSelectedProjectId] = useState(prefill?.projectId ?? '');
   const [browseOpen, setBrowseOpen] = useState(false);
   const [accessPolicy, setAccessPolicy] = useState<AccessPolicy>(editing?.access_policy ?? 'ASK_FIRST');
+  const [delegationStrategy, setDelegationStrategy] = useState<DelegationStrategy>(
+    normalizeDelegationStrategy(editing?.delegation_policy?.strategy),
+  );
+  const [maxChildSummaryInput, setMaxChildSummaryInput] = useState<string>(
+    String(clampMaxChildSummaryChars(editing?.delegation_policy?.max_child_summary_chars ?? DEFAULT_MAX_CHILD_SUMMARY_CHARS)),
+  );
   // `null` means "follow the daemon's default" until the viewer picks something.
   const [chosenProvider, setChosenProvider] = useState<string | null>(editing?.primary_provider ?? null);
   const [chosenModel, setChosenModel] = useState<string | null>(editing?.primary_model ?? null);
@@ -352,6 +387,15 @@ function StudioDialog() {
     setValidation(null);
   }, [workspacePath]);
 
+  const parsedMaxChildSummary = maxChildSummaryInput.trim() === '' ? Number.NaN : Number(maxChildSummaryInput);
+  const maxChildSummaryError =
+    !Number.isFinite(parsedMaxChildSummary)
+    || !Number.isInteger(parsedMaxChildSummary)
+    || parsedMaxChildSummary < MIN_MAX_CHILD_SUMMARY_CHARS
+    || parsedMaxChildSummary > MAX_MAX_CHILD_SUMMARY_CHARS
+      ? `Enter a whole number between ${MIN_MAX_CHILD_SUMMARY_CHARS} and ${MAX_MAX_CHILD_SUMMARY_CHARS}.`
+      : null;
+
   const requirements: Array<{ tab: StudioTab; label: string; missing: boolean }> = [
     { tab: 'core', label: 'name', missing: !name.trim() },
     { tab: 'core', label: 'role title', missing: !roleTitle.trim() },
@@ -359,6 +403,7 @@ function StudioDialog() {
     { tab: 'core', label: 'model', missing: !model.trim() },
     { tab: 'core', label: 'workspace path', missing: !isAbsoluteWorkspacePath(workspacePath) },
     { tab: 'advanced', label: 'backup provider and model', missing: backupModels.some((target) => !target.provider.trim() || !target.model.trim()) },
+    { tab: 'policy', label: 'max child summary chars', missing: Boolean(maxChildSummaryError) },
     { tab: 'policy', label: 'standing instructions', missing: !prompt.trim() },
   ];
   const missingRequirements = requirements.filter((item) => item.missing);
@@ -379,6 +424,8 @@ function StudioDialog() {
     executionRole,
     workspacePath: workspacePath.trim(),
     accessPolicy,
+    delegationStrategy,
+    maxChildSummaryChars: maxChildSummaryInput.trim(),
     provider,
     model: model.trim(),
     effort,
@@ -509,7 +556,21 @@ function StudioDialog() {
   const submit = async () => {
     if (missing.length > 0) return;
     if (editing) {
-      const patch = buildAgentPatch(editing, { name, roleTitle, config, provider, model, access: accessPolicy, workspacePath, instructions: prompt, effort, backupModels, providerInstanceId });
+      const patch = buildAgentPatch(editing, {
+        name,
+        roleTitle,
+        config,
+        provider,
+        model,
+        access: accessPolicy,
+        delegationStrategy,
+        maxChildSummaryChars: parsedMaxChildSummary,
+        workspacePath,
+        instructions: prompt,
+        effort,
+        backupModels,
+        providerInstanceId,
+      });
       if (Object.keys(patch).length === 0 || (await updateAgent(editing.id, patch))) closeStudio();
       return;
     }
@@ -524,6 +585,8 @@ function StudioDialog() {
       workspacePath: workspacePath.trim(),
       projectId: selectedProjectId || null,
       accessPolicy,
+      delegationStrategy,
+      maxChildSummaryChars: parsedMaxChildSummary,
       reasoningEffort: effort,
       backupModels,
       primaryProviderInstanceId: providerInstanceId,
@@ -984,6 +1047,43 @@ function StudioDialog() {
                     </select>
                   </label>
                   <p className={cx('mt-1 text-xs', accessPolicy === 'FULL_AUTO_MERGE' ? 'text-warn' : 'text-ink-3')}>{ACCESS_POLICY_LABELS[accessPolicy].hint}</p>
+
+                  <div className="mt-4 grid gap-3 sm:grid-cols-[minmax(0,1fr)_12rem]">
+                    <div>
+                      <label className="field-label">Delegation strategy
+                        <select
+                          value={delegationStrategy}
+                          onChange={(event) => setDelegationStrategy(normalizeDelegationStrategy(event.target.value))}
+                          aria-label="Delegation strategy"
+                          className="field min-h-11"
+                        >
+                          {DELEGATION_STRATEGIES.map((item) => (
+                            <option key={item} value={item}>{DELEGATION_STRATEGY_LABELS[item].label}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <p className="mt-1 text-xs text-ink-3">{DELEGATION_STRATEGY_LABELS[delegationStrategy].hint}</p>
+                    </div>
+                    <div>
+                      <label className="field-label">Max child summary chars
+                        <input
+                          type="number"
+                          min={MIN_MAX_CHILD_SUMMARY_CHARS}
+                          max={MAX_MAX_CHILD_SUMMARY_CHARS}
+                          step={1}
+                          value={maxChildSummaryInput}
+                          onChange={(event) => setMaxChildSummaryInput(event.target.value)}
+                          aria-label="Max child summary chars"
+                          aria-invalid={Boolean(maxChildSummaryError)}
+                          aria-describedby="max-child-summary-hint"
+                          className="field min-h-11 font-mono"
+                        />
+                      </label>
+                      <p id="max-child-summary-hint" className={cx('mt-1 text-xs', maxChildSummaryError ? 'text-bad' : 'text-ink-3')}>
+                        {maxChildSummaryError ?? `${MIN_MAX_CHILD_SUMMARY_CHARS}–${MAX_MAX_CHILD_SUMMARY_CHARS} chars (structured JSON output allows up to 4096 chars); full detail stays on child threads.`}
+                      </p>
+                    </div>
+                  </div>
 
                   <label className="field-label mt-4">
                     <span className="flex items-center gap-1.5">Standing instructions <RequiredTag /></span>

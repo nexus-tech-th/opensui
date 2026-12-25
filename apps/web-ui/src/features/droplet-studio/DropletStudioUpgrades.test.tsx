@@ -246,4 +246,54 @@ describe('Droplet Studio execution upgrades', () => {
     expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('');
   });
 
+  it('defaults delegation strategy to Delegate First and saves strategy and summary limit changes', async () => {
+    // Older daemons omit strategy and max_child_summary_chars; Studio should fall back cleanly.
+    daemon.data.agents = [
+      agent({
+        delegation_policy: {
+          max_concurrent_children: 4,
+          allowed_providers: ['claude-code'],
+          permission_ceiling: 'ASK_FIRST',
+          enforce_cross_provider_review: true,
+        },
+      }),
+    ];
+    const harness = await openStudio('live_agent');
+    fireEvent.click(screen.getByRole('tab', { name: /^Policy & instructions/ }));
+
+    const strategySelect = screen.getByLabelText('Delegation strategy') as HTMLSelectElement;
+    const summaryLimitInput = screen.getByLabelText('Max child summary chars') as HTMLInputElement;
+    expect(strategySelect.value).toBe('DELEGATE_FIRST');
+    expect(summaryLimitInput.value).toBe('1200');
+
+    fireEvent.change(strategySelect, { target: { value: 'BALANCED' } });
+    fireEvent.change(summaryLimitInput, { target: { value: '800' } });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+    });
+    const patches = daemon.callsTo('PATCH', '/api/agents/live_agent');
+    expect(patches).toHaveLength(1);
+    expect(patches[0].body).toEqual({
+      delegation_policy: {
+        max_concurrent_children: 4,
+        allowed_providers: ['claude-code'],
+        permission_ceiling: 'ASK_FIRST',
+        enforce_cross_provider_review: true,
+        strategy: 'BALANCED',
+        max_child_summary_chars: 800,
+      },
+    });
+    expect(harness.value().state.studioOpen).toBe(false);
+  });
+
+  it('rejects out-of-range max child summary chars and keeps submit disabled', async () => {
+    await openStudio('live_agent');
+    fireEvent.click(screen.getByRole('tab', { name: /^Policy & instructions/ }));
+    const summaryLimitInput = screen.getByLabelText('Max child summary chars') as HTMLInputElement;
+    fireEvent.change(summaryLimitInput, { target: { value: '100' } });
+    expect(screen.getByText(/Enter a whole number between 256 and 16384\./)).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Save changes' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
 });

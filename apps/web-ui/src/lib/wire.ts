@@ -7,6 +7,7 @@ import {
   MISSION_KINDS,
   MISSION_STATUSES,
   type AccessPolicy,
+  type DelegationStrategy,
   type InstalledApplication,
   type UpdateApplicationRequest,
   type ConnectDeviceDto,
@@ -67,6 +68,7 @@ export const MISSION_KIND_LABELS: Record<MissionKind, { label: string; hint: str
   BACKLOG_SWEEP: { label: '🧹 Backlog sweep', hint: 'Work through ready issues one by one' },
   PR_WATCH: { label: '👀 PR watch', hint: 'Watch pull requests and report what changed' },
   DEPENDENCY_UPGRADE: { label: '📦 Dependency upgrade', hint: 'Upgrade packages with verification' },
+  RECURSIVE_SELF_IMPROVEMENT: { label: '🧬 Self-improvement (RSI)', hint: 'Evolve and verify changes against a pinned metric' },
   CUSTOM: { label: '✨ Custom outcome', hint: 'Describe your own goal' },
 };
 
@@ -75,6 +77,7 @@ const LEGACY_MISSION_KINDS: Record<string, MissionKind> = {
   AUTONOMOUS_SDLC: 'GREENFIELD_BUILD',
   REPO_MAINTENANCE: 'BACKLOG_SWEEP',
   ZERO_TOKEN_WATCH: 'PR_WATCH',
+  RSI: 'RECURSIVE_SELF_IMPROVEMENT',
 };
 
 /** `{id,status}`-only pause/resume replies from older daemons use `running` for an active mission. */
@@ -227,6 +230,45 @@ export const ACCESS_POLICY_LABELS: Record<AccessPolicy, { label: string; hint: s
 
 export function accessPolicyLabel(policy: AccessPolicy | string): string {
   return ACCESS_POLICY_LABELS[policy as AccessPolicy]?.label ?? titleCase(policy);
+}
+
+export const DELEGATION_STRATEGIES: DelegationStrategy[] = ['DELEGATE_FIRST', 'BALANCED', 'DIRECT'];
+export const DEFAULT_MAX_CHILD_SUMMARY_CHARS = 1_200;
+export const MIN_MAX_CHILD_SUMMARY_CHARS = 256;
+export const MAX_MAX_CHILD_SUMMARY_CHARS = 16_384;
+
+export const DELEGATION_STRATEGY_LABELS: Record<DelegationStrategy, { label: string; hint: string }> = {
+  DELEGATE_FIRST: {
+    label: 'Delegate First (Thin Orchestrator)',
+    hint: 'Delegates exploration, multi-file edits, tests, and reviews to child workers by default so parent context stays clean.',
+  },
+  BALANCED: {
+    label: 'Balanced',
+    hint: 'Handles small or tightly coupled edits directly; delegates parallel, cross-provider, or large tasks.',
+  },
+  DIRECT: {
+    label: 'Direct',
+    hint: 'Prefers handling tasks directly unless explicitly asked to delegate.',
+  },
+};
+
+export function normalizeDelegationStrategy(value: unknown): DelegationStrategy {
+  if (value === 'BALANCED' || value === 'DIRECT' || value === 'DELEGATE_FIRST') return value;
+  return 'DELEGATE_FIRST';
+}
+
+export function clampMaxChildSummaryChars(value: unknown): number {
+  if (
+    value === null
+    || value === undefined
+    || typeof value === 'boolean'
+    || (typeof value === 'string' && value.trim() === '')
+  ) {
+    return DEFAULT_MAX_CHILD_SUMMARY_CHARS;
+  }
+  const num = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(num)) return DEFAULT_MAX_CHILD_SUMMARY_CHARS;
+  return Math.min(MAX_MAX_CHILD_SUMMARY_CHARS, Math.max(MIN_MAX_CHILD_SUMMARY_CHARS, Math.round(num)));
 }
 
 /* ---------------------------------------------------------------------------------------------- */

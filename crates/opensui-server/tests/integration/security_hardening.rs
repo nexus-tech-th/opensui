@@ -19,14 +19,17 @@ use tower::ServiceExt;
 const TOKEN: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
 
 async fn fixture() -> (Arc<OrchestratorEngine>, axum::Router) {
-    std::env::set_var("OPENSUI_DAEMON_TOKEN", TOKEN);
     let db = Database::connect_in_memory().await.unwrap();
-    let engine = OrchestratorEngine::new(
+    let engine = OrchestratorEngine::new_with_security(
         db,
         ProviderRegistry::new(),
         tempfile::tempdir().unwrap().path().join("worktrees"),
         RedactionRegistry::new(),
         None,
+        None,
+        None,
+        None,
+        Some(TOKEN.to_string()),
     );
     let router = build_router(Arc::clone(&engine));
     (engine, router)
@@ -131,15 +134,18 @@ async fn daemon_host_origin_and_bearer_boundary_is_enforced() {
 
 #[tokio::test]
 async fn explicit_allowed_hosts_enable_remote_access_without_weakening_dns_rebinding_boundary() {
-    std::env::set_var("OPENSUI_DAEMON_TOKEN", TOKEN);
     let tmp = tempfile::tempdir().unwrap();
     let db = Database::connect_in_memory().await.unwrap();
-    let engine = OrchestratorEngine::new(
+    let engine = OrchestratorEngine::new_with_security(
         db,
         ProviderRegistry::new(),
         tmp.path().join("worktrees"),
         RedactionRegistry::new(),
         None,
+        None,
+        None,
+        None,
+        Some(TOKEN.to_string()),
     );
     let bearer = format!("Bearer {TOKEN}");
 

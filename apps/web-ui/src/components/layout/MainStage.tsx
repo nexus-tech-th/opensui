@@ -3,7 +3,7 @@ import { useOfflineStatus } from '../../lib/offline-outbox';
 import { UnlockCard } from '../../features/auth/UnlockCard';
 import { ApplicationsView } from '../../features/applications/ApplicationsView';
 import { ConnectView } from '../../features/connect/ConnectView';
-import { MissionsView, PlaybooksView } from '../../features/missions/MissionsView';
+import { MissionsView, PlaybooksView, RsiEvolutionView } from '../../features/missions/MissionsView';
 import { NeedsYouInbox } from '../../features/needs-you-inbox/NeedsYouInbox';
 import { ProjectsView } from '../../features/projects/ProjectsView';
 import { QuotaDashboard } from '../../features/quota-dashboard/QuotaDashboard';
@@ -55,6 +55,8 @@ function ActiveView() {
       return <MissionsView />;
     case 'playbooks':
       return <PlaybooksView />;
+    case 'rsi':
+      return <RsiEvolutionView />;
     case 'apps':
       return <ApplicationsView />;
     case 'quota':
