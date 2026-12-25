@@ -13,7 +13,7 @@ use opensui_knowledge::{
 use opensui_missions::{
     compute_meta_loop_proposals, compute_pinned_hashes, compute_provider_efficiency,
     is_strictly_better, new_id, parse_metric_score, rsi_short_id, select_next_generation_plan,
-    validate_tcb_prefixes, verify_bytes_sha256, verify_tcb_integrity, AttemptStatus,
+    validate_tcb_prefixes, verify_tcb_bytes_sha256, verify_tcb_integrity, AttemptStatus,
     CandidateEvaluationCommit, CreateRsiGoalInput, EvaluationCommitResult, MetricDirection,
     MissionError, RecordRsiCandidateInput, RsiArchiveSnapshot, RsiCandidate, RsiCandidateStatus,
     RsiCandidateStrategy, RsiGoal, RsiGoalStatus, RsiMetaUpgrade, RsiMetaUpgradeKind,
@@ -2843,7 +2843,7 @@ impl OrchestratorEngine {
                         "promotion blocked: pinned evaluator '{rel}' missing at {commit_sha}: {e}"
                     ))
                 })?;
-            if !verify_bytes_sha256(&bytes, expected_hash) {
+            if !verify_tcb_bytes_sha256(&bytes, expected_hash) {
                 return Err(EngineError::PermissionDenied(format!(
                     "promotion blocked: pinned evaluator '{rel}' SHA-256 mismatch at {commit_sha}"
                 )));
@@ -2893,7 +2893,15 @@ impl OrchestratorEngine {
         let wt_str = wt_path.to_string_lossy().to_string();
         git_output_strict(
             repo_root,
-            &["worktree", "add", "--detach", &wt_str, commit_sha],
+            &[
+                "-c",
+                "core.autocrlf=false",
+                "worktree",
+                "add",
+                "--detach",
+                &wt_str,
+                commit_sha,
+            ],
         )
         .await
         .map_err(|e| {

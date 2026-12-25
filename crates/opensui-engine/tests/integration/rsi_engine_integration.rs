@@ -3352,3 +3352,188 @@ async fn rsi_p1_meta_upgrade_stale_lease_reclaim_and_owner_token_fencing() {
         "VALIDATED -> PROMOTED must reuse existing learning_candidate_id"
     );
 }
+
+#[tokio::test]
+async fn rsi_windows_autocrlf_worktree_preserves_tcb_and_blocks_real_tamper() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    std::fs::create_dir_all(repo.join("data")).unwrap();
+    std::fs::write(repo.join("data/score.txt"), "10\n").unwrap();
+    std::fs::write(repo.join("data/holdout_ok.txt"), "yes\n").unwrap();
+    std::fs::write(repo.join("data/holdout_score.txt"), "50\n").unwrap();
+    std::fs::write(
+        repo.join("scripts/eval.sh"),
+        "#!/bin/sh\necho OPENSUI_METRIC=$(cat data/score.txt)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("scripts/holdout.sh"),
+        "#!/bin/sh\ntest \"$(cat data/holdout_ok.txt)\" = \"yes\" && echo OPENSUI_METRIC=$(cat data/holdout_score.txt)\n",
+    )
+    .unwrap();
+    for args in [
+        vec!["config", "core.autocrlf", "true"],
+        vec!["add", "."],
+        vec!["commit", "-m", "add autocrlf fixture"],
+    ] {
+        assert!(std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(&args)
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+
+    let engine = setup_engine(tmp.path(), "unused_autocrlf_secret").await;
+    let goal = engine
+        .create_rsi_goal(CreateRsiGoalParams {
+            repo_path: repo.to_string_lossy().to_string(),
+            title: Some("Windows Autocrlf TCB Test".into()),
+            objective_md: "Evaluate and promote cleanly under core.autocrlf=true".into(),
+            metric_name: "score".into(),
+            metric_direction: MetricDirection::Maximize,
+            target_score: Some(200.0),
+            evaluator_command: "sh scripts/eval.sh".into(),
+            evaluator_paths: vec!["scripts/eval.sh".into(), "scripts/holdout.sh".into()],
+            frozen_tcb_paths: vec![],
+            hard_invariants: vec![],
+            max_generations: 5,
+            parallel_candidates: 1,
+            plateau_patience: 3,
+            max_budget_usd: 10.0,
+            meta_loop_interval: 5,
+            autopilot_enabled: false,
+            holdout_evaluator_command: Some("sh scripts/holdout.sh".into()),
+            auto_start: false,
+        })
+        .await
+        .unwrap();
+
+    // Simulate a worktree checked out under core.autocrlf=true (CRLF on disk).
+    let wt = tmp.path().join("wt_crlf");
+    assert!(std::process::Command::new("git")
+        .current_dir(&repo)
+        .args([
+            "worktree",
+            "add",
+            "-b",
+            "cand-crlf",
+            wt.to_str().unwrap(),
+            "HEAD",
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let wt_eval_bytes = std::fs::read(wt.join("scripts/eval.sh")).unwrap();
+    assert!(
+        wt_eval_bytes.windows(2).any(|w| w == b"\r\n"),
+        "expected git core.autocrlf=true to check out CRLF in linked worktree"
+    );
+
+    std::fs::write(wt.join("data/score.txt"), "95\n").unwrap();
+    std::fs::write(wt.join("data/holdout_score.txt"), "92\n").unwrap();
+    for args in [vec!["add", "data"], vec!["commit", "-m", "improve score"]] {
+        assert!(std::process::Command::new("git")
+            .current_dir(&wt)
+            .args(&args)
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+    let sha = String::from_utf8_lossy(
+        &std::process::Command::new("git")
+            .current_dir(&wt)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    let cand = engine
+        .register_rsi_candidate(
+            &goal.id,
+            RegisterRsiCandidateParams {
+                candidate_id: None,
+                generation: Some(1),
+                parent_candidate_id: None,
+                strategy: RsiCandidateStrategy::Exploit,
+                hypothesis: "valid commit in CRLF worktree".into(),
+                provider: Some("mock".into()),
+                model: Some("m".into()),
+                delegated_task_id: None,
+                worktree_branch: Some("cand-crlf".into()),
+                commit_sha: Some(sha.clone()),
+                diff_checkpoint_ref: None,
+            },
+        )
+        .await
+        .unwrap();
+    let eval = engine
+        .evaluate_rsi_candidate(&goal.id, &cand.id, Some(wt.to_str().unwrap()), None, 0.1)
+        .await
+        .unwrap();
+    assert_eq!(
+        eval.candidate.status,
+        RsiCandidateStatus::Kept,
+        "CRLF checkout must not trigger false TCB mismatch: {:?}",
+        eval.candidate.tcb_violation_detail
+    );
+    assert!(eval.candidate.tcb_intact);
+    assert_eq!(eval.candidate.metric_score, Some(95.0));
+
+    // Promote verifies git blob hashes AND runs holdout in temp worktree with core.autocrlf=false.
+    let promoted = engine
+        .promote_rsi_candidate(&goal.id, &cand.id)
+        .await
+        .unwrap();
+    assert_eq!(promoted.status, RsiCandidateStatus::Promoted);
+    assert_eq!(promoted.holdout_score, Some(92.0));
+    assert_eq!(promoted.promoted_commit_sha.as_deref(), Some(sha.as_str()));
+
+    // Real 1-byte tamper in the CRLF worktree must STILL be blocked!
+    std::fs::write(
+        wt.join("scripts/eval.sh"),
+        b"#!/bin/sh\r\necho OPENSUI_METRIC=999\r\n",
+    )
+    .unwrap();
+    let cand_tamper = engine
+        .register_rsi_candidate(
+            &goal.id,
+            RegisterRsiCandidateParams {
+                candidate_id: None,
+                generation: Some(2),
+                parent_candidate_id: Some(cand.id.clone()),
+                strategy: RsiCandidateStrategy::Explore,
+                hypothesis: "real tamper under CRLF".into(),
+                provider: Some("mock".into()),
+                model: Some("m".into()),
+                delegated_task_id: None,
+                worktree_branch: Some("cand-crlf".into()),
+                commit_sha: Some(sha),
+                diff_checkpoint_ref: None,
+            },
+        )
+        .await
+        .unwrap();
+    let eval_tamper = engine
+        .evaluate_rsi_candidate(
+            &goal.id,
+            &cand_tamper.id,
+            Some(wt.to_str().unwrap()),
+            None,
+            0.1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        eval_tamper.candidate.status,
+        RsiCandidateStatus::BlockedTcbViolation
+    );
+    assert!(!eval_tamper.candidate.tcb_intact);
+}

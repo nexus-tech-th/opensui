@@ -188,6 +188,8 @@ impl WorktreeManager {
         run_git(
             &repo_root,
             &[
+                "-c",
+                "core.autocrlf=false",
                 "worktree",
                 "add",
                 "-b",

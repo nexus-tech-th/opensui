@@ -472,9 +472,43 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Verifies that `bytes` match an expected SHA-256 hex digest (case-insensitive).
+/// Normalizes CRLF (`\r\n`) line endings to LF (`\n`) for non-binary text files (no NUL byte)
+/// so pinned evaluator SHA-256 verification is deterministic across Linux, macOS, and Windows
+/// (`core.autocrlf=true`) worktrees and Git blobs while keeping binary files byte-for-byte exact.
+fn canonical_tcb_bytes(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if bytes.contains(&0) || !bytes.windows(2).any(|w| w == b"\r\n") {
+        return std::borrow::Cow::Borrowed(bytes);
+    }
+    let mut normalized = Vec::with_capacity(bytes.len());
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'\r' && idx + 1 < bytes.len() && bytes[idx + 1] == b'\n' {
+            normalized.push(b'\n');
+            idx += 2;
+        } else {
+            normalized.push(bytes[idx]);
+            idx += 1;
+        }
+    }
+    std::borrow::Cow::Owned(normalized)
+}
+
+fn tcb_sha256_hex(bytes: &[u8]) -> String {
+    sha256_hex(&canonical_tcb_bytes(bytes))
+}
+
+/// Verifies that raw `bytes` match an expected SHA-256 hex digest (case-insensitive).
 pub fn verify_bytes_sha256(bytes: &[u8], expected_hex: &str) -> bool {
     sha256_hex(bytes).eq_ignore_ascii_case(expected_hex)
+}
+
+/// Verifies TCB evaluator bytes against an expected SHA-256 hex digest (case-insensitive).
+/// Uses canonical line-ending-normalized hashing for text files (`\r\n` -> `\n`, binary files
+/// containing NUL bytes remain byte-for-byte exact), with exact raw-byte fallback for goals
+/// pinned prior to line-ending canonicalization.
+pub fn verify_tcb_bytes_sha256(bytes: &[u8], expected_hex: &str) -> bool {
+    tcb_sha256_hex(bytes).eq_ignore_ascii_case(expected_hex)
+        || sha256_hex(bytes).eq_ignore_ascii_case(expected_hex)
 }
 
 fn resolve_no_symlink_file(canonical_root: &Path, rel: &str) -> MissionResult<PathBuf> {
@@ -529,7 +563,7 @@ pub fn compute_pinned_hashes(
         let bytes = fs::read(&resolved).map_err(|e| {
             MissionError::Validation(format!("failed to read evaluator file '{rel}': {e}"))
         })?;
-        hashes.insert(rel, sha256_hex(&bytes));
+        hashes.insert(rel, tcb_sha256_hex(&bytes));
     }
     Ok(hashes)
 }
@@ -624,11 +658,13 @@ pub fn verify_tcb_integrity(
                 continue;
             }
         };
-        let actual_hash = sha256_hex(&bytes);
-        verified_hashes.insert(norm.clone(), actual_hash.clone());
-        if !actual_hash.eq_ignore_ascii_case(expected_hash) {
+        let canonical_hash = tcb_sha256_hex(&bytes);
+        let matched = canonical_hash.eq_ignore_ascii_case(expected_hash)
+            || sha256_hex(&bytes).eq_ignore_ascii_case(expected_hash);
+        verified_hashes.insert(norm.clone(), canonical_hash.clone());
+        if !matched {
             violations.push(format!(
-                "SHA-256 mismatch on pinned evaluator '{norm}': expected {expected_hash}, got {actual_hash}"
+                "SHA-256 mismatch on pinned evaluator '{norm}': expected {expected_hash}, got {canonical_hash}"
             ));
         }
     }
@@ -2861,6 +2897,84 @@ mod tests {
             .violations
             .iter()
             .any(|v| v.contains("SHA-256 mismatch")));
+    }
+
+    #[test]
+    fn tcb_hashing_is_crlf_invariant_for_text_and_exact_for_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let eval_path = dir.path().join("scripts/eval.sh");
+        let bin_path = dir.path().join("scripts/eval.bin");
+        fs::create_dir_all(eval_path.parent().unwrap()).unwrap();
+
+        let lf_script = b"#!/bin/sh\necho OPENSUI_METRIC=50\n";
+        let crlf_script = b"#!/bin/sh\r\necho OPENSUI_METRIC=50\r\n";
+        let tampered_crlf = b"#!/bin/sh\r\necho OPENSUI_METRIC=51\r\n";
+        let bin_with_crlf = b"\x00BIN\r\nPAYLOAD\r\n";
+        let bin_with_lf = b"\x00BIN\nPAYLOAD\n";
+
+        fs::write(&eval_path, lf_script).unwrap();
+        fs::write(&bin_path, bin_with_crlf).unwrap();
+        let pinned = compute_pinned_hashes(
+            dir.path(),
+            &["scripts/eval.sh".into(), "scripts/eval.bin".into()],
+        )
+        .unwrap();
+
+        // Text file checked out with CRLF (Windows core.autocrlf=true) still matches LF pin.
+        fs::write(&eval_path, crlf_script).unwrap();
+        let crlf_check = verify_tcb_integrity(dir.path(), &pinned, &[], &[]);
+        assert!(crlf_check.intact, "{:?}", crlf_check.violations);
+        assert!(verify_tcb_bytes_sha256(
+            crlf_script,
+            &pinned["scripts/eval.sh"]
+        ));
+        assert!(verify_tcb_bytes_sha256(
+            lf_script,
+            &pinned["scripts/eval.sh"]
+        ));
+
+        // Reverse direction: CRLF-pinned repo matches LF Git blob.
+        let pinned_from_crlf =
+            compute_pinned_hashes(dir.path(), &["scripts/eval.sh".into()]).unwrap();
+        assert_eq!(
+            pinned_from_crlf["scripts/eval.sh"],
+            pinned["scripts/eval.sh"]
+        );
+
+        // Real 1-byte tamper in CRLF evaluator still fails closed.
+        fs::write(&eval_path, tampered_crlf).unwrap();
+        let tampered = verify_tcb_integrity(dir.path(), &pinned, &[], &[]);
+        assert!(!tampered.intact);
+        assert!(tampered
+            .violations
+            .iter()
+            .any(|v| v.contains("SHA-256 mismatch")));
+        assert!(!verify_tcb_bytes_sha256(
+            tampered_crlf,
+            &pinned["scripts/eval.sh"]
+        ));
+
+        // Restore text file, then mutate \r\n -> \n in binary file: MUST fail (no CRLF folding on binary).
+        fs::write(&eval_path, lf_script).unwrap();
+        fs::write(&bin_path, bin_with_lf).unwrap();
+        let bin_tampered = verify_tcb_integrity(dir.path(), &pinned, &[], &[]);
+        assert!(!bin_tampered.intact);
+        assert!(bin_tampered
+            .violations
+            .iter()
+            .any(|v| v.contains("scripts/eval.bin") && v.contains("SHA-256 mismatch")));
+        assert!(!verify_tcb_bytes_sha256(
+            bin_with_lf,
+            &pinned["scripts/eval.bin"]
+        ));
+
+        // Legacy raw CRLF hash fallback accepts exact CRLF bytes and rejects tampered bytes.
+        let legacy_raw_crlf_hash = sha256_hex(crlf_script);
+        assert!(verify_tcb_bytes_sha256(crlf_script, &legacy_raw_crlf_hash));
+        assert!(!verify_tcb_bytes_sha256(
+            tampered_crlf,
+            &legacy_raw_crlf_hash
+        ));
     }
 
     #[test]
