@@ -193,12 +193,58 @@ fn versioned_bin_dirs(parent: &Path, name_prefix: &str) -> Vec<PathBuf> {
 pub fn augmented_tool_search_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let mut seen = HashSet::new();
-    let mut push_unique = |dir: PathBuf, require_exists: bool| {
-        if dir.as_os_str().is_empty() {
+    let mut push_unique = |dir: PathBuf, require_exists: bool, is_system_shared: bool| {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
             return;
         }
-        if require_exists && !dir.is_dir() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            if dir
+                .as_os_str()
+                .as_bytes()
+                .iter()
+                .any(|&b| b < 0x20 || b == 0x7f)
+            {
+                return;
+            }
+        }
+        if dir
+            .as_os_str()
+            .to_string_lossy()
+            .chars()
+            .any(char::is_control)
+        {
             return;
+        }
+        if require_exists {
+            let Ok(resolved) = dir.canonicalize() else {
+                return;
+            };
+            let Ok(meta) = std::fs::metadata(&resolved) else {
+                return;
+            };
+            if !meta.is_dir() {
+                return;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let uid = meta.uid();
+                let euid = unsafe { libc::geteuid() };
+                if uid != 0 && uid != euid {
+                    return;
+                }
+                let mode = meta.mode();
+                if mode & 0o002 != 0 {
+                    return;
+                }
+                if is_system_shared && mode & 0o022 != 0 {
+                    return;
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = is_system_shared;
         }
         if seen.insert(dir.clone()) {
             dirs.push(dir);
@@ -207,7 +253,7 @@ pub fn augmented_tool_search_dirs() -> Vec<PathBuf> {
 
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
-            push_unique(dir, false);
+            push_unique(dir, false, false);
         }
     }
 
@@ -229,7 +275,7 @@ pub fn augmented_tool_search_dirs() -> Vec<PathBuf> {
                 ".pnpm",
                 "go/bin",
             ] {
-                push_unique(home.join(rel), true);
+                push_unique(home.join(rel), true, false);
             }
         }
         for system_dir in [
@@ -237,14 +283,14 @@ pub fn augmented_tool_search_dirs() -> Vec<PathBuf> {
             "/usr/local/bin",
             "/home/linuxbrew/.linuxbrew/bin",
         ] {
-            push_unique(PathBuf::from(system_dir), true);
+            push_unique(PathBuf::from(system_dir), true, false);
         }
         for node_bin in versioned_bin_dirs(Path::new("/opt"), "node") {
-            push_unique(node_bin, true);
+            push_unique(node_bin, true, true);
         }
         if let Some(home) = host_home_dir() {
             for nvm_bin in versioned_bin_dirs(&home.join(".nvm/versions/node"), "") {
-                push_unique(nvm_bin, true);
+                push_unique(nvm_bin, true, false);
             }
         }
     }
@@ -313,24 +359,29 @@ fn exact_disk_path_casing(path: &Path) -> PathBuf {
 }
 
 pub(crate) fn binary_exists(bin: &str) -> bool {
+    const MAX_BINARY_CACHE_ENTRIES: usize = 64;
     static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    // Keying by PATH, HOME, and OPENSUI_STRICT_PATH prevents a host probe from
-    // poisoning tests that install temporary fake provider CLIs or toggle strict PATH.
+    // Keying by PATH, HOME/Windows home vars, and OPENSUI_STRICT_PATH prevents a host
+    // probe from poisoning tests that install temporary fake CLIs or toggle strict PATH.
     let key = format!(
-        "{bin}\0{}\0{}\0{}",
+        "{bin}\0{}\0{}\0{}\0{}\0{}\0{}",
         std::env::var("PATH").unwrap_or_default(),
         std::env::var("HOME").unwrap_or_default(),
         std::env::var("OPENSUI_STRICT_PATH").unwrap_or_default(),
+        std::env::var("USERPROFILE").unwrap_or_default(),
+        std::env::var("HOMEDRIVE").unwrap_or_default(),
+        std::env::var("HOMEPATH").unwrap_or_default(),
     );
     if let Some(hit) = cache.lock().expect("provider probe cache").get(&key) {
         return *hit;
     }
     let found = resolve_executable_on_path(bin).is_some();
-    cache
-        .lock()
-        .expect("provider probe cache")
-        .insert(key, found);
+    let mut guard = cache.lock().expect("provider probe cache");
+    if guard.len() >= MAX_BINARY_CACHE_ENTRIES {
+        guard.clear();
+    }
+    guard.insert(key, found);
     found
 }
 
@@ -648,7 +699,7 @@ fn is_non_secret_auth_metadata_key(key_lower: &str) -> bool {
     )
 }
 
-fn is_sensitive_auth_key(key_lower: &str) -> bool {
+pub(crate) fn is_sensitive_auth_key(key_lower: &str) -> bool {
     if is_non_secret_auth_metadata_key(key_lower) {
         return false;
     }
@@ -3478,9 +3529,14 @@ impl ProviderAdapter for LocalOpenAiAdapter {
         redaction: &RedactionRegistry,
     ) -> Result<ProviderModelProbeResult, ProviderError> {
         let caps = self.capabilities();
-        let endpoint = match validate_endpoint_destination(&self.base_url).await {
-            Ok(ep) => ep,
-            Err(err) => {
+        let endpoint = match tokio::time::timeout(
+            Duration::from_secs(3),
+            validate_endpoint_destination(&self.base_url),
+        )
+        .await
+        {
+            Ok(Ok(ep)) => ep,
+            Ok(Err(err)) => {
                 return Ok(ProviderModelProbeResult {
                     provider_id: "local".into(),
                     models: caps.models,
@@ -3490,6 +3546,18 @@ impl ProviderAdapter for LocalOpenAiAdapter {
                     binary_available: caps.binary_available,
                     installed: caps.installed,
                     warning: Some(redaction.redact_text(&err)),
+                });
+            }
+            Err(_) => {
+                return Ok(ProviderModelProbeResult {
+                    provider_id: "local".into(),
+                    models: caps.models,
+                    model_details: Vec::new(),
+                    source: "static".into(),
+                    cached_at: None,
+                    binary_available: caps.binary_available,
+                    installed: caps.installed,
+                    warning: Some("local endpoint validation timed out".into()),
                 });
             }
         };
@@ -3535,12 +3603,16 @@ impl ProviderAdapter for LocalOpenAiAdapter {
                                     if seen.insert(id.clone()) {
                                         details.push(ProviderModelInfo {
                                             id,
-                                            name: item
-                                                .get("name")
-                                                .and_then(|v| v.as_str())
-                                                .map(|s| redaction.redact_text(s.trim()))
-                                                .filter(|s| !s.is_empty()),
-                                            description: None,
+                                            name: crate::acp_protocol::sanitize_model_text(
+                                                item.get("name").and_then(|v| v.as_str()),
+                                                160,
+                                                redaction,
+                                            ),
+                                            description: crate::acp_protocol::sanitize_model_text(
+                                                item.get("description").and_then(|v| v.as_str()),
+                                                400,
+                                                redaction,
+                                            ),
                                         });
                                     }
                                 }

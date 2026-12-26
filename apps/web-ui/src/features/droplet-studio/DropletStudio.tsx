@@ -349,6 +349,7 @@ function StudioDialog() {
   const [executionRole, setExecutionRole] = useState<ExecutionRole>(editing?.execution_role ?? 'SPECIALIST');
   const [workspacePath, setWorkspacePath] = useState(editing?.workspace_path ?? prefill?.workspacePath ?? '');
   const [selectedProjectId, setSelectedProjectId] = useState(prefill?.projectId ?? '');
+  const [selectedDiscoveredPath, setSelectedDiscoveredPath] = useState('');
   const [browseOpen, setBrowseOpen] = useState(false);
   const [accessPolicy, setAccessPolicy] = useState<AccessPolicy>(editing?.access_policy ?? 'ASK_FIRST');
   const [delegationStrategy, setDelegationStrategy] = useState<DelegationStrategy>(
@@ -391,6 +392,10 @@ function StudioDialog() {
   const [probedByProvider, setProbedByProvider] = useState<Record<string, ProbeProviderModelsResponse>>({});
   const [probingProvider, setProbingProvider] = useState<string | null>(null);
   const probeGenerationRef = useRef(0);
+  const validateGenerationRef = useRef(0);
+  const activeValidationPathRef = useRef<string | null>(null);
+  const providersRef = useRef(state.providers);
+  providersRef.current = state.providers;
   const autoProbedRef = useRef<Set<string>>(new Set());
   const manualModelRef = useRef(Boolean(editing?.primary_model));
   const mountedRef = useRef(true);
@@ -401,6 +406,7 @@ function StudioDialog() {
       mountedRef.current = false;
       discoverGenerationRef.current += 1;
       probeGenerationRef.current += 1;
+      validateGenerationRef.current += 1;
     };
   }, []);
 
@@ -434,12 +440,13 @@ function StudioDialog() {
 
   const savedPaths = new Set(projects.projects.map((project) => normalizeRepoPath(project.repo_path)));
   const detectedRepos = discoveredRepos.filter((repo) => !savedPaths.has(normalizeRepoPath(repo.path)));
-  const matchingDetectedRepo = !selectedProjectId && workspacePath.trim()
-    ? detectedRepos.find((repo) => normalizeRepoPath(repo.path) === normalizeRepoPath(workspacePath))
+  const selectedDiscoveredRepo = selectedDiscoveredPath
+    ? detectedRepos.find((repo) => normalizeRepoPath(repo.path) === normalizeRepoPath(selectedDiscoveredPath))
     : undefined;
-  const quickFillValue = selectedProjectId || (matchingDetectedRepo ? `discovered:${matchingDetectedRepo.path}` : '');
+  const quickFillValue = selectedProjectId || (selectedDiscoveredRepo ? `discovered:${selectedDiscoveredRepo.path}` : '');
 
   const provider = chosenProvider ?? preferred?.provider_id ?? '';
+  const prevProviderRef = useRef(provider);
   const capability = state.providers.find((item) => item.provider_id === provider);
   const activeProbe = provider ? (probedByProvider[provider] ?? null) : null;
   const modelDetails = activeProbe && activeProbe.model_details.length > 0
@@ -472,10 +479,10 @@ function StudioDialog() {
     const generation = ++probeGenerationRef.current;
     setProbingProvider(targetProvider);
     try {
-      const cwd = isAbsoluteWorkspacePath(workspacePath) ? workspacePath.trim() : undefined;
+      // Omit cwd so the daemon runs model discovery inside an isolated ephemeral temp dir
+      // rather than failing with 400 while the user is still typing a workspace path.
       const result = await api.probeProviderModels(targetProvider, {
         refresh: options.refresh ?? false,
-        cwd,
         install_if_missing: options.installIfMissing ?? false,
       });
       if (!mountedRef.current || generation !== probeGenerationRef.current) return;
@@ -486,16 +493,17 @@ function StudioDialog() {
       }
     } catch (error) {
       if (!mountedRef.current || generation !== probeGenerationRef.current) return;
+      const latestCap = providersRef.current.find((item) => item.provider_id === targetProvider);
       setProbedByProvider((current) => ({
         ...current,
         [targetProvider]: {
           provider_id: targetProvider,
-          models: capability?.models ?? ['default'],
-          model_details: capability?.model_details ?? [],
+          models: latestCap?.models ?? ['default'],
+          model_details: latestCap?.model_details ?? [],
           source: 'static',
           cached_at: null,
-          binary_available: capability?.binary_available ?? false,
-          installed: capability?.installed ?? false,
+          binary_available: latestCap?.binary_available ?? false,
+          installed: latestCap?.installed ?? false,
           warning: errorMessage(error, 'Could not discover models from this provider.'),
         },
       }));
@@ -507,6 +515,11 @@ function StudioDialog() {
   };
 
   useEffect(() => {
+    if (prevProviderRef.current !== provider) {
+      prevProviderRef.current = provider;
+      probeGenerationRef.current += 1;
+      setProbingProvider(null);
+    }
     if (!live || !provider || provider === 'mock') return;
     const cap = state.providers.find((item) => item.provider_id === provider);
     if (!cap) return;
@@ -525,6 +538,10 @@ function StudioDialog() {
   const providerIsAcp = provider.startsWith('acp:') || provider === 'opencode';
 
   useEffect(() => {
+    if (workspacePath.trim() === activeValidationPathRef.current) return;
+    activeValidationPathRef.current = null;
+    validateGenerationRef.current += 1;
+    setValidatingPath(false);
     setValidation(null);
   }, [workspacePath]);
 
@@ -607,6 +624,8 @@ function StudioDialog() {
   };
 
   const useAcpProvider = (providerId: string) => {
+    probeGenerationRef.current += 1;
+    setProbingProvider(null);
     setChosenProvider(providerId);
     setChosenModel('default');
     setCustomModel(false);
@@ -617,7 +636,10 @@ function StudioDialog() {
 
   const validateWorkspacePath = async (overridePath?: string) => {
     const path = (overridePath ?? workspacePath).trim();
+    const generation = ++validateGenerationRef.current;
+    activeValidationPathRef.current = path;
     if (!isAbsoluteWorkspacePath(path) && !path.startsWith('~')) {
+      setValidatingPath(false);
       setValidation({ tone: 'bad', text: 'Use an absolute path before validating.' });
       return;
     }
@@ -625,6 +647,7 @@ function StudioDialog() {
     try {
       if (state.connectionMode !== 'live') {
         const result = await demoBrowseDir({ path, show_hidden: true });
+        if (!mountedRef.current || generation !== validateGenerationRef.current) return;
         setValidation({
           tone: 'good',
           text: result.is_git_repo
@@ -634,6 +657,7 @@ function StudioDialog() {
         return;
       }
       const result = await api.validateDir(path);
+      if (!mountedRef.current || generation !== validateGenerationRef.current) return;
       setValidation({
         tone: result.valid ? 'good' : 'bad',
         text: result.valid
@@ -643,9 +667,12 @@ function StudioDialog() {
           : result.message || 'Path is not a usable directory.',
       });
     } catch (error) {
+      if (!mountedRef.current || generation !== validateGenerationRef.current) return;
       setValidation({ tone: 'bad', text: errorMessage(error, 'Path validation failed.') });
     } finally {
-      setValidatingPath(false);
+      if (mountedRef.current && generation === validateGenerationRef.current) {
+        setValidatingPath(false);
+      }
     }
   };
 
@@ -893,13 +920,20 @@ function StudioDialog() {
                         value={quickFillValue}
                         onChange={(event) => {
                           const value = event.target.value;
+                          if (!value) {
+                            setSelectedProjectId('');
+                            setSelectedDiscoveredPath('');
+                            return;
+                          }
                           if (value.startsWith('discovered:')) {
                             const repoPath = value.slice('discovered:'.length);
                             setSelectedProjectId('');
+                            setSelectedDiscoveredPath(repoPath);
                             setWorkspacePath(repoPath);
                             void validateWorkspacePath(repoPath);
                             return;
                           }
+                          setSelectedDiscoveredPath('');
                           setSelectedProjectId(value);
                           const project = projects.projects.find((item) => item.id === value);
                           if (project) {
@@ -985,6 +1019,8 @@ function StudioDialog() {
                       <select
                         value={provider}
                         onChange={(event) => {
+                          probeGenerationRef.current += 1;
+                          setProbingProvider(null);
                           setChosenProvider(event.target.value);
                           setChosenModel(null);
                           setCustomModel(false);
@@ -1088,7 +1124,9 @@ function StudioDialog() {
                       {!probingActiveProvider && activeProbe?.warning && (
                         <div role="status" className="mt-1.5 flex flex-wrap items-center gap-2 rounded-lg bg-warn-soft px-2.5 py-2 text-xs text-warn">
                           <span className="min-w-0 flex-1">{activeProbe.warning}</span>
-                          {!activeProbe.installed && provider.startsWith('acp:') && (
+                          {!activeProbe.installed
+                            && provider.startsWith('acp:')
+                            && !/auto_install_on_use is disabled/i.test(activeProbe.warning) && (
                             <button
                               type="button"
                               onClick={() => void probeModels(provider, { refresh: true, installIfMissing: true })}
@@ -1220,6 +1258,8 @@ function StudioDialog() {
                         setProviderInstanceId(nextId);
                         const next = providerInstances.instances.find((item) => item.id === nextId);
                         if (next) {
+                          probeGenerationRef.current += 1;
+                          setProbingProvider(null);
                           setChosenProvider(next.provider_id);
                           if (next.default_model) setChosenModel(next.default_model);
                           if (next.default_reasoning_effort) setEffort(next.default_reasoning_effort);

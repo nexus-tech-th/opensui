@@ -2187,9 +2187,52 @@ struct ProbeProviderModelsBody {
     install_if_missing: bool,
 }
 
-fn resolve_probe_cwd(raw: Option<&str>) -> Result<PathBuf, (StatusCode, String)> {
+struct EphemeralProbeDir(PathBuf);
+
+impl EphemeralProbeDir {
+    fn create() -> Result<Self, (StatusCode, String)> {
+        let base = std::env::temp_dir();
+        for _ in 0..8 {
+            let path = base.join(format!("opensui-probe-{}", uuid::Uuid::new_v4().simple()));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("failed to create ephemeral probe directory: {err}"),
+                    ));
+                }
+            }
+        }
+        Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "failed to allocate unique ephemeral probe directory".to_string(),
+        ))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for EphemeralProbeDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn resolve_probe_cwd(
+    raw: Option<&str>,
+) -> Result<(PathBuf, Option<EphemeralProbeDir>), (StatusCode, String)> {
     let trimmed = raw.map(str::trim).filter(|value| !value.is_empty());
-    let candidate = match trimmed {
+    match trimmed {
         Some(value) => {
             if value.contains('\0') {
                 return Err((
@@ -2213,32 +2256,62 @@ fn resolve_probe_cwd(raw: Option<&str>) -> Result<PathBuf, (StatusCode, String)>
                     "cwd must not contain '..' path segments".to_string(),
                 ));
             }
-            path.to_path_buf()
-        }
-        None => std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute() && path.is_dir())
-            .or_else(|| std::env::current_dir().ok())
-            .ok_or_else(|| {
+            let sym_meta = std::fs::symlink_metadata(path).map_err(|err| {
                 (
                     StatusCode::BAD_REQUEST,
-                    "could not determine default working directory for model probe".to_string(),
+                    format!("invalid cwd directory: {err}"),
                 )
-            })?,
-    };
-    let canonical = candidate.canonicalize().map_err(|err| {
-        (
-            StatusCode::BAD_REQUEST,
-            format!("invalid cwd directory: {err}"),
-        )
-    })?;
-    if !canonical.is_dir() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "cwd must point to an existing directory".to_string(),
-        ));
+            })?;
+            if sym_meta.file_type().is_symlink() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "cwd must not be a symlink".to_string(),
+                ));
+            }
+            if !sym_meta.is_dir() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "cwd must point to an existing directory".to_string(),
+                ));
+            }
+            let canonical = path.canonicalize().map_err(|err| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid cwd directory: {err}"),
+                )
+            })?;
+            if !canonical.is_dir() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "cwd must point to an existing directory".to_string(),
+                ));
+            }
+            Ok((canonical, None))
+        }
+        None => {
+            let ephemeral = EphemeralProbeDir::create()?;
+            let path = ephemeral
+                .path()
+                .canonicalize()
+                .unwrap_or_else(|_| ephemeral.path().to_path_buf());
+            Ok((path, Some(ephemeral)))
+        }
     }
-    Ok(canonical)
+}
+
+fn sanitize_probe_model_id(
+    raw: &str,
+    redaction: &opensui_vault::RedactionRegistry,
+) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 128 || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    if redaction.redact_text(trimmed) != trimmed {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 async fn probe_provider_models(
@@ -2250,7 +2323,7 @@ async fn probe_provider_models(
         .map_err(|err| (StatusCode::BAD_REQUEST, err.body_text()))?
         .map(|Json(b)| b)
         .unwrap_or_default();
-    let cwd = resolve_probe_cwd(body.cwd.as_deref())?;
+    let (cwd, _ephemeral_dir) = resolve_probe_cwd(body.cwd.as_deref())?;
     let redaction = state.engine.redaction();
     let adapter = state.engine.providers().get(&provider_id).map_err(|err| {
         (
@@ -2265,11 +2338,38 @@ async fn probe_provider_models(
     if let Some(warning) = result.warning.take() {
         result.warning = Some(redaction.redact_text(&warning));
     }
-    for detail in &mut result.model_details {
-        detail.id = redaction.redact_text(&detail.id);
-        detail.name = detail.name.take().map(|s| redaction.redact_text(&s));
-        detail.description = detail.description.take().map(|s| redaction.redact_text(&s));
-    }
+    let mut seen_models = std::collections::HashSet::new();
+    result.models = result
+        .models
+        .into_iter()
+        .filter_map(|id| {
+            let safe = sanitize_probe_model_id(&id, redaction)?;
+            seen_models.insert(safe.clone()).then_some(safe)
+        })
+        .collect();
+    let mut seen_details = std::collections::HashSet::new();
+    result.model_details = result
+        .model_details
+        .into_iter()
+        .filter_map(|mut detail| {
+            let safe_id = sanitize_probe_model_id(&detail.id, redaction)?;
+            if !seen_details.insert(safe_id.clone()) {
+                return None;
+            }
+            detail.id = safe_id;
+            detail.name = detail
+                .name
+                .take()
+                .map(|s| redaction.redact_text(&s))
+                .filter(|s| !s.trim().is_empty());
+            detail.description = detail
+                .description
+                .take()
+                .map(|s| redaction.redact_text(&s))
+                .filter(|s| !s.trim().is_empty());
+            Some(detail)
+        })
+        .collect();
     Ok(Json(result))
 }
 

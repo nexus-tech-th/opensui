@@ -364,61 +364,71 @@ export function FolderPicker({
         </form>
       )}
 
-      <div ref={listRef} role="listbox" aria-label="Folders" aria-busy={loading} className={cx('chat-scroll grid min-h-36 content-start gap-1 overflow-y-auto rounded-xl border border-line bg-surface p-1.5', compact ? 'max-h-64' : 'max-h-[38dvh] md:max-h-80')}>
-        {loading && Array.from({ length: 5 }, (_, index) => <div key={index} className="h-11 animate-pulse rounded-lg bg-sunken" />)}
-        {!loading && error && (
-          <div role="alert" className="grid justify-items-center gap-1 px-4 py-7 text-center">
-            <p className="text-sm font-medium text-bad">{error}</p>
-            {pathHint && <p className="max-w-md text-xs text-ink-2">{pathHint}</p>}
-            <button type="button" onClick={() => void browse(current?.path ?? initialPath ?? undefined)} className="outline-button mt-1 h-9 px-3 text-xs max-md:min-h-11">Try again</button>
-          </div>
-        )}
-        {!loading && !error && entries.length === 0 && <p className="px-4 py-7 text-center text-sm text-ink-2">This folder has no visible sub-folders. You can use it as it is.</p>}
-        {!loading && !error && entries.map((entry, index) => {
-          const selected = selectedPath === entry.path;
-          return (
-            <div key={entry.path} className="flex items-stretch gap-1">
-              <button
-                type="button"
-                role="option"
-                aria-selected={selected}
-                data-folder-index={index}
-                onClick={() => { setSelectedPath(entry.path); setFocusIndex(index); }}
-                onDoubleClick={() => openEntry(entry)}
-                onKeyDown={(event) => {
-                  if (event.key === 'Enter' || event.key === 'ArrowRight') {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    openEntry(entry);
-                  }
-                }}
-                className={cx('flex min-h-11 min-w-0 flex-1 items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-accent', selected ? 'bg-accent-soft ring-1 ring-accent-line ring-inset' : 'hover:bg-hover')}
-              >
-                <Folder className={cx('size-4 shrink-0', selected ? 'text-accent' : 'text-ink-3')} />
-                <span className="min-w-0 flex-1">
-                  <span className="flex min-w-0 items-center gap-1.5">
-                    <span className="truncate text-[13px] font-medium text-ink">{entry.name}</span>
-                    {entry.hidden && <span className="rounded-full bg-sunken px-1.5 py-0.5 text-[9.5px] text-ink-3">hidden</span>}
-                    {entry.is_symlink && <span title="Symbolic link"><Link2 className="size-3.5 text-ink-3" /></span>}
+      <div className={cx('chat-scroll min-h-36 overflow-y-auto rounded-xl border border-line bg-surface p-1.5', compact ? 'max-h-64' : 'max-h-[38dvh] md:max-h-80')}>
+        <div className={cx(!loading && !error && entries.length > 0 ? 'grid grid-cols-[minmax(0,1fr)_auto] gap-1' : 'grid content-start gap-1')}>
+          <div ref={listRef} role="listbox" aria-label="Folders" aria-busy={loading} className="grid min-w-0 content-start gap-1">
+            {loading && Array.from({ length: 5 }, (_, index) => <div key={index} className="h-[3.25rem] animate-pulse rounded-lg bg-sunken" />)}
+            {!loading && error && (
+              <div role="alert" className="grid justify-items-center gap-1 px-4 py-7 text-center">
+                <p className="text-sm font-medium text-bad">{error}</p>
+                {pathHint && <p className="max-w-md text-xs text-ink-2">{pathHint}</p>}
+                <button type="button" onClick={() => void browse(current?.path ?? initialPath ?? undefined)} className="outline-button mt-1 h-9 px-3 text-xs max-md:min-h-11">Try again</button>
+              </div>
+            )}
+            {!loading && !error && entries.length === 0 && <p className="px-4 py-7 text-center text-sm text-ink-2">This folder has no visible sub-folders. You can use it as it is.</p>}
+            {!loading && !error && entries.map((entry, index) => {
+              const selected = selectedPath === entry.path;
+              return (
+                <button
+                  key={entry.path}
+                  type="button"
+                  role="option"
+                  aria-selected={selected}
+                  data-folder-index={index}
+                  onClick={() => { setSelectedPath(entry.path); setFocusIndex(index); }}
+                  onDoubleClick={() => openEntry(entry)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' || event.key === 'ArrowRight') {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      openEntry(entry);
+                    }
+                  }}
+                  className={cx('flex h-[3.25rem] min-w-0 items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-accent', selected ? 'bg-accent-soft ring-1 ring-accent-line ring-inset' : 'hover:bg-hover')}
+                >
+                  <Folder className={cx('size-4 shrink-0', selected ? 'text-accent' : 'text-ink-3')} />
+                  <span className="min-w-0 flex-1">
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <span className="truncate text-[13px] font-medium text-ink">{entry.name}</span>
+                      {entry.hidden && <span className="rounded-full bg-sunken px-1.5 py-0.5 text-[9.5px] text-ink-3">hidden</span>}
+                      {entry.is_symlink && <span title="Symbolic link"><Link2 className="size-3.5 text-ink-3" /></span>}
+                    </span>
+                    {entry.is_git_repo ? (
+                      <span className="mt-0.5 flex items-center gap-1 truncate text-[11px] text-ink-3"><GitBranch className="size-3 shrink-0" /> Git repo · {entry.git_branch ?? 'detached'}</span>
+                    ) : <span className="mt-0.5 block truncate text-[11px] text-ink-3">Folder</span>}
                   </span>
-                  {entry.is_git_repo ? (
-                    <span className="mt-0.5 flex items-center gap-1 text-[11px] text-ink-3"><GitBranch className="size-3" /> Git repo · {entry.git_branch ?? 'detached'}</span>
-                  ) : <span className="mt-0.5 block text-[11px] text-ink-3">Folder</span>}
-                </span>
-                {selected && <CornerLeftUp className="size-3.5 shrink-0 rotate-45 text-accent" />}
-              </button>
-              <button
-                type="button"
-                onClick={() => openEntry(entry)}
-                aria-label={`Open ${entry.name}`}
-                title={`Open ${entry.name}`}
-                className="ghost-button grid min-h-11 w-11 shrink-0 place-items-center rounded-lg text-ink-2 hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
-              >
-                <ChevronRight className="size-4" />
-              </button>
+                  {selected && <CornerLeftUp className="size-3.5 shrink-0 rotate-45 text-accent" />}
+                </button>
+              );
+            })}
+          </div>
+          {!loading && !error && entries.length > 0 && (
+            <div role="group" aria-label="Open subfolder actions" className="grid content-start gap-1">
+              {entries.map((entry) => (
+                <button
+                  key={entry.path}
+                  type="button"
+                  onClick={() => openEntry(entry)}
+                  aria-label={`Open ${entry.name}`}
+                  title={`Open ${entry.name}`}
+                  className="ghost-button grid h-[3.25rem] w-11 shrink-0 place-items-center rounded-lg text-ink-2 hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
+                >
+                  <ChevronRight className="size-4" />
+                </button>
+              ))}
             </div>
-          );
-        })}
+          )}
+        </div>
       </div>
 
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">

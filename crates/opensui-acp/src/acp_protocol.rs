@@ -101,7 +101,7 @@ pub(crate) fn sanitize_model_id(raw: &str, redaction: &RedactionRegistry) -> Opt
     Some(trimmed.to_string())
 }
 
-fn sanitize_model_text(
+pub(crate) fn sanitize_model_text(
     raw: Option<&str>,
     max_chars: usize,
     redaction: &RedactionRegistry,
@@ -319,14 +319,8 @@ impl AcpProtocolClient {
         let scoped_redaction = redaction.fork_ephemeral();
         let command = command.clone();
         for (key, value) in &command.env {
-            let upper = key.to_ascii_uppercase();
-            if (upper.contains("TOKEN")
-                || upper.contains("SECRET")
-                || upper.contains("KEY")
-                || upper.contains("PASSWORD")
-                || upper.contains("AUTH")
-                || upper.contains("CREDENTIAL"))
-                && value.len() >= 8
+            if crate::providers::is_sensitive_auth_key(&key.to_ascii_lowercase())
+                && opensui_vault::has_minimum_secret_entropy(value)
             {
                 scoped_redaction.register_secret(value);
             }
@@ -345,13 +339,15 @@ impl AcpProtocolClient {
         let child = spawned.child;
         #[cfg(windows)]
         let windows_job = spawned.windows_job;
-        let handler = Arc::new(ClientRequestHandler::new(
+        let mut handler = ClientRequestHandler::new(
             workspace.clone(),
             AccessPolicy::WorkspaceOnly,
             SandboxTier::Tier0LocalTrusted,
             None,
             scoped_redaction.clone(),
-        ));
+        );
+        handler.allow_fs_read = false;
+        let handler = Arc::new(handler);
         let mut connection = AcpConnection::spawn(
             child,
             #[cfg(windows)]
@@ -719,44 +715,83 @@ impl AcpProtocolClient {
         };
 
         let requested_model = req.model.trim();
+        let mut model_selection: Option<Value> = None;
         if !requested_model.is_empty() && requested_model != "default" {
             let select_timeout = setup_timeout.min(Duration::from_secs(5));
-            let select_result =
+            let (select_method, select_result) =
                 if let Some(config_id) = discovered_catalog.model_config_option_id.as_deref() {
-                    rpc_with_events(
-                        connection,
+                    (
                         "session/set_config_option",
-                        json!({
-                            "sessionId": session_id,
-                            "configId": config_id,
-                            "value": requested_model,
-                        }),
-                        &mut events,
-                        select_timeout,
-                        None,
+                        rpc_with_events(
+                            connection,
+                            "session/set_config_option",
+                            json!({
+                                "sessionId": session_id,
+                                "configId": config_id,
+                                "value": requested_model,
+                            }),
+                            &mut events,
+                            select_timeout,
+                            None,
+                        )
+                        .await,
                     )
-                    .await
                 } else {
-                    rpc_with_events(
-                        connection,
+                    (
                         "session/set_model",
-                        json!({
-                            "sessionId": session_id,
-                            "modelId": requested_model,
-                        }),
-                        &mut events,
-                        select_timeout,
-                        None,
+                        rpc_with_events(
+                            connection,
+                            "session/set_model",
+                            json!({
+                                "sessionId": session_id,
+                                "modelId": requested_model,
+                            }),
+                            &mut events,
+                            select_timeout,
+                            None,
+                        )
+                        .await,
                     )
-                    .await
                 };
-            if let Err(err) = select_result {
-                tracing::debug!(
-                    provider,
-                    model = %requested_model,
-                    error = %redaction.redact_text(&err.to_string()),
-                    "ACP agent did not accept requested model selection; continuing turn"
-                );
+            match select_result {
+                Ok(_) => {
+                    model_selection = Some(json!({
+                        "status": "applied",
+                        "method": select_method,
+                    }));
+                }
+                Err(RpcFailure::Remote { code: -32601, .. }) => {
+                    tracing::debug!(
+                        provider,
+                        model = %redaction.redact_text(requested_model),
+                        method = select_method,
+                        "ACP agent does not implement model selection method; continuing turn"
+                    );
+                }
+                Err(RpcFailure::Transport(msg)) => {
+                    return Err(provider_error(
+                        provider,
+                        format!(
+                            "ACP {select_method} transport failed: {}",
+                            redaction.redact_text(&msg)
+                        ),
+                    ));
+                }
+                Err(err) => {
+                    let safe_err = redaction.redact_text(&err.to_string());
+                    tracing::debug!(
+                        provider,
+                        model = %redaction.redact_text(requested_model),
+                        method = select_method,
+                        error = %safe_err,
+                        "ACP agent rejected requested model selection; continuing turn"
+                    );
+                    model_selection = Some(json!({
+                        "status": "rejected",
+                        "method": select_method,
+                        "error": safe_err,
+                    }));
+                }
             }
         }
 
@@ -832,6 +867,9 @@ impl AcpProtocolClient {
         metadata_map.insert("usageUpdate".into(), events.latest_usage);
         metadata_map.insert("permissionDecisions".into(), json!(permission_decisions));
         metadata_map.insert("stderrTail".into(), json!(stderr_tail));
+        if let Some(selection) = model_selection {
+            metadata_map.insert("model_selection".into(), selection);
+        }
         if !discovered_catalog.models.is_empty() {
             metadata_map.insert("discovered_models".into(), json!(discovered_catalog.models));
         }
@@ -938,12 +976,13 @@ async fn rpc_with_events(
     timeout: Duration,
     cancel_session_id: Option<&str>,
 ) -> Result<Value, RpcFailure> {
-    let receiver = connection.start_request(method, params).await?;
+    let (request_key, receiver) = connection.start_request(method, params).await?;
     tokio::pin!(receiver);
     let deadline = Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
+            connection.remove_pending(&request_key);
             return Err(RpcFailure::Timeout {
                 cancel_confirmed: None,
             });
@@ -1000,6 +1039,7 @@ async fn rpc_with_events(
                         }
                     }
                 }
+                connection.remove_pending(&request_key);
                 return Err(RpcFailure::Timeout { cancel_confirmed });
             }
         }
@@ -1264,7 +1304,7 @@ impl AcpConnection {
         &self,
         method: &str,
         params: Value,
-    ) -> Result<oneshot::Receiver<Result<Value, RpcFailure>>, RpcFailure> {
+    ) -> Result<(String, oneshot::Receiver<Result<Value, RpcFailure>>), RpcFailure> {
         let id = self.next_id.fetch_add(1, AtomicOrdering::SeqCst);
         let key = id.to_string();
         let (tx, rx) = oneshot::channel();
@@ -1279,7 +1319,11 @@ impl AcpConnection {
                 "agent stdin is closed before request could be sent".into(),
             ));
         }
-        Ok(rx)
+        Ok((key, rx))
+    }
+
+    fn remove_pending(&self, key: &str) {
+        self.pending.lock().expect("ACP pending lock").remove(key);
     }
 
     async fn notify(&self, method: &str, params: Value) -> Result<(), RpcFailure> {
@@ -1343,6 +1387,20 @@ impl AcpConnection {
             let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
         }
         remove_named_container(self.container_cleanup.clone()).await;
+        self.stdout_task.abort();
+        self.stderr_task.abort();
+    }
+}
+
+impl Drop for AcpConnection {
+    fn drop(&mut self) {
+        terminate_child_process_tree(
+            &self.child,
+            #[cfg(windows)]
+            &self.windows_job,
+        );
+        let _ = self.child.start_kill();
+        self.writer_task.abort();
         self.stdout_task.abort();
         self.stderr_task.abort();
     }
@@ -2908,6 +2966,7 @@ struct ClientRequestHandler {
     container_image: Option<String>,
     redaction: RedactionRegistry,
     workspace_fd: Result<WorkspacePin, String>,
+    allow_fs_read: bool,
     terminals: TerminalManager,
     permission_log: Mutex<Vec<Value>>,
 }
@@ -2936,6 +2995,7 @@ impl ClientRequestHandler {
             sandbox_tier,
             container_image,
             workspace_fd,
+            allow_fs_read: true,
             redaction,
             terminals: TerminalManager::new(),
             permission_log: Mutex::new(Vec::new()),
@@ -2990,7 +3050,16 @@ impl ClientRequestHandler {
         let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
         let result = match method.as_str() {
             "session/request_permission" => self.handle_permission_request(&params).await,
-            "fs/read_text_file" => self.handle_read_text_file(&params).await,
+            "fs/read_text_file" => {
+                if self.allow_fs_read {
+                    self.handle_read_text_file(&params).await
+                } else {
+                    Err((
+                        -32601,
+                        "fs/read_text_file is disabled during model probe".into(),
+                    ))
+                }
+            }
             "fs/write_text_file" => self.handle_write_text_file(&params).await,
             "terminal/create" => self.terminals.create(self, &params).await,
             "terminal/output" => self.terminals.output(&params),

@@ -30,6 +30,8 @@ describe('FolderPicker mobile-first navigation', () => {
     await harness.ready('live');
 
     const openBtn = await screen.findByRole('button', { name: 'Open service-api' });
+    const listbox = screen.getByRole('listbox', { name: 'Folders' });
+    expect(listbox.contains(openBtn)).toBe(false);
     fireEvent.click(openBtn);
 
     await waitFor(() => expect(screen.getByRole('button', { name: 'Use “service-api”' })).toBeTruthy());

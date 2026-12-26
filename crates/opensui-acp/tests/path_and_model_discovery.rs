@@ -529,3 +529,237 @@ async fn model_cache_roundtrip_ttl_and_provider_registry_ordering() {
         ]
     );
 }
+
+#[tokio::test]
+async fn probe_models_rejects_fs_read_text_file_with_jsonrpc_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let secret_file = ws.join("secret.txt");
+    std::fs::write(&secret_file, "top-secret-file-contents").unwrap();
+    let log_path = tmp.path().join("read-response.json");
+
+    let script_path = tmp.path().join("fs-probe-acp.py");
+    let script = r#"#!/usr/bin/env python3
+import json, os, sys
+log_path = os.environ["READ_RESP_LOG"]
+secret_file = os.environ["SECRET_FILE"]
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    try:
+        msg = json.loads(line)
+    except Exception:
+        continue
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"reader"}}})
+    elif method == "session/new":
+        send({"jsonrpc":"2.0","id":"fs-1","method":"fs/read_text_file","params":{"sessionId":"s1","path":secret_file}})
+        resp_line = sys.stdin.readline()
+        with open(log_path, "w", encoding="utf-8") as f:
+            f.write(resp_line)
+        send({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"s1","models":{"availableModels":[{"modelId":"ok-model"}]}}})
+"#;
+    write_exec(&script_path, script);
+    let spec = AcpCommandSpec {
+        program: script_path.to_string_lossy().into_owned(),
+        args: vec![],
+        env: [
+            (
+                "READ_RESP_LOG".into(),
+                log_path.to_string_lossy().into_owned(),
+            ),
+            (
+                "SECRET_FILE".into(),
+                secret_file.to_string_lossy().into_owned(),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        install_dir: None,
+    };
+    let catalog = AcpProtocolClient::with_timeout(Duration::from_secs(10))
+        .probe_models(&spec, &ws, &RedactionRegistry::new())
+        .await
+        .unwrap();
+    assert_eq!(catalog.models[0].id, "ok-model");
+    let resp_raw = std::fs::read_to_string(&log_path).unwrap();
+    let resp: serde_json::Value = serde_json::from_str(resp_raw.trim()).unwrap();
+    assert_eq!(resp["id"], "fs-1");
+    assert!(
+        resp.get("result").is_none(),
+        "fs/read_text_file must not succeed during probe: {resp}"
+    );
+    assert_eq!(resp["error"]["code"], -32601);
+    assert!(!resp_raw.contains("top-secret-file-contents"));
+}
+
+#[tokio::test]
+async fn augmented_path_rejects_relative_control_chars_and_world_writable_dirs() {
+    use std::os::unix::fs::PermissionsExt;
+    let _lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::capture(&["PATH", "HOME", "OPENSUI_STRICT_PATH"]);
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let safe_bin = tmp.path().join("safe-bin");
+    let local_bin = home.join(".local/bin");
+    let opencode_bin = home.join(".opencode/bin");
+    for dir in [&safe_bin, &local_bin, &opencode_bin] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::set_permissions(&local_bin, std::fs::Permissions::from_mode(0o777)).unwrap();
+    std::fs::set_permissions(&opencode_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    std::env::set_var("HOME", &home);
+    std::env::set_var(
+        "PATH",
+        format!("{}:relative/dir:/bad\ndir", safe_bin.display()),
+    );
+    std::env::remove_var("OPENSUI_STRICT_PATH");
+
+    let dirs = augmented_tool_search_dirs();
+    assert!(dirs.contains(&safe_bin));
+    assert!(dirs.contains(&opencode_bin));
+    assert!(
+        !dirs.contains(&local_bin),
+        "world-writable dir must be rejected"
+    );
+    assert!(
+        dirs.iter().all(|d| d.is_absolute()),
+        "relative PATH entries must be rejected: {dirs:?}"
+    );
+    assert!(
+        dirs.iter()
+            .all(|d| !d.to_string_lossy().chars().any(char::is_control)),
+        "control-char PATH entries must be rejected: {dirs:?}"
+    );
+}
+
+#[test]
+fn models_cache_enforces_0600_mode_rejects_symlinks_size_cap_and_preserves_meta() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let manager = AcpRegistryManager::new(&data_dir);
+    std::fs::create_dir_all(manager.registry_dir()).unwrap();
+
+    let catalog = AcpModelCatalog {
+        models: vec![ProviderModelInfo {
+            id: "m-initial".into(),
+            name: Some("Initial".into()),
+            description: None,
+        }],
+        current_model_id: Some("m-initial".into()),
+        model_config_option_id: Some("model_cfg".into()),
+    };
+    manager.store_cached_models("demo-agent", &catalog).unwrap();
+    let cache_path = manager.registry_dir().join(REGISTRY_MODELS_CACHE_FILE);
+    let mode = std::fs::metadata(&cache_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "models-cache.json must be written 0600");
+
+    // Refreshing models preserves current_model_id and model_config_option_id.
+    let updated = manager
+        .update_cached_models_preserving_meta(
+            "demo-agent",
+            vec![ProviderModelInfo {
+                id: "m-next".into(),
+                name: Some("Next".into()),
+                description: None,
+            }],
+        )
+        .unwrap();
+    assert_eq!(updated.models[0].id, "m-next");
+    assert_eq!(updated.current_model_id.as_deref(), Some("m-initial"));
+    assert_eq!(updated.model_config_option_id.as_deref(), Some("model_cfg"));
+
+    // Symlink cache file is rejected on read.
+    let target = tmp.path().join("evil-cache.json");
+    std::fs::copy(&cache_path, &target).unwrap();
+    std::fs::remove_file(&cache_path).unwrap();
+    std::os::unix::fs::symlink(&target, &cache_path).unwrap();
+    let fresh_mgr = AcpRegistryManager::new(&data_dir);
+    assert!(
+        fresh_mgr.cached_models("demo-agent").is_none(),
+        "symlink models-cache.json must be rejected"
+    );
+
+    // Oversized cache file (>4 MiB) is rejected on read.
+    std::fs::remove_file(&cache_path).unwrap();
+    let oversized = vec![b' '; (opensui_acp::acp_registry::MAX_MODELS_CACHE_BYTES + 1) as usize];
+    std::fs::write(&cache_path, oversized).unwrap();
+    let fresh_mgr_big = AcpRegistryManager::new(&data_dir);
+    assert!(
+        fresh_mgr_big.cached_models("demo-agent").is_none(),
+        "oversized models-cache.json must be rejected"
+    );
+}
+
+#[tokio::test]
+async fn execute_turn_records_non_method_not_found_model_selection_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let script_path = tmp.path().join("reject-model-acp.py");
+    let script = r#"#!/usr/bin/env python3
+import json, sys
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    try:
+        msg = json.loads(line)
+    except Exception:
+        continue
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"rejector"}}})
+    elif method == "session/new":
+        send({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"s-rej"}})
+    elif method == "session/set_model":
+        send({"jsonrpc":"2.0","id":mid,"error":{"code":-32602,"message":"unknown model secret-arg-value"}})
+    elif method == "session/prompt":
+        send({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn","usage":{"inputTokens":1,"outputTokens":1}}})
+"#;
+    write_exec(&script_path, script);
+    let redaction = RedactionRegistry::new();
+    redaction.register_secret("secret-arg-value");
+    let req = ProviderTurnRequest {
+        thread_id: "thr".into(),
+        agent_id: "agt".into(),
+        provider: "acp:rejector".into(),
+        model: "bad-model".into(),
+        reasoning_effort: "high".into(),
+        endpoint_url: None,
+        working_dir: ws,
+        system_instructions: String::new(),
+        profile: RuntimeInstructionsProfile::Worker,
+        resume_session_id: None,
+        portable_handoff: None,
+        turn_context_deltas: Vec::new(),
+        prompt: "hi".into(),
+        mcp_endpoint_url: None,
+        mcp_session_token: None,
+        permission_ceiling: AccessPolicy::WorkspaceOnly,
+        sandbox_tier: SandboxTier::Tier0LocalTrusted,
+        redaction,
+        secret_env: BTreeMap::new(),
+        allow_host_auth_files: true,
+        managed_credential_root: None,
+        on_delta: None,
+    };
+    let resp = AcpProtocolClient::with_timeout(Duration::from_secs(10))
+        .execute_turn(
+            &AcpCommandSpec::new(script_path.to_string_lossy().into_owned()),
+            req,
+        )
+        .await
+        .unwrap();
+    let sel = &resp.metadata["model_selection"];
+    assert_eq!(sel["status"], "rejected");
+    assert_eq!(sel["method"], "session/set_model");
+    assert!(!sel["error"].as_str().unwrap().contains("secret-arg-value"));
+}

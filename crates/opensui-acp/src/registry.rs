@@ -7,7 +7,7 @@ use chrono::Utc;
 use opensui_protocol::ModelTarget;
 use opensui_vault::RedactionRegistry;
 
-use crate::acp_protocol::{AcpModelCatalog, AcpProtocolClient};
+use crate::acp_protocol::{sanitize_model_id, AcpProtocolClient};
 use crate::acp_registry::{host_target_key, AcpRegistryAgent, AcpRegistryManager};
 
 use crate::adapter::{
@@ -165,8 +165,19 @@ impl ProviderAdapter for AcpRegistryAdapter {
         redaction: &RedactionRegistry,
     ) -> Result<ProviderModelProbeResult, ProviderError> {
         let now = Utc::now();
-        let cached = self.manager.cached_models(&self.agent_id);
-        let existing_launch = self.manager.installed_launch(&self.agent_id);
+        let manager = self.manager.clone();
+        let agent_id = self.agent_id.clone();
+        let (cached, existing_launch) = tokio::task::spawn_blocking(move || {
+            (
+                manager.cached_models(&agent_id),
+                manager.installed_launch(&agent_id),
+            )
+        })
+        .await
+        .map_err(|err| ProviderError::ExecutionFailed {
+            provider: self.provider_id.into(),
+            message: format!("ACP registry lookup task failed: {err}"),
+        })?;
         let installed = existing_launch.is_ok();
         let binary_available = self.distribution_available || installed;
 
@@ -215,7 +226,16 @@ impl ProviderAdapter for AcpRegistryAdapter {
 
         let launch = match existing_launch {
             Ok(existing) => {
-                if let Err(reason) = crate::acp_registry::verify_launch_integrity(&existing) {
+                let verify_copy = existing.clone();
+                let verified = tokio::task::spawn_blocking(move || {
+                    crate::acp_registry::verify_launch_integrity(&verify_copy)
+                })
+                .await
+                .map_err(|err| ProviderError::ExecutionFailed {
+                    provider: self.provider_id.into(),
+                    message: format!("ACP integrity check task failed: {err}"),
+                })?;
+                if let Err(reason) = verified {
                     return Ok(fallback(
                         true,
                         format!(
@@ -254,8 +274,16 @@ impl ProviderAdapter for AcpRegistryAdapter {
                             ));
                         }
                     };
-                if let Err(reason) = crate::acp_registry::verify_launch_integrity(&installed_launch)
-                {
+                let verify_copy = installed_launch.clone();
+                let verified = tokio::task::spawn_blocking(move || {
+                    crate::acp_registry::verify_launch_integrity(&verify_copy)
+                })
+                .await
+                .map_err(|err| ProviderError::ExecutionFailed {
+                    provider: self.provider_id.into(),
+                    message: format!("ACP integrity check task failed: {err}"),
+                })?;
+                if let Err(reason) = verified {
                     return Ok(fallback(
                         false,
                         format!(
@@ -279,13 +307,28 @@ impl ProviderAdapter for AcpRegistryAdapter {
             .await
         {
             Ok(catalog) if !catalog.models.is_empty() => {
-                let cached_at = match self.manager.store_cached_models(&self.agent_id, &catalog) {
-                    Ok(entry) => Some(entry.cached_at),
-                    Err(err) => {
+                let manager = self.manager.clone();
+                let agent_id = self.agent_id.clone();
+                let catalog_to_store = catalog.clone();
+                let cached_at = match tokio::task::spawn_blocking(move || {
+                    manager.store_cached_models(&agent_id, &catalog_to_store)
+                })
+                .await
+                {
+                    Ok(Ok(entry)) => Some(entry.cached_at),
+                    Ok(Err(err)) => {
                         tracing::debug!(
                             agent_id = %self.agent_id,
                             error = %err,
                             "failed to persist ACP model cache"
+                        );
+                        Some(Utc::now())
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            agent_id = %self.agent_id,
+                            error = %err,
+                            "ACP model cache task failed"
                         );
                         Some(Utc::now())
                     }
@@ -320,15 +363,31 @@ impl ProviderAdapter for AcpRegistryAdapter {
         // uses an existing verified install as-is and never silently upgrades behind
         // the operator's back. Only missing agents trigger first-time installation;
         // corrupted installs fail closed.
-        let launch = match self.manager.installed_launch(&self.agent_id) {
+        let manager = self.manager.clone();
+        let agent_id = self.agent_id.clone();
+        let existing_launch =
+            tokio::task::spawn_blocking(move || manager.installed_launch(&agent_id))
+                .await
+                .map_err(|err| ProviderError::ExecutionFailed {
+                    provider: self.provider_id.into(),
+                    message: format!("ACP registry lookup task failed: {err}"),
+                })?;
+        let launch = match existing_launch {
             Ok(existing) => {
-                crate::acp_registry::verify_launch_integrity(&existing).map_err(|reason| {
-                    ProviderError::ExecutionFailed {
-                        provider: self.provider_id.into(),
-                        message: format!(
-                            "ACP registry binary failed integrity validation and will not execute: {reason}"
-                        ),
-                    }
+                let verify_copy = existing.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::acp_registry::verify_launch_integrity(&verify_copy)
+                })
+                .await
+                .map_err(|err| ProviderError::ExecutionFailed {
+                    provider: self.provider_id.into(),
+                    message: format!("ACP integrity check task failed: {err}"),
+                })?
+                .map_err(|reason| ProviderError::ExecutionFailed {
+                    provider: self.provider_id.into(),
+                    message: format!(
+                        "ACP registry binary failed integrity validation and will not execute: {reason}"
+                    ),
                 })?;
                 existing
             }
@@ -352,13 +411,20 @@ impl ProviderAdapter for AcpRegistryAdapter {
                             "failed to install ACP registry agent on first execution: {err}"
                         ),
                     })?;
-                crate::acp_registry::verify_launch_integrity(&installed).map_err(|reason| {
-                    ProviderError::ExecutionFailed {
-                        provider: self.provider_id.into(),
-                        message: format!(
-                            "ACP registry binary failed integrity validation and will not execute: {reason}"
-                        ),
-                    }
+                let verify_copy = installed.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::acp_registry::verify_launch_integrity(&verify_copy)
+                })
+                .await
+                .map_err(|err| ProviderError::ExecutionFailed {
+                    provider: self.provider_id.into(),
+                    message: format!("ACP integrity check task failed: {err}"),
+                })?
+                .map_err(|reason| ProviderError::ExecutionFailed {
+                    provider: self.provider_id.into(),
+                    message: format!(
+                        "ACP registry binary failed integrity validation and will not execute: {reason}"
+                    ),
                 })?;
                 installed
             }
@@ -370,6 +436,7 @@ impl ProviderAdapter for AcpRegistryAdapter {
             }
         };
         let spec = launch.command_spec();
+        let req_redaction = req.redaction.clone();
         let resp = AcpProtocolClient::new()
             .execute_turn(&spec, req)
             .await
@@ -384,19 +451,54 @@ impl ProviderAdapter for AcpRegistryAdapter {
             .metadata
             .get("discovered_models")
             .and_then(|value| serde_json::from_value::<Vec<ProviderModelInfo>>(value.clone()).ok())
-            .filter(|models| !models.is_empty())
         {
-            let catalog = AcpModelCatalog {
-                models: discovered,
-                current_model_id: None,
-                model_config_option_id: None,
-            };
-            if let Err(err) = self.manager.store_cached_models(&self.agent_id, &catalog) {
-                tracing::debug!(
-                    agent_id = %self.agent_id,
-                    error = %err,
-                    "failed to refresh ACP model cache from execute_turn"
-                );
+            let mut seen = std::collections::HashSet::new();
+            let validated: Vec<ProviderModelInfo> = discovered
+                .into_iter()
+                .filter_map(|m| {
+                    let id = sanitize_model_id(&m.id, &req_redaction)?;
+                    if !seen.insert(id.clone()) {
+                        return None;
+                    }
+                    Some(ProviderModelInfo {
+                        id,
+                        name: crate::acp_protocol::sanitize_model_text(
+                            m.name.as_deref(),
+                            160,
+                            &req_redaction,
+                        ),
+                        description: crate::acp_protocol::sanitize_model_text(
+                            m.description.as_deref(),
+                            400,
+                            &req_redaction,
+                        ),
+                    })
+                })
+                .collect();
+            if !validated.is_empty() {
+                let manager = self.manager.clone();
+                let agent_id = self.agent_id.clone();
+                match tokio::task::spawn_blocking(move || {
+                    manager.update_cached_models_preserving_meta(&agent_id, validated)
+                })
+                .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => {
+                        tracing::debug!(
+                            agent_id = %self.agent_id,
+                            error = %err,
+                            "failed to refresh ACP model cache from execute_turn"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            agent_id = %self.agent_id,
+                            error = %err,
+                            "ACP model cache refresh task failed"
+                        );
+                    }
+                }
             }
         }
         Ok(resp)

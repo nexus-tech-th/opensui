@@ -411,4 +411,95 @@ describe('Droplet Studio execution upgrades', () => {
     expect(within(modelSelect).getByRole('option', { name: 'Gemini 3 Flash (gemini-3-flash)' })).toBeTruthy();
   });
 
+  it('allows clearing Project quick-fill, hides Install button when auto-install disabled, and drops stale probes', async () => {
+    daemon.data.projects = [];
+    daemon.on('POST /api/fs/discover-projects', () => json({
+      host_label: 'workstation',
+      roots_scanned: ['~'],
+      truncated: false,
+      candidates: [
+        {
+          name: 'opensui',
+          path: '/home/dev/code/service-api',
+          display_path: '~/code/service-api',
+          git_branch: 'main',
+          last_activity_at: '2026-12-26T00:00:00.000Z',
+          existing_project_id: null,
+        },
+      ],
+    }));
+    daemon.data.providers = [
+      {
+        provider_id: 'claude-code',
+        display_name: 'Claude Code',
+        binary_available: true,
+        installed: true,
+        models: ['claude-opus-5-5'],
+        supports_mcp: true,
+        supports_resume: true,
+        supports_native_compact: true,
+      },
+      {
+        provider_id: 'acp:disabled-install',
+        display_name: 'Disabled ACP',
+        binary_available: true,
+        installed: false,
+        models: ['default'],
+        supports_mcp: true,
+        supports_resume: true,
+        supports_native_compact: false,
+      },
+    ];
+    let resolveSlowProbe!: (response: Response) => void;
+    const slowProbe = new Promise<Response>((resolve) => {
+      resolveSlowProbe = resolve;
+    });
+    daemon.on('POST /api/providers/acp%3Adisabled-install/probe-models', () => slowProbe);
+
+    await openStudio(null);
+    const quickFill = screen.getByLabelText('Project quick-fill') as HTMLSelectElement;
+    await waitFor(() => expect(within(quickFill).getByRole('option', { name: /opensui/ })).toBeTruthy());
+    fireEvent.change(quickFill, { target: { value: 'discovered:/home/dev/code/service-api' } });
+    expect(quickFill.value).toBe('discovered:/home/dev/code/service-api');
+    fireEvent.change(quickFill, { target: { value: '' } });
+    expect(quickFill.value).toBe('');
+
+    const providerSelect = screen.getByLabelText('Provider') as HTMLSelectElement;
+    fireEvent.change(providerSelect, { target: { value: 'acp:disabled-install' } });
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/providers/acp%3Adisabled-install/probe-models')).toHaveLength(1));
+    // Verify cwd is omitted when probing.
+    expect(daemon.callsTo('POST', '/api/providers/acp%3Adisabled-install/probe-models')[0].body).not.toHaveProperty('cwd');
+
+    // Switch back before slow probe resolves: stale response must be ignored.
+    fireEvent.change(providerSelect, { target: { value: 'claude-code' } });
+    resolveSlowProbe(json({
+      provider_id: 'acp:disabled-install',
+      models: ['default'],
+      model_details: [],
+      source: 'static',
+      cached_at: null,
+      binary_available: true,
+      installed: false,
+      warning: 'auto_install_on_use is disabled',
+    }));
+    await waitFor(() => expect((screen.getByLabelText('Model') as HTMLSelectElement).value).toBe('claude-opus-5-5'));
+    expect(screen.queryByRole('button', { name: 'Install & probe models' })).toBeNull();
+
+    // Returning to disabled ACP shows warning without Install & probe models button.
+    daemon.on('POST /api/providers/acp%3Adisabled-install/probe-models', () => json({
+      provider_id: 'acp:disabled-install',
+      models: ['default'],
+      model_details: [],
+      source: 'static',
+      cached_at: null,
+      binary_available: true,
+      installed: false,
+      warning: 'ACP agent is not installed yet and auto_install_on_use is disabled.',
+    }));
+    fireEvent.change(providerSelect, { target: { value: 'acp:disabled-install' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh models' }));
+    expect(await screen.findByText(/auto_install_on_use is disabled/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Install & probe models' })).toBeNull();
+  });
+
 });

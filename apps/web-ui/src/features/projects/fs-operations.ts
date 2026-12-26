@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, useRef } from 'react';
 import { api, ApiError } from '../../lib/api';
 import { useWorkspace } from '../../state/workspace';
 import type { BrowseDirRequest, BrowseDirResponse, DiscoverProjectsResponse, MakeDirRequest, MakeDirResponse } from '../../types/protocol';
@@ -22,7 +22,8 @@ export function describeFsError(error: unknown): string {
 export function useFsOperations(): FsOperations {
   const { state } = useWorkspace();
   const live = state.connectionMode === 'live';
-  const projects = state.projects;
+  const projectsRef = useRef(state.projects);
+  projectsRef.current = state.projects;
   return useMemo<FsOperations>(() => {
     if (live) {
       return {
@@ -33,8 +34,8 @@ export function useFsOperations(): FsOperations {
     }
     return {
       browseDir: (request = {}) => demoBrowseDir(request),
-      discoverProjects: () => demoDiscoverProjects(projects),
+      discoverProjects: () => demoDiscoverProjects(projectsRef.current),
       makeDirectory: (request) => demoMakeDir(request),
     };
-  }, [live, projects]);
+  }, [live]);
 }

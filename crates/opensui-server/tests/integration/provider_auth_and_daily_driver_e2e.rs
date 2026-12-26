@@ -2365,6 +2365,7 @@ async fn probe_provider_models_validates_cwd_redacts_warnings_and_orders_provide
         installed: bool,
         binary_available: bool,
         warning: Option<String>,
+        seen_cwd: Option<Arc<Mutex<Option<std::path::PathBuf>>>>,
     }
 
     #[async_trait::async_trait]
@@ -2394,19 +2395,29 @@ async fn probe_provider_models_validates_cwd_redacts_warnings_and_orders_provide
         }
         async fn probe_models(
             &self,
-            _cwd: &std::path::Path,
+            cwd: &std::path::Path,
             _refresh: bool,
             _install_if_missing: bool,
             redaction: &opensui_vault::RedactionRegistry,
         ) -> Result<opensui_acp::ProviderModelProbeResult, ProviderError> {
+            if let Some(slot) = &self.seen_cwd {
+                *slot.lock().unwrap() = Some(cwd.to_path_buf());
+            }
             Ok(opensui_acp::ProviderModelProbeResult {
                 provider_id: self.id.into(),
-                models: vec!["live-model-1".into()],
-                model_details: vec![opensui_acp::ProviderModelInfo {
-                    id: "live-model-1".into(),
-                    name: Some("Live Model 1".into()),
-                    description: Some("Discovered live".into()),
-                }],
+                models: vec!["live-model-1".into(), "vault-secret-value-9999".into()],
+                model_details: vec![
+                    opensui_acp::ProviderModelInfo {
+                        id: "live-model-1".into(),
+                        name: Some("Live Model 1".into()),
+                        description: Some("Discovered live".into()),
+                    },
+                    opensui_acp::ProviderModelInfo {
+                        id: "vault-secret-value-9999".into(),
+                        name: Some("Should drop".into()),
+                        description: None,
+                    },
+                ],
                 source: "acp_live".into(),
                 cached_at: Some(chrono::Utc::now()),
                 binary_available: self.binary_available,
@@ -2417,6 +2428,7 @@ async fn probe_provider_models_validates_cwd_redacts_warnings_and_orders_provide
     }
 
     let fixture = fixture().await;
+    let seen_cwd = Arc::new(Mutex::new(None));
     fixture
         .engine
         .redaction()
@@ -2429,6 +2441,7 @@ async fn probe_provider_models_validates_cwd_redacts_warnings_and_orders_provide
             installed: false,
             binary_available: true,
             warning: None,
+            seen_cwd: None,
         }));
     fixture
         .engine
@@ -2438,6 +2451,7 @@ async fn probe_provider_models_validates_cwd_redacts_warnings_and_orders_provide
             installed: true,
             binary_available: true,
             warning: Some("note with vault-secret-value-9999 inside".into()),
+            seen_cwd: Some(Arc::clone(&seen_cwd)),
         }));
 
     // Unknown provider -> 404
@@ -2460,7 +2474,50 @@ async fn probe_provider_models_validates_cwd_redacts_warnings_and_orders_provide
     .await;
     assert_eq!(bad_cwd_status, StatusCode::BAD_REQUEST);
 
-    // Valid probe -> 200 with redacted warning and model_details
+    // Symlink cwd -> 400
+    #[cfg(unix)]
+    {
+        let symlink_path = fixture.tmp.path().join("cwd-link");
+        std::os::unix::fs::symlink(fixture.tmp.path(), &symlink_path).unwrap();
+        let (sym_status, _, _) = request(
+            &fixture.router,
+            Method::POST,
+            "/api/providers/acp:bbb-installed/probe-models",
+            Some(json!({"cwd": symlink_path})),
+        )
+        .await;
+        assert_eq!(sym_status, StatusCode::BAD_REQUEST);
+    }
+
+    // Omitted cwd -> fresh ephemeral temp dir (never $HOME), cleaned up after return
+    let ok_ephemeral = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/providers/acp:bbb-installed/probe-models",
+        Some(json!({"refresh": true})),
+        StatusCode::OK
+    );
+    let ephemeral_used = seen_cwd
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("probe received cwd");
+    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+        let canon_home = home.canonicalize().unwrap_or(home);
+        assert_ne!(
+            ephemeral_used, canon_home,
+            "omitted cwd must never default to $HOME"
+        );
+    }
+    assert!(
+        !ephemeral_used.exists(),
+        "ephemeral probe dir must be removed after probe completes: {}",
+        ephemeral_used.display()
+    );
+    assert_eq!(ok_ephemeral["models"], json!(["live-model-1"]));
+    assert_eq!(ok_ephemeral["model_details"].as_array().unwrap().len(), 1);
+
+    // Valid explicit cwd -> 200 with redacted warning, secret model dropped from both lists
     let ok = api!(
         &fixture.router,
         Method::POST,
@@ -2470,6 +2527,7 @@ async fn probe_provider_models_validates_cwd_redacts_warnings_and_orders_provide
     );
     assert_eq!(ok["provider_id"], "acp:bbb-installed");
     assert_eq!(ok["models"], json!(["live-model-1"]));
+    assert_eq!(ok["model_details"].as_array().unwrap().len(), 1);
     assert_eq!(ok["model_details"][0]["name"], "Live Model 1");
     assert_eq!(ok["source"], "acp_live");
     assert_eq!(ok["installed"], true);
