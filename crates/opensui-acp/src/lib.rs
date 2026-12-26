@@ -15,17 +15,20 @@ pub mod registry;
 #[cfg(test)]
 mod test_support;
 
-pub use acp_protocol::{AcpCommandSpec, AcpProtocolClient};
+pub use acp_protocol::{
+    parse_acp_model_catalog, AcpCommandSpec, AcpModelCatalog, AcpProtocolClient,
+};
 pub use acp_registry::{
     auto_update_mode_from_env, AcpAgentLaunch, AcpAgentOverride, AcpAutoUpdateMode,
     AcpBinaryTarget, AcpDistribution, AcpDistributionKind, AcpNpxDistribution, AcpRegistryAgent,
     AcpRegistryCatalogAgent, AcpRegistryCatalogSnapshot, AcpRegistryDocument, AcpRegistryError,
     AcpRegistryManager, AcpRegistryOverrides, AcpRegistrySource, AcpRegistryState,
-    AcpRegistrySyncResult, AcpSyncFailure, AcpSyncReport, AcpUvxDistribution, InstalledAcpAgent,
+    AcpRegistrySyncResult, AcpSyncFailure, AcpSyncReport, AcpUvxDistribution, CachedAgentModels,
+    InstalledAcpAgent, MODELS_CACHE_TTL_SECS, REGISTRY_MODELS_CACHE_FILE,
 };
 pub use adapter::{
-    ProviderAdapter, ProviderCapabilities, ProviderError, ProviderTurnRequest,
-    ProviderTurnResponse, TokenUsage,
+    ProviderAdapter, ProviderCapabilities, ProviderError, ProviderModelInfo,
+    ProviderModelProbeResult, ProviderTurnRequest, ProviderTurnResponse, TokenUsage,
 };
 pub use app_catalog::{
     builtin_application_catalog, builtin_application_catalog_with_availability,
@@ -42,7 +45,8 @@ pub use mcp_app_client::{
     McpToolCallOutcome,
 };
 pub use providers::{
-    canonical_api_key_env_var, sweep_stale_sandbox_homes, ClaudeCliAdapter, CodexCliAdapter,
-    DevinCliAdapter, GeminiCliAdapter, LocalOpenAiAdapter, MockProviderAdapter, OpenCodeAcpAdapter,
+    augmented_path_env, augmented_tool_search_dirs, canonical_api_key_env_var,
+    sweep_stale_sandbox_homes, ClaudeCliAdapter, CodexCliAdapter, DevinCliAdapter,
+    GeminiCliAdapter, LocalOpenAiAdapter, MockProviderAdapter, OpenCodeAcpAdapter,
 };
 pub use registry::{AcpRegistryAdapter, AcpRegistryProviderMetadata, ProviderRegistry};

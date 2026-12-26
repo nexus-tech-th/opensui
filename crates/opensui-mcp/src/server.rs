@@ -256,6 +256,7 @@ impl McpServer {
             "forge_pr_status" => self.backend.forge_pr_status(caller, args).await,
             "forge_read_pr_guide" => self.backend.forge_read_pr_guide(caller, args).await,
             "sandbox_capabilities" => self.backend.sandbox_capabilities(caller, args).await,
+            "environment_links" => self.backend.environment_links(caller).await,
             "mission_dag" => self.backend.mission_dag(caller, args).await,
             "takeover_status" => self.backend.takeover_status(caller, args).await,
             "wiki_list" => self.backend.wiki_list(caller, args).await,
@@ -562,7 +563,9 @@ fn catalog_definitions() -> Vec<serde_json::Value> {
                     "target_paths": { "type": "array", "items": { "type": "string" } },
                     "verify_command": { "type": "string" },
                     "output_schema": { "type": "object" },
-                    "mode": { "type": "string", "enum": ["async", "wait"] }
+                    "mode": { "type": "string", "enum": ["async", "wait"] },
+                    "target_environment_id": { "type": "string", "description": "Optional linked remote environment ID to execute the task on (non-chaining)." },
+                    "remote_repo_path": { "type": "string", "description": "Optional absolute repository path on the target remote environment." }
                 }
             }
         }),
@@ -694,6 +697,11 @@ fn catalog_definitions() -> Vec<serde_json::Value> {
         json!({
             "name": "sandbox_capabilities",
             "description": "Report honest Tier 0/1/2 sandbox availability probed on the host.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "environment_links",
+            "description": "List this machine's environment identity and active linked remote environments (zero secrets). Remote-originated threads are denied.",
             "inputSchema": { "type": "object", "properties": {} }
         }),
         json!({

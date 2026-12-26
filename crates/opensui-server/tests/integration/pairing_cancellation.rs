@@ -141,6 +141,7 @@ async fn create_pairing_agent(engine: &OrchestratorEngine, tmp: &tempfile::TempD
             busy_message_mode: BusyMessageMode::Queue,
             handoff_token_cap: 8_000,
             auto_compact_threshold_pct: 75,
+            target_environment_id: None,
         })
         .await
         .unwrap()
@@ -401,6 +402,7 @@ async fn cancel_while_awaiting_approval_resolves_item_and_blocks_late_approval()
         busy_message_mode: BusyMessageMode::Queue,
         handoff_token_cap: 8_000,
         auto_compact_threshold_pct: 75,
+        target_environment_id: None,
     };
     let (status, agent) = request(
         &router,

@@ -1375,6 +1375,24 @@ export function createFakeDaemon() {
         return json(data.threads);
       case 'GET /api/attention':
         return json(data.attention);
+      case 'GET /api/attention/unified':
+        return json({ local: data.attention, remote: [], warnings: [] });
+      case 'GET /api/environments/self':
+        return json({
+          environment_id: 'env-local-demo',
+          host_label: 'test-host',
+          os: 'linux',
+          arch: 'x86_64',
+          version: '0.3.0',
+          sandbox_tier: 'tier1',
+          ready_provider_count: 1,
+          provider_ids: ['claude-code'],
+          signing_public_key: 'sigpub',
+          noise_public_key: 'noisepub',
+          key_fingerprint: 'env:demo',
+        });
+      case 'GET /api/environments':
+        return json([]);
       case 'GET /api/missions':
         return json(data.missions);
       case 'GET /api/playbooks':

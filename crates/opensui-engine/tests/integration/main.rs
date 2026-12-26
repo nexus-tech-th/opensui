@@ -7,6 +7,7 @@ mod forge_review_posting;
 mod full_stack_e2e;
 mod llm_wiki_engine;
 mod mcp_object_authorization;
+mod multi_machine_engine;
 mod prompt_compiler;
 mod rsi_engine_integration;
 mod vault_recovery_integration;

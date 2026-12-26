@@ -97,6 +97,10 @@ pub struct DelegateTaskRequest {
     pub output_schema: Option<serde_json::Value>,
     #[serde(default)]
     pub mode: DelegationMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_environment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_repo_path: Option<String>,
 }
 
 fn default_role() -> DelegationRole {
@@ -133,6 +137,16 @@ pub struct DelegatedTask {
     pub summary: Option<String>,
     pub output_json: Option<serde_json::Value>,
     pub delivered_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_environment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_environment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_link_id: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

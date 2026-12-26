@@ -107,6 +107,7 @@ async fn agent_and_thread(
             busy_message_mode: BusyMessageMode::Queue,
             handoff_token_cap: 8000,
             auto_compact_threshold_pct: 75,
+            target_environment_id: None,
         })
         .await
         .unwrap();
@@ -659,6 +660,7 @@ async fn teammate_mailbox_and_channel_routing_halt_at_hop_count_four() {
             busy_message_mode: BusyMessageMode::Queue,
             handoff_token_cap: 8000,
             auto_compact_threshold_pct: 75,
+            target_environment_id: None,
         })
         .await
         .unwrap();
@@ -1635,6 +1637,7 @@ async fn lowering_agent_access_policy_immediately_caps_existing_threads_and_dele
             delegation_policy: Default::default(),
             handoff_token_cap: 8000,
             auto_compact_threshold_pct: 75,
+            target_environment_id: None,
         })
         .await
         .unwrap();
@@ -1683,6 +1686,8 @@ async fn lowering_agent_access_policy_immediately_caps_existing_threads_and_dele
                 max_retries: 0,
                 requested_access_policy: Some(AccessPolicy::AutonomousPr),
                 output_schema: None,
+                target_environment_id: None,
+                remote_repo_path: None,
             },
         )
         .await
@@ -1747,6 +1752,8 @@ async fn mcp_submit_output_ask_user_routine_no_update_and_child_failure_redact_s
                 max_retries: 0,
                 requested_access_policy: None,
                 output_schema: None,
+                target_environment_id: None,
+                remote_repo_path: None,
             },
         )
         .await
@@ -2096,6 +2103,9 @@ async fn dropped_turn_future_revokes_mcp_token_and_recovers_thread_state() {
                 supports_native_compact: false,
                 supports_mcp: true,
                 binary_available: true,
+                installed: true,
+                model_details: Vec::new(),
+                models_source: Some("static".into()),
             }
         }
         async fn execute_turn(
@@ -2387,6 +2397,9 @@ async fn aborted_turn_guard_does_not_corrupt_replacement_turn_state() {
                 supports_native_compact: false,
                 supports_mcp: false,
                 binary_available: true,
+                installed: true,
+                model_details: Vec::new(),
+                models_source: Some("static".into()),
             }
         }
         async fn execute_turn(

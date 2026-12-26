@@ -296,4 +296,322 @@ describe('Droplet Studio execution upgrades', () => {
     expect((screen.getByRole('button', { name: 'Save changes' }) as HTMLButtonElement).disabled).toBe(true);
   });
 
+  it('fills Project quick-fill with discovered Git repos when saved projects are empty and validates on select', async () => {
+    daemon.data.projects = [];
+    daemon.on('POST /api/fs/discover-projects', () => json({
+      host_label: 'workstation',
+      roots_scanned: ['~'],
+      truncated: false,
+      candidates: [
+        {
+          name: 'opensui',
+          path: '/home/dev/code/service-api',
+          display_path: '~/code/service-api',
+          git_branch: 'main',
+          last_activity_at: '2026-12-26T00:00:00.000Z',
+          existing_project_id: null,
+        },
+      ],
+    }));
+
+    await openStudio(null);
+    expect(await screen.findByText(/1 Git repo detected on workstation\./)).toBeTruthy();
+
+    const quickFill = screen.getByLabelText('Project quick-fill') as HTMLSelectElement;
+    expect(within(quickFill).getByRole('option', { name: /opensui · ~\/code\/service-api \(main\)/ })).toBeTruthy();
+    fireEvent.change(quickFill, { target: { value: 'discovered:/home/dev/code/service-api' } });
+
+    expect((screen.getByLabelText(/Workspace path/) as HTMLInputElement).value).toBe('/home/dev/code/service-api');
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/fs/validate-dir')).toHaveLength(1));
+    expect(daemon.callsTo('POST', '/api/fs/validate-dir')[0].body).toEqual({ path: '/home/dev/code/service-api' });
+    expect(await screen.findByText(/Git repo \(main\)/)).toBeTruthy();
+  });
+
+  it('groups providers, defaults to a locally installed provider, and auto-probes ACP models', async () => {
+    daemon.data.providers = [
+      {
+        provider_id: 'acp:antigravity-acp',
+        display_name: 'Google Antigravity',
+        binary_available: true,
+        installed: false,
+        models: ['default'],
+        supports_mcp: true,
+        supports_resume: true,
+        supports_native_compact: false,
+      },
+      {
+        provider_id: 'claude-code',
+        display_name: 'Claude Code',
+        binary_available: true,
+        installed: true,
+        models: ['claude-opus-5-5'],
+        supports_mcp: true,
+        supports_resume: true,
+        supports_native_compact: true,
+      },
+      {
+        provider_id: 'codex',
+        display_name: 'Codex',
+        binary_available: false,
+        installed: false,
+        models: ['gpt-6.2-sol'],
+        supports_mcp: true,
+        supports_resume: true,
+        supports_native_compact: true,
+      },
+    ];
+    let installFlagSeen: boolean | undefined;
+    daemon.on('POST /api/providers/acp%3Aantigravity-acp/probe-models', () => {
+      const last = daemon.calls.at(-1);
+      const body = (last?.body ?? {}) as { install_if_missing?: boolean };
+      installFlagSeen = body.install_if_missing;
+      if (!body.install_if_missing) {
+        return json({
+          provider_id: 'acp:antigravity-acp',
+          models: ['default'],
+          model_details: [],
+          source: 'static',
+          cached_at: null,
+          binary_available: true,
+          installed: false,
+          warning: 'ACP agent is not installed yet.',
+        });
+      }
+      return json({
+        provider_id: 'acp:antigravity-acp',
+        models: ['gemini-3-pro', 'gemini-3-flash'],
+        model_details: [
+          { id: 'gemini-3-pro', name: 'Gemini 3 Pro' },
+          { id: 'gemini-3-flash', name: 'Gemini 3 Flash' },
+        ],
+        source: 'acp_live',
+        cached_at: '2026-12-26T00:00:00.000Z',
+        binary_available: true,
+        installed: true,
+        warning: null,
+      });
+    });
+
+    await openStudio(null);
+    const providerSelect = screen.getByLabelText('Provider') as HTMLSelectElement;
+    expect(providerSelect.value).toBe('claude-code');
+    expect(providerSelect.querySelector('optgroup[label="Ready on this machine"]')).toBeTruthy();
+    expect(providerSelect.querySelector('optgroup[label="ACP Registry (install on use)"]')).toBeTruthy();
+    expect(providerSelect.querySelector('optgroup[label="CLI not installed"]')).toBeTruthy();
+
+    fireEvent.change(providerSelect, { target: { value: 'acp:antigravity-acp' } });
+    await waitFor(() => expect(installFlagSeen).toBe(false));
+    const installBtn = await screen.findByRole('button', { name: 'Install & probe models' });
+    fireEvent.click(installBtn);
+
+    await waitFor(() => expect(installFlagSeen).toBe(true));
+    const modelSelect = screen.getByLabelText('Model') as HTMLSelectElement;
+    await waitFor(() => expect(modelSelect.value).toBe('gemini-3-pro'));
+    expect(within(modelSelect).getByRole('option', { name: 'Gemini 3 Pro (gemini-3-pro)' })).toBeTruthy();
+    expect(within(modelSelect).getByRole('option', { name: 'Gemini 3 Flash (gemini-3-flash)' })).toBeTruthy();
+  });
+
+  it('allows clearing Project quick-fill, hides Install button when auto-install disabled, and drops stale probes', async () => {
+    daemon.data.projects = [];
+    daemon.on('POST /api/fs/discover-projects', () => json({
+      host_label: 'workstation',
+      roots_scanned: ['~'],
+      truncated: false,
+      candidates: [
+        {
+          name: 'opensui',
+          path: '/home/dev/code/service-api',
+          display_path: '~/code/service-api',
+          git_branch: 'main',
+          last_activity_at: '2026-12-26T00:00:00.000Z',
+          existing_project_id: null,
+        },
+      ],
+    }));
+    daemon.data.providers = [
+      {
+        provider_id: 'claude-code',
+        display_name: 'Claude Code',
+        binary_available: true,
+        installed: true,
+        models: ['claude-opus-5-5'],
+        supports_mcp: true,
+        supports_resume: true,
+        supports_native_compact: true,
+      },
+      {
+        provider_id: 'acp:disabled-install',
+        display_name: 'Disabled ACP',
+        binary_available: true,
+        installed: false,
+        models: ['default'],
+        supports_mcp: true,
+        supports_resume: true,
+        supports_native_compact: false,
+      },
+    ];
+    let resolveSlowProbe!: (response: Response) => void;
+    const slowProbe = new Promise<Response>((resolve) => {
+      resolveSlowProbe = resolve;
+    });
+    daemon.on('POST /api/providers/acp%3Adisabled-install/probe-models', () => slowProbe);
+
+    await openStudio(null);
+    const quickFill = screen.getByLabelText('Project quick-fill') as HTMLSelectElement;
+    await waitFor(() => expect(within(quickFill).getByRole('option', { name: /opensui/ })).toBeTruthy());
+    fireEvent.change(quickFill, { target: { value: 'discovered:/home/dev/code/service-api' } });
+    expect(quickFill.value).toBe('discovered:/home/dev/code/service-api');
+    fireEvent.change(quickFill, { target: { value: '' } });
+    expect(quickFill.value).toBe('');
+
+    const providerSelect = screen.getByLabelText('Provider') as HTMLSelectElement;
+    fireEvent.change(providerSelect, { target: { value: 'acp:disabled-install' } });
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/providers/acp%3Adisabled-install/probe-models')).toHaveLength(1));
+    // Verify cwd is omitted when probing.
+    expect(daemon.callsTo('POST', '/api/providers/acp%3Adisabled-install/probe-models')[0].body).not.toHaveProperty('cwd');
+
+    // Switch back before slow probe resolves: stale response must be ignored.
+    fireEvent.change(providerSelect, { target: { value: 'claude-code' } });
+    resolveSlowProbe(json({
+      provider_id: 'acp:disabled-install',
+      models: ['default'],
+      model_details: [],
+      source: 'static',
+      cached_at: null,
+      binary_available: true,
+      installed: false,
+      warning: 'auto_install_on_use is disabled',
+    }));
+    await waitFor(() => expect((screen.getByLabelText('Model') as HTMLSelectElement).value).toBe('claude-opus-5-5'));
+    expect(screen.queryByRole('button', { name: 'Install & probe models' })).toBeNull();
+
+    // Returning to disabled ACP shows warning without Install & probe models button.
+    daemon.on('POST /api/providers/acp%3Adisabled-install/probe-models', () => json({
+      provider_id: 'acp:disabled-install',
+      models: ['default'],
+      model_details: [],
+      source: 'static',
+      cached_at: null,
+      binary_available: true,
+      installed: false,
+      warning: 'ACP agent is not installed yet and auto_install_on_use is disabled.',
+    }));
+    fireEvent.change(providerSelect, { target: { value: 'acp:disabled-install' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh models' }));
+    expect(await screen.findByText(/auto_install_on_use is disabled/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Install & probe models' })).toBeNull();
+  });
+
+  it('switches target machine to load remote repos, providers, live model probe, and remote FolderPicker', async () => {
+    daemon.on('GET /api/environments', () => json([
+      {
+        id: 'link_mac_studio',
+        direction: 'outgoing',
+        local_environment_id: 'env-local',
+        remote_environment_id: 'env-mac',
+        remote_label: 'Mac Studio',
+        access_level: 'task-delegate',
+        status: 'active',
+        base_url: 'https://mac-studio.tail1234.ts.net',
+        routes: ['https://mac-studio.tail1234.ts.net'],
+        capabilities: { os: 'macos', arch: 'aarch64', ready_provider_count: 1 },
+        last_reached_at: new Date().toISOString(),
+        last_probed_at: new Date().toISOString(),
+        last_error: null,
+        expires_at: null,
+        revoked_at: null,
+        has_auth_token: true,
+        remote_key_fingerprint: 'env:mac',
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+    ]));
+    daemon.on('POST /api/environments/link_mac_studio/fs/discover-projects', () => json({
+      host_label: 'Mac Studio',
+      roots_scanned: ['/Users/dev/code'],
+      truncated: false,
+      candidates: [
+        {
+          path: '/Users/dev/code/ios-app',
+          display_path: '~/code/ios-app',
+          name: 'ios-app',
+          git_branch: 'main',
+          last_modified: new Date().toISOString(),
+        },
+      ],
+    }));
+    daemon.on('POST /api/environments/link_mac_studio/fs/browse', () => json({
+      path: '/Users/dev/code/ios-app',
+      display_path: '~/code/ios-app',
+      parent: '/Users/dev/code',
+      home: '/Users/dev',
+      host_label: 'Mac Studio',
+      is_git_repo: true,
+      git_branch: 'main',
+      truncated: false,
+      entries: [],
+    }));
+    daemon.on('GET /api/environments/link_mac_studio/providers', () => json([
+      {
+        provider_id: 'acp:mac-codex',
+        display_name: 'Mac Codex ACP',
+        models: ['default'],
+        supports_resume: true,
+        supports_native_compact: false,
+        supports_mcp: true,
+        binary_available: true,
+        installed: true,
+      },
+    ]));
+    daemon.on('POST /api/environments/link_mac_studio/providers/acp%3Amac-codex/probe-models', () => json({
+      provider_id: 'acp:mac-codex',
+      models: ['mac-gpt-5-codex'],
+      model_details: [{ id: 'mac-gpt-5-codex', name: 'Mac GPT-5 Codex' }],
+      source: 'live',
+      cached_at: new Date().toISOString(),
+      binary_available: true,
+      installed: true,
+      warning: null,
+    }));
+
+    await openStudio(null);
+    const machineSelect = await screen.findByLabelText('Target machine');
+    fireEvent.change(machineSelect, { target: { value: 'link_mac_studio' } });
+
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/environments/link_mac_studio/fs/discover-projects')).toHaveLength(1));
+    await waitFor(() => expect(daemon.callsTo('GET', '/api/environments/link_mac_studio/providers')).toHaveLength(1));
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/environments/link_mac_studio/providers/acp%3Amac-codex/probe-models')).toHaveLength(1));
+    await waitFor(() => expect((screen.getByLabelText('Model') as HTMLSelectElement).value).toBe('mac-gpt-5-codex'));
+
+    // Quick-fill includes discovered remote repo
+    const quickFill = screen.getByLabelText('Project quick-fill');
+    expect(quickFill.textContent).toContain('ios-app');
+
+    // Browse opens FolderPicker pointed at Mac Studio
+    fireEvent.click(screen.getByRole('button', { name: 'Browse…' }));
+    const picker = await screen.findByRole('dialog', { name: 'Choose a workspace folder' });
+    expect(await within(picker).findByText('Browsing Mac Studio')).toBeTruthy();
+    expect((within(picker).getByRole('button', { name: 'New folder' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(await within(picker).findByRole('button', { name: 'Use “ios-app”' }));
+
+    await waitFor(() => expect((screen.getByLabelText(/Workspace path/) as HTMLInputElement).value).toBe('/Users/dev/code/ios-app'));
+
+    // Summon persists target_environment_id
+    fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Mac Runner' } });
+    fireEvent.change(screen.getByLabelText('Role title'), { target: { value: 'iOS Builder' } });
+    fireEvent.click(screen.getByRole('tab', { name: /^Policy & instructions/ }));
+    fireEvent.change(screen.getByLabelText('Standing instructions'), { target: { value: 'Build and test on Mac Studio.' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Summon droplet' }));
+    });
+    const created = daemon.callsTo('POST', '/api/agents');
+    expect(created).toHaveLength(1);
+    expect(created[0].body).toMatchObject({
+      target_environment_id: 'link_mac_studio',
+      workspace_path: '/Users/dev/code/ios-app',
+      primary_provider: 'acp:mac-codex',
+      primary_model: 'mac-gpt-5-codex',
+    });
+  });
+
 });

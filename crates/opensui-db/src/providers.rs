@@ -329,6 +329,7 @@ mod tests {
             busy_message_mode: BusyMessageMode::Queue,
             handoff_token_cap: 16_000,
             auto_compact_threshold_pct: 75,
+            target_environment_id: None,
         })
         .await
         .unwrap()
@@ -341,7 +342,7 @@ mod tests {
             .fetch_one(db.pool())
             .await
             .unwrap();
-        assert_eq!(migration_count, 34);
+        assert_eq!(migration_count, 35);
 
         let provider_columns = sqlx::query("PRAGMA table_info(provider_instances)")
             .fetch_all(db.pool())

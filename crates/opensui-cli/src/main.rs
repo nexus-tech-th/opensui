@@ -2357,6 +2357,7 @@ async fn cmd_agent_create(
         busy_message_mode: BusyMessageMode::Queue,
         handoff_token_cap: 16_000,
         auto_compact_threshold_pct: 75,
+        target_environment_id: None,
     };
     let agent = daemon_client(data_dir)?
         .post("/api/agents", &serde_json::to_value(request)?)

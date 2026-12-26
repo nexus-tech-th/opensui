@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, Utc};
 use reqwest::header::{ETAG, IF_NONE_MATCH};
@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::acp_protocol::AcpCommandSpec;
+use crate::acp_protocol::{AcpCommandSpec, AcpModelCatalog};
+use crate::adapter::ProviderModelInfo;
 
 pub const DEFAULT_ACP_REGISTRY_URL: &str =
     "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json";
@@ -20,6 +21,9 @@ pub const REGISTRY_CACHE_FILE: &str = "registry.json";
 pub const REGISTRY_STATE_FILE: &str = "state.json";
 pub const REGISTRY_OVERRIDES_FILE: &str = "overrides.json";
 pub const REGISTRY_INSTALLED_FILE: &str = "installed.json";
+pub const REGISTRY_MODELS_CACHE_FILE: &str = "models-cache.json";
+pub const MODELS_CACHE_TTL_SECS: i64 = 6 * 3600;
+pub const MAX_MODELS_CACHE_BYTES: u64 = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_ARCHIVE_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_EXTRACTED_BYTES: usize = 256 * 1024 * 1024;
 const MAX_EXTRACTED_FILE_BYTES: usize = 64 * 1024 * 1024;
@@ -416,6 +420,23 @@ impl Drop for RegistryFileLock {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedAgentModels {
+    pub models: Vec<ProviderModelInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_config_option_id: Option<String>,
+    pub cached_at: DateTime<Utc>,
+}
+
+impl CachedAgentModels {
+    pub fn is_fresh(&self, now: DateTime<Utc>) -> bool {
+        let age = now.signed_duration_since(self.cached_at).num_seconds();
+        (-60..MODELS_CACHE_TTL_SECS).contains(&age)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AcpRegistryManager {
     data_dir: PathBuf,
@@ -425,6 +446,7 @@ pub struct AcpRegistryManager {
     allow_insecure_loopback_for_tests: bool,
     allow_unverified_hashless_binaries: bool,
     auto_install_on_use: Arc<AtomicBool>,
+    models_cache: Arc<RwLock<Option<HashMap<String, CachedAgentModels>>>>,
 }
 
 impl AcpRegistryManager {
@@ -459,6 +481,7 @@ impl AcpRegistryManager {
             allow_insecure_loopback_for_tests: false,
             allow_unverified_hashless_binaries: false,
             auto_install_on_use: Arc::new(AtomicBool::new(auto_install_on_use_from_env())),
+            models_cache: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -512,6 +535,131 @@ impl AcpRegistryManager {
 
     fn installed_file(&self) -> PathBuf {
         self.registry_dir().join(REGISTRY_INSTALLED_FILE)
+    }
+
+    fn models_cache_file(&self) -> PathBuf {
+        self.registry_dir().join(REGISTRY_MODELS_CACHE_FILE)
+    }
+
+    /// Return cached discovered models for an ACP registry agent (hydrating lazily
+    /// from `models-cache.json` once per manager instance).
+    pub fn cached_models(&self, agent_id: &str) -> Option<CachedAgentModels> {
+        {
+            let guard = self
+                .models_cache
+                .read()
+                .expect("ACP models cache read lock");
+            if let Some(map) = guard.as_ref() {
+                return map.get(agent_id).cloned();
+            }
+        }
+        let disk = self.read_models_cache_from_disk();
+        let mut guard = self
+            .models_cache
+            .write()
+            .expect("ACP models cache write lock");
+        let map = guard.get_or_insert(disk);
+        map.get(agent_id).cloned()
+    }
+
+    /// Persist a non-empty discovered model catalog atomically to `models-cache.json`
+    /// and update the in-memory cache.
+    pub fn store_cached_models(
+        &self,
+        agent_id: &str,
+        catalog: &AcpModelCatalog,
+    ) -> AcpRegistryResult<CachedAgentModels> {
+        validate_agent_id(agent_id)?;
+        if catalog.models.is_empty() {
+            return Err(AcpRegistryError::InvalidRegistry(
+                "refusing to cache empty ACP model catalog".into(),
+            ));
+        }
+        let entry = CachedAgentModels {
+            models: catalog.models.clone(),
+            current_model_id: catalog.current_model_id.clone(),
+            model_config_option_id: catalog.model_config_option_id.clone(),
+            cached_at: Utc::now(),
+        };
+        let _registry_lock = self.lock_registry()?;
+        let mut disk = self.read_models_cache_from_disk();
+        disk.insert(agent_id.to_string(), entry.clone());
+        write_file_atomic(
+            &self.models_cache_file(),
+            serde_json::to_string_pretty(&disk)?.as_bytes(),
+        )?;
+        let mut guard = self
+            .models_cache
+            .write()
+            .expect("ACP models cache write lock");
+        *guard = Some(disk);
+        Ok(entry)
+    }
+
+    /// Refresh the cached model list while preserving existing `current_model_id`
+    /// and `model_config_option_id` metadata (used when refreshing opportunistically
+    /// from normal turn responses).
+    pub fn update_cached_models_preserving_meta(
+        &self,
+        agent_id: &str,
+        models: Vec<ProviderModelInfo>,
+    ) -> AcpRegistryResult<CachedAgentModels> {
+        validate_agent_id(agent_id)?;
+        if models.is_empty() {
+            return Err(AcpRegistryError::InvalidRegistry(
+                "refusing to cache empty ACP model catalog".into(),
+            ));
+        }
+        let _registry_lock = self.lock_registry()?;
+        let mut disk = self.read_models_cache_from_disk();
+        let existing = disk.get(agent_id);
+        let entry = CachedAgentModels {
+            models,
+            current_model_id: existing.and_then(|e| e.current_model_id.clone()),
+            model_config_option_id: existing.and_then(|e| e.model_config_option_id.clone()),
+            cached_at: Utc::now(),
+        };
+        disk.insert(agent_id.to_string(), entry.clone());
+        write_file_atomic(
+            &self.models_cache_file(),
+            serde_json::to_string_pretty(&disk)?.as_bytes(),
+        )?;
+        let mut guard = self
+            .models_cache
+            .write()
+            .expect("ACP models cache write lock");
+        *guard = Some(disk);
+        Ok(entry)
+    }
+
+    fn read_models_cache_from_disk(&self) -> HashMap<String, CachedAgentModels> {
+        let path = self.models_cache_file();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            return HashMap::new();
+        };
+        if !meta.file_type().is_file() || meta.len() > MAX_MODELS_CACHE_BYTES {
+            return HashMap::new();
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let Ok(file) = opts.open(&path) else {
+            return HashMap::new();
+        };
+        let mut bytes = Vec::new();
+        if file
+            .take(MAX_MODELS_CACHE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() as u64 > MAX_MODELS_CACHE_BYTES
+        {
+            return HashMap::new();
+        }
+        serde_json::from_slice(&bytes).unwrap_or_default()
     }
 
     fn agents_dir(&self) -> PathBuf {
@@ -2041,17 +2189,25 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> AcpRegistryResult<()> {
             .unwrap_or("json"),
         uuid::Uuid::new_v4().simple()
     ));
-    {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&temp)?;
+    let result = (|| -> AcpRegistryResult<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = opts.open(&temp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
     }
-    std::fs::rename(&temp, path)?;
-    Ok(())
+    result
 }
 
 /// Small semver precedence implementation for stable `X.Y.Z` versions and

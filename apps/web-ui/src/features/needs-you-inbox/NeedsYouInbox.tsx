@@ -11,6 +11,7 @@ import {
   ExternalLink,
   FileDiff,
   KeyRound,
+  Laptop,
   Lock,
   MessageCircleQuestion,
   Plus,
@@ -33,7 +34,7 @@ import { api, ApiError } from '../../lib/api';
 import { isExternalUrlAllowed, openExternalUrl } from '../../lib/tauri';
 import { isPairingApprovalItem } from '../../lib/pairing';
 import { useWorkspace } from '../../state/workspace';
-import type { Agent, AttentionItem, AttentionKind, ForgePrSummaryDto, ForgeReviewDecision, SecretRequestDto } from '../../types/protocol';
+import type { Agent, AttentionItem, AttentionKind, ForgePrSummaryDto, ForgeReviewDecision, RemoteAttentionItemDto, SecretRequestDto, UnifiedAttentionWarningDto } from '../../types/protocol';
 import { PairingApprovalDetails } from '../connect/PairingApprovalDetails';
 import { SecretRequestCard } from './SecretRequestCard';
 import { usePendingLineActions } from '../projects/line-actions';
@@ -648,6 +649,8 @@ export function NeedsYouInbox() {
   const [fulfilledReceipts, setFulfilledReceipts] = useState<Record<string, SecretRequestDto>>({});
   const [settledPrs, setSettledPrs] = useState<Record<string, ForgeReviewDecision>>({});
   const settledPrTimers = useRef(new Map<string, number>());
+  const [remoteItems, setRemoteItems] = useState<RemoteAttentionItemDto[]>([]);
+  const [remoteWarnings, setRemoteWarnings] = useState<UnifiedAttentionWarningDto[]>([]);
 
   useEffect(() => () => {
     for (const timer of settledPrTimers.current.values()) window.clearTimeout(timer);
@@ -703,6 +706,30 @@ export function NeedsYouInbox() {
       cancelled = true;
     };
   }, [state.connectionMode, attentionVersion, secretReloadNonce]);
+
+  useEffect(() => {
+    if (state.connectionMode !== 'live') {
+      setRemoteItems([]);
+      setRemoteWarnings([]);
+      return undefined;
+    }
+    let cancelled = false;
+    api.getUnifiedAttention()
+      .then((res) => {
+        if (cancelled) return;
+        setRemoteItems(Array.isArray(res.remote) ? res.remote : []);
+        setRemoteWarnings(Array.isArray(res.warnings) ? res.warnings : []);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        // Older daemons or offline links never block local Needs You.
+        setRemoteItems([]);
+        setRemoteWarnings([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [state.connectionMode, attentionVersion]);
 
   const handleSecretUpdated = (updated: SecretRequestDto) => {
     setSecretRequests((current) => {
@@ -908,7 +935,45 @@ export function NeedsYouInbox() {
         </div>
       )}
 
-      {anyCardsIncludingReceipts === 0 && !unknown && (
+      {remoteWarnings.length > 0 && (
+        <div role="status" className="flex flex-wrap items-center gap-2 rounded-xl bg-warn-soft px-3 py-2 text-xs text-warn">
+          <CircleAlert className="size-3.5 shrink-0" />
+          <span>
+            Unreachable linked machine{remoteWarnings.length === 1 ? '' : 's'}:{' '}
+            {remoteWarnings.map((w) => w.environment_label).join(', ')}
+          </span>
+        </div>
+      )}
+
+      {remoteItems.length > 0 && (
+        <section className="flex min-w-0 flex-col gap-3" aria-label="Needs You from linked machines" data-testid="remote-attention-section">
+          <h2 className="eyebrow flex items-center gap-1.5">
+            <Laptop className="size-3.5 text-accent" /> From linked machines
+          </h2>
+          {remoteItems.map((item) => {
+            const meta = attentionMeta(item.kind);
+            const Icon = meta.icon;
+            return (
+              <article key={`${item.environment_id}:${item.id}`} className="card p-3.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="chip" data-tone="accent">
+                    <Laptop className="size-3" /> {item.environment_label}
+                  </span>
+                  <span className="chip" data-tone={meta.tone}>
+                    <Icon className="size-3" /> {meta.label}
+                  </span>
+                  <span className="ml-auto text-xs text-ink-3">{timeAgo(item.created_at)}</span>
+                </div>
+                <h3 className="mt-2 text-sm font-semibold text-ink">{item.title}</h3>
+                {item.summary && <p className="mt-1 text-[13px] leading-relaxed text-ink-2">{item.summary}</p>}
+                <p className="hint mt-2">Resolve this item directly on <strong>{item.environment_label}</strong> (target machine owns authorization).</p>
+              </article>
+            );
+          })}
+        </section>
+      )}
+
+      {anyCardsIncludingReceipts === 0 && remoteItems.length === 0 && !unknown && (
         <div data-inbox-empty tabIndex={-1}>
           <EmptyState title="Inbox zero — beautifully quiet" mascot="calm" mood="PAUSED">
             Nothing needs a decision. Your droplet is taking a little nap.

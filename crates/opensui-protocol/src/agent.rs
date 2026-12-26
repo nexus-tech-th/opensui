@@ -272,6 +272,8 @@ pub struct Agent {
     pub primary_provider: String,
     #[serde(default)]
     pub primary_provider_instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_environment_id: Option<String>,
     pub primary_model: String,
     pub reasoning_effort: String,
     pub backup_models: Vec<ModelTarget>,
@@ -300,6 +302,8 @@ pub struct CreateAgentRequest {
     pub primary_provider: String,
     #[serde(default)]
     pub primary_provider_instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_environment_id: Option<String>,
     pub primary_model: String,
     #[serde(default = "default_effort")]
     pub reasoning_effort: String,
@@ -332,6 +336,8 @@ pub struct UpdateAgentRequest {
     #[ts(type = "string | null")]
     #[ts(optional)]
     pub primary_provider_instance_id: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_environment_id: Option<String>,
     pub primary_model: Option<String>,
     pub reasoning_effort: Option<String>,
     pub backup_models: Option<Vec<ModelTarget>>,

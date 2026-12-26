@@ -1850,6 +1850,7 @@ dependencies = [
  "opensui-worktree",
  "rand 0.8.8",
  "regex",
+ "reqwest",
  "rustix",
  "serde",
  "serde_json",

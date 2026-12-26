@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowLeft, ArrowUp, ChevronRight, CornerLeftUp, Folder, FolderPlus, GitBranch, Home, Link2, Loader2, RefreshCw, Search, X } from 'lucide-react';
 import { cx } from '../../lib/utils';
-import type { BrowseDirResponse, DirEntryInfo } from '../../types/protocol';
+import type { BrowseDirResponse, DirEntryInfo, ProjectCandidate } from '../../types/protocol';
 import { describeFsError, useFsOperations } from './fs-operations';
 
 export interface PickedFolder {
@@ -101,19 +101,24 @@ function permissionHint(path: string, error: string): string | null {
     : null;
 }
 
-/** Daemon-side folder browser used by Add project and Droplet Studio. */
+/** Daemon-side (or linked-machine) folder browser used by Add project and Droplet Studio. */
 export function FolderPicker({
   initialPath,
   onPick,
   onCancel,
   compact = false,
+  environmentId = null,
+  environmentLabel = null,
 }: {
   initialPath?: string | null;
   onPick: (folder: PickedFolder) => void;
   onCancel?: () => void;
   compact?: boolean;
+  environmentId?: string | null;
+  environmentLabel?: string | null;
 }) {
-  const fs = useFsOperations();
+  const remoteEnvId = environmentId?.trim() || null;
+  const fs = useFsOperations(remoteEnvId);
   const [current, setCurrent] = useState<BrowseDirResponse | null>(null);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [showHidden, setShowHidden] = useState(false);
@@ -129,9 +134,12 @@ export function FolderPicker({
   const [mkdirBusy, setMkdirBusy] = useState(false);
   const [pickBusy, setPickBusy] = useState(false);
   const [focusIndex, setFocusIndex] = useState(-1);
+  const [detectedRepos, setDetectedRepos] = useState<ProjectCandidate[]>([]);
+  const [detectedHost, setDetectedHost] = useState('');
   const requestRef = useRef(0);
   // Bumped when the picker starts navigating or unmounts, so a pick resolving late is dropped.
   const pickGenerationRef = useRef(0);
+  const discoverRef = useRef(0);
   const listRef = useRef<HTMLDivElement>(null);
   const crumbsRef = useRef<HTMLDivElement>(null);
 
@@ -160,10 +168,39 @@ export function FolderPicker({
   }, [fs, showHidden]);
 
   useEffect(() => {
+    setCurrent(null);
+    setSelectedPath(null);
+    setFocusIndex(-1);
+    typedPathRef.current = initialPath ?? '';
+    setTypedPath(initialPath ?? '');
+    setShowHidden(false);
+    setDetectedRepos([]);
+    setDetectedHost('');
+    setMkdirOpen(false);
+    setMkdirError(null);
     void browse(initialPath ?? undefined, false);
-    // The first open is deliberately independent: later typed paths navigate explicitly.
+    // Reset cleanly when remoteEnvId changes; later typed paths navigate explicitly.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [remoteEnvId]);
+
+  useEffect(() => {
+    const generation = ++discoverRef.current;
+    void fs
+      .discoverProjects()
+      .then((result) => {
+        if (generation !== discoverRef.current) return;
+        setDetectedRepos(result.candidates.slice(0, 8));
+        setDetectedHost(result.host_label);
+      })
+      .catch(() => {
+        if (generation !== discoverRef.current) return;
+        setDetectedRepos([]);
+        setDetectedHost('');
+      });
+    return () => {
+      discoverRef.current += 1;
+    };
+  }, [fs]);
 
   useEffect(() => {
     // Long paths scroll inside the bar; keep the folder being shown in view.
@@ -262,6 +299,12 @@ export function FolderPicker({
 
   return (
     <div className="grid min-h-0 min-w-0 grid-cols-[minmax(0,1fr)] gap-3" onKeyDown={onListKeyDown}>
+      {remoteEnvId && (
+        <div className="flex items-center gap-1.5 rounded-lg bg-accent-soft px-2.5 py-1.5 text-xs font-medium text-accent" data-testid="folder-picker-remote-badge">
+          <Link2 className="size-3.5 shrink-0" aria-hidden />
+          <span>Browsing {environmentLabel || remoteEnvId}</span>
+        </div>
+      )}
       <div className="flex min-w-0 flex-wrap items-center gap-1.5">
         {onCancel && <button type="button" onClick={onCancel} className="ghost-button h-9 px-2 text-xs max-md:min-h-11"><ArrowLeft className="size-4" /> Back</button>}
         <button type="button" onClick={() => current?.parent && void browse(current.parent)} disabled={!current?.parent || loading} className="outline-button h-9 px-2.5 text-xs max-md:min-h-11" aria-label="Go up one folder"><ArrowUp className="size-4" /> Up</button>
@@ -286,6 +329,39 @@ export function FolderPicker({
         </span>
       </label>
 
+      {detectedRepos.length > 0 && (
+        <div className="min-w-0" aria-label="Detected repositories">
+          <p className="mb-1.5 text-[11px] font-medium text-ink-3">Detected repos{detectedHost ? ` on ${detectedHost}` : ''}</p>
+          <div className="flex flex-wrap gap-1.5">
+            {detectedRepos.map((repo) => (
+              <button
+                key={repo.path}
+                type="button"
+                onClick={() => onPick({
+                  path: repo.path,
+                  displayPath: repo.display_path,
+                  name: repo.name,
+                  isGitRepo: true,
+                  gitBranch: repo.git_branch,
+                  home: current?.home ?? null,
+                  hostLabel: detectedHost || current?.host_label || '',
+                })}
+                title={repo.display_path}
+                className="inline-flex min-h-9 max-w-full items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 py-1 text-xs font-medium text-ink transition-colors hover:border-accent-line hover:bg-accent-soft hover:text-accent focus-visible:outline-2 focus-visible:outline-accent max-md:min-h-11"
+              >
+                <GitBranch className="size-3 shrink-0 text-accent" aria-hidden />
+                <span className="truncate">{repo.name}</span>
+                {repo.git_branch && (
+                  <span className="shrink-0 rounded-full bg-sunken px-1.5 py-0.5 font-mono text-[10px] text-ink-3">
+                    {repo.git_branch}
+                  </span>
+                )}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
       {current?.truncated && <p className="text-xs text-warn">Only the first 2,000 folders are shown.</p>}
       <div className="flex flex-nowrap items-center gap-1.5">
         <label className="flex min-h-9 min-w-0 flex-1 items-center gap-1.5 rounded-lg border border-line bg-surface px-2 text-xs whitespace-nowrap text-ink-2 max-md:min-h-11">
@@ -293,7 +369,7 @@ export function FolderPicker({
           <span className="truncate">Show hidden folders</span>
         </label>
         <button type="button" onClick={() => current && void browse(current.path)} disabled={loading || !current} className="ghost-button h-9 shrink-0 px-2 text-xs whitespace-nowrap max-md:min-h-11"><RefreshCw className={cx('size-3.5', loading && 'animate-spin')} /> Refresh</button>
-        <button type="button" onClick={() => { setMkdirOpen((open) => !open); setMkdirError(null); }} disabled={!current} aria-expanded={mkdirOpen} className="outline-button h-9 shrink-0 px-2 text-xs whitespace-nowrap max-md:min-h-11"><FolderPlus className="size-3.5" /> New folder</button>
+        <button type="button" onClick={() => { setMkdirOpen((open) => !open); setMkdirError(null); }} disabled={!current || Boolean(remoteEnvId)} title={remoteEnvId ? 'Creating folders on linked remote machines is disabled.' : undefined} aria-expanded={mkdirOpen} className="outline-button h-9 shrink-0 px-2 text-xs whitespace-nowrap max-md:min-h-11"><FolderPlus className="size-3.5" /> New folder</button>
       </div>
 
       {mkdirOpen && (
@@ -309,51 +385,71 @@ export function FolderPicker({
         </form>
       )}
 
-      <div ref={listRef} role="listbox" aria-label="Folders" aria-busy={loading} className={cx('chat-scroll grid min-h-36 content-start gap-1 overflow-y-auto rounded-xl border border-line bg-surface p-1.5', compact ? 'max-h-64' : 'max-h-[38dvh] md:max-h-80')}>
-        {loading && Array.from({ length: 5 }, (_, index) => <div key={index} className="h-11 animate-pulse rounded-lg bg-sunken" />)}
-        {!loading && error && (
-          <div role="alert" className="grid justify-items-center gap-1 px-4 py-7 text-center">
-            <p className="text-sm font-medium text-bad">{error}</p>
-            {pathHint && <p className="max-w-md text-xs text-ink-2">{pathHint}</p>}
-            <button type="button" onClick={() => void browse(current?.path ?? initialPath ?? undefined)} className="outline-button mt-1 h-9 px-3 text-xs max-md:min-h-11">Try again</button>
+      <div className={cx('chat-scroll min-h-36 overflow-y-auto rounded-xl border border-line bg-surface p-1.5', compact ? 'max-h-64' : 'max-h-[38dvh] md:max-h-80')}>
+        <div className={cx(!loading && !error && entries.length > 0 ? 'grid grid-cols-[minmax(0,1fr)_auto] gap-1' : 'grid content-start gap-1')}>
+          <div ref={listRef} role="listbox" aria-label="Folders" aria-busy={loading} className="grid min-w-0 content-start gap-1">
+            {loading && Array.from({ length: 5 }, (_, index) => <div key={index} className="h-[3.25rem] animate-pulse rounded-lg bg-sunken" />)}
+            {!loading && error && (
+              <div role="alert" className="grid justify-items-center gap-1 px-4 py-7 text-center">
+                <p className="text-sm font-medium text-bad">{error}</p>
+                {pathHint && <p className="max-w-md text-xs text-ink-2">{pathHint}</p>}
+                <button type="button" onClick={() => void browse(current?.path ?? initialPath ?? undefined)} className="outline-button mt-1 h-9 px-3 text-xs max-md:min-h-11">Try again</button>
+              </div>
+            )}
+            {!loading && !error && entries.length === 0 && <p className="px-4 py-7 text-center text-sm text-ink-2">This folder has no visible sub-folders. You can use it as it is.</p>}
+            {!loading && !error && entries.map((entry, index) => {
+              const selected = selectedPath === entry.path;
+              return (
+                <button
+                  key={entry.path}
+                  type="button"
+                  role="option"
+                  aria-selected={selected}
+                  data-folder-index={index}
+                  onClick={() => { setSelectedPath(entry.path); setFocusIndex(index); }}
+                  onDoubleClick={() => openEntry(entry)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' || event.key === 'ArrowRight') {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      openEntry(entry);
+                    }
+                  }}
+                  className={cx('flex h-[3.25rem] min-w-0 items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-accent', selected ? 'bg-accent-soft ring-1 ring-accent-line ring-inset' : 'hover:bg-hover')}
+                >
+                  <Folder className={cx('size-4 shrink-0', selected ? 'text-accent' : 'text-ink-3')} />
+                  <span className="min-w-0 flex-1">
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <span className="truncate text-[13px] font-medium text-ink">{entry.name}</span>
+                      {entry.hidden && <span className="rounded-full bg-sunken px-1.5 py-0.5 text-[9.5px] text-ink-3">hidden</span>}
+                      {entry.is_symlink && <span title="Symbolic link"><Link2 className="size-3.5 text-ink-3" /></span>}
+                    </span>
+                    {entry.is_git_repo ? (
+                      <span className="mt-0.5 flex items-center gap-1 truncate text-[11px] text-ink-3"><GitBranch className="size-3 shrink-0" /> Git repo · {entry.git_branch ?? 'detached'}</span>
+                    ) : <span className="mt-0.5 block truncate text-[11px] text-ink-3">Folder</span>}
+                  </span>
+                  {selected && <CornerLeftUp className="size-3.5 shrink-0 rotate-45 text-accent" />}
+                </button>
+              );
+            })}
           </div>
-        )}
-        {!loading && !error && entries.length === 0 && <p className="px-4 py-7 text-center text-sm text-ink-2">This folder has no visible sub-folders. You can use it as it is.</p>}
-        {!loading && !error && entries.map((entry, index) => {
-          const selected = selectedPath === entry.path;
-          return (
-            <button
-              key={entry.path}
-              type="button"
-              role="option"
-              aria-selected={selected}
-              data-folder-index={index}
-              onClick={() => { setSelectedPath(entry.path); setFocusIndex(index); }}
-              onDoubleClick={() => openEntry(entry)}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter' || event.key === 'ArrowRight') {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  openEntry(entry);
-                }
-              }}
-              className={cx('flex min-h-11 items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-accent', selected ? 'bg-accent-soft ring-1 ring-accent-line ring-inset' : 'hover:bg-hover')}
-            >
-              <Folder className={cx('size-4 shrink-0', selected ? 'text-accent' : 'text-ink-3')} />
-              <span className="min-w-0 flex-1">
-                <span className="flex min-w-0 items-center gap-1.5">
-                  <span className="truncate text-[13px] font-medium text-ink">{entry.name}</span>
-                  {entry.hidden && <span className="rounded-full bg-sunken px-1.5 py-0.5 text-[9.5px] text-ink-3">hidden</span>}
-                  {entry.is_symlink && <span title="Symbolic link"><Link2 className="size-3.5 text-ink-3" /></span>}
-                </span>
-                {entry.is_git_repo ? (
-                  <span className="mt-0.5 flex items-center gap-1 text-[11px] text-ink-3"><GitBranch className="size-3" /> Git repo · {entry.git_branch ?? 'detached'}</span>
-                ) : <span className="mt-0.5 block text-[11px] text-ink-3">Folder</span>}
-              </span>
-              {selected && <CornerLeftUp className="size-3.5 shrink-0 rotate-45 text-accent" />}
-            </button>
-          );
-        })}
+          {!loading && !error && entries.length > 0 && (
+            <div role="group" aria-label="Open subfolder actions" className="grid content-start gap-1">
+              {entries.map((entry) => (
+                <button
+                  key={entry.path}
+                  type="button"
+                  onClick={() => openEntry(entry)}
+                  aria-label={`Open ${entry.name}`}
+                  title={`Open ${entry.name}`}
+                  className="ghost-button grid h-[3.25rem] w-11 shrink-0 place-items-center rounded-lg text-ink-2 hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
+                >
+                  <ChevronRight className="size-4" />
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
 
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">

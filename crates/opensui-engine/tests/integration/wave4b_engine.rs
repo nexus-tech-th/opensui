@@ -134,6 +134,7 @@ async fn agent_and_thread(
             busy_message_mode: BusyMessageMode::Queue,
             handoff_token_cap: 8000,
             auto_compact_threshold_pct: 75,
+            target_environment_id: None,
         })
         .await
         .unwrap();
@@ -1679,6 +1680,8 @@ async fn verification_error_finalizer_fails_task_releases_locks_and_wakes_parent
         requested_access_policy: None,
         output_schema: Some(opensui_missions::default_worker_output_schema()),
         mode: DelegationMode::Async,
+        target_environment_id: None,
+        remote_repo_path: None,
     };
     let task = engine.spawn_delegated_task(&thread.id, req).await.unwrap();
 
@@ -1717,6 +1720,8 @@ async fn verification_error_finalizer_fails_task_releases_locks_and_wakes_parent
         requested_access_policy: None,
         output_schema: None,
         mode: DelegationMode::Async,
+        target_environment_id: None,
+        remote_repo_path: None,
     };
     engine
         .spawn_delegated_task(&thread.id, req2)
@@ -1964,6 +1969,8 @@ async fn cancel_delegated_task_reconciles_and_wakes_parent() {
         requested_access_policy: None,
         output_schema: None,
         mode: DelegationMode::Async,
+        target_environment_id: None,
+        remote_repo_path: None,
     };
     let task = engine.spawn_delegated_task(&thread.id, req).await.unwrap();
     let cancelled = engine
@@ -2239,6 +2246,7 @@ async fn failover_usage_attributes_backup_account_and_configured_reserve_defers(
             busy_message_mode: BusyMessageMode::Queue,
             handoff_token_cap: 8000,
             auto_compact_threshold_pct: 75,
+            target_environment_id: None,
         })
         .await
         .unwrap();
@@ -2326,6 +2334,7 @@ async fn failover_usage_attributes_backup_account_and_configured_reserve_defers(
             busy_message_mode: BusyMessageMode::Queue,
             handoff_token_cap: 8000,
             auto_compact_threshold_pct: 75,
+            target_environment_id: None,
         })
         .await
         .unwrap();
@@ -2421,6 +2430,7 @@ async fn backup_chain_agent(
             busy_message_mode: BusyMessageMode::Queue,
             handoff_token_cap: 8000,
             auto_compact_threshold_pct: 75,
+            target_environment_id: None,
         })
         .await
         .unwrap()
@@ -3314,6 +3324,8 @@ async fn quota_deferred_delegation_resumes_verification_and_parent_delivery_afte
                 requested_access_policy: None,
                 output_schema: Some(opensui_missions::default_worker_output_schema()),
                 mode: DelegationMode::Wait,
+                target_environment_id: None,
+                remote_repo_path: None,
             },
         )
         .await
@@ -3958,6 +3970,7 @@ async fn managed_dispatch_reads_ephemeral_allowlisted_credential_snapshot() {
             busy_message_mode: BusyMessageMode::Queue,
             handoff_token_cap: 8000,
             auto_compact_threshold_pct: 75,
+            target_environment_id: None,
         })
         .await
         .unwrap();

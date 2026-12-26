@@ -128,6 +128,7 @@ export interface Agent {
   droplet_config: SuiDropletConfig;
   primary_provider: string;
   primary_provider_instance_id?: string | null;
+  target_environment_id?: string | null;
   primary_model: string;
   reasoning_effort: string;
   backup_models: ModelTarget[];
@@ -150,6 +151,7 @@ export interface CreateAgentRequest {
   droplet_config: SuiDropletConfig;
   primary_provider: string;
   primary_provider_instance_id?: string | null;
+  target_environment_id?: string | null;
   primary_model: string;
   reasoning_effort: string;
   backup_models: ModelTarget[];
@@ -243,6 +245,8 @@ export interface DelegateTaskRequest {
   requested_access_policy: AccessPolicy | null;
   output_schema: unknown | null;
   mode: DelegationMode;
+  target_environment_id?: string | null;
+  remote_repo_path?: string | null;
 }
 
 export interface DelegatedTask {
@@ -262,6 +266,11 @@ export interface DelegatedTask {
   /** Provider/model that actually runs the child. Absent on daemons older than the Wave 3 contract. */
   provider?: string | null;
   model?: string | null;
+  target_environment_id?: string | null;
+  remote_task_id?: string | null;
+  remote_thread_id?: string | null;
+  origin_environment_id?: string | null;
+  origin_link_id?: string | null;
   work_state: WorkState;
   summary: string | null;
   output_json: unknown | null;
@@ -338,12 +347,39 @@ export type WsServerEvent =
 /** Lowercase tier ids as returned by `GET /api/sandbox/capabilities`. */
 export type SandboxTierId = 'tier0' | 'tier1' | 'tier2';
 
+/** Rich metadata for a model advertised by a provider or ACP agent. */
+export interface ProviderModelInfo {
+  id: string;
+  name?: string | null;
+  description?: string | null;
+}
+
+export interface ProbeProviderModelsRequest {
+  refresh?: boolean;
+  cwd?: string;
+  install_if_missing?: boolean;
+}
+
+export interface ProbeProviderModelsResponse {
+  provider_id: string;
+  models: string[];
+  model_details: ProviderModelInfo[];
+  source: string;
+  cached_at?: string | null;
+  binary_available: boolean;
+  installed: boolean;
+  warning?: string | null;
+}
+
 /** `GET /api/providers` */
 export interface ProviderCapability {
   provider_id: string;
   display_name: string;
   binary_available: boolean;
+  installed?: boolean;
   models: string[];
+  model_details?: ProviderModelInfo[];
+  models_source?: string | null;
   supports_mcp: boolean;
   supports_resume: boolean;
   supports_native_compact?: boolean;
@@ -1080,6 +1116,7 @@ export interface UpdateAgentRequest {
   droplet_config?: SuiDropletConfig;
   primary_provider?: string;
   primary_provider_instance_id?: string | null;
+  target_environment_id?: string | null;
   primary_model?: string;
   reasoning_effort?: string;
   backup_models?: ModelTarget[];
@@ -2361,4 +2398,83 @@ export interface RsiEvaluateResponseDto {
   attention_item?: AttentionItem | null;
   wiki_page_key: string;
   wiki_sync_warning?: string | null;
+}
+
+/* ---------------------------------------------------------------------------------------------- */
+/* Multi-Machine Linked Environments (Suite 2)                                                     */
+/* ---------------------------------------------------------------------------------------------- */
+
+export type LinkedEnvironmentAccessLevel = 'read-only' | 'approval-required' | 'task-delegate' | 'full-access';
+
+export interface SelfEnvironmentInfoDto {
+  environment_id: string;
+  host_label: string;
+  os: string;
+  arch: string;
+  version: string;
+  sandbox_tier: string;
+  ready_provider_count: number;
+  provider_ids: string[];
+  signing_public_key: string;
+  noise_public_key: string;
+  key_fingerprint: string;
+}
+
+export interface LinkedEnvironmentCapabilitiesDto {
+  os?: string;
+  arch?: string;
+  version?: string;
+  host_label?: string;
+  sandbox_tier?: string;
+  ready_provider_count?: number;
+  provider_ids?: string[];
+  provider_count?: number;
+}
+
+export interface LinkedEnvironmentSummaryDto {
+  id: string;
+  direction: 'outgoing' | 'incoming';
+  local_environment_id: string;
+  remote_environment_id: string;
+  remote_label: string;
+  access_level: LinkedEnvironmentAccessLevel;
+  status: 'pending' | 'active' | 'expired' | 'revoked';
+  base_url: string | null;
+  routes: string[];
+  capabilities: LinkedEnvironmentCapabilitiesDto;
+  last_reached_at: string | null;
+  last_probed_at: string | null;
+  last_error: string | null;
+  expires_at: string | null;
+  revoked_at: string | null;
+  has_auth_token: boolean;
+  remote_key_fingerprint: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LinkRemoteEnvironmentRequest {
+  label: string;
+  base_url: string;
+  access_level: LinkedEnvironmentAccessLevel;
+  auth_token: string;
+  expires_in_days?: number;
+}
+
+export interface RemoteAttentionItemDto extends AttentionItem {
+  environment_id: string;
+  remote_environment_id: string;
+  environment_label: string;
+}
+
+export interface UnifiedAttentionWarningDto {
+  environment_id: string;
+  environment_label: string;
+  error: string;
+}
+
+export interface UnifiedAttentionResponseDto {
+  local: AttentionItem[];
+  remote: RemoteAttentionItemDto[];
+  warnings: UnifiedAttentionWarningDto[];
 }

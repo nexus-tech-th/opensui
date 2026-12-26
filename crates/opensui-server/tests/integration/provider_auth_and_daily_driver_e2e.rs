@@ -249,6 +249,7 @@ fn agent_request(repo_path: &str) -> CreateAgentRequest {
         busy_message_mode: BusyMessageMode::Queue,
         handoff_token_cap: 8_000,
         auto_compact_threshold_pct: 75,
+        target_environment_id: None,
     }
 }
 
@@ -2356,4 +2357,208 @@ async fn instance_usage_links_only_provider_verified_quota_account_identity() {
     .await
     .unwrap();
     assert_eq!(verified_account.as_deref(), Some(account.id.as_str()));
+}
+
+#[tokio::test]
+async fn probe_provider_models_validates_cwd_redacts_warnings_and_orders_providers() {
+    struct ProbingTestAdapter {
+        id: &'static str,
+        installed: bool,
+        binary_available: bool,
+        warning: Option<String>,
+        seen_cwd: Option<Arc<Mutex<Option<std::path::PathBuf>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProviderAdapter for ProbingTestAdapter {
+        fn provider_id(&self) -> &'static str {
+            self.id
+        }
+        fn capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities {
+                provider_id: self.id.into(),
+                display_name: self.id.into(),
+                models: vec!["default".into()],
+                supports_resume: true,
+                supports_native_compact: false,
+                supports_mcp: true,
+                binary_available: self.binary_available,
+                installed: self.installed,
+                model_details: Vec::new(),
+                models_source: Some("static".into()),
+            }
+        }
+        async fn execute_turn(
+            &self,
+            req: ProviderTurnRequest,
+        ) -> Result<ProviderTurnResponse, ProviderError> {
+            MockProviderAdapter::echo(self.id).execute_turn(req).await
+        }
+        async fn probe_models(
+            &self,
+            cwd: &std::path::Path,
+            _refresh: bool,
+            _install_if_missing: bool,
+            redaction: &opensui_vault::RedactionRegistry,
+        ) -> Result<opensui_acp::ProviderModelProbeResult, ProviderError> {
+            if let Some(slot) = &self.seen_cwd {
+                *slot.lock().unwrap() = Some(cwd.to_path_buf());
+            }
+            Ok(opensui_acp::ProviderModelProbeResult {
+                provider_id: self.id.into(),
+                models: vec!["live-model-1".into(), "vault-secret-value-9999".into()],
+                model_details: vec![
+                    opensui_acp::ProviderModelInfo {
+                        id: "live-model-1".into(),
+                        name: Some("Live Model 1".into()),
+                        description: Some("Discovered live".into()),
+                    },
+                    opensui_acp::ProviderModelInfo {
+                        id: "vault-secret-value-9999".into(),
+                        name: Some("Should drop".into()),
+                        description: None,
+                    },
+                ],
+                source: "acp_live".into(),
+                cached_at: Some(chrono::Utc::now()),
+                binary_available: self.binary_available,
+                installed: self.installed,
+                warning: self.warning.as_deref().map(|w| redaction.redact_text(w)),
+            })
+        }
+    }
+
+    let fixture = fixture().await;
+    let seen_cwd = Arc::new(Mutex::new(None));
+    fixture
+        .engine
+        .redaction()
+        .register_secret("vault-secret-value-9999");
+    fixture
+        .engine
+        .providers()
+        .register(Arc::new(ProbingTestAdapter {
+            id: "acp:aaa-uninstalled",
+            installed: false,
+            binary_available: true,
+            warning: None,
+            seen_cwd: None,
+        }));
+    fixture
+        .engine
+        .providers()
+        .register(Arc::new(ProbingTestAdapter {
+            id: "acp:bbb-installed",
+            installed: true,
+            binary_available: true,
+            warning: Some("note with vault-secret-value-9999 inside".into()),
+            seen_cwd: Some(Arc::clone(&seen_cwd)),
+        }));
+
+    // Unknown provider -> 404
+    let (missing_status, _, _) = request(
+        &fixture.router,
+        Method::POST,
+        "/api/providers/no-such-provider/probe-models",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(missing_status, StatusCode::NOT_FOUND);
+
+    // Invalid cwd traversal -> 400
+    let (bad_cwd_status, _, _) = request(
+        &fixture.router,
+        Method::POST,
+        "/api/providers/acp:bbb-installed/probe-models",
+        Some(json!({"cwd": "/tmp/../etc"})),
+    )
+    .await;
+    assert_eq!(bad_cwd_status, StatusCode::BAD_REQUEST);
+
+    // Symlink cwd -> 400
+    #[cfg(unix)]
+    {
+        let symlink_path = fixture.tmp.path().join("cwd-link");
+        std::os::unix::fs::symlink(fixture.tmp.path(), &symlink_path).unwrap();
+        let (sym_status, _, _) = request(
+            &fixture.router,
+            Method::POST,
+            "/api/providers/acp:bbb-installed/probe-models",
+            Some(json!({"cwd": symlink_path})),
+        )
+        .await;
+        assert_eq!(sym_status, StatusCode::BAD_REQUEST);
+    }
+
+    // Omitted cwd -> fresh ephemeral temp dir (never $HOME), cleaned up after return
+    let ok_ephemeral = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/providers/acp:bbb-installed/probe-models",
+        Some(json!({"refresh": true})),
+        StatusCode::OK
+    );
+    let ephemeral_used = seen_cwd
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("probe received cwd");
+    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+        let canon_home = home.canonicalize().unwrap_or(home);
+        assert_ne!(
+            ephemeral_used, canon_home,
+            "omitted cwd must never default to $HOME"
+        );
+    }
+    assert!(
+        !ephemeral_used.exists(),
+        "ephemeral probe dir must be removed after probe completes: {}",
+        ephemeral_used.display()
+    );
+    assert_eq!(ok_ephemeral["models"], json!(["live-model-1"]));
+    assert_eq!(ok_ephemeral["model_details"].as_array().unwrap().len(), 1);
+
+    // Valid explicit cwd -> 200 with redacted warning, secret model dropped from both lists
+    let ok = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/providers/acp:bbb-installed/probe-models",
+        Some(json!({"refresh": true, "cwd": fixture.tmp.path()})),
+        StatusCode::OK
+    );
+    assert_eq!(ok["provider_id"], "acp:bbb-installed");
+    assert_eq!(ok["models"], json!(["live-model-1"]));
+    assert_eq!(ok["model_details"].as_array().unwrap().len(), 1);
+    assert_eq!(ok["model_details"][0]["name"], "Live Model 1");
+    assert_eq!(ok["source"], "acp_live");
+    assert_eq!(ok["installed"], true);
+    let warning = ok["warning"].as_str().unwrap();
+    assert!(
+        !warning.contains("vault-secret-value-9999"),
+        "warning leaked secret: {warning}"
+    );
+
+    // Provider ordering places installed ACP ahead of uninstalled ACP.
+    let providers = api!(
+        &fixture.router,
+        Method::GET,
+        "/api/providers",
+        Option::<Value>::None,
+        StatusCode::OK
+    );
+    let ids: Vec<&str> = providers
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["provider_id"].as_str())
+        .collect();
+    let installed_idx = ids
+        .iter()
+        .position(|id| *id == "acp:bbb-installed")
+        .unwrap();
+    let uninstalled_idx = ids
+        .iter()
+        .position(|id| *id == "acp:aaa-uninstalled")
+        .unwrap();
+    assert!(installed_idx < uninstalled_idx, "bad order: {ids:?}");
 }

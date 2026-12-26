@@ -78,6 +78,8 @@ pub struct CreateRsiGoalParams {
     #[serde(default)]
     pub holdout_evaluator_command: Option<String>,
     #[serde(default)]
+    pub target_environment_id: Option<String>,
+    #[serde(default)]
     pub auto_start: bool,
 }
 
@@ -834,6 +836,15 @@ impl OrchestratorEngine {
     }
 
     pub async fn create_rsi_goal(&self, params: CreateRsiGoalParams) -> EngineResult<RsiGoal> {
+        if params
+            .target_environment_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return Err(EngineError::InvalidState(
+                "remote RSI execution (target_environment_id) is not yet supported because TCB evaluator verification runs against local worktrees; create the RSI goal directly on the target machine or omit target_environment_id".into(),
+            ));
+        }
         let repo_root = canonical_existing_repo(&params.repo_path)?;
         let objective_md = params.objective_md.trim();
         let metric_name = params.metric_name.trim();
@@ -984,6 +995,12 @@ impl OrchestratorEngine {
                     meta_loop_interval,
                     autopilot_enabled: params.autopilot_enabled,
                     holdout_evaluator_command,
+                    target_environment_id: params
+                        .target_environment_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
                 },
                 Utc::now(),
             )
@@ -1359,6 +1376,17 @@ impl OrchestratorEngine {
         if goal.status != RsiGoalStatus::Active || !goal.autopilot_enabled {
             return Ok(Vec::new());
         }
+        if goal
+            .target_environment_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            tracing::warn!(
+                goal_id = %goal.id,
+                "RSI auto-pilot skipping legacy goal with target_environment_id (remote RSI is not supported)"
+            );
+            return Ok(Vec::new());
+        }
         if self.providers().list_capabilities().is_empty() {
             return Ok(Vec::new());
         }
@@ -1494,6 +1522,11 @@ impl OrchestratorEngine {
                 requested_access_policy: None,
                 output_schema: None,
                 mode: DelegationMode::Async,
+                target_environment_id: goal.target_environment_id.clone(),
+                remote_repo_path: goal
+                    .target_environment_id
+                    .as_ref()
+                    .map(|_| goal.repo_path.clone()),
             };
 
             match self.spawn_delegated_task(&parent_thread_id, req).await {

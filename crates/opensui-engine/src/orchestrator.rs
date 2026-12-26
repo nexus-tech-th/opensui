@@ -1442,7 +1442,7 @@ fn truncate_chars_utf8_with_marker(input: &str, max_chars: usize, marker: &str) 
 
 /// Redact before and after UTF-8 char-boundary truncation so secrets can never leak
 /// even across a truncation boundary or via partial secret slicing.
-fn sanitize_and_bound_child_summary(
+pub(crate) fn sanitize_and_bound_child_summary(
     raw: &str,
     max_chars: usize,
     redaction: &RedactionRegistry,
@@ -1472,7 +1472,7 @@ fn sanitize_and_bound_child_output_json(
     redaction.redact_text(&bounded)
 }
 
-fn render_child_wake_bounded(
+pub(crate) fn render_child_wake_bounded(
     parent: &str,
     children: &[DelegatedTask],
     max_summary_chars: usize,
@@ -4276,6 +4276,9 @@ impl OrchestratorEngine {
             let _ = pairing_reaper
                 .reap_unterminal_device_pairing_enrollments()
                 .await;
+            let _ = pairing_reaper
+                .reconcile_interrupted_remote_delegations()
+                .await;
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             interval.tick().await;
@@ -6676,6 +6679,31 @@ impl OrchestratorEngine {
         worktree_branch: Option<&str>,
         claim_fence: Option<(&str, u32)>,
     ) -> EngineResult<DelegationSpawnTxOutcome> {
+        self.spawn_delegated_task_writes_in_tx_with_repo(
+            tx,
+            parent_thread_id,
+            child_thread_id,
+            req,
+            None,
+            worktree_path,
+            worktree_branch,
+            claim_fence,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn spawn_delegated_task_writes_in_tx_with_repo(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        parent_thread_id: &str,
+        child_thread_id: &str,
+        req: &DelegateTaskRequest,
+        child_repo_path_override: Option<&str>,
+        worktree_path: Option<&str>,
+        worktree_branch: Option<&str>,
+        claim_fence: Option<(&str, u32)>,
+    ) -> EngineResult<DelegationSpawnTxOutcome> {
         // Exact outbox-claim fence first: a superseded playbook delivery aborts here
         // without any writes.
         if let Some((effect_id, attempts)) = claim_fence {
@@ -6801,7 +6829,7 @@ impl OrchestratorEngine {
                 &target.provider,
                 &target.model,
                 &target.reasoning_effort,
-                parent.repo_path.as_deref(),
+                child_repo_path_override.or(parent.repo_path.as_deref()),
                 worktree_path.or(parent.worktree_path.as_deref()),
                 worktree_branch.or(parent.worktree_branch.as_deref()),
             )
@@ -7040,6 +7068,41 @@ impl OrchestratorEngine {
                 "parent {} already has {} active children (limit {})",
                 parent.id, active, agent.delegation_policy.max_concurrent_children
             )));
+        }
+
+        if let Some(target_env) = req
+            .target_environment_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        {
+            if let Some((effect_id, attempts)) = claim_fence {
+                let held: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM outbox_effects WHERE id=? AND status='RUNNING' AND attempts=?)",
+                )
+                .bind(effect_id)
+                .bind(attempts as i64)
+                .fetch_one(self.db.pool())
+                .await?;
+                if !held {
+                    return Err(EngineError::DriverLeaseLost);
+                }
+            }
+            let dispatched = self
+                .delegate_to_remote_environment_with_fence(
+                    Some(parent_thread_id),
+                    &target_env,
+                    req,
+                    claim_fence,
+                )
+                .await?;
+            drop(key_guard);
+            return dispatched.local_task.ok_or_else(|| {
+                EngineError::InvalidState(
+                    "remote delegation did not produce a local tracking task".into(),
+                )
+            });
         }
 
         // Acquire target-path locks before touching git/DB. P1-4: paths are normalized
@@ -7469,7 +7532,7 @@ impl OrchestratorEngine {
         Ok(())
     }
 
-    async fn parent_max_child_summary_chars(&self, parent_thread_id: &str) -> usize {
+    pub(crate) async fn parent_max_child_summary_chars(&self, parent_thread_id: &str) -> usize {
         let Ok(parent_thread) = self.db.get_thread(parent_thread_id).await else {
             return DEFAULT_MAX_CHILD_SUMMARY_CHARS;
         };
@@ -8021,7 +8084,7 @@ Reasons: {}",
         Ok(())
     }
 
-    async fn try_deliver_parent_wake(
+    pub(crate) async fn try_deliver_parent_wake(
         self: &Arc<Self>,
         parent_thread_id: &str,
         effect: Option<OutboxEffect>,
@@ -8157,6 +8220,15 @@ Reasons: {}",
                     error = %self.vault.redaction().redact_text(&err.to_string()),
                     "mission reconciliation failed during cascade cancellation"
                 );
+            }
+            // P1 #2: Propagate cancellation to Daemon B outside any SQLite lock when this task
+            // is a local tracker for a remote delegated task.
+            if let (Some(env_id), Some(remote_tid)) = (
+                updated.target_environment_id.as_deref(),
+                updated.remote_task_id.as_deref(),
+            ) {
+                self.cancel_remote_delegation_best_effort(env_id, remote_tid, reason)
+                    .await;
             }
             self.emit_ws(WsServerEvent::DelegationUpdated { task: updated });
             cancelled_ids.push(task.id);
@@ -10090,12 +10162,19 @@ impl ControlPlaneBackend for EngineMcpBackend {
                 }
                 other => McpError::Internal(other.to_string()),
             })?;
-        Ok(json!({
+        let mut response = json!({
             "task_id": task.id,
             "child_thread_id": task.child_thread_id,
             "work_state": task.work_state,
             "next": "Completion automatically wakes this parent thread. Do not poll."
-        }))
+        });
+        if let Some(env_id) = task.target_environment_id {
+            response["target_environment_id"] = json!(env_id);
+        }
+        if let Some(remote_id) = task.remote_task_id {
+            response["remote_task_id"] = json!(remote_id);
+        }
+        Ok(response)
     }
 
     async fn task_status(
@@ -10381,6 +10460,31 @@ impl ControlPlaneBackend for EngineMcpBackend {
             arguments,
         )
         .await
+    }
+
+    async fn environment_links(
+        &self,
+        caller: &SessionClaims,
+    ) -> Result<serde_json::Value, McpError> {
+        if caller.profile != RuntimeInstructionsProfile::Orchestrator {
+            return Err(McpError::PermissionDenied(
+                "environment_links is restricted to orchestrator sessions".into(),
+            ));
+        }
+        self.0
+            .assert_not_remote_originated(&caller.thread_id)
+            .await
+            .map_err(|e| McpError::PermissionDenied(e.to_string()))?;
+        let self_env = self.0.get_self_environment_info();
+        let links = self
+            .0
+            .list_outgoing_linked_environment_summaries()
+            .await
+            .map_err(|e| McpError::Internal(self.0.redaction().redact_text(&e.to_string())))?;
+        Ok(self.0.redaction().redact_json(&json!({
+            "self_environment": self_env,
+            "linked_environments": links,
+        })))
     }
 
     async fn project_list(&self, caller: &SessionClaims) -> Result<serde_json::Value, McpError> {
@@ -11181,6 +11285,7 @@ mod turn_guard_tests {
                 busy_message_mode: BusyMessageMode::Queue,
                 handoff_token_cap: 8000,
                 auto_compact_threshold_pct: 75,
+                target_environment_id: None,
             })
             .await
             .unwrap();
@@ -13422,6 +13527,9 @@ mod turn_guard_tests {
                 supports_native_compact: false,
                 supports_mcp: false,
                 binary_available: true,
+                installed: true,
+                model_details: Vec::new(),
+                models_source: Some("static".into()),
             }
         }
 
@@ -14640,6 +14748,8 @@ mod turn_guard_tests {
             requested_access_policy: None,
             output_schema: None,
             mode: DelegationMode::Async,
+            target_environment_id: None,
+            remote_repo_path: None,
         }
     }
 

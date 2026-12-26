@@ -168,6 +168,8 @@ pub struct RsiGoal {
     pub holdout_evaluator_command: Option<String>,
     pub preferred_provider: Option<String>,
     pub preferred_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_environment_id: Option<String>,
     pub status: RsiGoalStatus,
     pub best_candidate_id: Option<String>,
     pub best_score: Option<f64>,
@@ -246,6 +248,8 @@ pub struct CreateRsiGoalInput {
     pub meta_loop_interval: u32,
     pub autopilot_enabled: bool,
     pub holdout_evaluator_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_environment_id: Option<String>,
 }
 
 /// Metadata a caller (orchestrator or API) may register for a candidate.
@@ -1269,10 +1273,11 @@ impl RsiRepository {
                 max_generations, parallel_candidates, plateau_patience,
                 max_budget_usd, spent_budget_usd, meta_loop_interval,
                 autopilot_enabled, holdout_evaluator_command, preferred_provider, preferred_model,
+                target_environment_id,
                 status, best_candidate_id, best_score,
                 current_generation, stagnant_generations,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, ?, NULL, NULL, 'ACTIVE', NULL, NULL, 0, 0, ?, ?)"#,
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, ?, NULL, NULL, ?, 'ACTIVE', NULL, NULL, 0, 0, ?, ?)"#,
         )
         .bind(&input.id)
         .bind(&input.mission_id)
@@ -1295,6 +1300,13 @@ impl RsiRepository {
         .bind(i64::from(input.meta_loop_interval))
         .bind(i64::from(input.autopilot_enabled))
         .bind(&input.holdout_evaluator_command)
+        .bind(
+            input
+                .target_environment_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        )
         .bind(&now_s)
         .bind(&now_s)
         .execute(&self.pool)
@@ -2623,6 +2635,7 @@ fn decode_goal(row: &sqlx::sqlite::SqliteRow) -> MissionResult<RsiGoal> {
         holdout_evaluator_command: row.get("holdout_evaluator_command"),
         preferred_provider: row.get("preferred_provider"),
         preferred_model: row.get("preferred_model"),
+        target_environment_id: row.get("target_environment_id"),
         status: RsiGoalStatus::parse(&row.get::<String, _>("status"))?,
         best_candidate_id: row.get("best_candidate_id"),
         best_score: row.get("best_score"),
@@ -2717,6 +2730,7 @@ mod tests {
             holdout_evaluator_command: None,
             preferred_provider: None,
             preferred_model: None,
+            target_environment_id: None,
             status: RsiGoalStatus::Active,
             best_candidate_id: None,
             best_score: None,

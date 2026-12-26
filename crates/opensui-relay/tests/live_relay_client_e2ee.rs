@@ -128,6 +128,7 @@ async fn relay_clients_complete_real_pairing_e2ee_rpc_and_reject_revoked_devices
             busy_message_mode: opensui_protocol::BusyMessageMode::Queue,
             handoff_token_cap: 8_000,
             auto_compact_threshold_pct: 75,
+            target_environment_id: None,
         })
         .await
         .unwrap();

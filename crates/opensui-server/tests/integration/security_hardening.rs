@@ -261,6 +261,7 @@ async fn secrets_attention_and_path_security_contracts_fail_closed() {
             busy_message_mode: BusyMessageMode::Queue,
             handoff_token_cap: 8000,
             auto_compact_threshold_pct: 75,
+            target_environment_id: None,
         })
         .await
         .unwrap();
@@ -500,6 +501,7 @@ async fn wave6d_secret_entropy_and_upfront_playbook_thread_validation() {
             busy_message_mode: BusyMessageMode::Queue,
             handoff_token_cap: 8000,
             auto_compact_threshold_pct: 75,
+            target_environment_id: None,
         })
         .await
         .unwrap();

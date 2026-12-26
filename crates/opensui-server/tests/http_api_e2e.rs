@@ -267,6 +267,7 @@ async fn wave2_http_api_smoke_and_zero_secret_leakage_canary() {
         busy_message_mode: BusyMessageMode::Queue,
         handoff_token_cap: 8_000,
         auto_compact_threshold_pct: 75,
+        target_environment_id: None,
     };
     let agent = api!(
         Method::POST,

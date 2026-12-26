@@ -48,8 +48,12 @@ import type {
   BrowseDirRequest,
   BrowseDirResponse,
   DiscoverProjectsResponse,
+  LinkedEnvironmentSummaryDto,
+  LinkRemoteEnvironmentRequest,
   MakeDirRequest,
   MakeDirResponse,
+  SelfEnvironmentInfoDto,
+  UnifiedAttentionResponseDto,
   DelegateTaskRequest,
   DelegatedTask,
   ExternalChatGroupRecord,
@@ -98,6 +102,8 @@ import type {
   ProjectResponse,
   ProjectSummary,
   PostChannelMessageRequest,
+  ProbeProviderModelsRequest,
+  ProbeProviderModelsResponse,
   ProviderAuthSessionPublic,
   ProviderCapability,
   ProviderCatalogEntry,
@@ -1235,6 +1241,8 @@ configureOfflineExecutor(executeOfflineAction);
 export const api = {
   health: () => request<{ status: string; service: string; version: string; auth_required?: boolean }>('/health'),
   listProviders: () => request<ProviderCapability[]>('/api/providers'),
+  probeProviderModels: (providerId: string, body: ProbeProviderModelsRequest = {}) =>
+    post<ProbeProviderModelsResponse>(`/api/providers/${encodeId(providerId)}/probe-models`, body),
 
   bootstrapAuthSession,
   reportDaemonBootId,
@@ -1675,6 +1683,29 @@ export const api = {
   patchMemoryNote: (memoryId: string, body: PatchMemoryNoteRequest) =>
     patch<MemoryNoteDto>(`/api/memory/${encodeId(memoryId)}`, body),
   deleteMemoryNote: (memoryId: string) => del<{ deleted: boolean }>(`/api/memory/${encodeId(memoryId)}`),
+
+  // Multi-Machine Linked Environments (Suite 2)
+  getSelfEnvironment: () => request<SelfEnvironmentInfoDto>('/api/environments/self'),
+  listEnvironments: async (): Promise<LinkedEnvironmentSummaryDto[]> =>
+    unwrapArray<LinkedEnvironmentSummaryDto>(await request<unknown>('/api/environments'), ['environments']),
+  linkEnvironment: (body: LinkRemoteEnvironmentRequest) =>
+    post<LinkedEnvironmentSummaryDto>('/api/environments/link', body, { suppressErrorBody: true }),
+  probeEnvironment: (envId: string) =>
+    post<LinkedEnvironmentSummaryDto>(`/api/environments/${encodeId(envId)}/probe`, {}),
+  revokeEnvironment: (envId: string) =>
+    del<{ revoked: boolean; environment_id: string }>(`/api/environments/${encodeId(envId)}`),
+  browseRemoteDir: (envId: string, body: BrowseDirRequest = {}) =>
+    post<BrowseDirResponse>(`/api/environments/${encodeId(envId)}/fs/browse`, body),
+  discoverRemoteProjects: (envId: string) =>
+    post<DiscoverProjectsResponse>(`/api/environments/${encodeId(envId)}/fs/discover-projects`, {}),
+  listRemoteProviders: async (envId: string): Promise<ProviderCapability[]> =>
+    unwrapArray<ProviderCapability>(await request<unknown>(`/api/environments/${encodeId(envId)}/providers`), ['providers']),
+  probeRemoteProviderModels: (envId: string, providerId: string, body: ProbeProviderModelsRequest = {}) =>
+    post<ProbeProviderModelsResponse>(
+      `/api/environments/${encodeId(envId)}/providers/${encodeId(providerId)}/probe-models`,
+      body,
+    ),
+  getUnifiedAttention: () => request<UnifiedAttentionResponseDto>('/api/attention/unified'),
 };
 
 export function resetApiAuthForTests(): void {

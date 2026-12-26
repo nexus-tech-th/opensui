@@ -895,6 +895,10 @@ pub fn build_router_with_access(
         .route("/api/remote-access", get(get_remote_access))
         .route("/api/providers", get(list_providers))
         .route(
+            "/api/providers/{provider_id}/probe-models",
+            post(probe_provider_models),
+        )
+        .route(
             "/api/provider-instances",
             get(list_provider_instances).post(create_provider_instance),
         )
@@ -1053,9 +1057,82 @@ pub fn build_router_with_access(
         )
         .route("/api/worktrees/cleanup", post(cleanup_worktree))
         .route("/api/attention", get(list_attention))
+        .route("/api/attention/unified", get(list_unified_attention))
         .route(
             "/api/attention/{attention_id}/resolve",
             post(resolve_attention),
+        )
+        .route("/api/environments/self", get(get_self_environment))
+        .route("/api/environments/link", post(link_remote_environment))
+        .route(
+            "/api/environments/incoming/register",
+            post(register_incoming_link),
+        )
+        .route("/api/environments/inbound/self", get(inbound_get_self))
+        .route(
+            "/api/environments/inbound/fs/browse",
+            post(inbound_browse_directory),
+        )
+        .route(
+            "/api/environments/inbound/fs/discover-projects",
+            post(inbound_discover_projects),
+        )
+        .route(
+            "/api/environments/inbound/providers",
+            get(inbound_list_providers),
+        )
+        .route(
+            "/api/environments/inbound/providers/{provider_id}/probe-models",
+            post(inbound_probe_provider_models),
+        )
+        .route(
+            "/api/environments/inbound/attention",
+            get(inbound_list_attention),
+        )
+        .route(
+            "/api/environments/inbound/delegate",
+            post(inbound_remote_delegate),
+        )
+        .route(
+            "/api/environments/inbound/tasks/{task_id}",
+            get(get_inbound_remote_task),
+        )
+        .route(
+            "/api/environments/inbound/tasks/{task_id}/cancel",
+            post(cancel_inbound_remote_task),
+        )
+        .route("/api/environments", get(list_linked_environments))
+        .route(
+            "/api/environments/{env_id}",
+            delete(revoke_linked_environment),
+        )
+        .route(
+            "/api/environments/{env_id}/probe",
+            post(probe_linked_environment),
+        )
+        .route(
+            "/api/environments/{env_id}/fs/browse",
+            post(browse_remote_directory),
+        )
+        .route(
+            "/api/environments/{env_id}/fs/discover-projects",
+            post(discover_remote_projects),
+        )
+        .route(
+            "/api/environments/{env_id}/providers",
+            get(list_remote_providers),
+        )
+        .route(
+            "/api/environments/{env_id}/providers/{provider_id}/probe-models",
+            post(probe_remote_provider_models),
+        )
+        .route(
+            "/api/environments/{env_id}/attention",
+            get(list_remote_attention),
+        )
+        .route(
+            "/api/environments/{env_id}/delegate",
+            post(delegate_to_remote_environment),
         )
         .route("/api/missions", get(list_missions).post(create_mission))
         .route("/api/missions/{mission_id}", get(get_mission))
@@ -1335,10 +1412,12 @@ async fn loopback_security_middleware_inner(
         || path == "/api/auth/sign-in";
     let ics_public_feed = method == Method::GET && path.starts_with("/routines/");
     let forge_hmac_webhook = method == Method::POST && path.starts_with("/api/forge/webhooks/");
+    let inbound_link_route = path.starts_with("/api/environments/inbound/");
     let auth_required = (path.starts_with("/api/") || path == "/ws")
         && !status_or_logout_public
         && !ics_public_feed
-        && !forge_hmac_webhook;
+        && !forge_hmac_webhook
+        && !inbound_link_route;
     let mut idempotency_guard: Option<IdempotencyGuard> = None;
     if auth_required {
         let Some(auth_mode) = auth else {
@@ -2174,6 +2253,203 @@ async fn list_providers(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 #[derive(Default, Deserialize)]
+struct ProbeProviderModelsBody {
+    #[serde(default)]
+    refresh: bool,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    install_if_missing: bool,
+}
+
+struct EphemeralProbeDir(PathBuf);
+
+impl EphemeralProbeDir {
+    fn create() -> Result<Self, (StatusCode, String)> {
+        let base = std::env::temp_dir();
+        for _ in 0..8 {
+            let path = base.join(format!("opensui-probe-{}", uuid::Uuid::new_v4().simple()));
+            #[cfg_attr(not(unix), allow(unused_mut))]
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("failed to create ephemeral probe directory: {err}"),
+                    ));
+                }
+            }
+        }
+        Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "failed to allocate unique ephemeral probe directory".to_string(),
+        ))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for EphemeralProbeDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn resolve_probe_cwd(
+    raw: Option<&str>,
+) -> Result<(PathBuf, Option<EphemeralProbeDir>), (StatusCode, String)> {
+    let trimmed = raw.map(str::trim).filter(|value| !value.is_empty());
+    match trimmed {
+        Some(value) => {
+            if value.contains('\0') {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "cwd must not contain NUL bytes".to_string(),
+                ));
+            }
+            let path = std::path::Path::new(value);
+            if !path.is_absolute() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "cwd must be an absolute directory path".to_string(),
+                ));
+            }
+            if path
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "cwd must not contain '..' path segments".to_string(),
+                ));
+            }
+            let sym_meta = std::fs::symlink_metadata(path).map_err(|err| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid cwd directory: {err}"),
+                )
+            })?;
+            if sym_meta.file_type().is_symlink() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "cwd must not be a symlink".to_string(),
+                ));
+            }
+            if !sym_meta.is_dir() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "cwd must point to an existing directory".to_string(),
+                ));
+            }
+            let canonical = path.canonicalize().map_err(|err| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid cwd directory: {err}"),
+                )
+            })?;
+            if !canonical.is_dir() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "cwd must point to an existing directory".to_string(),
+                ));
+            }
+            Ok((canonical, None))
+        }
+        None => {
+            let ephemeral = EphemeralProbeDir::create()?;
+            let path = ephemeral
+                .path()
+                .canonicalize()
+                .unwrap_or_else(|_| ephemeral.path().to_path_buf());
+            Ok((path, Some(ephemeral)))
+        }
+    }
+}
+
+fn sanitize_probe_model_id(
+    raw: &str,
+    redaction: &opensui_vault::RedactionRegistry,
+) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 128 || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    if redaction.redact_text(trimmed) != trimmed {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+async fn probe_provider_models(
+    State(state): State<AppState>,
+    Path(provider_id): Path<String>,
+    body: Result<Option<Json<ProbeProviderModelsBody>>, JsonRejection>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let body = body
+        .map_err(|err| (StatusCode::BAD_REQUEST, err.body_text()))?
+        .map(|Json(b)| b)
+        .unwrap_or_default();
+    let (cwd, _ephemeral_dir) = resolve_probe_cwd(body.cwd.as_deref())?;
+    let redaction = state.engine.redaction();
+    let adapter = state.engine.providers().get(&provider_id).map_err(|err| {
+        (
+            StatusCode::NOT_FOUND,
+            redaction.redact_text(&err.to_string()),
+        )
+    })?;
+    let mut result = adapter
+        .probe_models(&cwd, body.refresh, body.install_if_missing, redaction)
+        .await
+        .map_err(|err| api_err(&state, err))?;
+    if let Some(warning) = result.warning.take() {
+        result.warning = Some(redaction.redact_text(&warning));
+    }
+    let mut seen_models = std::collections::HashSet::new();
+    result.models = result
+        .models
+        .into_iter()
+        .filter_map(|id| {
+            let safe = sanitize_probe_model_id(&id, redaction)?;
+            seen_models.insert(safe.clone()).then_some(safe)
+        })
+        .collect();
+    let mut seen_details = std::collections::HashSet::new();
+    result.model_details = result
+        .model_details
+        .into_iter()
+        .filter_map(|mut detail| {
+            let safe_id = sanitize_probe_model_id(&detail.id, redaction)?;
+            if !seen_details.insert(safe_id.clone()) {
+                return None;
+            }
+            detail.id = safe_id;
+            detail.name = detail
+                .name
+                .take()
+                .map(|s| redaction.redact_text(&s))
+                .filter(|s| !s.trim().is_empty());
+            detail.description = detail
+                .description
+                .take()
+                .map(|s| redaction.redact_text(&s))
+                .filter(|s| !s.trim().is_empty());
+            Some(detail)
+        })
+        .collect();
+    Ok(Json(result))
+}
+
+#[derive(Default, Deserialize)]
 struct IncludeArchivedQuery {
     #[serde(default)]
     include_archived: bool,
@@ -2413,6 +2689,381 @@ async fn list_attention(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(items))
+}
+
+fn environment_api_err(state: &AppState, err: EngineError) -> (StatusCode, String) {
+    let status = match &err {
+        EngineError::PermissionDenied(_) => StatusCode::FORBIDDEN,
+        EngineError::NotFound(_) => StatusCode::NOT_FOUND,
+        EngineError::InvalidState(_) => StatusCode::BAD_REQUEST,
+        EngineError::Conflict(_) => StatusCode::CONFLICT,
+        _ => return api_err(state, err),
+    };
+    let safe = state.engine.redaction().redact_text(&err.to_string());
+    (status, safe)
+}
+
+async fn get_self_environment(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.engine.get_self_environment_info())
+}
+
+async fn list_linked_environments(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let envs = state
+        .engine
+        .list_linked_environment_summaries()
+        .await
+        .map_err(|e| environment_api_err(&state, e))?;
+    Ok(Json(envs))
+}
+
+async fn link_remote_environment(
+    State(state): State<AppState>,
+    Json(req): Json<opensui_engine::environments::LinkRemoteEnvironmentRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let linked = state
+        .engine
+        .link_remote_environment(req)
+        .await
+        .map_err(|e| environment_api_err(&state, e))?;
+    Ok((StatusCode::CREATED, Json(linked)))
+}
+
+async fn probe_linked_environment(
+    State(state): State<AppState>,
+    Path(env_id): Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let probed = state
+        .engine
+        .probe_linked_environment(&env_id)
+        .await
+        .map_err(|e| environment_api_err(&state, e))?;
+    Ok(Json(probed))
+}
+
+async fn revoke_linked_environment(
+    State(state): State<AppState>,
+    Path(env_id): Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let revoked = state
+        .engine
+        .revoke_linked_environment(&env_id)
+        .await
+        .map_err(|e| environment_api_err(&state, e))?;
+    Ok(Json(
+        json!({ "revoked": revoked, "environment_id": env_id }),
+    ))
+}
+
+async fn browse_remote_directory(
+    State(state): State<AppState>,
+    Path(env_id): Path<String>,
+    body: Result<Option<Json<BrowseDirRequest>>, JsonRejection>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let req = body
+        .map_err(|err| (StatusCode::BAD_REQUEST, err.body_text()))?
+        .map(|Json(b)| b)
+        .unwrap_or(BrowseDirRequest {
+            path: None,
+            show_hidden: false,
+        });
+    let res = state
+        .engine
+        .browse_remote_directory(&env_id, req)
+        .await
+        .map_err(|e| environment_api_err(&state, e))?;
+    Ok(Json(res))
+}
+
+async fn discover_remote_projects(
+    State(state): State<AppState>,
+    Path(env_id): Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let res = state
+        .engine
+        .discover_remote_projects(&env_id)
+        .await
+        .map_err(|e| environment_api_err(&state, e))?;
+    Ok(Json(res))
+}
+
+async fn list_remote_providers(
+    State(state): State<AppState>,
+    Path(env_id): Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let res = state
+        .engine
+        .list_remote_providers(&env_id)
+        .await
+        .map_err(|e| environment_api_err(&state, e))?;
+    Ok(Json(res))
+}
+
+async fn probe_remote_provider_models(
+    State(state): State<AppState>,
+    Path((env_id, provider_id)): Path<(String, String)>,
+    body: Result<Option<Json<Value>>, JsonRejection>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let payload = body
+        .map_err(|err| (StatusCode::BAD_REQUEST, err.body_text()))?
+        .map(|Json(b)| b)
+        .unwrap_or_else(|| json!({}));
+    let res = state
+        .engine
+        .probe_remote_provider_models(&env_id, &provider_id, payload)
+        .await
+        .map_err(|e| environment_api_err(&state, e))?;
+    Ok(Json(res))
+}
+
+async fn list_remote_attention(
+    State(state): State<AppState>,
+    Path(env_id): Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let res = state
+        .engine
+        .list_remote_attention_items(&env_id)
+        .await
+        .map_err(|e| environment_api_err(&state, e))?;
+    Ok(Json(res))
+}
+
+async fn list_unified_attention(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let res = state
+        .engine
+        .list_unified_attention_items()
+        .await
+        .map_err(|e| environment_api_err(&state, e))?;
+    Ok(Json(res))
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoteDelegateHttpBody {
+    #[serde(default)]
+    parent_thread_id: Option<String>,
+    #[serde(flatten)]
+    request: DelegateTaskRequest,
+}
+
+async fn delegate_to_remote_environment(
+    State(state): State<AppState>,
+    Path(env_id): Path<String>,
+    Json(body): Json<RemoteDelegateHttpBody>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let res = state
+        .engine
+        .delegate_to_remote_environment(body.parent_thread_id.as_deref(), &env_id, body.request)
+        .await
+        .map_err(|e| environment_api_err(&state, e))?;
+    Ok((StatusCode::ACCEPTED, Json(res)))
+}
+
+async fn register_incoming_link(
+    State(state): State<AppState>,
+    Json(req): Json<opensui_engine::environments::RegisterIncomingLinkRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let enrolled = state
+        .engine
+        .register_incoming_link(req)
+        .await
+        .map_err(|e| environment_api_err(&state, e))?;
+    Ok((StatusCode::CREATED, Json(enrolled)))
+}
+
+async fn require_incoming_link(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+) -> Result<opensui_engine::environments::LinkedEnvironmentRecord, (StatusCode, String)> {
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("");
+    state
+        .engine
+        .authenticate_incoming_link_token(bearer)
+        .await
+        .map_err(|err| match err {
+            opensui_engine::environments::InboundLinkAuthError::Unauthorized(msg) => {
+                (StatusCode::UNAUTHORIZED, msg.to_string())
+            }
+            opensui_engine::environments::InboundLinkAuthError::Forbidden(msg) => (
+                StatusCode::FORBIDDEN,
+                state.engine.redaction().redact_text(&msg),
+            ),
+        })
+}
+
+async fn inbound_get_self(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let _incoming = require_incoming_link(&state, &headers).await?;
+    Ok(Json(state.engine.get_self_environment_info()))
+}
+
+async fn inbound_browse_directory(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    body: Result<Option<Json<BrowseDirRequest>>, JsonRejection>,
+) -> Result<Response, Response> {
+    if let Err(err) = require_incoming_link(&state, &headers).await {
+        return Err(err.into_response());
+    }
+    let req = body
+        .map_err(|err| (StatusCode::BAD_REQUEST, err.body_text()).into_response())?
+        .map(|Json(b)| b)
+        .unwrap_or(BrowseDirRequest {
+            path: None,
+            show_hidden: false,
+        });
+    let response = state
+        .engine
+        .browse_directory(req)
+        .await
+        .map_err(|err| fs_api_err(&state, err))?;
+    Ok(Json(response).into_response())
+}
+
+async fn inbound_discover_projects(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, Response> {
+    if let Err(err) = require_incoming_link(&state, &headers).await {
+        return Err(err.into_response());
+    }
+    let response = state
+        .engine
+        .discover_projects()
+        .await
+        .map_err(|err| fs_api_err(&state, err))?;
+    Ok(Json(response).into_response())
+}
+
+async fn inbound_list_providers(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let _incoming = require_incoming_link(&state, &headers).await?;
+    Ok(Json(state.engine.providers().list_capabilities()))
+}
+
+async fn inbound_probe_provider_models(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path(provider_id): Path<String>,
+    body: Result<Option<Json<ProbeProviderModelsBody>>, JsonRejection>,
+) -> Result<Response, Response> {
+    if let Err(err) = require_incoming_link(&state, &headers).await {
+        return Err(err.into_response());
+    }
+    if let Err(err) = opensui_engine::environments::validate_provider_id(&provider_id) {
+        return Err(environment_api_err(&state, err).into_response());
+    }
+    // P1 #1: Inbound link probes may NEVER install binaries or execute inside caller-chosen cwd.
+    let mut parsed = body
+        .map_err(|err| (StatusCode::BAD_REQUEST, err.body_text()).into_response())?
+        .map(|Json(b)| b)
+        .unwrap_or_default();
+    if parsed.install_if_missing {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "inbound link probes are not permitted to install provider binaries".to_string(),
+        )
+            .into_response());
+    }
+    parsed.cwd = None;
+    match probe_provider_models(State(state), Path(provider_id), Ok(Some(Json(parsed)))).await {
+        Ok(ok) => Ok(ok.into_response()),
+        Err(err) => Err(err.into_response()),
+    }
+}
+
+async fn inbound_list_attention(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let _incoming = require_incoming_link(&state, &headers).await?;
+    let redaction = state.engine.redaction();
+    let items: Vec<opensui_protocol::AttentionItem> = state
+        .engine
+        .db()
+        .list_open_attention_items()
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .into_iter()
+        // P2 #9: Never leak local-only device pairing SAS codes across linked machines.
+        .filter(|item| item.kind != opensui_protocol::AttentionKind::DevicePairing)
+        .map(|mut item| {
+            item.title = redaction.redact_text(&item.title);
+            item.summary = redaction.redact_text(&item.summary);
+            item.options = item
+                .options
+                .into_iter()
+                .map(|o| redaction.redact_text(&o))
+                .collect();
+            item.context = item.context.map(|ctx| redaction.redact_json(&ctx));
+            item
+        })
+        .collect();
+    Ok(Json(items))
+}
+
+async fn inbound_remote_delegate(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<opensui_engine::environments::InboundRemoteDelegationRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    // Derive origin identity, link_origin, and access level EXCLUSIVELY from the DB row.
+    // Any spoofed X-OpenSUI-* headers sent by the caller are completely ignored.
+    let incoming = require_incoming_link(&state, &headers).await?;
+    let res = state
+        .engine
+        .accept_inbound_remote_delegation(&incoming, req)
+        .await
+        .map_err(|e| environment_api_err(&state, e))?;
+    Ok((StatusCode::ACCEPTED, Json(res)))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct InboundCancelBody {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn cancel_inbound_remote_task(
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    headers: axum::http::HeaderMap,
+    body: Result<Option<Json<InboundCancelBody>>, JsonRejection>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let incoming = require_incoming_link(&state, &headers).await?;
+    let reason = body
+        .map_err(|err| (StatusCode::BAD_REQUEST, err.body_text()))?
+        .and_then(|Json(b)| b.reason);
+    let res = state
+        .engine
+        .cancel_inbound_remote_task(&task_id, &incoming, reason.as_deref())
+        .await
+        .map_err(|e| environment_api_err(&state, e))?;
+    Ok(Json(res))
+}
+
+async fn get_inbound_remote_task(
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let incoming = require_incoming_link(&state, &headers).await?;
+    let res = state
+        .engine
+        .get_inbound_remote_task(&task_id, &incoming)
+        .await
+        .map_err(|e| environment_api_err(&state, e))?;
+    Ok(Json(res))
 }
 
 fn attention_channel_decision(payload: &Value) -> String {
@@ -5675,6 +6326,7 @@ mod pairing_attention_tests {
                 busy_message_mode: opensui_protocol::BusyMessageMode::Queue,
                 handoff_token_cap: 8000,
                 auto_compact_threshold_pct: 75,
+                target_environment_id: None,
             })
             .await
             .unwrap();
@@ -5767,6 +6419,7 @@ mod pairing_attention_tests {
                 busy_message_mode: opensui_protocol::BusyMessageMode::Queue,
                 handoff_token_cap: 8000,
                 auto_compact_threshold_pct: 75,
+                target_environment_id: None,
             })
             .await
             .unwrap();
@@ -5867,6 +6520,7 @@ mod pairing_attention_tests {
                 busy_message_mode: opensui_protocol::BusyMessageMode::Queue,
                 handoff_token_cap: 8000,
                 auto_compact_threshold_pct: 75,
+                target_environment_id: None,
             })
             .await
             .unwrap();

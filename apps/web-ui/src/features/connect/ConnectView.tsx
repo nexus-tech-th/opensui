@@ -34,6 +34,7 @@ import type { ConnectDeviceDto } from '../../types/protocol';
 import { NotificationWebhooksCard, PrivateIcsFeedsCard } from './NotificationsAndFeedsPanel';
 import { PairingApprovalDetails } from './PairingApprovalDetails';
 import { RemoteSshServersCard } from './RemoteSshServersCard';
+import { LinkedMachinesCard } from './LinkedMachinesCard';
 
 export const DEFAULT_DEVICE_NAME = 'My Companion Phone';
 const PLATFORM_LABELS: Record<string, string> = {
@@ -596,6 +597,9 @@ export function ConnectView() {
             </section>
 
             <NotificationWebhooksCard />
+            <div className="min-w-0 xl:col-span-2">
+              <LinkedMachinesCard />
+            </div>
             <div className="min-w-0 xl:col-span-2">
               <PrivateIcsFeedsCard />
             </div>

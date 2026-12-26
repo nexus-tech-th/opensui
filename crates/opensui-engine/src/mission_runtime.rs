@@ -828,6 +828,8 @@ impl OrchestratorEngine {
                 requested_access_policy: None,
                 output_schema: Some(opensui_missions::default_worker_output_schema()),
                 mode: DelegationMode::Async,
+                target_environment_id: None,
+                remote_repo_path: None,
             };
             match self.spawn_delegated_task(&parent_thread_id, req).await {
                 Ok(task) => {
@@ -2096,6 +2098,8 @@ impl OrchestratorEngine {
                             requested_access_policy: None,
                             output_schema: None,
                             mode: DelegationMode::Async,
+                            target_environment_id: None,
+                            remote_repo_path: None,
                         };
                         // Target-path locks mirror canonical spawning: empty scopes
                         // normalize to the repo-wide `.` lock. The temporary hold is
@@ -3884,6 +3888,7 @@ mod tests {
                 busy_message_mode: BusyMessageMode::Queue,
                 handoff_token_cap: 8000,
                 auto_compact_threshold_pct: 75,
+                target_environment_id: None,
             })
             .await
             .unwrap();
@@ -4077,6 +4082,7 @@ mod tests {
                 busy_message_mode: BusyMessageMode::Queue,
                 handoff_token_cap: 8000,
                 auto_compact_threshold_pct: 75,
+                target_environment_id: None,
             })
             .await
             .unwrap();
@@ -4292,6 +4298,7 @@ mod tests {
                 busy_message_mode: BusyMessageMode::Queue,
                 handoff_token_cap: 8000,
                 auto_compact_threshold_pct: 75,
+                target_environment_id: None,
             })
             .await
             .unwrap();

@@ -281,6 +281,7 @@ async fn execute_turn_injects_budgeted_cognition_as_turn_delta_not_static_prompt
             busy_message_mode: BusyMessageMode::Queue,
             handoff_token_cap: 4_000,
             auto_compact_threshold_pct: 90,
+            target_environment_id: None,
         })
         .await
         .unwrap();
@@ -496,6 +497,7 @@ async fn execute_turn_wires_agent_delegation_strategy_into_system_prompt() {
             busy_message_mode: BusyMessageMode::Queue,
             handoff_token_cap: 4_000,
             auto_compact_threshold_pct: 90,
+            target_environment_id: None,
         })
         .await
         .unwrap();
@@ -569,6 +571,7 @@ async fn finalize_subagent_task_bounds_utf8_thai_summary_and_redacts_secrets() {
             busy_message_mode: BusyMessageMode::Queue,
             handoff_token_cap: 4_000,
             auto_compact_threshold_pct: 90,
+            target_environment_id: None,
         })
         .await
         .unwrap();
@@ -593,6 +596,8 @@ async fn finalize_subagent_task_bounds_utf8_thai_summary_and_redacts_secrets() {
                 requested_access_policy: None,
                 output_schema: None,
                 mode: DelegationMode::Async,
+                target_environment_id: None,
+                remote_repo_path: None,
             },
         )
         .await

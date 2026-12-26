@@ -163,6 +163,7 @@ pub fn tools_for_profile(profile: RuntimeInstructionsProfile) -> Vec<String> {
             "forge_pr_status",
             "forge_read_pr_guide",
             "sandbox_capabilities",
+            "environment_links",
             "app_list",
             "app_call_tool",
         ],

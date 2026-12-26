@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -31,7 +31,33 @@ pub enum ProviderError {
     Io(#[from] std::io::Error),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Rich metadata for a model advertised by a provider or ACP agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderModelInfo {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Result returned when probing a provider for live or cached model choices.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderModelProbeResult {
+    pub provider_id: String,
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub model_details: Vec<ProviderModelInfo>,
+    pub source: String,
+    #[serde(default)]
+    pub cached_at: Option<DateTime<Utc>>,
+    pub binary_available: bool,
+    pub installed: bool,
+    #[serde(default)]
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ProviderCapabilities {
     pub provider_id: String,
     pub display_name: String,
@@ -40,6 +66,48 @@ pub struct ProviderCapabilities {
     pub supports_native_compact: bool,
     pub supports_mcp: bool,
     pub binary_available: bool,
+    pub installed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_details: Vec<ProviderModelInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models_source: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for ProviderCapabilities {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawProviderCapabilities {
+            provider_id: String,
+            display_name: String,
+            models: Vec<String>,
+            supports_resume: bool,
+            supports_native_compact: bool,
+            supports_mcp: bool,
+            binary_available: bool,
+            #[serde(default)]
+            installed: Option<bool>,
+            #[serde(default)]
+            model_details: Vec<ProviderModelInfo>,
+            #[serde(default)]
+            models_source: Option<String>,
+        }
+        let raw = RawProviderCapabilities::deserialize(deserializer)?;
+        Ok(Self {
+            provider_id: raw.provider_id,
+            display_name: raw.display_name,
+            models: raw.models,
+            supports_resume: raw.supports_resume,
+            supports_native_compact: raw.supports_native_compact,
+            supports_mcp: raw.supports_mcp,
+            binary_available: raw.binary_available,
+            installed: raw.installed.unwrap_or(raw.binary_available),
+            model_details: raw.model_details,
+            models_source: raw.models_source,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -166,4 +234,26 @@ pub trait ProviderAdapter: Send + Sync {
         &self,
         req: ProviderTurnRequest,
     ) -> Result<ProviderTurnResponse, ProviderError>;
+
+    /// Probe live or cached models for this provider. Providers without live discovery
+    /// inherit this static fallback so adding model probing never breaks existing adapters.
+    async fn probe_models(
+        &self,
+        _cwd: &Path,
+        _refresh: bool,
+        _install_if_missing: bool,
+        _redaction: &RedactionRegistry,
+    ) -> Result<ProviderModelProbeResult, ProviderError> {
+        let caps = self.capabilities();
+        Ok(ProviderModelProbeResult {
+            provider_id: caps.provider_id,
+            models: caps.models,
+            model_details: caps.model_details,
+            source: caps.models_source.unwrap_or_else(|| "static".into()),
+            cached_at: None,
+            binary_available: caps.binary_available,
+            installed: caps.installed,
+            warning: None,
+        })
+    }
 }
