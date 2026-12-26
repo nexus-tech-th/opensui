@@ -93,6 +93,7 @@ async fn rsi_tcb_guard_blocks_pre_and_post_tampering_and_frozen_vault_edits() {
             autopilot_enabled: false,
             holdout_evaluator_command: None,
             auto_start: false,
+            target_environment_id: None,
         })
         .await
         .unwrap();
@@ -205,6 +206,7 @@ async fn rsi_tcb_guard_blocks_pre_and_post_tampering_and_frozen_vault_edits() {
             autopilot_enabled: false,
             holdout_evaluator_command: None,
             auto_start: false,
+            target_environment_id: None,
         })
         .await
         .unwrap();
@@ -294,6 +296,7 @@ async fn rsi_invariants_wiki_meta_loop_promotion_and_redaction_end_to_end() {
             autopilot_enabled: false,
             holdout_evaluator_command: None,
             auto_start: false,
+            target_environment_id: None,
         })
         .await
         .unwrap();
@@ -498,6 +501,7 @@ async fn rsi_target_reached_budget_exhausted_mcp_auth_and_prompt_size() {
             autopilot_enabled: false,
             holdout_evaluator_command: None,
             auto_start: false,
+            target_environment_id: None,
         })
         .await
         .unwrap();
@@ -550,6 +554,7 @@ async fn rsi_target_reached_budget_exhausted_mcp_auth_and_prompt_size() {
             autopilot_enabled: false,
             holdout_evaluator_command: None,
             auto_start: false,
+            target_environment_id: None,
         })
         .await
         .unwrap();
@@ -711,6 +716,7 @@ async fn rsi_p0_eval_dir_containment_and_branch_sha_pinning() {
             autopilot_enabled: false,
             holdout_evaluator_command: None,
             auto_start: false,
+            target_environment_id: None,
         })
         .await
         .unwrap();
@@ -904,6 +910,7 @@ async fn rsi_p0_eval_dir_containment_and_branch_sha_pinning() {
             autopilot_enabled: false,
             holdout_evaluator_command: None,
             auto_start: false,
+            target_environment_id: None,
         })
         .await
         .unwrap();
@@ -967,6 +974,7 @@ async fn rsi_p1_insert_candidate_atomic_repo_boundary_guards() {
             autopilot_enabled: false,
             holdout_evaluator_command: None,
             auto_start: false,
+            target_environment_id: None,
         })
         .await
         .unwrap();
@@ -1103,6 +1111,7 @@ async fn rsi_p0_pinned_base_sha_rename_tcb_and_unicode_paths() {
             autopilot_enabled: false,
             holdout_evaluator_command: None,
             auto_start: false,
+            target_environment_id: None,
         })
         .await
         .unwrap();
@@ -1162,6 +1171,7 @@ async fn rsi_p0_pinned_base_sha_rename_tcb_and_unicode_paths() {
             autopilot_enabled: false,
             holdout_evaluator_command: None,
             auto_start: false,
+            target_environment_id: None,
         })
         .await
         .unwrap();
@@ -1227,6 +1237,7 @@ async fn rsi_p0_pinned_base_sha_rename_tcb_and_unicode_paths() {
             autopilot_enabled: false,
             holdout_evaluator_command: None,
             auto_start: false,
+            target_environment_id: None,
         })
         .await
         .unwrap();
@@ -1302,6 +1313,7 @@ async fn rsi_p1_cross_workspace_mcp_auth_uniform_error_and_state_gates() {
             autopilot_enabled: false,
             holdout_evaluator_command: None,
             auto_start: false,
+            target_environment_id: None,
         })
         .await
         .unwrap();
@@ -1479,6 +1491,7 @@ async fn rsi_p1_cas_step_atomic_metal_loop_strict_tcb_and_budget_overflow() {
             meta_loop_interval: 1,
             autopilot_enabled: false,
             holdout_evaluator_command: None,
+            target_environment_id: None,
             auto_start: false,
         })
         .await
@@ -1504,6 +1517,7 @@ async fn rsi_p1_cas_step_atomic_metal_loop_strict_tcb_and_budget_overflow() {
             autopilot_enabled: false,
             holdout_evaluator_command: None,
             auto_start: false,
+            target_environment_id: None,
         })
         .await
         .unwrap();
@@ -1724,6 +1738,7 @@ async fn rsi_autopilot_full_loop_commits_evaluates_advances_and_reaches_target()
             autopilot_enabled: true,
             holdout_evaluator_command: None,
             auto_start: true,
+            target_environment_id: None,
         })
         .await
         .unwrap();
@@ -1902,6 +1917,7 @@ async fn rsi_git_promotion_enforces_holdout_gate_and_creates_clean_branch() {
             autopilot_enabled: false,
             holdout_evaluator_command: Some(format!("TOKEN={secret} sh scripts/holdout.sh")),
             auto_start: false,
+            target_environment_id: None,
         })
         .await
         .is_err());
@@ -1926,6 +1942,7 @@ async fn rsi_git_promotion_enforces_holdout_gate_and_creates_clean_branch() {
             autopilot_enabled: false,
             holdout_evaluator_command: Some("sh scripts/holdout.sh".into()),
             auto_start: false,
+            target_environment_id: None,
         })
         .await
         .unwrap();
@@ -2146,6 +2163,7 @@ async fn rsi_meta_loop_apply_all_kinds_and_human_gate() {
             autopilot_enabled: false,
             holdout_evaluator_command: None,
             auto_start: false,
+            target_environment_id: None,
         })
         .await
         .unwrap();
@@ -2396,6 +2414,7 @@ async fn rsi_p0_dirty_worktree_worker_fails_closed_never_kept() {
             autopilot_enabled: true,
             holdout_evaluator_command: None,
             auto_start: true,
+            target_environment_id: None,
         })
         .await
         .unwrap();
@@ -2461,6 +2480,7 @@ async fn rsi_p1_meta_upgrade_concurrent_apply_and_reject_races() {
             autopilot_enabled: false,
             holdout_evaluator_command: None,
             auto_start: false,
+            target_environment_id: None,
         })
         .await
         .unwrap();
@@ -2655,6 +2675,7 @@ async fn rsi_p1_quota_reserve_ignores_disabled_account_and_pauses_dispatch() {
             autopilot_enabled: true,
             holdout_evaluator_command: None,
             auto_start: false,
+            target_environment_id: None,
         })
         .await
         .unwrap();
@@ -2752,6 +2773,7 @@ async fn rsi_p1_cancelled_task_never_advances_or_spawns_next_generation() {
             autopilot_enabled: true,
             holdout_evaluator_command: None,
             auto_start: true,
+            target_environment_id: None,
         })
         .await
         .unwrap();
@@ -2816,6 +2838,7 @@ async fn rsi_p1_resume_with_exploration_resets_stagnation_and_advances_idempoten
             autopilot_enabled: false,
             holdout_evaluator_command: None,
             auto_start: false,
+            target_environment_id: None,
         })
         .await
         .unwrap();
@@ -2946,6 +2969,7 @@ async fn rsi_p1_promote_git_missing_sha_holdout_regression_symlink_and_routing_a
             autopilot_enabled: false,
             holdout_evaluator_command: Some("sh scripts/holdout.sh".into()),
             auto_start: false,
+            target_environment_id: None,
         })
         .await
         .unwrap();
@@ -3218,6 +3242,7 @@ async fn rsi_p1_meta_upgrade_stale_lease_reclaim_and_owner_token_fencing() {
             autopilot_enabled: false,
             holdout_evaluator_command: None,
             auto_start: false,
+            target_environment_id: None,
         })
         .await
         .unwrap();
@@ -3410,6 +3435,7 @@ async fn rsi_windows_autocrlf_worktree_preserves_tcb_and_blocks_real_tamper() {
             autopilot_enabled: false,
             holdout_evaluator_command: Some("sh scripts/holdout.sh".into()),
             auto_start: false,
+            target_environment_id: None,
         })
         .await
         .unwrap();

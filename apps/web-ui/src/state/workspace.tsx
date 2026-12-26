@@ -144,6 +144,7 @@ export interface SummonInput {
   reasoningEffort?: string;
   backupModels?: ModelTarget[];
   primaryProviderInstanceId?: string | null;
+  targetEnvironmentId?: string | null;
 }
 
 export interface CreateSideThreadOptions {
@@ -1522,6 +1523,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         reasoning_effort: input.reasoningEffort ?? 'high',
         backup_models: input.backupModels ?? [],
         primary_provider_instance_id: input.primaryProviderInstanceId ?? null,
+        target_environment_id: input.targetEnvironmentId ?? null,
         delegation_policy: {
           max_concurrent_children: 4,
           allowed_providers: Array.from(new Set([input.provider, ...available])),

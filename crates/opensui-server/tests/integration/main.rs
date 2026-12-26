@@ -5,6 +5,7 @@
 mod applications_api;
 mod easy_access_http;
 mod llm_wiki_http;
+mod multi_machine_http;
 mod pairing_cancellation;
 mod pairing_phase2;
 mod project_team_slug_api;

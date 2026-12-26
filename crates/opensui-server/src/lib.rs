@@ -1057,9 +1057,53 @@ pub fn build_router_with_access(
         )
         .route("/api/worktrees/cleanup", post(cleanup_worktree))
         .route("/api/attention", get(list_attention))
+        .route("/api/attention/unified", get(list_unified_attention))
         .route(
             "/api/attention/{attention_id}/resolve",
             post(resolve_attention),
+        )
+        .route("/api/environments/self", get(get_self_environment))
+        .route("/api/environments/link", post(link_remote_environment))
+        .route(
+            "/api/environments/inbound/delegate",
+            post(inbound_remote_delegate),
+        )
+        .route(
+            "/api/environments/inbound/tasks/{task_id}",
+            get(get_inbound_remote_task),
+        )
+        .route("/api/environments", get(list_linked_environments))
+        .route(
+            "/api/environments/{env_id}",
+            delete(revoke_linked_environment),
+        )
+        .route(
+            "/api/environments/{env_id}/probe",
+            post(probe_linked_environment),
+        )
+        .route(
+            "/api/environments/{env_id}/fs/browse",
+            post(browse_remote_directory),
+        )
+        .route(
+            "/api/environments/{env_id}/fs/discover-projects",
+            post(discover_remote_projects),
+        )
+        .route(
+            "/api/environments/{env_id}/providers",
+            get(list_remote_providers),
+        )
+        .route(
+            "/api/environments/{env_id}/providers/{provider_id}/probe-models",
+            post(probe_remote_provider_models),
+        )
+        .route(
+            "/api/environments/{env_id}/attention",
+            get(list_remote_attention),
+        )
+        .route(
+            "/api/environments/{env_id}/delegate",
+            post(delegate_to_remote_environment),
         )
         .route("/api/missions", get(list_missions).post(create_mission))
         .route("/api/missions/{mission_id}", get(get_mission))
@@ -2614,6 +2658,218 @@ async fn list_attention(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(items))
+}
+
+fn environment_api_err(state: &AppState, err: EngineError) -> (StatusCode, String) {
+    let status = match &err {
+        EngineError::PermissionDenied(_) => StatusCode::FORBIDDEN,
+        EngineError::NotFound(_) => StatusCode::NOT_FOUND,
+        EngineError::InvalidState(_) => StatusCode::BAD_REQUEST,
+        EngineError::Conflict(_) => StatusCode::CONFLICT,
+        _ => return api_err(state, err),
+    };
+    let safe = state.engine.redaction().redact_text(&err.to_string());
+    (status, safe)
+}
+
+async fn get_self_environment(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.engine.get_self_environment_info())
+}
+
+async fn list_linked_environments(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let envs = state
+        .engine
+        .list_linked_environment_summaries()
+        .await
+        .map_err(|e| environment_api_err(&state, e))?;
+    Ok(Json(envs))
+}
+
+async fn link_remote_environment(
+    State(state): State<AppState>,
+    Json(req): Json<opensui_engine::environments::LinkRemoteEnvironmentRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let linked = state
+        .engine
+        .link_remote_environment(req)
+        .await
+        .map_err(|e| environment_api_err(&state, e))?;
+    Ok((StatusCode::CREATED, Json(linked)))
+}
+
+async fn probe_linked_environment(
+    State(state): State<AppState>,
+    Path(env_id): Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let probed = state
+        .engine
+        .probe_linked_environment(&env_id)
+        .await
+        .map_err(|e| environment_api_err(&state, e))?;
+    Ok(Json(probed))
+}
+
+async fn revoke_linked_environment(
+    State(state): State<AppState>,
+    Path(env_id): Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let revoked = state
+        .engine
+        .revoke_linked_environment(&env_id)
+        .await
+        .map_err(|e| environment_api_err(&state, e))?;
+    Ok(Json(
+        json!({ "revoked": revoked, "environment_id": env_id }),
+    ))
+}
+
+async fn browse_remote_directory(
+    State(state): State<AppState>,
+    Path(env_id): Path<String>,
+    body: Result<Option<Json<BrowseDirRequest>>, JsonRejection>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let req = body
+        .map_err(|err| (StatusCode::BAD_REQUEST, err.body_text()))?
+        .map(|Json(b)| b)
+        .unwrap_or(BrowseDirRequest {
+            path: None,
+            show_hidden: false,
+        });
+    let res = state
+        .engine
+        .browse_remote_directory(&env_id, req)
+        .await
+        .map_err(|e| environment_api_err(&state, e))?;
+    Ok(Json(res))
+}
+
+async fn discover_remote_projects(
+    State(state): State<AppState>,
+    Path(env_id): Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let res = state
+        .engine
+        .discover_remote_projects(&env_id)
+        .await
+        .map_err(|e| environment_api_err(&state, e))?;
+    Ok(Json(res))
+}
+
+async fn list_remote_providers(
+    State(state): State<AppState>,
+    Path(env_id): Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let res = state
+        .engine
+        .list_remote_providers(&env_id)
+        .await
+        .map_err(|e| environment_api_err(&state, e))?;
+    Ok(Json(res))
+}
+
+async fn probe_remote_provider_models(
+    State(state): State<AppState>,
+    Path((env_id, provider_id)): Path<(String, String)>,
+    body: Result<Option<Json<Value>>, JsonRejection>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let payload = body
+        .map_err(|err| (StatusCode::BAD_REQUEST, err.body_text()))?
+        .map(|Json(b)| b)
+        .unwrap_or_else(|| json!({}));
+    let res = state
+        .engine
+        .probe_remote_provider_models(&env_id, &provider_id, payload)
+        .await
+        .map_err(|e| environment_api_err(&state, e))?;
+    Ok(Json(res))
+}
+
+async fn list_remote_attention(
+    State(state): State<AppState>,
+    Path(env_id): Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let res = state
+        .engine
+        .list_remote_attention_items(&env_id)
+        .await
+        .map_err(|e| environment_api_err(&state, e))?;
+    Ok(Json(res))
+}
+
+async fn list_unified_attention(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let res = state
+        .engine
+        .list_unified_attention_items()
+        .await
+        .map_err(|e| environment_api_err(&state, e))?;
+    Ok(Json(res))
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoteDelegateHttpBody {
+    #[serde(default)]
+    parent_thread_id: Option<String>,
+    #[serde(flatten)]
+    request: DelegateTaskRequest,
+}
+
+async fn delegate_to_remote_environment(
+    State(state): State<AppState>,
+    Path(env_id): Path<String>,
+    Json(body): Json<RemoteDelegateHttpBody>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let res = state
+        .engine
+        .delegate_to_remote_environment(body.parent_thread_id.as_deref(), &env_id, body.request)
+        .await
+        .map_err(|e| environment_api_err(&state, e))?;
+    Ok((StatusCode::ACCEPTED, Json(res)))
+}
+
+async fn inbound_remote_delegate(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<opensui_engine::environments::InboundRemoteDelegationRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let origin_env = headers
+        .get("x-opensui-origin-environment-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let link_origin = headers
+        .get("x-opensui-link-origin")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let access_level = headers
+        .get("x-opensui-link-access-level")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let res = state
+        .engine
+        .accept_inbound_remote_delegation(origin_env, link_origin, access_level, req)
+        .await
+        .map_err(|e| environment_api_err(&state, e))?;
+    Ok((StatusCode::ACCEPTED, Json(res)))
+}
+
+async fn get_inbound_remote_task(
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let link_origin = headers
+        .get("x-opensui-link-origin")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let res = state
+        .engine
+        .get_inbound_remote_task(&task_id, link_origin)
+        .await
+        .map_err(|e| environment_api_err(&state, e))?;
+    Ok(Json(res))
 }
 
 fn attention_channel_decision(payload: &Value) -> String {
@@ -5876,6 +6132,7 @@ mod pairing_attention_tests {
                 busy_message_mode: opensui_protocol::BusyMessageMode::Queue,
                 handoff_token_cap: 8000,
                 auto_compact_threshold_pct: 75,
+                target_environment_id: None,
             })
             .await
             .unwrap();
@@ -5968,6 +6225,7 @@ mod pairing_attention_tests {
                 busy_message_mode: opensui_protocol::BusyMessageMode::Queue,
                 handoff_token_cap: 8000,
                 auto_compact_threshold_pct: 75,
+                target_environment_id: None,
             })
             .await
             .unwrap();
@@ -6068,6 +6326,7 @@ mod pairing_attention_tests {
                 busy_message_mode: opensui_protocol::BusyMessageMode::Queue,
                 handoff_token_cap: 8000,
                 auto_compact_threshold_pct: 75,
+                target_environment_id: None,
             })
             .await
             .unwrap();

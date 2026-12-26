@@ -300,4 +300,13 @@ pub trait ControlPlaneBackend: Send + Sync {
             "applications gateway not enabled".into(),
         ))
     }
+
+    async fn environment_links(
+        &self,
+        _caller: &SessionClaims,
+    ) -> Result<serde_json::Value, McpError> {
+        Err(McpError::PermissionDenied(
+            "environment_links not enabled on this backend".into(),
+        ))
+    }
 }

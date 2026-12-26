@@ -2729,6 +2729,8 @@ impl ConnectRepository {
               scopes_json = excluded.scopes_json,
               permission_ceiling_json = excluded.permission_ceiling_json,
               status = 'active',
+              revoked_at = NULL,
+              last_error = NULL,
               routes_json = excluded.routes_json,
               relay_urls_json = excluded.relay_urls_json,
               expires_at = excluded.expires_at,
@@ -2761,6 +2763,127 @@ impl ConnectRepository {
         .fetch_one(self.db.pool())
         .await?;
         Ok(row.try_get("id")?)
+    }
+
+    pub async fn list_linked_environments(
+        &self,
+        direction: Option<&str>,
+    ) -> ConnectResult<Vec<LinkedEnvironmentRecord>> {
+        let rows = if let Some(dir) = direction {
+            sqlx::query(
+                "SELECT * FROM linked_environments WHERE direction = ? ORDER BY updated_at DESC, id ASC",
+            )
+            .bind(dir)
+            .fetch_all(self.db.pool())
+            .await?
+        } else {
+            sqlx::query("SELECT * FROM linked_environments ORDER BY updated_at DESC, id ASC")
+                .fetch_all(self.db.pool())
+                .await?
+        };
+        rows.into_iter().map(row_to_linked_environment).collect()
+    }
+
+    pub async fn get_linked_environment(
+        &self,
+        id: &str,
+    ) -> ConnectResult<Option<LinkedEnvironmentRecord>> {
+        let row = sqlx::query("SELECT * FROM linked_environments WHERE id = ?")
+            .bind(id)
+            .fetch_optional(self.db.pool())
+            .await?;
+        row.map(row_to_linked_environment).transpose()
+    }
+
+    pub async fn get_linked_environment_by_remote_id(
+        &self,
+        direction: &str,
+        local_env_id: &str,
+        remote_env_id: &str,
+    ) -> ConnectResult<Option<LinkedEnvironmentRecord>> {
+        let row = sqlx::query(
+            "SELECT * FROM linked_environments WHERE direction = ? AND local_environment_id = ? AND remote_environment_id = ?",
+        )
+        .bind(direction)
+        .bind(local_env_id)
+        .bind(remote_env_id)
+        .fetch_optional(self.db.pool())
+        .await?;
+        row.map(row_to_linked_environment).transpose()
+    }
+
+    pub async fn update_linked_environment_auth_ref(
+        &self,
+        id: &str,
+        auth_secret_ref: Option<&str>,
+    ) -> ConnectResult<()> {
+        sqlx::query(
+            "UPDATE linked_environments SET auth_secret_ref = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(auth_secret_ref)
+        .bind(sqlite_now())
+        .bind(id)
+        .execute(self.db.pool())
+        .await?;
+        Ok(())
+    }
+
+    pub async fn update_linked_environment_health(
+        &self,
+        id: &str,
+        reached_ok: bool,
+        error: Option<&str>,
+        capabilities_json: Option<&serde_json::Value>,
+        routes: Option<&[String]>,
+    ) -> ConnectResult<()> {
+        let now = sqlite_now();
+        let caps_s = capabilities_json.map(serde_json::to_string).transpose()?;
+        let routes_s = routes.map(serde_json::to_string).transpose()?;
+        sqlx::query(
+            r#"
+            UPDATE linked_environments SET
+              last_probed_at = ?,
+              last_reached_at = CASE WHEN ? THEN ? ELSE last_reached_at END,
+              last_error = ?,
+              remote_host_capabilities_json = COALESCE(?, remote_host_capabilities_json),
+              routes_json = COALESCE(?, routes_json),
+              updated_at = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(&now)
+        .bind(reached_ok as i64)
+        .bind(&now)
+        .bind(error)
+        .bind(caps_s)
+        .bind(routes_s)
+        .bind(&now)
+        .bind(id)
+        .execute(self.db.pool())
+        .await?;
+        Ok(())
+    }
+
+    pub async fn revoke_linked_environment(&self, id: &str, reason: &str) -> ConnectResult<bool> {
+        let now = sqlite_now();
+        let res = sqlx::query(
+            r#"
+            UPDATE linked_environments SET
+              status = 'revoked',
+              revoked_at = COALESCE(revoked_at, ?),
+              auth_secret_ref = NULL,
+              last_error = ?,
+              updated_at = ?
+            WHERE id = ? AND status != 'revoked'
+            "#,
+        )
+        .bind(&now)
+        .bind(reason)
+        .bind(&now)
+        .bind(id)
+        .execute(self.db.pool())
+        .await?;
+        Ok(res.rows_affected() > 0)
     }
 
     // ---------------- idempotent sync command receipts/cursors ----------------
@@ -3336,6 +3459,34 @@ pub struct NewLinkedEnvironmentRow {
     pub expires_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LinkedEnvironmentRecord {
+    pub id: String,
+    pub direction: String,
+    pub local_environment_id: String,
+    pub remote_environment_id: String,
+    pub remote_label: String,
+    pub remote_noise_public_key: String,
+    pub remote_signing_public_key: String,
+    pub remote_key_fingerprint: String,
+    pub access_level: String,
+    pub scopes: Vec<String>,
+    pub permission_ceiling: Vec<String>,
+    pub link_origin: String,
+    pub status: String,
+    pub routes: Vec<String>,
+    pub relay_urls: Vec<String>,
+    pub auth_secret_ref: Option<String>,
+    pub remote_host_capabilities: serde_json::Value,
+    pub last_reached_at: Option<DateTime<Utc>>,
+    pub last_probed_at: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
 #[derive(Clone, Debug)]
 pub struct NewPushDevice {
     pub connect_device_id: String,
@@ -3461,6 +3612,45 @@ fn snapshot_from_attention_item(
         acknowledged_at: str_key("acknowledged_at").and_then(|s| parse_dt(s).ok()),
         ready_at: str_key("ready_at").and_then(|s| parse_dt(s).ok()),
         resolved_at: item.resolved_at,
+    })
+}
+
+fn row_to_linked_environment(
+    row: sqlx::sqlite::SqliteRow,
+) -> ConnectResult<LinkedEnvironmentRecord> {
+    let scopes_s: String = row.try_get("scopes_json")?;
+    let ceiling_s: String = row.try_get("permission_ceiling_json")?;
+    let routes_s: String = row.try_get("routes_json")?;
+    let relays_s: String = row.try_get("relay_urls_json")?;
+    let caps_s: String = row
+        .try_get::<Option<String>, _>("remote_host_capabilities_json")?
+        .unwrap_or_else(|| "{}".to_string());
+    Ok(LinkedEnvironmentRecord {
+        id: row.try_get("id")?,
+        direction: row.try_get("direction")?,
+        local_environment_id: row.try_get("local_environment_id")?,
+        remote_environment_id: row.try_get("remote_environment_id")?,
+        remote_label: row.try_get("remote_label")?,
+        remote_noise_public_key: row.try_get("remote_noise_public_key")?,
+        remote_signing_public_key: row.try_get("remote_signing_public_key")?,
+        remote_key_fingerprint: row.try_get("remote_key_fingerprint")?,
+        access_level: row.try_get("access_level")?,
+        scopes: serde_json::from_str(&scopes_s).unwrap_or_default(),
+        permission_ceiling: serde_json::from_str(&ceiling_s).unwrap_or_default(),
+        link_origin: row.try_get("link_origin")?,
+        status: row.try_get("status")?,
+        routes: serde_json::from_str(&routes_s).unwrap_or_default(),
+        relay_urls: serde_json::from_str(&relays_s).unwrap_or_default(),
+        auth_secret_ref: row.try_get("auth_secret_ref")?,
+        remote_host_capabilities: serde_json::from_str(&caps_s)
+            .unwrap_or_else(|_| serde_json::json!({})),
+        last_reached_at: parse_opt_dt(row.try_get("last_reached_at")?)?,
+        last_probed_at: parse_opt_dt(row.try_get("last_probed_at")?)?,
+        last_error: row.try_get("last_error")?,
+        expires_at: parse_opt_dt(row.try_get("expires_at")?)?,
+        revoked_at: parse_opt_dt(row.try_get("revoked_at")?)?,
+        created_at: parse_dt(&row.try_get::<String, _>("created_at")?)?,
+        updated_at: parse_dt(&row.try_get::<String, _>("updated_at")?)?,
     })
 }
 
@@ -3918,6 +4108,7 @@ mod tests {
                 busy_message_mode: opensui_protocol::BusyMessageMode::Queue,
                 handoff_token_cap: 16_000,
                 auto_compact_threshold_pct: 75,
+                target_environment_id: None,
             })
             .await
             .unwrap();

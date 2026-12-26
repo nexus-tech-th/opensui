@@ -1,6 +1,7 @@
 pub mod acp_registry_runtime;
 pub mod applications;
 pub mod control_plane;
+pub mod environments;
 pub mod error;
 pub mod forge_review_posting;
 pub mod fs;

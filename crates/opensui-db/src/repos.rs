@@ -91,10 +91,11 @@ impl Database {
             INSERT INTO agents (
                 id, name, role_title, execution_role, workspace_path, standing_instructions,
                 status, droplet_config_json, primary_provider, primary_provider_instance_id,
+                target_environment_id,
                 primary_model, reasoning_effort, backup_models_json, delegation_policy_json,
                 access_policy, busy_message_mode, handoff_token_cap, auto_compact_threshold_pct,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&id)
@@ -107,6 +108,12 @@ impl Database {
         .bind(&droplet_json)
         .bind(&req.primary_provider)
         .bind(&req.primary_provider_instance_id)
+        .bind(
+            req.target_environment_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        )
         .bind(&req.primary_model)
         .bind(&req.reasoning_effort)
         .bind(&backup_json)
@@ -281,6 +288,17 @@ impl Database {
             Some(value) => value,
             None => current.primary_provider_instance_id,
         };
+        let target_environment_id = match patch.target_environment_id {
+            Some(value) => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            None => current.target_environment_id,
+        };
         let primary_model = patch.primary_model.unwrap_or(current.primary_model);
         let reasoning_effort = patch.reasoning_effort.unwrap_or(current.reasoning_effort);
         let backup_models = patch.backup_models.unwrap_or(current.backup_models);
@@ -300,6 +318,7 @@ impl Database {
             UPDATE agents SET
                 name = ?, role_title = ?, workspace_path = ?, standing_instructions = ?,
                 droplet_config_json = ?, primary_provider = ?, primary_provider_instance_id = ?,
+                target_environment_id = ?,
                 primary_model = ?, reasoning_effort = ?, backup_models_json = ?,
                 delegation_policy_json = ?, access_policy = ?, busy_message_mode = ?,
                 handoff_token_cap = ?, auto_compact_threshold_pct = ?, updated_at = ?
@@ -313,6 +332,7 @@ impl Database {
         .bind(serde_json::to_string(&droplet_config)?)
         .bind(primary_provider)
         .bind(primary_provider_instance_id)
+        .bind(target_environment_id)
         .bind(primary_model)
         .bind(reasoning_effort)
         .bind(serde_json::to_string(&backup_models)?)
@@ -1632,6 +1652,149 @@ impl Database {
         .execute(self.pool())
         .await?;
         Ok(())
+    }
+
+    /// Create a local tracking row for a delegation executing on a linked remote environment.
+    /// Does NOT enqueue a local `START_TURN` outbox intent because the remote daemon drives execution.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_remote_delegated_task(
+        &self,
+        client_request_id: Option<&str>,
+        parent_thread_id: &str,
+        placeholder_child_thread_id: &str,
+        role: DelegationRole,
+        title: &str,
+        task_prompt: &str,
+        isolation: IsolationMode,
+        target_paths: &[String],
+        verify_command: Option<&str>,
+        max_retries: u32,
+        output_schema: Option<&serde_json::Value>,
+        provider: &str,
+        model: &str,
+        target_environment_id: &str,
+        remote_task_id: &str,
+        remote_thread_id: &str,
+    ) -> DbResult<DelegatedTask> {
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(cid) = client_request_id {
+            if let Some(existing) = sqlx::query(
+                "SELECT * FROM delegated_tasks WHERE parent_thread_id = ? AND client_request_id = ?",
+            )
+            .bind(parent_thread_id)
+            .bind(cid)
+            .fetch_optional(&mut *tx)
+            .await?
+            {
+                return row_to_delegated_task(existing);
+            }
+        }
+        let now = Utc::now().to_rfc3339();
+        let id = format!("tsk_{}", Uuid::new_v4().simple());
+        let paths_json = serde_json::to_string(target_paths)?;
+        let schema_json = output_schema.map(serde_json::to_string).transpose()?;
+        let row = sqlx::query(
+            r#"
+            INSERT INTO delegated_tasks (
+                id, client_request_id, parent_thread_id, child_thread_id, role, title,
+                task_prompt, provider, model, isolation, target_paths_json, verify_command,
+                max_retries, retry_count, output_schema_json, work_state,
+                target_environment_id, remote_task_id, remote_thread_id,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'working', ?, ?, ?, ?, ?)
+            RETURNING *
+            "#,
+        )
+        .bind(&id)
+        .bind(client_request_id)
+        .bind(parent_thread_id)
+        .bind(placeholder_child_thread_id)
+        .bind(role.as_str())
+        .bind(title)
+        .bind(task_prompt)
+        .bind(provider)
+        .bind(model)
+        .bind(isolation.as_str())
+        .bind(&paths_json)
+        .bind(verify_command)
+        .bind(max_retries as i64)
+        .bind(&schema_json)
+        .bind(target_environment_id)
+        .bind(remote_task_id)
+        .bind(remote_thread_id)
+        .bind(&now)
+        .bind(&now)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        row_to_delegated_task(row)
+    }
+
+    /// Atomically stamp remote provenance on an inbound delegated task row inside the
+    /// publishing transaction so non-chaining fences hold from the very first instant.
+    pub async fn set_delegated_task_origin_in_transaction(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        task_id: &str,
+        origin_environment_id: &str,
+        origin_link_id: &str,
+    ) -> DbResult<DelegatedTask> {
+        let now = Utc::now().to_rfc3339();
+        let row = sqlx::query(
+            r#"
+            UPDATE delegated_tasks
+            SET origin_environment_id = ?, origin_link_id = ?, updated_at = ?
+            WHERE id = ?
+            RETURNING *
+            "#,
+        )
+        .bind(origin_environment_id)
+        .bind(origin_link_id)
+        .bind(&now)
+        .bind(task_id)
+        .fetch_one(&mut **tx)
+        .await?;
+        row_to_delegated_task(row)
+    }
+
+    /// Walk `thread_id` and its local ancestors to determine whether execution originated
+    /// from a linked remote environment. Used to strictly forbid transitive A -> B -> C chaining.
+    pub async fn find_origin_fence_for_thread(
+        &self,
+        thread_id: &str,
+    ) -> DbResult<Option<(Option<String>, Option<String>)>> {
+        let mut cursor = Some(thread_id.to_string());
+        let mut visited = std::collections::HashSet::new();
+        for _ in 0..64 {
+            let Some(current) = cursor.take() else {
+                break;
+            };
+            if !visited.insert(current.clone()) {
+                break;
+            }
+            let row = sqlx::query(
+                r#"
+                SELECT d.origin_environment_id, d.origin_link_id, t.parent_thread_id
+                FROM threads t
+                LEFT JOIN delegated_tasks d ON d.child_thread_id = t.id
+                WHERE t.id = ?
+                LIMIT 1
+                "#,
+            )
+            .bind(&current)
+            .fetch_optional(self.pool())
+            .await?;
+            let Some(row) = row else {
+                break;
+            };
+            let origin_env: Option<String> = row.try_get("origin_environment_id")?;
+            let origin_link: Option<String> = row.try_get("origin_link_id")?;
+            if origin_env.is_some() || origin_link.is_some() {
+                return Ok(Some((origin_env, origin_link)));
+            }
+            cursor = row.try_get("parent_thread_id")?;
+        }
+        Ok(None)
     }
 
     // =========================== CHECKPOINTS & WORK STEPS ===========================
@@ -4906,6 +5069,7 @@ fn row_to_agent(row: sqlx::sqlite::SqliteRow) -> DbResult<Agent> {
         droplet_config: serde_json::from_str(&droplet_s)?,
         primary_provider: row.try_get("primary_provider")?,
         primary_provider_instance_id: row.try_get("primary_provider_instance_id")?,
+        target_environment_id: row.try_get("target_environment_id")?,
         primary_model: row.try_get("primary_model")?,
         reasoning_effort: row.try_get("reasoning_effort")?,
         backup_models: serde_json::from_str(&backup_s)?,
@@ -5006,6 +5170,11 @@ fn row_to_delegated_task(row: sqlx::sqlite::SqliteRow) -> DbResult<DelegatedTask
         summary: row.try_get("summary")?,
         output_json: out_s.as_deref().map(serde_json::from_str).transpose()?,
         delivered_at: parse_opt_dt(row.try_get("delivered_at")?)?,
+        target_environment_id: row.try_get("target_environment_id")?,
+        remote_task_id: row.try_get("remote_task_id")?,
+        remote_thread_id: row.try_get("remote_thread_id")?,
+        origin_environment_id: row.try_get("origin_environment_id")?,
+        origin_link_id: row.try_get("origin_link_id")?,
         created_at: parse_dt(&row.try_get::<String, _>("created_at")?)?,
         updated_at: parse_dt(&row.try_get::<String, _>("updated_at")?)?,
     })
@@ -5236,6 +5405,7 @@ mod tests {
             busy_message_mode: BusyMessageMode::Queue,
             handoff_token_cap: 16_000,
             auto_compact_threshold_pct: 75,
+            target_environment_id: None,
         })
         .await
         .expect("test agent is created")
@@ -5262,6 +5432,7 @@ mod tests {
                 busy_message_mode: BusyMessageMode::Queue,
                 handoff_token_cap: 16_000,
                 auto_compact_threshold_pct: 75,
+                target_environment_id: None,
             })
             .await
             .unwrap();
@@ -5366,6 +5537,7 @@ mod tests {
                     droplet_config: None,
                     handoff_token_cap: Some(24_000),
                     auto_compact_threshold_pct: Some(80),
+                    target_environment_id: None,
                 },
             )
             .await

@@ -257,6 +257,7 @@ async fn e2e_cross_provider_parallel_worktrees_self_heal_wakeup_and_failover() {
             busy_message_mode: BusyMessageMode::Queue,
             handoff_token_cap: 8_000,
             auto_compact_threshold_pct: 75,
+            target_environment_id: None,
         })
         .await
         .unwrap();
@@ -368,6 +369,8 @@ async fn e2e_cross_provider_parallel_worktrees_self_heal_wakeup_and_failover() {
                 requested_access_policy: Some(AccessPolicy::FullAutoMerge),
                 output_schema: None,
                 mode: DelegationMode::Async,
+                target_environment_id: None,
+                remote_repo_path: None,
             },
         )
         .await;
@@ -395,6 +398,8 @@ async fn e2e_cross_provider_parallel_worktrees_self_heal_wakeup_and_failover() {
                 requested_access_policy: None,
                 output_schema: None,
                 mode: DelegationMode::Async,
+                target_environment_id: None,
+                remote_repo_path: None,
             },
         )
         .await

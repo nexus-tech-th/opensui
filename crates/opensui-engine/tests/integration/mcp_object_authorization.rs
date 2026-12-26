@@ -41,6 +41,7 @@ async fn agent(engine: &OrchestratorEngine, name: &str, workspace: String) -> St
             busy_message_mode: BusyMessageMode::Queue,
             handoff_token_cap: 8000,
             auto_compact_threshold_pct: 75,
+            target_environment_id: None,
         })
         .await
         .unwrap()

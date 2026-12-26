@@ -71,6 +71,7 @@ async fn mcp_wiki_tools_enforce_workspace_plan_mode_and_routine_policy() {
             busy_message_mode: BusyMessageMode::Queue,
             handoff_token_cap: 8000,
             auto_compact_threshold_pct: 75,
+            target_environment_id: None,
         })
         .await
         .unwrap();

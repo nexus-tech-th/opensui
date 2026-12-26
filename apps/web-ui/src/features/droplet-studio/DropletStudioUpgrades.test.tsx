@@ -502,4 +502,116 @@ describe('Droplet Studio execution upgrades', () => {
     expect(screen.queryByRole('button', { name: 'Install & probe models' })).toBeNull();
   });
 
+  it('switches target machine to load remote repos, providers, live model probe, and remote FolderPicker', async () => {
+    daemon.on('GET /api/environments', () => json([
+      {
+        id: 'link_mac_studio',
+        direction: 'outgoing',
+        local_environment_id: 'env-local',
+        remote_environment_id: 'env-mac',
+        remote_label: 'Mac Studio',
+        access_level: 'task-delegate',
+        status: 'active',
+        base_url: 'https://mac-studio.tail1234.ts.net',
+        routes: ['https://mac-studio.tail1234.ts.net'],
+        capabilities: { os: 'macos', arch: 'aarch64', ready_provider_count: 1 },
+        last_reached_at: new Date().toISOString(),
+        last_probed_at: new Date().toISOString(),
+        last_error: null,
+        expires_at: null,
+        revoked_at: null,
+        has_auth_token: true,
+        remote_key_fingerprint: 'env:mac',
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+    ]));
+    daemon.on('POST /api/environments/link_mac_studio/fs/discover-projects', () => json({
+      host_label: 'Mac Studio',
+      roots_scanned: ['/Users/dev/code'],
+      truncated: false,
+      candidates: [
+        {
+          path: '/Users/dev/code/ios-app',
+          display_path: '~/code/ios-app',
+          name: 'ios-app',
+          git_branch: 'main',
+          last_modified: new Date().toISOString(),
+        },
+      ],
+    }));
+    daemon.on('POST /api/environments/link_mac_studio/fs/browse', () => json({
+      path: '/Users/dev/code/ios-app',
+      display_path: '~/code/ios-app',
+      parent: '/Users/dev/code',
+      home: '/Users/dev',
+      host_label: 'Mac Studio',
+      is_git_repo: true,
+      git_branch: 'main',
+      truncated: false,
+      entries: [],
+    }));
+    daemon.on('GET /api/environments/link_mac_studio/providers', () => json([
+      {
+        provider_id: 'acp:mac-codex',
+        display_name: 'Mac Codex ACP',
+        models: ['default'],
+        supports_resume: true,
+        supports_native_compact: false,
+        supports_mcp: true,
+        binary_available: true,
+        installed: true,
+      },
+    ]));
+    daemon.on('POST /api/environments/link_mac_studio/providers/acp%3Amac-codex/probe-models', () => json({
+      provider_id: 'acp:mac-codex',
+      models: ['mac-gpt-5-codex'],
+      model_details: [{ id: 'mac-gpt-5-codex', name: 'Mac GPT-5 Codex' }],
+      source: 'live',
+      cached_at: new Date().toISOString(),
+      binary_available: true,
+      installed: true,
+      warning: null,
+    }));
+
+    await openStudio(null);
+    const machineSelect = await screen.findByLabelText('Target machine');
+    fireEvent.change(machineSelect, { target: { value: 'link_mac_studio' } });
+
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/environments/link_mac_studio/fs/discover-projects')).toHaveLength(1));
+    await waitFor(() => expect(daemon.callsTo('GET', '/api/environments/link_mac_studio/providers')).toHaveLength(1));
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/environments/link_mac_studio/providers/acp%3Amac-codex/probe-models')).toHaveLength(1));
+    await waitFor(() => expect((screen.getByLabelText('Model') as HTMLSelectElement).value).toBe('mac-gpt-5-codex'));
+
+    // Quick-fill includes discovered remote repo
+    const quickFill = screen.getByLabelText('Project quick-fill');
+    expect(quickFill.textContent).toContain('ios-app');
+
+    // Browse opens FolderPicker pointed at Mac Studio
+    fireEvent.click(screen.getByRole('button', { name: 'Browse…' }));
+    const picker = await screen.findByRole('dialog', { name: 'Choose a workspace folder' });
+    expect(await within(picker).findByText('Browsing Mac Studio')).toBeTruthy();
+    expect((within(picker).getByRole('button', { name: 'New folder' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(await within(picker).findByRole('button', { name: 'Use “ios-app”' }));
+
+    await waitFor(() => expect((screen.getByLabelText(/Workspace path/) as HTMLInputElement).value).toBe('/Users/dev/code/ios-app'));
+
+    // Summon persists target_environment_id
+    fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Mac Runner' } });
+    fireEvent.change(screen.getByLabelText('Role title'), { target: { value: 'iOS Builder' } });
+    fireEvent.click(screen.getByRole('tab', { name: /^Policy & instructions/ }));
+    fireEvent.change(screen.getByLabelText('Standing instructions'), { target: { value: 'Build and test on Mac Studio.' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Summon droplet' }));
+    });
+    const created = daemon.callsTo('POST', '/api/agents');
+    expect(created).toHaveLength(1);
+    expect(created[0].body).toMatchObject({
+      target_environment_id: 'link_mac_studio',
+      workspace_path: '/Users/dev/code/ios-app',
+      primary_provider: 'acp:mac-codex',
+      primary_model: 'mac-gpt-5-codex',
+    });
+  });
+
 });

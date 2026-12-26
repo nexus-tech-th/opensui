@@ -661,6 +661,7 @@ async fn waiting_human_resume_binds_legacy_gate_without_duplicate() {
             busy_message_mode: BusyMessageMode::Queue,
             handoff_token_cap: 8000,
             auto_compact_threshold_pct: 75,
+            target_environment_id: None,
         })
         .await
         .unwrap();
@@ -936,6 +937,7 @@ async fn create_gate_operator(
             busy_message_mode: BusyMessageMode::Queue,
             handoff_token_cap: 8000,
             auto_compact_threshold_pct: 75,
+            target_environment_id: None,
         })
         .await
         .unwrap()
@@ -5128,6 +5130,7 @@ async fn concurrent_children_never_exceed_max_concurrent_children() {
         busy_message_mode: BusyMessageMode::Queue,
         handoff_token_cap: 8000,
         auto_compact_threshold_pct: 75,
+        target_environment_id: None,
     };
     request.delegation_policy.max_concurrent_children = 1;
     let agent = engine.create_agent(request).await.unwrap().id;
@@ -5667,6 +5670,8 @@ fn rekey_probe_request(key: &str) -> opensui_protocol::DelegateTaskRequest {
         requested_access_policy: None,
         output_schema: None,
         mode: opensui_protocol::DelegationMode::Async,
+        target_environment_id: None,
+        remote_repo_path: None,
     }
 }
 
@@ -6720,6 +6725,8 @@ async fn aborted_driver_releases_temporary_path_hold() {
         requested_access_policy: None,
         output_schema: None,
         mode: opensui_protocol::DelegationMode::Async,
+        target_environment_id: None,
+        remote_repo_path: None,
     };
     let spawned = engine.spawn_delegated_task(&parent.id, req).await;
     assert!(

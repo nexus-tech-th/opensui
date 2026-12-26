@@ -65,7 +65,8 @@ pub use relay_client::{
 pub use relay_frames::{RelayCloseReason, RelayErrorCode, RelayFrame};
 pub use repo::{
     ConnectPairingCancellation, ConnectPairingCancellationStatus, ConnectRepository,
-    NewConnectDevice, NewPairingSessionMetadata, NewPushDevice,
+    LinkedEnvironmentRecord, NewConnectDevice, NewLinkedEnvironmentRow, NewPairingSessionMetadata,
+    NewPushDevice,
 };
 pub use routes::{RouteCandidate, RouteKind, RouteSelector};
 pub use sync::{

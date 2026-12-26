@@ -475,6 +475,7 @@ impl OrchestratorEngine {
                         .map(|c| c.provider_id.clone())
                         .unwrap_or_else(|| "claude-code".into()),
                     primary_provider_instance_id: None,
+                    target_environment_id: None,
                     primary_model: cap
                         .and_then(|c| c.models.first())
                         .cloned()

@@ -1,0 +1,519 @@
+use std::net::SocketAddr;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use opensui_acp::ProviderRegistry;
+use opensui_db::Database;
+use opensui_engine::OrchestratorEngine;
+use opensui_protocol::{
+    AccessPolicy, BusyMessageMode, CreateAgentRequest, ExecutionRole, SuiDropletConfig,
+};
+use opensui_server::build_router_with_web_dist;
+use opensui_vault::RedactionRegistry;
+use serde_json::{json, Value};
+use sqlx::Row;
+
+const TOKEN_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const TOKEN_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const TOKEN_C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+struct LiveDaemon {
+    engine: Arc<OrchestratorEngine>,
+    base_url: String,
+    token: String,
+    repo_path: String,
+    _tmp: tempfile::TempDir,
+    _server_task: tokio::task::JoinHandle<()>,
+}
+
+fn init_repo(path: &Path) {
+    std::fs::create_dir_all(path.join("src")).unwrap();
+    std::fs::write(path.join("src/lib.rs"), "pub fn ok() -> bool { true }\n").unwrap();
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["config", "user.name", "OpenSUI Test"],
+        vec!["config", "user.email", "test@opensui.local"],
+        vec!["add", "."],
+        vec!["commit", "-m", "init"],
+    ] {
+        let out = Command::new("git")
+            .current_dir(path)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} failed");
+    }
+}
+
+async fn spawn_daemon(token: &str, provider_name: &'static str) -> LiveDaemon {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("project-repo");
+    init_repo(&repo);
+    let repo_path = repo.to_string_lossy().to_string();
+
+    let db = Database::connect_in_memory().await.unwrap();
+    let providers = ProviderRegistry::new();
+    providers.register(Arc::new(opensui_acp::MockProviderAdapter::echo(
+        provider_name,
+    )));
+    let redaction = RedactionRegistry::new();
+    redaction.register_secret(token);
+    let engine = OrchestratorEngine::new_with_security(
+        db,
+        providers,
+        tmp.path().join("worktrees"),
+        redaction,
+        None,
+        None,
+        None,
+        None,
+        Some(token.to_string()),
+    );
+    let router = build_router_with_web_dist(Arc::clone(&engine), None);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    LiveDaemon {
+        engine,
+        base_url: format!("http://127.0.0.1:{}", addr.port()),
+        token: token.to_string(),
+        repo_path,
+        _tmp: tmp,
+        _server_task: server_task,
+    }
+}
+
+fn client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap()
+}
+
+async fn api_call(
+    daemon: &LiveDaemon,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<Value>,
+) -> (reqwest::StatusCode, String) {
+    let mut req = client()
+        .request(method, format!("{}{}", daemon.base_url, path))
+        .bearer_auth(&daemon.token);
+    if let Some(payload) = body {
+        req = req.json(&payload);
+    }
+    let resp = req.send().await.unwrap();
+    let status = resp.status();
+    let text = resp.text().await.unwrap();
+    (status, text)
+}
+
+#[tokio::test]
+async fn multi_machine_link_proxy_delegate_non_chaining_ssrf_and_revoke() {
+    let daemon_a = spawn_daemon(TOKEN_A, "mock-a").await;
+    let daemon_b = spawn_daemon(TOKEN_B, "mock-b").await;
+    let daemon_c = spawn_daemon(TOKEN_C, "mock-c").await;
+
+    // 1. SSRF & self-link rejection
+    for bad_url in [
+        "http://169.254.169.254",
+        "http://example.com",
+        "file:///etc/passwd",
+        &daemon_a.base_url,
+    ] {
+        let (status, body) = api_call(
+            &daemon_a,
+            reqwest::Method::POST,
+            "/api/environments/link",
+            Some(json!({
+                "label": "Bad Target",
+                "base_url": bad_url,
+                "access_level": "read-only",
+                "auth_token": TOKEN_A,
+                "expires_in_days": 30
+            })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            reqwest::StatusCode::BAD_REQUEST,
+            "expected 400 for {bad_url}, got {status}: {body}"
+        );
+        assert!(
+            !body.contains(TOKEN_A),
+            "raw token leaked in error response for {bad_url}"
+        );
+    }
+
+    // 2. Link A -> B as read-only first
+    let (status, body) = api_call(
+        &daemon_a,
+        reqwest::Method::POST,
+        "/api/environments/link",
+        Some(json!({
+            "label": "Devbox B",
+            "base_url": daemon_b.base_url,
+            "access_level": "read-only",
+            "auth_token": TOKEN_B,
+            "expires_in_days": 14
+        })),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::CREATED, "link failed: {body}");
+    assert!(!body.contains(TOKEN_B), "response leaked raw token");
+    assert!(
+        !body.contains("auth_secret_ref"),
+        "response leaked vault ref"
+    );
+    let linked_b: Value = serde_json::from_str(&body).unwrap();
+    let link_ab_id = linked_b["id"].as_str().unwrap().to_string();
+    assert_eq!(linked_b["status"], "active");
+    assert_eq!(linked_b["access_level"], "read-only");
+    assert_eq!(linked_b["has_auth_token"], true);
+
+    // Confirm raw token is NOT in SQLite linked_environments rows
+    let raw_rows = sqlx::query("SELECT * FROM linked_environments")
+        .fetch_all(daemon_a.engine.db().pool())
+        .await
+        .unwrap();
+    assert_eq!(raw_rows.len(), 1);
+    let stored_secret_ref: Option<String> = raw_rows[0].try_get("auth_secret_ref").unwrap();
+    assert!(stored_secret_ref.is_some());
+    assert_ne!(stored_secret_ref.as_deref(), Some(TOKEN_B));
+    let dump = sqlx::query_scalar::<_, String>(
+        "SELECT COALESCE(auth_secret_ref,'') || '|' || routes_json || '|' || remote_host_capabilities_json || '|' || COALESCE(last_error,'') FROM linked_environments LIMIT 1",
+    )
+    .fetch_one(daemon_a.engine.db().pool())
+    .await
+    .unwrap();
+    assert!(!dump.contains(TOKEN_B), "raw token persisted in SQLite!");
+
+    // GET /api/environments lists B with capabilities and zero secrets
+    let (status, list_body) =
+        api_call(&daemon_a, reqwest::Method::GET, "/api/environments", None).await;
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert!(!list_body.contains(TOKEN_B));
+    assert!(!list_body.contains("auth_secret_ref"));
+
+    // 3. Remote proxy operations succeed on read-only link
+    let (status, browse_body) = api_call(
+        &daemon_a,
+        reqwest::Method::POST,
+        &format!("/api/environments/{link_ab_id}/fs/browse"),
+        Some(json!({ "path": daemon_b.repo_path, "show_hidden": false })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "browse failed: {browse_body}"
+    );
+    let browse_val: Value = serde_json::from_str(&browse_body).unwrap();
+    assert_eq!(browse_val["is_git_repo"], true);
+
+    let (status, discover_body) = api_call(
+        &daemon_a,
+        reqwest::Method::POST,
+        &format!("/api/environments/{link_ab_id}/fs/discover-projects"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "discover failed: {discover_body}"
+    );
+
+    let (status, prov_body) = api_call(
+        &daemon_a,
+        reqwest::Method::GET,
+        &format!("/api/environments/{link_ab_id}/providers"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "providers failed: {prov_body}"
+    );
+    let provs: Vec<Value> = serde_json::from_str(&prov_body).unwrap();
+    assert!(provs.iter().any(|p| p["provider_id"] == "mock-b"));
+
+    let (status, probe_body) = api_call(
+        &daemon_a,
+        reqwest::Method::POST,
+        &format!("/api/environments/{link_ab_id}/providers/mock-b/probe-models"),
+        Some(json!({ "refresh": false })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "probe-models failed: {probe_body}"
+    );
+
+    // Read-only link MUST reject delegation with 403
+    let (status, del_err) = api_call(
+        &daemon_a,
+        reqwest::Method::POST,
+        &format!("/api/environments/{link_ab_id}/delegate"),
+        Some(json!({
+            "title": "Blocked Read-Only",
+            "task": "Should be blocked",
+            "remote_repo_path": daemon_b.repo_path,
+            "role": "general",
+            "isolation": "shared",
+            "target_paths": [],
+            "max_retries": 0,
+            "mode": "async"
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::FORBIDDEN,
+        "read-only delegate should be 403, got {status}: {del_err}"
+    );
+
+    // 4. Re-link A -> B as task-delegate, link B -> C as task-delegate
+    let (status, relink_body) = api_call(
+        &daemon_a,
+        reqwest::Method::POST,
+        "/api/environments/link",
+        Some(json!({
+            "label": "Devbox B",
+            "base_url": daemon_b.base_url,
+            "access_level": "task-delegate",
+            "auth_token": TOKEN_B,
+            "expires_in_days": 30
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::CREATED,
+        "relink failed: {relink_body}"
+    );
+
+    let (status, link_bc_body) = api_call(
+        &daemon_b,
+        reqwest::Method::POST,
+        "/api/environments/link",
+        Some(json!({
+            "label": "Devbox C",
+            "base_url": daemon_c.base_url,
+            "access_level": "task-delegate",
+            "auth_token": TOKEN_C,
+            "expires_in_days": 30
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::CREATED,
+        "link B->C failed: {link_bc_body}"
+    );
+    let link_bc_id = serde_json::from_str::<Value>(&link_bc_body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Create parent agent + thread on Daemon A
+    let agent_a = daemon_a
+        .engine
+        .create_agent(CreateAgentRequest {
+            name: "Lead A".into(),
+            role_title: "Orchestrator".into(),
+            execution_role: ExecutionRole::Orchestrator,
+            workspace_path: daemon_a.repo_path.clone(),
+            standing_instructions: String::new(),
+            droplet_config: SuiDropletConfig::default(),
+            primary_provider: "mock-a".into(),
+            primary_provider_instance_id: None,
+            target_environment_id: Some(link_ab_id.clone()),
+            primary_model: "mock-mock-a-model".into(),
+            reasoning_effort: "high".into(),
+            backup_models: vec![],
+            delegation_policy: Default::default(),
+            access_policy: AccessPolicy::WorkspaceOnly,
+            busy_message_mode: BusyMessageMode::Queue,
+            handoff_token_cap: 16_000,
+            auto_compact_threshold_pct: 75,
+        })
+        .await
+        .unwrap();
+    let thread_a = daemon_a
+        .engine
+        .create_root_thread(
+            &agent_a.id,
+            "Remote Delegation Root",
+            Some(&daemon_a.repo_path),
+        )
+        .await
+        .unwrap();
+
+    // Dispatch cross-machine delegation A -> B
+    let (status, dispatch_body) = api_call(
+        &daemon_a,
+        reqwest::Method::POST,
+        &format!("/api/environments/{link_ab_id}/delegate"),
+        Some(json!({
+            "parent_thread_id": thread_a.id,
+            "client_request_id": "cross-machine-req-1",
+            "title": "Run check on B",
+            "task": "Say hello from remote machine B",
+            "remote_repo_path": daemon_b.repo_path,
+            "role": "general",
+            "target": {
+                "provider": "mock-b",
+                "model": "mock-mock-b-model",
+                "reasoning_effort": "high"
+            },
+            "isolation": "shared",
+            "target_paths": [],
+            "max_retries": 0,
+            "mode": "async"
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::ACCEPTED,
+        "delegate failed: {dispatch_body}"
+    );
+    let dispatched: Value = serde_json::from_str(&dispatch_body).unwrap();
+    let remote_task_id = dispatched["remote_task_id"].as_str().unwrap().to_string();
+    let remote_thread_id = dispatched["remote_thread_id"].as_str().unwrap().to_string();
+    let local_task_id = dispatched["local_task"]["id"].as_str().unwrap().to_string();
+
+    // Verify origin provenance stamped on Daemon B's delegated_tasks row
+    let b_task = daemon_b
+        .engine
+        .db()
+        .get_delegated_task(&remote_task_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        b_task.origin_environment_id.as_deref(),
+        Some(daemon_a.engine.environment_id())
+    );
+    assert!(b_task
+        .origin_link_id
+        .as_deref()
+        .is_some_and(|v| v.starts_with("link:")));
+
+    // Wait for Daemon A's poller to observe completion from Daemon B
+    let mut completed = false;
+    for _ in 0..80 {
+        let tracked = daemon_a
+            .engine
+            .db()
+            .get_delegated_task(&local_task_id)
+            .await
+            .unwrap();
+        if matches!(
+            tracked.work_state,
+            opensui_protocol::WorkState::ResultAvailable | opensui_protocol::WorkState::Failed
+        ) {
+            assert_eq!(
+                tracked.work_state,
+                opensui_protocol::WorkState::ResultAvailable,
+                "remote task failed: {:?}",
+                tracked.summary
+            );
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        completed,
+        "timed out waiting for A->B remote task completion"
+    );
+
+    // 5. Non-chaining (A -> B -> C): inbound thread on B MUST be denied delegating to C
+    let (status, chain_err) = api_call(
+        &daemon_b,
+        reqwest::Method::POST,
+        &format!("/api/environments/{link_bc_id}/delegate"),
+        Some(json!({
+            "parent_thread_id": remote_thread_id,
+            "title": "Illegal chain to C",
+            "task": "Should be hard blocked",
+            "remote_repo_path": daemon_c.repo_path,
+            "role": "general",
+            "isolation": "shared",
+            "target_paths": [],
+            "max_retries": 0,
+            "mode": "async"
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::FORBIDDEN,
+        "expected 403 for A->B->C chaining, got {status}: {chain_err}"
+    );
+    assert!(chain_err.to_ascii_lowercase().contains("chain"));
+
+    // Unified attention succeeds even with multiple linked machines
+    let (status, att_body) = api_call(
+        &daemon_a,
+        reqwest::Method::GET,
+        "/api/attention/unified",
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "unified attention failed: {att_body}"
+    );
+    let att_val: Value = serde_json::from_str(&att_body).unwrap();
+    assert!(att_val["local"].is_array());
+    assert!(att_val["remote"].is_array());
+    assert!(att_val["warnings"].is_array());
+
+    // 6. Revocation: DELETE removes link and vaulted secret, subsequent calls fail closed
+    let (status, revoke_body) = api_call(
+        &daemon_a,
+        reqwest::Method::DELETE,
+        &format!("/api/environments/{link_ab_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "revoke failed: {revoke_body}"
+    );
+
+    let (status, post_revoke_browse) = api_call(
+        &daemon_a,
+        reqwest::Method::POST,
+        &format!("/api/environments/{link_ab_id}/fs/browse"),
+        Some(json!({ "path": daemon_b.repo_path })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::FORBIDDEN,
+        "expected 403 after revoke, got {status}: {post_revoke_browse}"
+    );
+
+    let secret_id = stored_secret_ref.unwrap();
+    assert!(daemon_a
+        .engine
+        .vault()
+        .resolve_secret_by_id_for_scope(
+            &secret_id,
+            &format!("env-link:{link_ab_id}"),
+            "opensui-connect"
+        )
+        .is_err());
+}

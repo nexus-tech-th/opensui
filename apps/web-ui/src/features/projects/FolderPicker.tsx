@@ -101,19 +101,24 @@ function permissionHint(path: string, error: string): string | null {
     : null;
 }
 
-/** Daemon-side folder browser used by Add project and Droplet Studio. */
+/** Daemon-side (or linked-machine) folder browser used by Add project and Droplet Studio. */
 export function FolderPicker({
   initialPath,
   onPick,
   onCancel,
   compact = false,
+  environmentId = null,
+  environmentLabel = null,
 }: {
   initialPath?: string | null;
   onPick: (folder: PickedFolder) => void;
   onCancel?: () => void;
   compact?: boolean;
+  environmentId?: string | null;
+  environmentLabel?: string | null;
 }) {
-  const fs = useFsOperations();
+  const remoteEnvId = environmentId?.trim() || null;
+  const fs = useFsOperations(remoteEnvId);
   const [current, setCurrent] = useState<BrowseDirResponse | null>(null);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [showHidden, setShowHidden] = useState(false);
@@ -284,6 +289,12 @@ export function FolderPicker({
 
   return (
     <div className="grid min-h-0 min-w-0 grid-cols-[minmax(0,1fr)] gap-3" onKeyDown={onListKeyDown}>
+      {remoteEnvId && (
+        <div className="flex items-center gap-1.5 rounded-lg bg-accent-soft px-2.5 py-1.5 text-xs font-medium text-accent" data-testid="folder-picker-remote-badge">
+          <Link2 className="size-3.5 shrink-0" aria-hidden />
+          <span>Browsing {environmentLabel || remoteEnvId}</span>
+        </div>
+      )}
       <div className="flex min-w-0 flex-wrap items-center gap-1.5">
         {onCancel && <button type="button" onClick={onCancel} className="ghost-button h-9 px-2 text-xs max-md:min-h-11"><ArrowLeft className="size-4" /> Back</button>}
         <button type="button" onClick={() => current?.parent && void browse(current.parent)} disabled={!current?.parent || loading} className="outline-button h-9 px-2.5 text-xs max-md:min-h-11" aria-label="Go up one folder"><ArrowUp className="size-4" /> Up</button>
@@ -348,7 +359,7 @@ export function FolderPicker({
           <span className="truncate">Show hidden folders</span>
         </label>
         <button type="button" onClick={() => current && void browse(current.path)} disabled={loading || !current} className="ghost-button h-9 shrink-0 px-2 text-xs whitespace-nowrap max-md:min-h-11"><RefreshCw className={cx('size-3.5', loading && 'animate-spin')} /> Refresh</button>
-        <button type="button" onClick={() => { setMkdirOpen((open) => !open); setMkdirError(null); }} disabled={!current} aria-expanded={mkdirOpen} className="outline-button h-9 shrink-0 px-2 text-xs whitespace-nowrap max-md:min-h-11"><FolderPlus className="size-3.5" /> New folder</button>
+        <button type="button" onClick={() => { setMkdirOpen((open) => !open); setMkdirError(null); }} disabled={!current || Boolean(remoteEnvId)} title={remoteEnvId ? 'Creating folders on linked remote machines is disabled.' : undefined} aria-expanded={mkdirOpen} className="outline-button h-9 shrink-0 px-2 text-xs whitespace-nowrap max-md:min-h-11"><FolderPlus className="size-3.5" /> New folder</button>
       </div>
 
       {mkdirOpen && (

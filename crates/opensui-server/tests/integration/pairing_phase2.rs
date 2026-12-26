@@ -356,6 +356,7 @@ async fn phase2_gen1_attention_expiry_cannot_invalidate_gen2_and_enrollment_succ
             busy_message_mode: opensui_protocol::BusyMessageMode::Queue,
             handoff_token_cap: 8_000,
             auto_compact_threshold_pct: 75,
+            target_environment_id: None,
         })
         .await
         .unwrap();

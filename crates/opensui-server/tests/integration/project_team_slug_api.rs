@@ -74,6 +74,7 @@ async fn create_agent(engine: &OrchestratorEngine, name: &str) -> String {
             busy_message_mode: BusyMessageMode::Queue,
             handoff_token_cap: 8_000,
             auto_compact_threshold_pct: 80,
+            target_environment_id: None,
         })
         .await
         .unwrap()
