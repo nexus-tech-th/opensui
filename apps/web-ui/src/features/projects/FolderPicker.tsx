@@ -171,6 +171,7 @@ export function FolderPicker({
     setCurrent(null);
     setSelectedPath(null);
     setFocusIndex(-1);
+    typedPathRef.current = initialPath ?? '';
     setTypedPath(initialPath ?? '');
     setShowHidden(false);
     setDetectedRepos([]);
