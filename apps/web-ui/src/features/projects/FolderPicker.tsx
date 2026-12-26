@@ -168,10 +168,17 @@ export function FolderPicker({
   }, [fs, showHidden]);
 
   useEffect(() => {
+    setCurrent(null);
+    setSelectedPath(null);
+    setFocusIndex(-1);
+    setDetectedRepos([]);
+    setDetectedHost('');
+    setMkdirOpen(false);
+    setMkdirError(null);
     void browse(initialPath ?? undefined, false);
-    // The first open is deliberately independent: later typed paths navigate explicitly.
+    // Reset cleanly when remoteEnvId changes; later typed paths navigate explicitly.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [remoteEnvId]);
 
   useEffect(() => {
     const generation = ++discoverRef.current;

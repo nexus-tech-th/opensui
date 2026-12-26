@@ -100,4 +100,46 @@ describe('LinkedMachinesCard', () => {
     await waitFor(() => expect(daemon.callsTo('DELETE', '/api/environments/link_mac_1')).toHaveLength(1));
     expect(await screen.findByText('revoked')).toBeTruthy();
   });
+
+  it('renders incoming links with a revoke control for target host owners', async () => {
+    let environments = [
+      {
+        id: 'link_in_caller_1',
+        direction: 'incoming',
+        local_environment_id: 'env-local-aaaa1111',
+        remote_environment_id: 'env-caller-cccc3333',
+        remote_label: 'Laptop Caller',
+        access_level: 'read-only',
+        status: 'active',
+        base_url: null,
+        routes: [],
+        capabilities: {},
+        last_reached_at: null,
+        last_probed_at: null,
+        last_error: null,
+        expires_at: null,
+        revoked_at: null,
+        has_auth_token: true,
+        remote_key_fingerprint: 'env:caller99',
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+    ];
+    daemon.on('GET /api/environments', () => json(environments));
+    daemon.on('DELETE /api/environments/link_in_caller_1', () => {
+      environments = [{ ...environments[0], status: 'revoked', has_auth_token: false }];
+      return json({ revoked: true, environment_id: 'link_in_caller_1' });
+    });
+    const harness = renderWithWorkspace(<LinkedMachinesCard />);
+    await harness.ready('live');
+
+    const incoming = await screen.findByTestId('incoming-links-section');
+    expect(within(incoming).getByText('Laptop Caller')).toBeTruthy();
+    fireEvent.click(within(incoming).getByRole('button', { name: 'Revoke' }));
+    await act(async () => {
+      fireEvent.click(within(incoming).getByRole('button', { name: 'Confirm revoke' }));
+    });
+    await waitFor(() => expect(daemon.callsTo('DELETE', '/api/environments/link_in_caller_1')).toHaveLength(1));
+    expect(await within(incoming).findByText('revoked')).toBeTruthy();
+  });
 });

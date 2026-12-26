@@ -1757,8 +1757,93 @@ impl Database {
         row_to_delegated_task(row)
     }
 
+    /// Transaction-composable creation of a local tracking row for a remote delegated task.
+    /// Does NOT enqueue a local `START_TURN` outbox intent because the remote daemon drives execution.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_remote_delegated_task_in_transaction(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        client_request_id: Option<&str>,
+        parent_thread_id: &str,
+        placeholder_child_thread_id: &str,
+        role: DelegationRole,
+        title: &str,
+        task_prompt: &str,
+        isolation: IsolationMode,
+        target_paths: &[String],
+        verify_command: Option<&str>,
+        max_retries: u32,
+        output_schema: Option<&serde_json::Value>,
+        provider: &str,
+        model: &str,
+        target_environment_id: &str,
+        remote_task_id: &str,
+        remote_thread_id: &str,
+    ) -> DbResult<DelegatedTask> {
+        if let Some(cid) = client_request_id {
+            if let Some(existing) = sqlx::query(
+                "SELECT * FROM delegated_tasks WHERE parent_thread_id = ? AND client_request_id = ?",
+            )
+            .bind(parent_thread_id)
+            .bind(cid)
+            .fetch_optional(&mut **tx)
+            .await?
+            {
+                return row_to_delegated_task(existing);
+            }
+        }
+        let now = Utc::now().to_rfc3339();
+        let id = format!("tsk_{}", Uuid::new_v4().simple());
+        let paths_json = serde_json::to_string(target_paths)?;
+        let schema_json = output_schema.map(serde_json::to_string).transpose()?;
+        let row = sqlx::query(
+            r#"
+            INSERT INTO delegated_tasks (
+                id, client_request_id, parent_thread_id, child_thread_id, role, title,
+                task_prompt, provider, model, isolation, target_paths_json, verify_command,
+                max_retries, retry_count, output_schema_json, work_state,
+                target_environment_id, remote_task_id, remote_thread_id,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'working', ?, ?, ?, ?, ?)
+            RETURNING *
+            "#,
+        )
+        .bind(&id)
+        .bind(client_request_id)
+        .bind(parent_thread_id)
+        .bind(placeholder_child_thread_id)
+        .bind(role.as_str())
+        .bind(title)
+        .bind(task_prompt)
+        .bind(provider)
+        .bind(model)
+        .bind(isolation.as_str())
+        .bind(&paths_json)
+        .bind(verify_command)
+        .bind(max_retries as i64)
+        .bind(&schema_json)
+        .bind(target_environment_id)
+        .bind(remote_task_id)
+        .bind(remote_thread_id)
+        .bind(&now)
+        .bind(&now)
+        .fetch_one(&mut **tx)
+        .await?;
+        row_to_delegated_task(row)
+    }
+
+    pub async fn list_working_remote_delegated_tasks(&self) -> DbResult<Vec<DelegatedTask>> {
+        let rows = sqlx::query(
+            "SELECT * FROM delegated_tasks WHERE target_environment_id IS NOT NULL AND work_state = 'working' ORDER BY created_at ASC",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        rows.into_iter().map(row_to_delegated_task).collect()
+    }
+
     /// Walk `thread_id` and its local ancestors to determine whether execution originated
-    /// from a linked remote environment. Used to strictly forbid transitive A -> B -> C chaining.
+    /// from a linked remote environment. Uses separate deterministic queries for origin
+    /// provenance vs parent thread link, and FAILS CLOSED on cycles or >64-hop depth.
     pub async fn find_origin_fence_for_thread(
         &self,
         thread_id: &str,
@@ -1767,32 +1852,48 @@ impl Database {
         let mut visited = std::collections::HashSet::new();
         for _ in 0..64 {
             let Some(current) = cursor.take() else {
-                break;
+                return Ok(None);
             };
             if !visited.insert(current.clone()) {
-                break;
+                // Cycle detected: fail closed so chaining cannot bypass provenance checks.
+                return Ok(Some((
+                    Some("fence:cycle-detected".to_string()),
+                    Some("fence:cycle-detected".to_string()),
+                )));
             }
-            let row = sqlx::query(
+            if let Some(origin_row) = sqlx::query(
                 r#"
-                SELECT d.origin_environment_id, d.origin_link_id, t.parent_thread_id
-                FROM threads t
-                LEFT JOIN delegated_tasks d ON d.child_thread_id = t.id
-                WHERE t.id = ?
+                SELECT origin_environment_id, origin_link_id
+                FROM delegated_tasks
+                WHERE child_thread_id = ?
+                  AND (origin_environment_id IS NOT NULL OR origin_link_id IS NOT NULL)
+                ORDER BY created_at ASC
                 LIMIT 1
                 "#,
             )
             .bind(&current)
             .fetch_optional(self.pool())
-            .await?;
-            let Some(row) = row else {
-                break;
-            };
-            let origin_env: Option<String> = row.try_get("origin_environment_id")?;
-            let origin_link: Option<String> = row.try_get("origin_link_id")?;
-            if origin_env.is_some() || origin_link.is_some() {
+            .await?
+            {
+                let origin_env: Option<String> = origin_row.try_get("origin_environment_id")?;
+                let origin_link: Option<String> = origin_row.try_get("origin_link_id")?;
                 return Ok(Some((origin_env, origin_link)));
             }
-            cursor = row.try_get("parent_thread_id")?;
+            let parent_row = sqlx::query("SELECT parent_thread_id FROM threads WHERE id = ?")
+                .bind(&current)
+                .fetch_optional(self.pool())
+                .await?;
+            let Some(parent_row) = parent_row else {
+                return Ok(None);
+            };
+            cursor = parent_row.try_get("parent_thread_id")?;
+        }
+        if cursor.is_some() {
+            // Depth limit (64 hops) exhausted while ancestors remain: fail closed.
+            return Ok(Some((
+                Some("fence:depth-limit-exceeded".to_string()),
+                Some("fence:depth-limit-exceeded".to_string()),
+            )));
         }
         Ok(None)
     }

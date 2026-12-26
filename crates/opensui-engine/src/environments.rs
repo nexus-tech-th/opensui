@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use opensui_acp::ProviderCapabilities;
-use opensui_connect::LinkedEnvironmentRecord;
+pub use opensui_connect::LinkedEnvironmentRecord;
 use opensui_protocol::{
     AccessPolicy, BrowseDirRequest, BrowseDirResponse, CreateAgentRequest, DelegateTaskRequest,
     DelegatedTask, DelegationMode, DelegationRole, DiscoverProjectsResponse, ExecutionRole,
@@ -14,6 +14,7 @@ use opensui_protocol::{
     WorkState,
 };
 use opensui_vault::SecretScope;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -39,6 +40,7 @@ const REMOTE_POLL_INITIAL_MS: u64 = 150;
 const REMOTE_POLL_MAX_MS: u64 = 2_000;
 const REMOTE_POLL_DEADLINE: Duration = Duration::from_secs(15 * 60);
 const LINK_AGENT_ID: &str = "opensui-connect";
+pub const INBOUND_LINK_TOKEN_PREFIX: &str = "osui_lnk_";
 const NON_CHAINING_ERROR: &str =
     "cross-machine delegation cannot be chained across linked environments";
 
@@ -59,7 +61,7 @@ pub struct SelfEnvironmentInfo {
 }
 
 /// Public summary of a linked environment returned over HTTP and MCP.
-/// Deliberately omits `auth_secret_ref` and never contains raw token material.
+/// Deliberately omits `auth_secret_ref`, `inbound_token_hash`, and any raw token material.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LinkedEnvironmentSummary {
     pub id: String,
@@ -85,8 +87,14 @@ pub struct LinkedEnvironmentSummary {
 
 impl From<LinkedEnvironmentRecord> for LinkedEnvironmentSummary {
     fn from(r: LinkedEnvironmentRecord) -> Self {
-        let has_auth_token = r.auth_secret_ref.is_some();
+        let now = Utc::now();
+        let has_auth_token = r.auth_secret_ref.is_some() || r.inbound_token_hash.is_some();
         let base_url = r.routes.first().cloned();
+        let status = if r.status == "active" && link_is_expired(&r, now) {
+            "expired".to_string()
+        } else {
+            r.status
+        };
         Self {
             id: r.id,
             direction: r.direction,
@@ -94,7 +102,7 @@ impl From<LinkedEnvironmentRecord> for LinkedEnvironmentSummary {
             remote_environment_id: r.remote_environment_id,
             remote_label: r.remote_label,
             access_level: r.access_level,
-            status: r.status,
+            status,
             base_url,
             routes: r.routes,
             capabilities: r.remote_host_capabilities,
@@ -138,6 +146,46 @@ impl fmt::Debug for LinkRemoteEnvironmentRequest {
 
 fn default_access_level() -> String {
     "task-delegate".to_string()
+}
+
+/// Target-side enrollment request sent to `POST /api/environments/incoming/register`
+/// (authenticated with the target daemon's setup token/session).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterIncomingLinkRequest {
+    pub origin_environment_id: String,
+    pub origin_label: String,
+    pub origin_noise_public_key: String,
+    pub origin_signing_public_key: String,
+    pub origin_key_fingerprint: String,
+    #[serde(default = "default_access_level")]
+    pub access_level: String,
+    #[serde(default)]
+    pub expires_in_days: Option<u32>,
+}
+
+/// Returned ONCE by `POST /api/environments/incoming/register`.
+/// Custom `Debug` redacts `link_token`.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct RegisterIncomingLinkResponse {
+    pub incoming_link_id: String,
+    pub link_origin: String,
+    pub link_token: String,
+    pub access_level: String,
+    pub expires_at: DateTime<Utc>,
+    pub remote_self: SelfEnvironmentInfo,
+}
+
+impl fmt::Debug for RegisterIncomingLinkResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegisterIncomingLinkResponse")
+            .field("incoming_link_id", &self.incoming_link_id)
+            .field("link_origin", &self.link_origin)
+            .field("link_token", &"[REDACTED]")
+            .field("access_level", &self.access_level)
+            .field("expires_at", &self.expires_at)
+            .field("remote_self", &self.remote_self)
+            .finish()
+    }
 }
 
 /// Inbound cross-machine delegation request sent from Daemon A to Daemon B.
@@ -204,19 +252,53 @@ pub struct ValidatedRemoteEndpoint {
     pub resolved_addrs: Vec<SocketAddr>,
 }
 
+/// Typed failure for incoming link token authentication so HTTP maps invalid/missing tokens
+/// to 401 and revoked/expired tokens to 403.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InboundLinkAuthError {
+    Unauthorized(&'static str),
+    Forbidden(String),
+}
+
 fn is_valid_access_level(level: &str) -> bool {
     VALID_ACCESS_LEVELS.contains(&level)
 }
 
+pub fn hash_inbound_token(token: &str) -> String {
+    blake3::hash(token.as_bytes()).to_hex().to_string()
+}
+
+fn generate_inbound_link_token() -> String {
+    let mut bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    format!(
+        "{INBOUND_LINK_TOKEN_PREFIX}{}{hex}",
+        Uuid::new_v4().simple()
+    )
+}
+
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn is_tailscale_ipv4(ip: Ipv4Addr) -> bool {
     let octets = ip.octets();
-    // Tailscale CGNAT range: 100.64.0.0/10
     octets[0] == 100 && (64..=127).contains(&octets[1])
 }
 
 fn is_tailscale_ipv6(ip: Ipv6Addr) -> bool {
     let segs = ip.segments();
-    // Tailscale IPv6 ULA: fd7a:115c:a1e0::/48
     segs[0] == 0xfd7a && segs[1] == 0x115c && segs[2] == 0xa1e0
 }
 
@@ -235,18 +317,47 @@ fn is_localhost_hostname(host: &str) -> bool {
 fn is_forbidden_remote_ip(raw_ip: IpAddr) -> bool {
     match raw_ip.to_canonical() {
         IpAddr::V4(v4) => {
-            v4.is_unspecified() // 0.0.0.0/8 (includes 0.0.0.0)
+            let o = v4.octets();
+            o[0] == 0 // 0.0.0.0/8 ("this host on this network")
                 || v4.is_link_local() // 169.254.0.0/16 (cloud metadata)
                 || v4.is_multicast() // 224.0.0.0/4
                 || v4.is_broadcast() // 255.255.255.255
+                || o == [168, 63, 129, 16] // Azure WireServer
         }
         IpAddr::V6(v6) => {
             let segs = v6.segments();
-            v6.is_unspecified() // ::
-                || v6.is_multicast() // ff00::/8
+            if v6.is_unspecified()
+                || v6.is_multicast()
                 || (segs[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
                 || (segs[0] == 0xfd00 && segs[1] == 0x0ec2 && segs[7] == 0x0254)
-            // fd00:ec2::254 AWS metadata
+            // AWS IPv6 IMDS
+            {
+                return true;
+            }
+            // NAT64 well-known prefix 64:ff9b::/96 embeds an IPv4 address in the last 32 bits.
+            if segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0
+            {
+                let octets = v6.octets();
+                let embedded = Ipv4Addr::new(octets[12], octets[13], octets[14], octets[15]);
+                return is_forbidden_remote_ip(IpAddr::V4(embedded));
+            }
+            // Deprecated IPv4-compatible IPv6 ::/96 (excluding :: and ::1).
+            if segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0
+                && !v6.is_loopback()
+            {
+                return true;
+            }
+            false
         }
     }
 }
@@ -258,14 +369,38 @@ fn ip_is_loopback_or_tailscale(raw_ip: IpAddr) -> bool {
     }
 }
 
+pub fn validate_provider_id(provider_id: &str) -> EngineResult<&str> {
+    let trimmed = provider_id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.starts_with('.')
+        || trimmed.ends_with('.')
+        || trimmed.contains("..")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return Err(EngineError::InvalidState("invalid provider_id".into()));
+    }
+    Ok(trimmed)
+}
+
+pub fn validate_remote_task_id(task_id: &str) -> EngineResult<&str> {
+    let trimmed = task_id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(EngineError::InvalidState("invalid remote_task_id".into()));
+    }
+    Ok(trimmed)
+}
+
 /// Strict SSRF & transport validator for remote OpenSUI environment base URLs.
-///
-/// - Rejects control chars, embedded credentials, query strings, fragments, non-http(s) schemes.
-/// - Rejects cloud metadata, link-local, unspecified, multicast, and broadcast IPs.
-/// - Permits `https://` for any non-blocked host.
-/// - Permits `http://` ONLY for loopback (`localhost`, `127.0.0.0/8`, `::1`) or Tailscale
-///   (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, `*.ts.net`).
-/// - Resolves hostnames with a bounded 3s timeout and verifies every resolved address.
 pub async fn validate_remote_environment_url(raw: &str) -> EngineResult<ValidatedRemoteEndpoint> {
     if raw.chars().any(|c| c.is_control()) {
         return Err(EngineError::InvalidState(
@@ -415,9 +550,9 @@ async fn read_body_capped(
     Ok(out)
 }
 
-fn link_secret_scope(link_id: &str, label: &str) -> SecretScope {
+fn link_secret_scope(scope_key: &str, label: &str) -> SecretScope {
     SecretScope {
-        thread_id: format!("env-link:{link_id}"),
+        thread_id: format!("env-link:{scope_key}"),
         agent_id: LINK_AGENT_ID.to_string(),
         label: format!("Linked environment token: {label}"),
     }
@@ -435,42 +570,9 @@ fn detect_host_label() -> String {
     "opensui-host".to_string()
 }
 
-fn validate_link_origin_header(raw: &str) -> EngineResult<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 200
-        || !trimmed.is_ascii()
-        || trimmed.chars().any(char::is_control)
-    {
-        return Err(EngineError::PermissionDenied(
-            "missing or invalid X-OpenSUI-Link-Origin header".into(),
-        ));
-    }
-    Ok(trimmed.to_string())
-}
-
-fn validate_origin_env_header(raw: &str, local_env_id: &str) -> EngineResult<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 128
-        || !trimmed.is_ascii()
-        || trimmed.chars().any(char::is_control)
-    {
-        return Err(EngineError::PermissionDenied(
-            "missing or invalid X-OpenSUI-Origin-Environment-Id header".into(),
-        ));
-    }
-    if trimmed == local_env_id {
-        return Err(EngineError::PermissionDenied(
-            "inbound cross-machine delegation cannot originate from this same environment".into(),
-        ));
-    }
-    Ok(trimmed.to_string())
-}
-
 fn validate_inbound_repo_path(raw: &str) -> EngineResult<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "/" {
+    if trimmed.is_empty() {
         return Err(EngineError::InvalidState(
             "remote repo_path must point to an existing non-root directory".into(),
         ));
@@ -484,7 +586,7 @@ fn validate_inbound_repo_path(raw: &str) -> EngineResult<String> {
     let canonical = std::fs::canonicalize(path).map_err(|_| {
         EngineError::InvalidState("remote repo_path does not exist on target machine".into())
     })?;
-    if !canonical.is_dir() || canonical.as_os_str() == "/" {
+    if !canonical.is_dir() || canonical.parent().is_none() {
         return Err(EngineError::InvalidState(
             "remote repo_path must be a non-root directory on target machine".into(),
         ));
@@ -495,12 +597,23 @@ fn validate_inbound_repo_path(raw: &str) -> EngineResult<String> {
         .ok_or_else(|| EngineError::InvalidState("remote repo_path is not valid UTF-8".into()))
 }
 
-fn access_policy_str_for_link(level: &str) -> &'static str {
-    match level {
-        "read-only" => "read-only",
-        "approval-required" => "approval-required",
-        "full-access" => "full-access",
-        _ => "task-delegate",
+fn clamp_inbound_permission_ceiling(
+    access_level: &str,
+    requested: Option<AccessPolicy>,
+) -> EngineResult<AccessPolicy> {
+    match access_level {
+        "read-only" => Err(EngineError::PermissionDenied(
+            "read-only incoming link cannot execute delegated tasks".into(),
+        )),
+        "approval-required" => Ok(AccessPolicy::WorkspaceOnly),
+        // Never allow FullAutoMerge on non-full-access links even if caller asks for it.
+        "task-delegate" => Ok(requested
+            .unwrap_or(AccessPolicy::WorkspaceOnly)
+            .min(AccessPolicy::AskFirst)),
+        "full-access" => Ok(requested.unwrap_or(AccessPolicy::WorkspaceOnly)),
+        _ => Err(EngineError::PermissionDenied(
+            "incoming link has unrecognized access level".into(),
+        )),
     }
 }
 
@@ -535,6 +648,28 @@ fn capabilities_value_from_probe(
     })
 }
 
+fn ensure_key_pinning(
+    existing: Option<&LinkedEnvironmentRecord>,
+    new_fingerprint: &str,
+    direction_label: &str,
+) -> EngineResult<()> {
+    if let Some(prev) = existing {
+        let now = Utc::now();
+        let active_pin =
+            prev.status == "active" && prev.revoked_at.is_none() && !link_is_expired(prev, now);
+        if active_pin
+            && !prev.remote_key_fingerprint.is_empty()
+            && prev.remote_key_fingerprint != new_fingerprint
+        {
+            return Err(EngineError::Conflict(format!(
+                "refusing to replace active {direction_label} link {} because remote key fingerprint changed (revoke first if host was intentionally replaced)",
+                prev.id
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl OrchestratorEngine {
     pub fn get_self_environment_info(&self) -> SelfEnvironmentInfo {
         let caps = self.providers().list_capabilities();
@@ -565,7 +700,19 @@ impl OrchestratorEngine {
         }
     }
 
+    /// Returns both outgoing and incoming link summaries (no raw tokens, hashes, or vault refs).
     pub async fn list_linked_environment_summaries(
+        &self,
+    ) -> EngineResult<Vec<LinkedEnvironmentSummary>> {
+        let records = self.connect_repo.list_linked_environments(None).await?;
+        Ok(records
+            .into_iter()
+            .map(LinkedEnvironmentSummary::from)
+            .collect())
+    }
+
+    /// Returns only outgoing link summaries (for MCP `environment_links`).
+    pub async fn list_outgoing_linked_environment_summaries(
         &self,
     ) -> EngineResult<Vec<LinkedEnvironmentSummary>> {
         let records = self
@@ -576,6 +723,153 @@ impl OrchestratorEngine {
             .into_iter()
             .map(LinkedEnvironmentSummary::from)
             .collect())
+    }
+
+    /// Target-side enrollment: creates or rotates a `direction = 'incoming'` row in SQLite
+    /// storing ONLY the BLAKE3 hash of a freshly generated scoped `osui_lnk_...` token.
+    pub async fn register_incoming_link(
+        &self,
+        req: RegisterIncomingLinkRequest,
+    ) -> EngineResult<RegisterIncomingLinkResponse> {
+        let origin_env = req.origin_environment_id.trim();
+        if origin_env.is_empty()
+            || origin_env.len() > 128
+            || !origin_env.is_ascii()
+            || origin_env.chars().any(char::is_control)
+        {
+            return Err(EngineError::InvalidState(
+                "origin_environment_id must be a valid non-empty ASCII identifier".into(),
+            ));
+        }
+        if origin_env == self.environment_id() {
+            return Err(EngineError::InvalidState(
+                "cannot register an incoming link from this same environment".into(),
+            ));
+        }
+        let access_level = req.access_level.trim().to_ascii_lowercase();
+        if !is_valid_access_level(&access_level) {
+            return Err(EngineError::InvalidState(format!(
+                "access_level must be one of: {}",
+                VALID_ACCESS_LEVELS.join(", ")
+            )));
+        }
+        if req.origin_noise_public_key.trim().is_empty()
+            || req.origin_signing_public_key.trim().is_empty()
+            || req.origin_key_fingerprint.trim().is_empty()
+        {
+            return Err(EngineError::InvalidState(
+                "origin public keys and key fingerprint are required".into(),
+            ));
+        }
+
+        let existing = self
+            .connect_repo
+            .get_linked_environment_by_remote_id("incoming", self.environment_id(), origin_env)
+            .await?;
+        ensure_key_pinning(
+            existing.as_ref(),
+            req.origin_key_fingerprint.trim(),
+            "incoming",
+        )?;
+
+        let label = {
+            let trimmed = req.origin_label.trim();
+            if trimmed.is_empty() {
+                "Linked caller".to_string()
+            } else {
+                self.redaction()
+                    .redact_text(&trimmed.chars().take(80).collect::<String>())
+            }
+        };
+        let expires_days = req.expires_in_days.unwrap_or(30).clamp(1, 365);
+        let expires_at = Utc::now() + chrono::Duration::days(i64::from(expires_days));
+        let link_origin = format!("link:{origin_env}:{}", self.environment_id());
+
+        let link_token = generate_inbound_link_token();
+        self.redaction().register_secret(&link_token);
+        let token_hash = hash_inbound_token(&link_token);
+
+        let incoming_link_id = self
+            .connect_repo
+            .upsert_incoming_linked_environment(
+                opensui_connect::NewLinkedEnvironmentRow {
+                    direction: "incoming".to_string(),
+                    local_environment_id: self.environment_id().to_string(),
+                    remote_environment_id: origin_env.to_string(),
+                    remote_label: label,
+                    remote_noise_public_key: req.origin_noise_public_key.trim().to_string(),
+                    remote_signing_public_key: req.origin_signing_public_key.trim().to_string(),
+                    remote_key_fingerprint: req.origin_key_fingerprint.trim().to_string(),
+                    access_level: access_level.clone(),
+                    scopes: vec![access_level.clone()],
+                    permission_ceiling: vec![access_level.clone()],
+                    link_origin: link_origin.clone(),
+                    routes: json!([]),
+                    relay_urls: json!([]),
+                    expires_at: Some(expires_at),
+                },
+                &token_hash,
+            )
+            .await?;
+
+        Ok(RegisterIncomingLinkResponse {
+            incoming_link_id,
+            link_origin,
+            link_token,
+            access_level,
+            expires_at,
+            remote_self: self.get_self_environment_info(),
+        })
+    }
+
+    /// Authenticate a scoped inbound link bearer token against Daemon B's authoritative
+    /// `direction = 'incoming'` database row. Caller headers are never trusted.
+    pub async fn authenticate_incoming_link_token(
+        &self,
+        raw_token: &str,
+    ) -> Result<LinkedEnvironmentRecord, InboundLinkAuthError> {
+        let token = raw_token.trim();
+        if !token.starts_with(INBOUND_LINK_TOKEN_PREFIX) || token.len() < 40 {
+            return Err(InboundLinkAuthError::Unauthorized(
+                "invalid inbound link token",
+            ));
+        }
+        let expected_hash = hash_inbound_token(token);
+        let Some(record) = self
+            .connect_repo
+            .get_incoming_link_by_token_hash(&expected_hash)
+            .await
+            .map_err(|_| InboundLinkAuthError::Unauthorized("inbound link lookup failed"))?
+        else {
+            return Err(InboundLinkAuthError::Unauthorized(
+                "unknown or revoked inbound link token",
+            ));
+        };
+        let stored_hash = record
+            .inbound_token_hash
+            .as_deref()
+            .ok_or(InboundLinkAuthError::Unauthorized("inbound link revoked"))?;
+        if !constant_time_eq_bytes(stored_hash.as_bytes(), expected_hash.as_bytes()) {
+            return Err(InboundLinkAuthError::Unauthorized(
+                "invalid inbound link token",
+            ));
+        }
+        if record.direction != "incoming"
+            || record.status != "active"
+            || record.revoked_at.is_some()
+        {
+            return Err(InboundLinkAuthError::Forbidden(format!(
+                "incoming link {} is not active",
+                record.id
+            )));
+        }
+        if link_is_expired(&record, Utc::now()) {
+            return Err(InboundLinkAuthError::Forbidden(format!(
+                "incoming link {} has expired",
+                record.id
+            )));
+        }
+        Ok(record)
     }
 
     async fn resolve_active_linked_env(
@@ -626,12 +920,25 @@ impl OrchestratorEngine {
                 record.id
             ))
         })?;
+        // Outgoing tokens are stored under stable scope keyed by remote_environment_id.
+        let stable_scope_key = format!(
+            "out:{}:{}",
+            self.environment_id(),
+            record.remote_environment_id
+        );
         self.vault()
             .resolve_secret_by_id_for_scope(
                 secret_id,
-                &format!("env-link:{}", record.id),
+                &format!("env-link:{stable_scope_key}"),
                 LINK_AGENT_ID,
             )
+            .or_else(|_| {
+                self.vault().resolve_secret_by_id_for_scope(
+                    secret_id,
+                    &format!("env-link:{}", record.id),
+                    LINK_AGENT_ID,
+                )
+            })
             .map_err(|_| {
                 EngineError::PermissionDenied(format!(
                     "linked environment {} credential is unavailable or expired",
@@ -641,23 +948,17 @@ impl OrchestratorEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn remote_http_json(
+    async fn remote_http_json_pinned(
         &self,
-        base_url: &str,
+        endpoint: &ValidatedRemoteEndpoint,
+        client: &reqwest::Client,
         token: &str,
         method: reqwest::Method,
         path: &str,
         body: Option<&Value>,
-        extra_headers: &[(&str, &str)],
-        timeout: Duration,
     ) -> EngineResult<Value> {
-        let endpoint = validate_remote_environment_url(base_url).await?;
-        let client = build_pinned_client(&endpoint, timeout)?;
         let url = format!("{}{}", endpoint.normalized_url, path);
         let mut req = client.request(method, &url).bearer_auth(token);
-        for (name, val) in extra_headers {
-            req = req.header(*name, *val);
-        }
         if let Some(payload) = body {
             req = req.json(payload);
         }
@@ -693,27 +994,43 @@ impl OrchestratorEngine {
         })
     }
 
+    async fn remote_http_json(
+        &self,
+        base_url: &str,
+        token: &str,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&Value>,
+        timeout: Duration,
+    ) -> EngineResult<Value> {
+        let endpoint = validate_remote_environment_url(base_url).await?;
+        let client = build_pinned_client(&endpoint, timeout)?;
+        self.remote_http_json_pinned(&endpoint, &client, token, method, path, body)
+            .await
+    }
+
     async fn probe_remote_endpoint_with_token(
         &self,
         base_url: &str,
         token: &str,
     ) -> EngineResult<(SelfEnvironmentInfo, Vec<ProviderCapabilities>, String)> {
+        // Single DNS lookup & single pinned client for consecutive probe requests.
         let endpoint = validate_remote_environment_url(base_url).await?;
+        let client = build_pinned_client(&endpoint, PROBE_TIMEOUT)?;
         let self_val = self
-            .remote_http_json(
-                &endpoint.normalized_url,
+            .remote_http_json_pinned(
+                &endpoint,
+                &client,
                 token,
                 reqwest::Method::GET,
-                "/api/environments/self",
+                "/api/environments/inbound/self",
                 None,
-                &[],
-                PROBE_TIMEOUT,
             )
             .await?;
         let info: SelfEnvironmentInfo = serde_json::from_value(self_val).map_err(|err| {
             EngineError::InvalidState(sanitize_error_for_caller(
                 self.redaction(),
-                &format!("invalid /api/environments/self payload: {err}"),
+                &format!("invalid remote self payload: {err}"),
             ))
         })?;
         if info.environment_id.trim().is_empty() {
@@ -722,14 +1039,13 @@ impl OrchestratorEngine {
             ));
         }
         let providers_val = self
-            .remote_http_json(
-                &endpoint.normalized_url,
+            .remote_http_json_pinned(
+                &endpoint,
+                &client,
                 token,
                 reqwest::Method::GET,
-                "/api/providers",
+                "/api/environments/inbound/providers",
                 None,
-                &[],
-                PROBE_TIMEOUT,
             )
             .await?;
         let providers: Vec<ProviderCapabilities> =
@@ -748,96 +1064,156 @@ impl OrchestratorEngine {
                 VALID_ACCESS_LEVELS.join(", ")
             )));
         }
-        let token = req.auth_token.trim().to_string();
-        if token.is_empty() {
+        let setup_token = req.auth_token.trim().to_string();
+        if setup_token.is_empty() {
             return Err(EngineError::InvalidState(
                 "auth_token must not be empty".into(),
             ));
         }
-        if token.chars().filter(|c| !c.is_whitespace()).count() < 6 {
+        if setup_token.chars().filter(|c| !c.is_whitespace()).count() < 6 {
             return Err(EngineError::InvalidState(
                 "auth_token must contain at least 6 non-whitespace characters".into(),
             ));
         }
-        // Register token immediately so even a failed first probe cannot leak it into errors/logs.
-        self.redaction().register_secret(&token);
+        // Register setup token immediately so even a failed first request cannot leak it.
+        self.redaction().register_secret(&setup_token);
 
-        let label = req.label.trim();
-        let label = if label.is_empty() {
-            "Linked machine".to_string()
-        } else {
-            self.redaction()
-                .redact_text(&label.chars().take(80).collect::<String>())
+        let label = {
+            let trimmed = req.label.trim();
+            if trimmed.is_empty() {
+                "Linked machine".to_string()
+            } else {
+                self.redaction()
+                    .redact_text(&trimmed.chars().take(80).collect::<String>())
+            }
         };
         let expires_days = req.expires_in_days.unwrap_or(30).clamp(1, 365);
         let ttl = chrono::Duration::days(i64::from(expires_days));
         let expires_at = Utc::now() + ttl;
 
-        // Probe outside SQLite locks.
-        let (remote_info, remote_providers, normalized_url) = self
-            .probe_remote_endpoint_with_token(&req.base_url, &token)
-            .await?;
+        // Validate URL once and reuse a single pinned client for enrollment + provider probe.
+        let endpoint = validate_remote_environment_url(&req.base_url).await?;
+        let client = build_pinned_client(&endpoint, PROBE_TIMEOUT)?;
+        let self_info = self.get_self_environment_info();
 
-        if remote_info.environment_id == self.environment_id() {
+        // Use the setup token ONLY for target-side enrollment, then discard it.
+        let enroll_payload = json!(RegisterIncomingLinkRequest {
+            origin_environment_id: self_info.environment_id.clone(),
+            origin_label: self_info.host_label.clone(),
+            origin_noise_public_key: self_info.noise_public_key.clone(),
+            origin_signing_public_key: self_info.signing_public_key.clone(),
+            origin_key_fingerprint: self_info.key_fingerprint.clone(),
+            access_level: access_level.clone(),
+            expires_in_days: Some(expires_days),
+        });
+        let enroll_val = self
+            .remote_http_json_pinned(
+                &endpoint,
+                &client,
+                &setup_token,
+                reqwest::Method::POST,
+                "/api/environments/incoming/register",
+                Some(&enroll_payload),
+            )
+            .await?;
+        let enrolled: RegisterIncomingLinkResponse =
+            serde_json::from_value(enroll_val).map_err(|err| {
+                EngineError::InvalidState(sanitize_error_for_caller(
+                    self.redaction(),
+                    &format!("invalid /api/environments/incoming/register payload: {err}"),
+                ))
+            })?;
+        // Immediately register the returned scoped link token in RedactionRegistry.
+        self.redaction().register_secret(&enrolled.link_token);
+
+        if enrolled.remote_self.environment_id.trim().is_empty() {
+            return Err(EngineError::InvalidState(
+                "remote environment reported an empty environment_id".into(),
+            ));
+        }
+        if enrolled.remote_self.environment_id == self.environment_id() {
             return Err(EngineError::InvalidState(
                 "cannot link this environment to itself".into(),
             ));
         }
 
-        // Preserve any previous secret ref so we can drop it after the new link commits.
+        // Key fingerprint pinning: reject silent host key swap on an active link.
         let existing = self
             .connect_repo
             .get_linked_environment_by_remote_id(
                 "outgoing",
                 self.environment_id(),
-                &remote_info.environment_id,
+                &enrolled.remote_self.environment_id,
             )
             .await?;
+        ensure_key_pinning(
+            existing.as_ref(),
+            &enrolled.remote_self.key_fingerprint,
+            "outgoing",
+        )?;
         let old_secret_ref = existing.as_ref().and_then(|r| r.auth_secret_ref.clone());
 
-        let link_origin = format!(
-            "link:{}:{}",
-            self.environment_id(),
-            remote_info.environment_id
-        );
-        let link_id = self
-            .connect_repo
-            .upsert_linked_environment(opensui_connect::NewLinkedEnvironmentRow {
-                direction: "outgoing".to_string(),
-                local_environment_id: self.environment_id().to_string(),
-                remote_environment_id: remote_info.environment_id.clone(),
-                remote_label: label.clone(),
-                remote_noise_public_key: remote_info.noise_public_key.clone(),
-                remote_signing_public_key: remote_info.signing_public_key.clone(),
-                remote_key_fingerprint: remote_info.key_fingerprint.clone(),
-                access_level: access_policy_str_for_link(&access_level).to_string(),
-                scopes: vec![access_level.clone()],
-                permission_ceiling: vec![access_level.clone()],
-                link_origin,
-                routes: json!([normalized_url]),
-                relay_urls: json!([]),
-                expires_at: Some(expires_at),
-            })
+        // Probe providers using the freshly issued SCOPED link token (same pinned client).
+        let providers_val = self
+            .remote_http_json_pinned(
+                &endpoint,
+                &client,
+                &enrolled.link_token,
+                reqwest::Method::GET,
+                "/api/environments/inbound/providers",
+                None,
+            )
             .await?;
+        let remote_providers: Vec<ProviderCapabilities> =
+            serde_json::from_value(providers_val).unwrap_or_default();
 
-        let secret_ref =
-            self.vault()
-                .store_secret(link_secret_scope(&link_id, &label), &token, ttl, false)?;
+        // P1 #5 Vault-Before-Active: store ONLY the scoped per-link token in vault BEFORE
+        // activating the DB row so an active link can never lack a valid secret reference.
+        let stable_scope_key = format!(
+            "out:{}:{}",
+            self.environment_id(),
+            enrolled.remote_self.environment_id
+        );
+        let secret_ref = self.vault().store_secret(
+            link_secret_scope(&stable_scope_key, &label),
+            &enrolled.link_token,
+            ttl,
+            false,
+        )?;
 
-        if let Err(err) = self
+        let caps_json = capabilities_value_from_probe(&enrolled.remote_self, &remote_providers);
+        let routes = vec![endpoint.normalized_url.clone()];
+        let link_id = match self
             .connect_repo
-            .update_linked_environment_auth_ref(&link_id, Some(&secret_ref.id))
+            .upsert_outgoing_linked_environment_with_auth_ref(
+                opensui_connect::NewLinkedEnvironmentRow {
+                    direction: "outgoing".to_string(),
+                    local_environment_id: self.environment_id().to_string(),
+                    remote_environment_id: enrolled.remote_self.environment_id.clone(),
+                    remote_label: label,
+                    remote_noise_public_key: enrolled.remote_self.noise_public_key.clone(),
+                    remote_signing_public_key: enrolled.remote_self.signing_public_key.clone(),
+                    remote_key_fingerprint: enrolled.remote_self.key_fingerprint.clone(),
+                    access_level: enrolled.access_level.clone(),
+                    scopes: vec![enrolled.access_level.clone()],
+                    permission_ceiling: vec![enrolled.access_level.clone()],
+                    link_origin: enrolled.link_origin,
+                    routes: json!(routes),
+                    relay_urls: json!([]),
+                    expires_at: Some(enrolled.expires_at.min(expires_at)),
+                },
+                &secret_ref.id,
+                &caps_json,
+                &routes,
+            )
             .await
         {
-            let _ = self.vault().drop_secret(&secret_ref.id);
-            return Err(EngineError::Connect(err));
-        }
-
-        let caps_json = capabilities_value_from_probe(&remote_info, &remote_providers);
-        let routes = vec![normalized_url];
-        self.connect_repo
-            .update_linked_environment_health(&link_id, true, None, Some(&caps_json), Some(&routes))
-            .await?;
+            Ok(id) => id,
+            Err(err) => {
+                let _ = self.vault().drop_secret(&secret_ref.id);
+                return Err(EngineError::Connect(err));
+            }
+        };
 
         if let Some(old_ref) = old_secret_ref {
             if old_ref != secret_ref.id {
@@ -902,6 +1278,8 @@ impl OrchestratorEngine {
         Ok(LinkedEnvironmentSummary::from(updated))
     }
 
+    /// Revokes either an outgoing link (dropping its vaulted token) or an incoming link
+    /// (clearing its BLAKE3 token hash so the caller immediately loses access).
     pub async fn revoke_linked_environment(&self, env_id: &str) -> EngineResult<bool> {
         let existing = match self.connect_repo.get_linked_environment(env_id).await? {
             Some(rec) => rec,
@@ -940,9 +1318,8 @@ impl OrchestratorEngine {
                 base_url,
                 &token,
                 reqwest::Method::POST,
-                "/api/fs/browse",
+                "/api/environments/inbound/fs/browse",
                 Some(&body),
-                &[],
                 PROXY_TIMEOUT,
             )
             .await?;
@@ -968,9 +1345,8 @@ impl OrchestratorEngine {
                 base_url,
                 &token,
                 reqwest::Method::POST,
-                "/api/fs/discover-projects",
+                "/api/environments/inbound/fs/discover-projects",
                 Some(&json!({})),
-                &[],
                 PROXY_TIMEOUT,
             )
             .await?;
@@ -996,9 +1372,8 @@ impl OrchestratorEngine {
                 base_url,
                 &token,
                 reqwest::Method::GET,
-                "/api/providers",
+                "/api/environments/inbound/providers",
                 None,
-                &[],
                 PROXY_TIMEOUT,
             )
             .await?;
@@ -1016,19 +1391,14 @@ impl OrchestratorEngine {
         provider_id: &str,
         req: Value,
     ) -> EngineResult<Value> {
-        if provider_id.trim().is_empty()
-            || !provider_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        {
-            return Err(EngineError::InvalidState("invalid provider_id".into()));
-        }
+        let safe_provider = validate_provider_id(provider_id)?;
+        let encoded_provider = safe_provider.replace(':', "%3A");
         let record = self.resolve_active_linked_env(env_id).await?;
         let base_url = record.routes.first().ok_or_else(|| {
             EngineError::InvalidState(format!("linked environment {} has no base URL", record.id))
         })?;
         let token = self.resolve_link_token(&record)?;
-        let path = format!("/api/providers/{provider_id}/probe-models");
+        let path = format!("/api/environments/inbound/providers/{encoded_provider}/probe-models");
         let val = self
             .remote_http_json(
                 base_url,
@@ -1036,7 +1406,6 @@ impl OrchestratorEngine {
                 reqwest::Method::POST,
                 &path,
                 Some(&req),
-                &[],
                 Duration::from_secs(30),
             )
             .await?;
@@ -1054,9 +1423,8 @@ impl OrchestratorEngine {
                 base_url,
                 &token,
                 reqwest::Method::GET,
-                "/api/attention",
+                "/api/environments/inbound/attention",
                 None,
-                &[],
                 UNIFIED_ATTENTION_TIMEOUT,
             )
             .await?;
@@ -1154,20 +1522,39 @@ impl OrchestratorEngine {
     }
 
     /// Dispatch a delegated task from this daemon (A) to a linked remote environment (B).
-    /// Enforces active link state, expiry, access level (`read-only` denied), permission ceiling
-    /// narrowing, and strict non-chaining before sending anything over the network.
+    /// Sends ONLY the scoped per-link bearer token; Daemon B derives origin identity and
+    /// access level strictly from its own incoming link DB row.
     pub async fn delegate_to_remote_environment(
         self: &Arc<Self>,
         parent_thread_id: Option<&str>,
         env_id: &str,
         req: DelegateTaskRequest,
     ) -> EngineResult<RemoteDelegationDispatchResult> {
-        // Non-chaining fence runs FIRST before any link lookup or network I/O.
         let mut parent_ceiling = AccessPolicy::WorkspaceOnly;
         let mut parent_thread_opt = None;
         let mut parent_agent_opt = None;
         if let Some(tid) = parent_thread_id {
             self.assert_not_remote_originated(tid).await?;
+            if let Some(cid) = req.client_request_id.as_deref() {
+                if let Some(existing) = self
+                    .db()
+                    .find_delegated_task_by_request_id(tid, cid)
+                    .await?
+                {
+                    return Ok(RemoteDelegationDispatchResult {
+                        target_environment_id: existing
+                            .target_environment_id
+                            .clone()
+                            .unwrap_or_else(|| env_id.to_string()),
+                        remote_task_id: existing.remote_task_id.clone().unwrap_or_default(),
+                        remote_thread_id: existing.remote_thread_id.clone().unwrap_or_default(),
+                        work_state: existing.work_state,
+                        summary: existing.summary.clone(),
+                        output_json: existing.output_json.clone(),
+                        local_task: Some(existing),
+                    });
+                }
+            }
             let parent = self.db().get_thread(tid).await?;
             let agent = self.db().get_agent(&parent.agent_id).await?;
             parent_ceiling = effective_thread_access_policy(&agent, &parent);
@@ -1188,16 +1575,23 @@ impl OrchestratorEngine {
         let token = self.resolve_link_token(&record)?;
 
         // Never widen permission ceiling across machines.
-        let mut effective_ceiling = req.requested_access_policy.unwrap_or(parent_ceiling);
-        if parent_thread_opt.is_some() && !parent_ceiling.permits(effective_ceiling) {
-            return Err(EngineError::PermissionDenied(format!(
-                "requested access policy {:?} exceeds parent ceiling {:?}",
-                effective_ceiling, parent_ceiling
-            )));
-        }
-        if record.access_level == "approval-required" {
-            effective_ceiling = AccessPolicy::WorkspaceOnly;
-        }
+        let requested = req.requested_access_policy.unwrap_or(parent_ceiling);
+        let effective_ceiling = if parent_thread_opt.is_some() {
+            if !parent_ceiling.permits(requested) {
+                return Err(EngineError::PermissionDenied(format!(
+                    "requested access policy {:?} exceeds parent ceiling {:?}",
+                    requested, parent_ceiling
+                )));
+            }
+            clamp_inbound_permission_ceiling(&record.access_level, Some(requested))?
+        } else {
+            // When no parent thread is supplied, clamp to WorkspaceOnly unless full-access.
+            if record.access_level == "full-access" {
+                requested
+            } else {
+                AccessPolicy::WorkspaceOnly
+            }
+        };
 
         let remote_repo_path = req
             .remote_repo_path
@@ -1239,11 +1633,6 @@ impl OrchestratorEngine {
             output_schema: req.output_schema.clone(),
         };
         let body = serde_json::to_value(&inbound_payload)?;
-        let extra_headers = [
-            ("X-OpenSUI-Link-Origin", record.link_origin.as_str()),
-            ("X-OpenSUI-Origin-Environment-Id", self.environment_id()),
-            ("X-OpenSUI-Link-Access-Level", record.access_level.as_str()),
-        ];
         let val = self
             .remote_http_json(
                 base_url,
@@ -1251,7 +1640,6 @@ impl OrchestratorEngine {
                 reqwest::Method::POST,
                 "/api/environments/inbound/delegate",
                 Some(&body),
-                &extra_headers,
                 Duration::from_secs(30),
             )
             .await?;
@@ -1262,14 +1650,39 @@ impl OrchestratorEngine {
                     &format!("invalid inbound delegate response from remote environment: {err}"),
                 ))
             })?;
+        // Validate remote_task_id before storing or interpolating into poll URLs.
+        let safe_remote_task_id = validate_remote_task_id(&remote_resp.task_id)?.to_string();
 
-        let local_task =
-            if let (Some(parent), Some(agent)) = (&parent_thread_opt, &parent_agent_opt) {
-                let chosen_provider = provider.unwrap_or_else(|| parent.provider.clone());
-                let chosen_model = model.unwrap_or_else(|| parent.model.clone());
-                let proxy_child = self
+        let local_task = if let (Some(parent), Some(agent)) =
+            (&parent_thread_opt, &parent_agent_opt)
+        {
+            let chosen_provider = provider.unwrap_or_else(|| parent.provider.clone());
+            let chosen_model = model.unwrap_or_else(|| parent.model.clone());
+            let proxy_child_id = format!("thr_{}", Uuid::new_v4().simple());
+
+            // Atomic single transaction: replay check + proxy child thread + tracking row.
+            let mut tx = self.db().pool().begin_with("BEGIN IMMEDIATE").await?;
+            let existing = if let Some(cid) = req.client_request_id.as_deref() {
+                sqlx::query("SELECT id FROM delegated_tasks WHERE parent_thread_id = ? AND client_request_id = ?")
+                    .bind(&parent.id)
+                    .bind(cid)
+                    .fetch_optional(&mut *tx)
+                    .await?
+            } else {
+                None
+            };
+            let (tracked, freshly_created) = if let Some(row) = existing {
+                let id: String = sqlx::Row::try_get(&row, "id")?;
+                let task = self
                     .db()
-                    .create_thread(
+                    .get_delegated_task_in_transaction(&mut tx, &id)
+                    .await?;
+                (task, false)
+            } else {
+                self.db()
+                    .create_thread_in_transaction(
+                        &mut tx,
+                        &proxy_child_id,
                         &agent.id,
                         Some(&parent.id),
                         RelationshipToParent::Subagent,
@@ -1285,14 +1698,19 @@ impl OrchestratorEngine {
                     )
                     .await?;
                 self.db()
-                    .update_thread_state(&proxy_child.id, WorkState::Working)
+                    .update_thread_state_in_transaction(
+                        &mut tx,
+                        &proxy_child_id,
+                        WorkState::Working,
+                    )
                     .await?;
-                let tracked = self
+                let task = self
                     .db()
-                    .create_remote_delegated_task(
+                    .create_remote_delegated_task_in_transaction(
+                        &mut tx,
                         req.client_request_id.as_deref(),
                         &parent.id,
-                        &proxy_child.id,
+                        &proxy_child_id,
                         req.role,
                         &inbound_payload.title,
                         &inbound_payload.task,
@@ -1304,10 +1722,30 @@ impl OrchestratorEngine {
                         &chosen_provider,
                         &chosen_model,
                         &record.id,
-                        &remote_resp.task_id,
+                        &safe_remote_task_id,
                         &remote_resp.thread_id,
                     )
                     .await?;
+                (task, true)
+            };
+            tx.commit().await?;
+
+            if freshly_created {
+                let _ = self
+                    .db()
+                    .append_event(
+                        Some(&parent.id),
+                        "delegation.created",
+                        json!({
+                            "task_id": tracked.id,
+                            "child_thread_id": tracked.child_thread_id,
+                            "target_environment_id": record.id,
+                            "remote_task_id": safe_remote_task_id,
+                            "provider": tracked.provider,
+                            "model": tracked.model,
+                        }),
+                    )
+                    .await;
                 self.emit_ws(opensui_protocol::WsServerEvent::DelegationUpdated {
                     task: tracked.clone(),
                 });
@@ -1333,7 +1771,7 @@ impl OrchestratorEngine {
                     let local_task_id = tracked.id.clone();
                     let parent_id = parent.id.clone();
                     let env_link_id = record.id.clone();
-                    let remote_tid = remote_resp.task_id.clone();
+                    let remote_tid = safe_remote_task_id.clone();
                     tokio::spawn(async move {
                         engine
                             .poll_remote_delegation_until_terminal(
@@ -1345,19 +1783,20 @@ impl OrchestratorEngine {
                             .await;
                     });
                 }
-                Some(
-                    self.db()
-                        .get_delegated_task(&tracked.id)
-                        .await
-                        .unwrap_or(tracked),
-                )
-            } else {
-                None
-            };
+            }
+            Some(
+                self.db()
+                    .get_delegated_task(&tracked.id)
+                    .await
+                    .unwrap_or(tracked),
+            )
+        } else {
+            None
+        };
 
         Ok(RemoteDelegationDispatchResult {
             target_environment_id: record.id,
-            remote_task_id: remote_resp.task_id,
+            remote_task_id: safe_remote_task_id,
             remote_thread_id: remote_resp.thread_id,
             work_state: remote_resp.work_state,
             summary: remote_resp
@@ -1368,6 +1807,61 @@ impl OrchestratorEngine {
                 .map(|v| self.redaction().redact_json(&v)),
             local_task,
         })
+    }
+
+    /// Startup reconciliation: resumes polling for active linked environments and honestly
+    /// marks orphaned remote tracking rows failed if their link was revoked, expired, or removed.
+    pub async fn reconcile_interrupted_remote_delegations(self: &Arc<Self>) -> EngineResult<u32> {
+        let working = self.db().list_working_remote_delegated_tasks().await?;
+        let mut reconciled = 0u32;
+        for task in working {
+            let (Some(env_id), Some(remote_tid)) = (
+                task.target_environment_id.as_deref(),
+                task.remote_task_id.as_deref(),
+            ) else {
+                self.finalize_remote_tracked_task(
+                    &task.id,
+                    &task.parent_thread_id,
+                    WorkState::Failed,
+                    "Remote delegation interrupted by daemon restart (missing remote task reference).",
+                    None,
+                )
+                .await;
+                reconciled += 1;
+                continue;
+            };
+            if validate_remote_task_id(remote_tid).is_err()
+                || self.resolve_active_linked_env(env_id).await.is_err()
+            {
+                self.finalize_remote_tracked_task(
+                    &task.id,
+                    &task.parent_thread_id,
+                    WorkState::Failed,
+                    "Remote delegation interrupted by daemon restart: linked environment is no longer active.",
+                    None,
+                )
+                .await;
+                reconciled += 1;
+                continue;
+            }
+            let engine = Arc::clone(self);
+            let local_task_id = task.id.clone();
+            let parent_id = task.parent_thread_id.clone();
+            let env_link_id = env_id.to_string();
+            let remote_task_id = remote_tid.to_string();
+            tokio::spawn(async move {
+                engine
+                    .poll_remote_delegation_until_terminal(
+                        &local_task_id,
+                        &parent_id,
+                        &env_link_id,
+                        &remote_task_id,
+                    )
+                    .await;
+            });
+            reconciled += 1;
+        }
+        Ok(reconciled)
     }
 
     async fn finalize_remote_tracked_task(
@@ -1439,9 +1933,20 @@ impl OrchestratorEngine {
         env_link_id: &str,
         remote_task_id: &str,
     ) {
+        let Ok(safe_remote_id) = validate_remote_task_id(remote_task_id) else {
+            self.finalize_remote_tracked_task(
+                local_task_id,
+                parent_thread_id,
+                WorkState::Failed,
+                "Invalid remote task identifier.",
+                None,
+            )
+            .await;
+            return;
+        };
         let deadline = tokio::time::Instant::now() + REMOTE_POLL_DEADLINE;
         let mut delay_ms = REMOTE_POLL_INITIAL_MS;
-        let path = format!("/api/environments/inbound/tasks/{remote_task_id}");
+        let path = format!("/api/environments/inbound/tasks/{safe_remote_id}");
 
         loop {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
@@ -1495,7 +2000,6 @@ impl OrchestratorEngine {
                 .await;
                 return;
             };
-            let headers = [("X-OpenSUI-Link-Origin", record.link_origin.as_str())];
             match self
                 .remote_http_json(
                     base_url,
@@ -1503,7 +2007,6 @@ impl OrchestratorEngine {
                     reqwest::Method::GET,
                     &path,
                     None,
-                    &headers,
                     PROBE_TIMEOUT,
                 )
                 .await
@@ -1548,18 +2051,18 @@ impl OrchestratorEngine {
         }
     }
 
+    /// Reuses one least-privilege anchor agent (`ExecutionRole::Specialist`) and one
+    /// deterministic anchor parent thread keyed by the full `incoming.id` so concurrent
+    /// requests share SQLite's `(parent_thread_id, client_request_id)` unique idempotency key.
     async fn ensure_remote_inbound_anchor_thread(
         &self,
-        origin_environment_id: &str,
+        incoming: &LinkedEnvironmentRecord,
         repo_path: &str,
         provider: &str,
         model: &str,
         ceiling: AccessPolicy,
     ) -> EngineResult<opensui_protocol::Thread> {
-        let agent_name = format!(
-            "Remote Origin {}",
-            origin_environment_id.chars().take(24).collect::<String>()
-        );
+        let agent_name = format!("Remote Link {}", incoming.id);
         let agents = self.db().list_agents_filtered(true).await?;
         let agent = match agents
             .into_iter()
@@ -1571,7 +2074,7 @@ impl OrchestratorEngine {
                     .create_agent(CreateAgentRequest {
                         name: agent_name,
                         role_title: "Remote delegated worker".into(),
-                        execution_role: ExecutionRole::Orchestrator,
+                        execution_role: ExecutionRole::Specialist,
                         workspace_path: repo_path.to_string(),
                         standing_instructions: "Executes bounded delegated tasks received from a linked OpenSUI environment. Never chains delegations to other linked environments.".into(),
                         droplet_config: SuiDropletConfig::default(),
@@ -1594,49 +2097,60 @@ impl OrchestratorEngine {
                     .await?
             }
         };
-        let parent_thread = self
-            .db()
-            .create_thread(
-                &agent.id,
-                None,
-                RelationshipToParent::Root,
-                &format!("Inbound from {origin_environment_id}"),
-                RuntimeInstructionsProfile::Worker,
-                ceiling,
-                provider,
-                model,
-                "high",
-                Some(repo_path),
-                None,
-                None,
-            )
-            .await?;
-        Ok(parent_thread)
+        let deterministic_thread_id = format!("thr_in_{}", incoming.id);
+        if let Ok(existing) = self.db().get_thread(&deterministic_thread_id).await {
+            return Ok(existing);
+        }
+        let mut tx = self.db().pool().begin_with("BEGIN IMMEDIATE").await?;
+        let exists: Option<(String,)> =
+            sqlx::query_as("SELECT id FROM threads WHERE id = ? LIMIT 1")
+                .bind(&deterministic_thread_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if exists.is_none() {
+            self.db()
+                .create_thread_in_transaction(
+                    &mut tx,
+                    &deterministic_thread_id,
+                    &agent.id,
+                    None,
+                    RelationshipToParent::Root,
+                    &format!("Inbound {}", incoming.id),
+                    RuntimeInstructionsProfile::Worker,
+                    ceiling,
+                    provider,
+                    model,
+                    "high",
+                    Some(repo_path),
+                    None,
+                    None,
+                )
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(self.db().get_thread(&deterministic_thread_id).await?)
     }
 
-    /// Receive and execute a cross-machine delegation on this daemon (B).
-    /// Stamps `origin_environment_id` and `origin_link_id` atomically inside the publishing
-    /// transaction so transitive A -> B -> C chaining is impossible from the first instant.
+    /// Receive and execute a cross-machine delegation on Daemon B using ONLY the
+    /// server-authenticated `incoming` link row. Caller headers are never trusted.
     pub async fn accept_inbound_remote_delegation(
         self: &Arc<Self>,
-        origin_environment_id: &str,
-        link_origin: &str,
-        access_level: &str,
+        incoming: &LinkedEnvironmentRecord,
         req: InboundRemoteDelegationRequest,
     ) -> EngineResult<InboundRemoteTaskResponse> {
-        let origin_env = validate_origin_env_header(origin_environment_id, self.environment_id())?;
-        let origin_link = validate_link_origin_header(link_origin)?;
-        let normalized_level = access_level.trim().to_ascii_lowercase();
-        if !is_valid_access_level(&normalized_level) {
+        if incoming.direction != "incoming"
+            || incoming.status != "active"
+            || incoming.revoked_at.is_some()
+            || link_is_expired(incoming, Utc::now())
+        {
             return Err(EngineError::PermissionDenied(
-                "invalid X-OpenSUI-Link-Access-Level header".into(),
+                "incoming link is not active".into(),
             ));
         }
-        if normalized_level == "read-only" {
-            return Err(EngineError::PermissionDenied(
-                "read-only link cannot execute inbound delegated tasks".into(),
-            ));
-        }
+        let ceiling =
+            clamp_inbound_permission_ceiling(&incoming.access_level, req.permission_ceiling)?;
+        let origin_env = incoming.remote_environment_id.as_str();
+        let origin_link = incoming.link_origin.as_str();
         let repo_path = validate_inbound_repo_path(&req.repo_path)?;
 
         let caps = self.providers().list_capabilities();
@@ -1678,12 +2192,15 @@ impl OrchestratorEngine {
             })
             .unwrap_or_else(|| "default".to_string());
 
-        let mut ceiling = req
-            .permission_ceiling
-            .unwrap_or(AccessPolicy::WorkspaceOnly);
-        if normalized_level == "approval-required" {
-            ceiling = AccessPolicy::WorkspaceOnly;
-        }
+        let parent_thread = self
+            .ensure_remote_inbound_anchor_thread(
+                incoming,
+                &repo_path,
+                &chosen_provider,
+                &chosen_model,
+                ceiling,
+            )
+            .await?;
 
         // Namespace idempotency key by receiving-side link_origin so multiple callers never collide.
         let namespaced_cid = req
@@ -1693,8 +2210,12 @@ impl OrchestratorEngine {
             .filter(|s| !s.is_empty())
             .map(|cid| format!("remote:{origin_link}:{cid}"));
         if let Some(cid) = namespaced_cid.as_deref() {
-            if let Some(existing) = self.db().find_delegated_task_by_client_id(cid).await? {
-                if existing.origin_link_id.as_deref() != Some(origin_link.as_str()) {
+            if let Some(existing) = self
+                .db()
+                .find_delegated_task_by_request_id(&parent_thread.id, cid)
+                .await?
+            {
+                if existing.origin_link_id.as_deref() != Some(origin_link) {
                     return Err(EngineError::PermissionDenied(
                         "inbound delegated task belongs to a different link origin".into(),
                     ));
@@ -1713,33 +2234,24 @@ impl OrchestratorEngine {
             }
         }
 
-        let parent_thread = self
-            .ensure_remote_inbound_anchor_thread(
-                &origin_env,
-                &repo_path,
-                &chosen_provider,
-                &chosen_model,
-                ceiling,
-            )
-            .await?;
-
-        let (worktree_path, worktree_branch) = if req.isolation == IsolationMode::Worktree {
+        let worktree_handle = if req.isolation == IsolationMode::Worktree {
             let slug = format!(
                 "remote-{}-{}",
                 req.role.as_str(),
                 &Uuid::new_v4().simple().to_string()[..8]
             );
-            let handle = self
-                .worktree_manager()
-                .create_worktree(&repo_path, &slug, None)
-                .await?;
-            (
-                Some(handle.worktree_path.to_string_lossy().to_string()),
-                Some(handle.branch),
+            Some(
+                self.worktree_manager()
+                    .create_worktree(&repo_path, &slug, None)
+                    .await?,
             )
         } else {
-            (None, None)
+            None
         };
+        let worktree_path = worktree_handle
+            .as_ref()
+            .map(|h| h.worktree_path.to_string_lossy().to_string());
+        let worktree_branch = worktree_handle.as_ref().map(|h| h.branch.clone());
 
         let delegate_req = DelegateTaskRequest {
             client_request_id: namespaced_cid,
@@ -1765,36 +2277,55 @@ impl OrchestratorEngine {
 
         let child_thread_id = format!("thr_{}", Uuid::new_v4().simple());
         let mut tx = self.db().pool().begin_with("BEGIN IMMEDIATE").await?;
-        let outcome = match self
-            .spawn_delegated_task_writes_in_tx(
-                &mut tx,
-                &parent_thread.id,
-                &child_thread_id,
-                &delegate_req,
-                worktree_path.as_deref(),
-                worktree_branch.as_deref(),
-                None,
-            )
-            .await
-        {
-            Ok(outcome) => outcome,
+        let tx_res = async {
+            let outcome = self
+                .spawn_delegated_task_writes_in_tx(
+                    &mut tx,
+                    &parent_thread.id,
+                    &child_thread_id,
+                    &delegate_req,
+                    worktree_path.as_deref(),
+                    worktree_branch.as_deref(),
+                    None,
+                )
+                .await?;
+            let stamped_task = self
+                .db()
+                .set_delegated_task_origin_in_transaction(
+                    &mut tx,
+                    &outcome.task.id,
+                    origin_env,
+                    origin_link,
+                )
+                .await?;
+            Ok::<_, EngineError>((outcome, stamped_task))
+        }
+        .await;
+
+        let (outcome, stamped_task) = match tx_res {
+            Ok(pair) => {
+                if let Err(err) = tx.commit().await {
+                    if let Some(handle) = &worktree_handle {
+                        let _ = self.worktree_manager().remove_worktree(handle, true).await;
+                    }
+                    return Err(EngineError::Sqlx(err));
+                }
+                pair
+            }
             Err(err) => {
                 let _ = tx.rollback().await;
+                if let Some(handle) = &worktree_handle {
+                    let _ = self.worktree_manager().remove_worktree(handle, true).await;
+                }
                 return Err(err);
             }
         };
-        let stamped_task = self
-            .db()
-            .set_delegated_task_origin_in_transaction(
-                &mut tx,
-                &outcome.task.id,
-                &origin_env,
-                &origin_link,
-            )
-            .await?;
-        tx.commit().await?;
 
-        if outcome.freshly_published {
+        if !outcome.freshly_published {
+            if let Some(handle) = &worktree_handle {
+                let _ = self.worktree_manager().remove_worktree(handle, true).await;
+            }
+        } else {
             let mut stamped_outcome = outcome;
             stamped_outcome.task = stamped_task.clone();
             let _ = self
@@ -1830,17 +2361,17 @@ impl OrchestratorEngine {
     }
 
     /// Return bounded redacted state for an inbound delegated task, strictly scoped to the
-    /// originating `link_origin` so callers cannot inspect tasks from other links.
+    /// server-authenticated `incoming` link row.
     pub async fn get_inbound_remote_task(
         &self,
         task_id: &str,
-        expected_origin_link: &str,
+        incoming: &LinkedEnvironmentRecord,
     ) -> EngineResult<InboundRemoteTaskResponse> {
-        let expected = validate_link_origin_header(expected_origin_link)?;
-        let task = self.db().get_delegated_task(task_id).await?;
-        if task.origin_link_id.as_deref() != Some(expected.as_str()) {
+        let safe_id = validate_remote_task_id(task_id)?;
+        let task = self.db().get_delegated_task(safe_id).await?;
+        if task.origin_link_id.as_deref() != Some(incoming.link_origin.as_str()) {
             return Err(EngineError::PermissionDenied(
-                "task does not belong to the presenting link origin".into(),
+                "task does not belong to the authenticated incoming link".into(),
             ));
         }
         Ok(InboundRemoteTaskResponse {
@@ -1865,6 +2396,9 @@ mod tests {
             "http://169.254.169.254",
             "http://169.254.169.254/latest/meta-data",
             "https://169.254.169.254",
+            "https://168.63.129.16",
+            "http://0.1.2.3:3000",
+            "https://0.1.2.3:443",
             "http://example.com",
             "http://8.8.8.8:8080",
             "http://0.0.0.0:3000",
@@ -1873,6 +2407,9 @@ mod tests {
             "https://[fe80::1]",
             "https://[fd00:ec2::254]",
             "https://[::ffff:169.254.169.254]",
+            "https://[64:ff9b::169.254.169.254]",
+            "https://[64:ff9b::168.63.129.16]",
+            "https://[::1.2.3.4]",
             "file:///etc/passwd",
             "ftp://127.0.0.1:21",
             "https://user:pass@127.0.0.1:3000",
@@ -1904,6 +2441,13 @@ mod tests {
         assert!(is_tailscale_hostname("mac-studio.tail1234.ts.net"));
         assert!(!is_tailscale_hostname("ts.net"));
         assert!(!is_tailscale_hostname("evil-ts.net"));
+        assert!(validate_provider_id("acp:claude-code").is_ok());
+        assert!(validate_provider_id("acp/../../etc").is_err());
+        assert!(validate_provider_id("..").is_err());
+        assert!(validate_provider_id(".hidden").is_err());
+        assert!(validate_provider_id("claude-code").is_ok());
+        assert!(validate_remote_task_id("tsk_abc123-XYZ").is_ok());
+        assert!(validate_remote_task_id("../escape").is_err());
     }
 
     #[test]

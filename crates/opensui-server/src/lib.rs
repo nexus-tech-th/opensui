@@ -1065,6 +1065,31 @@ pub fn build_router_with_access(
         .route("/api/environments/self", get(get_self_environment))
         .route("/api/environments/link", post(link_remote_environment))
         .route(
+            "/api/environments/incoming/register",
+            post(register_incoming_link),
+        )
+        .route("/api/environments/inbound/self", get(inbound_get_self))
+        .route(
+            "/api/environments/inbound/fs/browse",
+            post(inbound_browse_directory),
+        )
+        .route(
+            "/api/environments/inbound/fs/discover-projects",
+            post(inbound_discover_projects),
+        )
+        .route(
+            "/api/environments/inbound/providers",
+            get(inbound_list_providers),
+        )
+        .route(
+            "/api/environments/inbound/providers/{provider_id}/probe-models",
+            post(inbound_probe_provider_models),
+        )
+        .route(
+            "/api/environments/inbound/attention",
+            get(inbound_list_attention),
+        )
+        .route(
             "/api/environments/inbound/delegate",
             post(inbound_remote_delegate),
         )
@@ -1383,10 +1408,12 @@ async fn loopback_security_middleware_inner(
         || path == "/api/auth/sign-in";
     let ics_public_feed = method == Method::GET && path.starts_with("/routines/");
     let forge_hmac_webhook = method == Method::POST && path.starts_with("/api/forge/webhooks/");
+    let inbound_link_route = path.starts_with("/api/environments/inbound/");
     let auth_required = (path.starts_with("/api/") || path == "/ws")
         && !status_or_logout_public
         && !ics_public_feed
-        && !forge_hmac_webhook;
+        && !forge_hmac_webhook
+        && !inbound_link_route;
     let mut idempotency_guard: Option<IdempotencyGuard> = None;
     if auth_required {
         let Some(auth_mode) = auth else {
@@ -2830,26 +2857,139 @@ async fn delegate_to_remote_environment(
     Ok((StatusCode::ACCEPTED, Json(res)))
 }
 
+async fn register_incoming_link(
+    State(state): State<AppState>,
+    Json(req): Json<opensui_engine::environments::RegisterIncomingLinkRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let enrolled = state
+        .engine
+        .register_incoming_link(req)
+        .await
+        .map_err(|e| environment_api_err(&state, e))?;
+    Ok((StatusCode::CREATED, Json(enrolled)))
+}
+
+async fn require_incoming_link(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+) -> Result<opensui_engine::environments::LinkedEnvironmentRecord, (StatusCode, String)> {
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("");
+    state
+        .engine
+        .authenticate_incoming_link_token(bearer)
+        .await
+        .map_err(|err| match err {
+            opensui_engine::environments::InboundLinkAuthError::Unauthorized(msg) => {
+                (StatusCode::UNAUTHORIZED, msg.to_string())
+            }
+            opensui_engine::environments::InboundLinkAuthError::Forbidden(msg) => (
+                StatusCode::FORBIDDEN,
+                state.engine.redaction().redact_text(&msg),
+            ),
+        })
+}
+
+async fn inbound_get_self(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let _incoming = require_incoming_link(&state, &headers).await?;
+    Ok(Json(state.engine.get_self_environment_info()))
+}
+
+async fn inbound_browse_directory(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    body: Result<Option<Json<BrowseDirRequest>>, JsonRejection>,
+) -> Result<Response, Response> {
+    if let Err(err) = require_incoming_link(&state, &headers).await {
+        return Err(err.into_response());
+    }
+    let req = body
+        .map_err(|err| (StatusCode::BAD_REQUEST, err.body_text()).into_response())?
+        .map(|Json(b)| b)
+        .unwrap_or(BrowseDirRequest {
+            path: None,
+            show_hidden: false,
+        });
+    let response = state
+        .engine
+        .browse_directory(req)
+        .await
+        .map_err(|err| fs_api_err(&state, err))?;
+    Ok(Json(response).into_response())
+}
+
+async fn inbound_discover_projects(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, Response> {
+    if let Err(err) = require_incoming_link(&state, &headers).await {
+        return Err(err.into_response());
+    }
+    let response = state
+        .engine
+        .discover_projects()
+        .await
+        .map_err(|err| fs_api_err(&state, err))?;
+    Ok(Json(response).into_response())
+}
+
+async fn inbound_list_providers(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let _incoming = require_incoming_link(&state, &headers).await?;
+    Ok(Json(state.engine.providers().list_capabilities()))
+}
+
+async fn inbound_probe_provider_models(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path(provider_id): Path<String>,
+    body: Result<Option<Json<ProbeProviderModelsBody>>, JsonRejection>,
+) -> Result<Response, Response> {
+    if let Err(err) = require_incoming_link(&state, &headers).await {
+        return Err(err.into_response());
+    }
+    if let Err(err) = opensui_engine::environments::validate_provider_id(&provider_id) {
+        return Err(environment_api_err(&state, err).into_response());
+    }
+    match probe_provider_models(State(state), Path(provider_id), body).await {
+        Ok(ok) => Ok(ok.into_response()),
+        Err(err) => Err(err.into_response()),
+    }
+}
+
+async fn inbound_list_attention(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let _incoming = require_incoming_link(&state, &headers).await?;
+    let items = state
+        .engine
+        .db()
+        .list_open_attention_items()
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(items))
+}
+
 async fn inbound_remote_delegate(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     Json(req): Json<opensui_engine::environments::InboundRemoteDelegationRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let origin_env = headers
-        .get("x-opensui-origin-environment-id")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let link_origin = headers
-        .get("x-opensui-link-origin")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let access_level = headers
-        .get("x-opensui-link-access-level")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
+    // Derive origin identity, link_origin, and access level EXCLUSIVELY from the DB row.
+    // Any spoofed X-OpenSUI-* headers sent by the caller are completely ignored.
+    let incoming = require_incoming_link(&state, &headers).await?;
     let res = state
         .engine
-        .accept_inbound_remote_delegation(origin_env, link_origin, access_level, req)
+        .accept_inbound_remote_delegation(&incoming, req)
         .await
         .map_err(|e| environment_api_err(&state, e))?;
     Ok((StatusCode::ACCEPTED, Json(res)))
@@ -2860,13 +3000,10 @@ async fn get_inbound_remote_task(
     Path(task_id): Path<String>,
     headers: axum::http::HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let link_origin = headers
-        .get("x-opensui-link-origin")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
+    let incoming = require_incoming_link(&state, &headers).await?;
     let res = state
         .engine
-        .get_inbound_remote_task(&task_id, link_origin)
+        .get_inbound_remote_task(&task_id, &incoming)
         .await
         .map_err(|e| environment_api_err(&state, e))?;
     Ok(Json(res))

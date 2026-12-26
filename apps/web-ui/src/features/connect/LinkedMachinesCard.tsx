@@ -169,7 +169,7 @@ export function LinkedMachinesCard() {
             <Laptop className="size-4 text-accent" /> Linked dev machines
           </h2>
           <p className="hint mt-0.5">
-            One-way, non-chaining links to other OpenSUI daemons over HTTPS or Tailscale. Tokens are vaulted and never stored in SQLite.
+            One-way, non-chaining links over HTTPS or Tailscale. The setup token is used once to enroll a scoped per-link token; target hosts store only its BLAKE3 hash and callers vault only the scoped token.
           </p>
         </div>
         {live && (
@@ -213,12 +213,12 @@ export function LinkedMachinesCard() {
           )}
 
           <div className="grid gap-2">
-            {envs.length === 0 && !loading && (
+            {envs.filter((env) => env.direction === 'outgoing').length === 0 && !loading && (
               <EmptyState title="No linked dev machines yet" mascot="cozy" className="shadow-none!">
                 Link your laptop, Mac Studio, or Tailscale devbox below to browse its repos and delegate work safely.
               </EmptyState>
             )}
-            {envs.map((env) => {
+            {envs.filter((env) => env.direction === 'outgoing').map((env) => {
               const confirming = confirmRevokeId === env.id;
               return (
                 <article key={env.id} className="inset p-3" data-linked-env={env.id}>
@@ -296,6 +296,69 @@ export function LinkedMachinesCard() {
               );
             })}
           </div>
+
+          {envs.some((env) => env.direction === 'incoming') && (
+            <div className="grid gap-2" data-testid="incoming-links-section">
+              <h3 className="text-[13px] font-semibold text-ink">Incoming links (access to this machine)</h3>
+              {envs.filter((env) => env.direction === 'incoming').map((env) => {
+                const confirming = confirmRevokeId === env.id;
+                return (
+                  <article key={env.id} className="inset p-3" data-incoming-env={env.id}>
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <ShieldCheck className="size-3.5 shrink-0 text-good" aria-hidden />
+                          <span className="truncate text-[13px] font-semibold text-ink">{env.remote_label}</span>
+                          <span className="chip" data-tone={statusTone(env.status)}>{env.status}</span>
+                          <span className="chip">{env.access_level}</span>
+                        </div>
+                        <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-ink-3">
+                          <span className="font-mono text-[11px]">{env.remote_environment_id}</span>
+                          {env.remote_key_fingerprint && (
+                            <span className="font-mono text-[11px]">{env.remote_key_fingerprint}</span>
+                          )}
+                        </div>
+                      </div>
+                      {env.status === 'active' && (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmRevokeId(confirming ? null : env.id)}
+                          className="outline-button h-8 min-h-11 px-2.5 text-xs text-bad md:min-h-8"
+                        >
+                          <Trash2 className="size-3.5" /> Revoke
+                        </button>
+                      )}
+                    </div>
+                    {confirming && (
+                      <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-bad-soft p-2.5">
+                        <p className="text-xs text-ink-2">
+                          Revoke incoming access from <strong className="font-semibold text-bad">{env.remote_label}</strong> immediately?
+                        </p>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={revokingId === env.id}
+                            onClick={() => void handleRevoke(env)}
+                            className="danger-solid h-8 min-h-11 px-3 text-xs md:min-h-8"
+                          >
+                            {revokingId === env.id ? 'Revoking…' : 'Confirm revoke'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={revokingId === env.id}
+                            onClick={() => setConfirmRevokeId(null)}
+                            className="outline-button h-8 min-h-11 px-2.5 text-xs md:min-h-8"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
+            </div>
+          )}
 
           <form onSubmit={(event) => void handleLink(event)} className="rounded-xl border border-line bg-surface p-3" aria-label="Link a dev machine">
             <h3 className="text-[13px] font-semibold text-ink">Link a dev machine</h3>

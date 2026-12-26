@@ -436,7 +436,7 @@ function StudioDialog() {
       .listEnvironments()
       .then((list) => {
         if (!cancelled && mountedRef.current) {
-          setLinkedEnvs(list.filter((env) => env.status === 'active'));
+          setLinkedEnvs(list.filter((env) => env.direction === 'outgoing' && env.status === 'active'));
         }
       })
       .catch(() => {
@@ -971,7 +971,7 @@ function StudioDialog() {
                       </button>
                     )}
                   </div>
-                  {linkedEnvs.length > 0 && (
+                  {(linkedEnvs.length > 0 || Boolean(targetEnvironmentId)) && (
                     <div className="mt-3">
                       <label className="field-label">
                         <span className="flex items-center gap-1.5">
@@ -986,6 +986,8 @@ function StudioDialog() {
                             probeGenerationRef.current += 1;
                             remoteProvidersGenRef.current += 1;
                             validateGenerationRef.current += 1;
+                            activeValidationPathRef.current = null;
+                            setValidatingPath(false);
                             setProbingProvider(null);
                             setTargetEnvironmentId(nextEnv);
                             setDiscoveredRepos([]);
@@ -1006,6 +1008,11 @@ function StudioDialog() {
                           className="field min-h-11"
                         >
                           <option value="">This machine (local)</option>
+                          {targetEnvironmentId && !linkedEnvs.some((env) => env.id === targetEnvironmentId) && (
+                            <option value={targetEnvironmentId} disabled>
+                              Unavailable machine ({targetEnvironmentId})
+                            </option>
+                          )}
                           {linkedEnvs.map((env) => (
                             <option key={env.id} value={env.id}>
                               {env.remote_label} ({env.access_level}{env.capabilities.os ? ` · ${env.capabilities.os}` : ''})
@@ -1624,7 +1631,7 @@ function StudioFolderPickerDialog({ initialPath, environmentId = null, environme
           </div>
           <button type="button" onClick={onClose} aria-label="Close folder browser" className="ghost-button size-11 md:size-9"><X className="size-4" /></button>
         </div>
-        <FolderPicker compact initialPath={initialPath} environmentId={environmentId} environmentLabel={environmentLabel} onCancel={onClose} onPick={onPick} />
+        <FolderPicker key={environmentId || 'local'} compact initialPath={initialPath} environmentId={environmentId} environmentLabel={environmentLabel} onCancel={onClose} onPick={onPick} />
       </section>
     </div>,
     document.body,

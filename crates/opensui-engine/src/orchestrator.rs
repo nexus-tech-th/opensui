@@ -4276,6 +4276,9 @@ impl OrchestratorEngine {
             let _ = pairing_reaper
                 .reap_unterminal_device_pairing_enrollments()
                 .await;
+            let _ = pairing_reaper
+                .reconcile_interrupted_remote_delegations()
+                .await;
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             interval.tick().await;
@@ -6982,22 +6985,6 @@ impl OrchestratorEngine {
         claim_fence: Option<(&str, u32)>,
         key_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> EngineResult<DelegatedTask> {
-        if let Some(target_env) = req
-            .target_environment_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-        {
-            let dispatched = self
-                .delegate_to_remote_environment(Some(parent_thread_id), &target_env, req)
-                .await?;
-            return dispatched.local_task.ok_or_else(|| {
-                EngineError::InvalidState(
-                    "remote delegation did not produce a local tracking task".into(),
-                )
-            });
-        }
         // Idempotent replay fast-path (the authoritative dedup is inside the write
         // transaction through the spawn core).
         if let Some(cid) = &req.client_request_id {
@@ -7056,6 +7043,36 @@ impl OrchestratorEngine {
                 "parent {} already has {} active children (limit {})",
                 parent.id, active, agent.delegation_policy.max_concurrent_children
             )));
+        }
+
+        if let Some(target_env) = req
+            .target_environment_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        {
+            if let Some((effect_id, attempts)) = claim_fence {
+                let held: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM outbox_effects WHERE id=? AND status='RUNNING' AND attempts=?)",
+                )
+                .bind(effect_id)
+                .bind(attempts as i64)
+                .fetch_one(self.db.pool())
+                .await?;
+                if !held {
+                    return Err(EngineError::DriverLeaseLost);
+                }
+            }
+            let dispatched = self
+                .delegate_to_remote_environment(Some(parent_thread_id), &target_env, req)
+                .await?;
+            drop(key_guard);
+            return dispatched.local_task.ok_or_else(|| {
+                EngineError::InvalidState(
+                    "remote delegation did not produce a local tracking task".into(),
+                )
+            });
         }
 
         // Acquire target-path locks before touching git/DB. P1-4: paths are normalized
@@ -10422,7 +10439,7 @@ impl ControlPlaneBackend for EngineMcpBackend {
         let self_env = self.0.get_self_environment_info();
         let links = self
             .0
-            .list_linked_environment_summaries()
+            .list_outgoing_linked_environment_summaries()
             .await
             .map_err(|e| McpError::Internal(self.0.redaction().redact_text(&e.to_string())))?;
         Ok(self.0.redaction().redact_json(&json!({

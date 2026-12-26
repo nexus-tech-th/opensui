@@ -211,4 +211,76 @@ async fn mcp_environment_links_and_non_chaining_enforcement() {
         matches!(chain_res, Err(McpError::PermissionDenied(ref msg)) if msg.contains("chained")),
         "expected PermissionDenied chaining error, got {chain_res:?}"
     );
+
+    // 5. P0 #2: Remote RSI goal creation with target_environment_id fails closed honestly
+    std::fs::write(repo.join("eval.sh"), "#!/bin/sh\necho OPENSUI_METRIC=1\n").unwrap();
+    let rsi_err = engine
+        .create_rsi_goal(opensui_engine::rsi_runtime::CreateRsiGoalParams {
+            repo_path: repo.to_string_lossy().to_string(),
+            title: Some("Remote RSI Rejected".into()),
+            objective_md: "Should fail closed".into(),
+            metric_name: "score".into(),
+            metric_direction: opensui_missions::MetricDirection::Maximize,
+            target_score: Some(10.0),
+            evaluator_command: "sh eval.sh".into(),
+            evaluator_paths: vec!["eval.sh".into()],
+            frozen_tcb_paths: vec![],
+            hard_invariants: vec![],
+            max_generations: 3,
+            parallel_candidates: 1,
+            plateau_patience: 2,
+            max_budget_usd: 5.0,
+            meta_loop_interval: 1,
+            autopilot_enabled: false,
+            holdout_evaluator_command: None,
+            target_environment_id: Some("link_remote_mac".into()),
+            auto_start: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            rsi_err,
+            opensui_engine::EngineError::InvalidState(ref msg)
+                if msg.contains("target_environment_id")
+        ),
+        "expected InvalidState for remote RSI goal, got {rsi_err:?}"
+    );
+
+    // 6. P1 #3: Deep ancestor chain (>64 hops) fails closed in find_origin_fence_for_thread
+    let mut parent_id = local_thread.id.clone();
+    for i in 0..66 {
+        let next = engine
+            .db()
+            .create_thread(
+                &agent.id,
+                Some(&parent_id),
+                opensui_protocol::RelationshipToParent::Subagent,
+                &format!("Hop {i}"),
+                RuntimeInstructionsProfile::Orchestrator,
+                AccessPolicy::WorkspaceOnly,
+                "mock",
+                "mock-mock-model",
+                "high",
+                Some(&repo.to_string_lossy()),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        parent_id = next.id;
+    }
+    let fence = engine
+        .db()
+        .find_origin_fence_for_thread(&parent_id)
+        .await
+        .unwrap();
+    assert!(
+        fence.is_some(),
+        "expected >64-hop chain to fail closed with synthetic fence"
+    );
+    assert!(engine
+        .assert_not_remote_originated(&parent_id)
+        .await
+        .is_err());
 }

@@ -836,6 +836,15 @@ impl OrchestratorEngine {
     }
 
     pub async fn create_rsi_goal(&self, params: CreateRsiGoalParams) -> EngineResult<RsiGoal> {
+        if params
+            .target_environment_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return Err(EngineError::InvalidState(
+                "remote RSI execution (target_environment_id) is not yet supported because TCB evaluator verification runs against local worktrees; create the RSI goal directly on the target machine or omit target_environment_id".into(),
+            ));
+        }
         let repo_root = canonical_existing_repo(&params.repo_path)?;
         let objective_md = params.objective_md.trim();
         let metric_name = params.metric_name.trim();
@@ -1367,64 +1376,41 @@ impl OrchestratorEngine {
         if goal.status != RsiGoalStatus::Active || !goal.autopilot_enabled {
             return Ok(Vec::new());
         }
-        let is_remote = goal
-            .target_environment_id
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
-        if !is_remote && self.providers().list_capabilities().is_empty() {
+        if self.providers().list_capabilities().is_empty() {
             return Ok(Vec::new());
         }
-        let repo_root_opt = if is_remote {
-            None
-        } else {
-            let repo_root = canonical_existing_repo(&goal.repo_path)?;
-            let has_git_head = git_output_strict(&repo_root, &["rev-parse", "--verify", "HEAD"])
-                .await
-                .is_ok();
-            if !has_git_head {
-                tracing::debug!(
-                    goal_id = %goal.id,
-                    "RSI auto-pilot skipping worktree dispatch because repository has no HEAD commit"
-                );
-                return Ok(Vec::new());
-            }
-            Some(repo_root)
-        };
+        let repo_root = canonical_existing_repo(&goal.repo_path)?;
+        let has_git_head = git_output_strict(&repo_root, &["rev-parse", "--verify", "HEAD"])
+            .await
+            .is_ok();
+        if !has_git_head {
+            tracing::debug!(
+                goal_id = %goal.id,
+                "RSI auto-pilot skipping worktree dispatch because repository has no HEAD commit"
+            );
+            return Ok(Vec::new());
+        }
 
         let parent_thread_id = self.ensure_rsi_orchestrator_thread(&goal).await?;
         let parent_thread = self.db().get_thread(&parent_thread_id).await?;
         let agent = self.db().get_agent(&goal.agent_id).await?;
 
-        let (provider, model) = if is_remote {
-            let p = goal
-                .preferred_provider
-                .clone()
-                .unwrap_or_else(|| parent_thread.provider.clone());
-            let m = goal
-                .preferred_model
-                .clone()
-                .unwrap_or_else(|| parent_thread.model.clone());
-            (p, m)
-        } else {
-            let Some((provider, model)) =
-                self.select_rsi_target(&goal, &agent, &parent_thread).await
-            else {
-                return Ok(Vec::new());
-            };
-            if !self
-                .rsi_provider_has_background_quota(&provider, &model)
-                .await
-            {
-                tracing::warn!(
-                    goal_id = %goal.id,
-                    provider = %provider,
-                    model = %model,
-                    "RSI auto-pilot paused dispatch: provider quota is within interactive human reserve"
-                );
-                return Ok(Vec::new());
-            }
-            (provider, model)
+        let Some((provider, model)) = self.select_rsi_target(&goal, &agent, &parent_thread).await
+        else {
+            return Ok(Vec::new());
         };
+        if !self
+            .rsi_provider_has_background_quota(&provider, &model)
+            .await
+        {
+            tracing::warn!(
+                goal_id = %goal.id,
+                provider = %provider,
+                model = %model,
+                "RSI auto-pilot paused dispatch: provider quota is within interactive human reserve"
+            );
+            return Ok(Vec::new());
+        }
 
         let active_children = self
             .db()
@@ -1469,23 +1455,21 @@ impl OrchestratorEngine {
 
             // Use parent's verified commit SHA when available and present in repo; else goal base SHA.
             let mut base_ref: Option<String> = None;
-            if let Some(repo_root) = repo_root_opt.as_ref() {
-                if let Some(p_sha) = parent_cand
-                    .filter(|p| p.tcb_intact && p.invariants_passed)
-                    .and_then(|p| p.commit_sha.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && *s != EMPTY_TREE_SHA)
+            if let Some(p_sha) = parent_cand
+                .filter(|p| p.tcb_intact && p.invariants_passed)
+                .and_then(|p| p.commit_sha.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != EMPTY_TREE_SHA)
+            {
+                if let Ok(verified) = git_output_strict(
+                    &repo_root,
+                    &["rev-parse", "--verify", &format!("{p_sha}^{{commit}}")],
+                )
+                .await
                 {
-                    if let Ok(verified) = git_output_strict(
-                        repo_root,
-                        &["rev-parse", "--verify", &format!("{p_sha}^{{commit}}")],
-                    )
-                    .await
-                    {
-                        let sha = verified.trim().to_string();
-                        if !sha.is_empty() {
-                            base_ref = Some(sha);
-                        }
+                    let sha = verified.trim().to_string();
+                    if !sha.is_empty() {
+                        base_ref = Some(sha);
                     }
                 }
             }
