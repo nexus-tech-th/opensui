@@ -2194,6 +2194,7 @@ impl EphemeralProbeDir {
         let base = std::env::temp_dir();
         for _ in 0..8 {
             let path = base.join(format!("opensui-probe-{}", uuid::Uuid::new_v4().simple()));
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {
