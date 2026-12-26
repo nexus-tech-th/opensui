@@ -338,12 +338,39 @@ export type WsServerEvent =
 /** Lowercase tier ids as returned by `GET /api/sandbox/capabilities`. */
 export type SandboxTierId = 'tier0' | 'tier1' | 'tier2';
 
+/** Rich metadata for a model advertised by a provider or ACP agent. */
+export interface ProviderModelInfo {
+  id: string;
+  name?: string | null;
+  description?: string | null;
+}
+
+export interface ProbeProviderModelsRequest {
+  refresh?: boolean;
+  cwd?: string;
+  install_if_missing?: boolean;
+}
+
+export interface ProbeProviderModelsResponse {
+  provider_id: string;
+  models: string[];
+  model_details: ProviderModelInfo[];
+  source: string;
+  cached_at?: string | null;
+  binary_available: boolean;
+  installed: boolean;
+  warning?: string | null;
+}
+
 /** `GET /api/providers` */
 export interface ProviderCapability {
   provider_id: string;
   display_name: string;
   binary_available: boolean;
+  installed?: boolean;
   models: string[];
+  model_details?: ProviderModelInfo[];
+  models_source?: string | null;
   supports_mcp: boolean;
   supports_resume: boolean;
   supports_native_compact?: boolean;

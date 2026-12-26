@@ -13422,6 +13422,9 @@ mod turn_guard_tests {
                 supports_native_compact: false,
                 supports_mcp: false,
                 binary_available: true,
+                installed: true,
+                model_details: Vec::new(),
+                models_source: Some("static".into()),
             }
         }
 

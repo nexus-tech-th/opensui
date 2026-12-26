@@ -2698,6 +2698,9 @@ async fn rsi_p1_cancelled_task_never_advances_or_spawns_next_generation() {
                 supports_native_compact: false,
                 supports_mcp: false,
                 binary_available: true,
+                installed: true,
+                model_details: Vec::new(),
+                models_source: Some("static".into()),
             }
         }
         async fn execute_turn(

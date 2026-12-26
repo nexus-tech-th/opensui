@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowLeft, ArrowUp, ChevronRight, CornerLeftUp, Folder, FolderPlus, GitBranch, Home, Link2, Loader2, RefreshCw, Search, X } from 'lucide-react';
 import { cx } from '../../lib/utils';
-import type { BrowseDirResponse, DirEntryInfo } from '../../types/protocol';
+import type { BrowseDirResponse, DirEntryInfo, ProjectCandidate } from '../../types/protocol';
 import { describeFsError, useFsOperations } from './fs-operations';
 
 export interface PickedFolder {
@@ -129,9 +129,12 @@ export function FolderPicker({
   const [mkdirBusy, setMkdirBusy] = useState(false);
   const [pickBusy, setPickBusy] = useState(false);
   const [focusIndex, setFocusIndex] = useState(-1);
+  const [detectedRepos, setDetectedRepos] = useState<ProjectCandidate[]>([]);
+  const [detectedHost, setDetectedHost] = useState('');
   const requestRef = useRef(0);
   // Bumped when the picker starts navigating or unmounts, so a pick resolving late is dropped.
   const pickGenerationRef = useRef(0);
+  const discoverRef = useRef(0);
   const listRef = useRef<HTMLDivElement>(null);
   const crumbsRef = useRef<HTMLDivElement>(null);
 
@@ -164,6 +167,25 @@ export function FolderPicker({
     // The first open is deliberately independent: later typed paths navigate explicitly.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    const generation = ++discoverRef.current;
+    void fs
+      .discoverProjects()
+      .then((result) => {
+        if (generation !== discoverRef.current) return;
+        setDetectedRepos(result.candidates.slice(0, 8));
+        setDetectedHost(result.host_label);
+      })
+      .catch(() => {
+        if (generation !== discoverRef.current) return;
+        setDetectedRepos([]);
+        setDetectedHost('');
+      });
+    return () => {
+      discoverRef.current += 1;
+    };
+  }, [fs]);
 
   useEffect(() => {
     // Long paths scroll inside the bar; keep the folder being shown in view.
@@ -286,6 +308,39 @@ export function FolderPicker({
         </span>
       </label>
 
+      {detectedRepos.length > 0 && (
+        <div className="min-w-0" aria-label="Detected repositories">
+          <p className="mb-1.5 text-[11px] font-medium text-ink-3">Detected repos{detectedHost ? ` on ${detectedHost}` : ''}</p>
+          <div className="flex flex-wrap gap-1.5">
+            {detectedRepos.map((repo) => (
+              <button
+                key={repo.path}
+                type="button"
+                onClick={() => onPick({
+                  path: repo.path,
+                  displayPath: repo.display_path,
+                  name: repo.name,
+                  isGitRepo: true,
+                  gitBranch: repo.git_branch,
+                  home: current?.home ?? null,
+                  hostLabel: detectedHost || current?.host_label || '',
+                })}
+                title={repo.display_path}
+                className="inline-flex min-h-9 max-w-full items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 py-1 text-xs font-medium text-ink transition-colors hover:border-accent-line hover:bg-accent-soft hover:text-accent focus-visible:outline-2 focus-visible:outline-accent max-md:min-h-11"
+              >
+                <GitBranch className="size-3 shrink-0 text-accent" aria-hidden />
+                <span className="truncate">{repo.name}</span>
+                {repo.git_branch && (
+                  <span className="shrink-0 rounded-full bg-sunken px-1.5 py-0.5 font-mono text-[10px] text-ink-3">
+                    {repo.git_branch}
+                  </span>
+                )}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
       {current?.truncated && <p className="text-xs text-warn">Only the first 2,000 folders are shown.</p>}
       <div className="flex flex-nowrap items-center gap-1.5">
         <label className="flex min-h-9 min-w-0 flex-1 items-center gap-1.5 rounded-lg border border-line bg-surface px-2 text-xs whitespace-nowrap text-ink-2 max-md:min-h-11">
@@ -322,36 +377,46 @@ export function FolderPicker({
         {!loading && !error && entries.map((entry, index) => {
           const selected = selectedPath === entry.path;
           return (
-            <button
-              key={entry.path}
-              type="button"
-              role="option"
-              aria-selected={selected}
-              data-folder-index={index}
-              onClick={() => { setSelectedPath(entry.path); setFocusIndex(index); }}
-              onDoubleClick={() => openEntry(entry)}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter' || event.key === 'ArrowRight') {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  openEntry(entry);
-                }
-              }}
-              className={cx('flex min-h-11 items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-accent', selected ? 'bg-accent-soft ring-1 ring-accent-line ring-inset' : 'hover:bg-hover')}
-            >
-              <Folder className={cx('size-4 shrink-0', selected ? 'text-accent' : 'text-ink-3')} />
-              <span className="min-w-0 flex-1">
-                <span className="flex min-w-0 items-center gap-1.5">
-                  <span className="truncate text-[13px] font-medium text-ink">{entry.name}</span>
-                  {entry.hidden && <span className="rounded-full bg-sunken px-1.5 py-0.5 text-[9.5px] text-ink-3">hidden</span>}
-                  {entry.is_symlink && <span title="Symbolic link"><Link2 className="size-3.5 text-ink-3" /></span>}
+            <div key={entry.path} className="flex items-stretch gap-1">
+              <button
+                type="button"
+                role="option"
+                aria-selected={selected}
+                data-folder-index={index}
+                onClick={() => { setSelectedPath(entry.path); setFocusIndex(index); }}
+                onDoubleClick={() => openEntry(entry)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' || event.key === 'ArrowRight') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    openEntry(entry);
+                  }
+                }}
+                className={cx('flex min-h-11 min-w-0 flex-1 items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-accent', selected ? 'bg-accent-soft ring-1 ring-accent-line ring-inset' : 'hover:bg-hover')}
+              >
+                <Folder className={cx('size-4 shrink-0', selected ? 'text-accent' : 'text-ink-3')} />
+                <span className="min-w-0 flex-1">
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <span className="truncate text-[13px] font-medium text-ink">{entry.name}</span>
+                    {entry.hidden && <span className="rounded-full bg-sunken px-1.5 py-0.5 text-[9.5px] text-ink-3">hidden</span>}
+                    {entry.is_symlink && <span title="Symbolic link"><Link2 className="size-3.5 text-ink-3" /></span>}
+                  </span>
+                  {entry.is_git_repo ? (
+                    <span className="mt-0.5 flex items-center gap-1 text-[11px] text-ink-3"><GitBranch className="size-3" /> Git repo · {entry.git_branch ?? 'detached'}</span>
+                  ) : <span className="mt-0.5 block text-[11px] text-ink-3">Folder</span>}
                 </span>
-                {entry.is_git_repo ? (
-                  <span className="mt-0.5 flex items-center gap-1 text-[11px] text-ink-3"><GitBranch className="size-3" /> Git repo · {entry.git_branch ?? 'detached'}</span>
-                ) : <span className="mt-0.5 block text-[11px] text-ink-3">Folder</span>}
-              </span>
-              {selected && <CornerLeftUp className="size-3.5 shrink-0 rotate-45 text-accent" />}
-            </button>
+                {selected && <CornerLeftUp className="size-3.5 shrink-0 rotate-45 text-accent" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => openEntry(entry)}
+                aria-label={`Open ${entry.name}`}
+                title={`Open ${entry.name}`}
+                className="ghost-button grid min-h-11 w-11 shrink-0 place-items-center rounded-lg text-ink-2 hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
+              >
+                <ChevronRight className="size-4" />
+              </button>
+            </div>
           );
         })}
       </div>

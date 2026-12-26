@@ -296,4 +296,119 @@ describe('Droplet Studio execution upgrades', () => {
     expect((screen.getByRole('button', { name: 'Save changes' }) as HTMLButtonElement).disabled).toBe(true);
   });
 
+  it('fills Project quick-fill with discovered Git repos when saved projects are empty and validates on select', async () => {
+    daemon.data.projects = [];
+    daemon.on('POST /api/fs/discover-projects', () => json({
+      host_label: 'workstation',
+      roots_scanned: ['~'],
+      truncated: false,
+      candidates: [
+        {
+          name: 'opensui',
+          path: '/home/dev/code/service-api',
+          display_path: '~/code/service-api',
+          git_branch: 'main',
+          last_activity_at: '2026-12-26T00:00:00.000Z',
+          existing_project_id: null,
+        },
+      ],
+    }));
+
+    await openStudio(null);
+    expect(await screen.findByText(/1 Git repo detected on workstation\./)).toBeTruthy();
+
+    const quickFill = screen.getByLabelText('Project quick-fill') as HTMLSelectElement;
+    expect(within(quickFill).getByRole('option', { name: /opensui · ~\/code\/service-api \(main\)/ })).toBeTruthy();
+    fireEvent.change(quickFill, { target: { value: 'discovered:/home/dev/code/service-api' } });
+
+    expect((screen.getByLabelText(/Workspace path/) as HTMLInputElement).value).toBe('/home/dev/code/service-api');
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/fs/validate-dir')).toHaveLength(1));
+    expect(daemon.callsTo('POST', '/api/fs/validate-dir')[0].body).toEqual({ path: '/home/dev/code/service-api' });
+    expect(await screen.findByText(/Git repo \(main\)/)).toBeTruthy();
+  });
+
+  it('groups providers, defaults to a locally installed provider, and auto-probes ACP models', async () => {
+    daemon.data.providers = [
+      {
+        provider_id: 'acp:antigravity-acp',
+        display_name: 'Google Antigravity',
+        binary_available: true,
+        installed: false,
+        models: ['default'],
+        supports_mcp: true,
+        supports_resume: true,
+        supports_native_compact: false,
+      },
+      {
+        provider_id: 'claude-code',
+        display_name: 'Claude Code',
+        binary_available: true,
+        installed: true,
+        models: ['claude-opus-5-5'],
+        supports_mcp: true,
+        supports_resume: true,
+        supports_native_compact: true,
+      },
+      {
+        provider_id: 'codex',
+        display_name: 'Codex',
+        binary_available: false,
+        installed: false,
+        models: ['gpt-6.2-sol'],
+        supports_mcp: true,
+        supports_resume: true,
+        supports_native_compact: true,
+      },
+    ];
+    let installFlagSeen: boolean | undefined;
+    daemon.on('POST /api/providers/acp%3Aantigravity-acp/probe-models', () => {
+      const last = daemon.calls.at(-1);
+      const body = (last?.body ?? {}) as { install_if_missing?: boolean };
+      installFlagSeen = body.install_if_missing;
+      if (!body.install_if_missing) {
+        return json({
+          provider_id: 'acp:antigravity-acp',
+          models: ['default'],
+          model_details: [],
+          source: 'static',
+          cached_at: null,
+          binary_available: true,
+          installed: false,
+          warning: 'ACP agent is not installed yet.',
+        });
+      }
+      return json({
+        provider_id: 'acp:antigravity-acp',
+        models: ['gemini-3-pro', 'gemini-3-flash'],
+        model_details: [
+          { id: 'gemini-3-pro', name: 'Gemini 3 Pro' },
+          { id: 'gemini-3-flash', name: 'Gemini 3 Flash' },
+        ],
+        source: 'acp_live',
+        cached_at: '2026-12-26T00:00:00.000Z',
+        binary_available: true,
+        installed: true,
+        warning: null,
+      });
+    });
+
+    await openStudio(null);
+    const providerSelect = screen.getByLabelText('Provider') as HTMLSelectElement;
+    expect(providerSelect.value).toBe('claude-code');
+    expect(providerSelect.querySelector('optgroup[label="Ready on this machine"]')).toBeTruthy();
+    expect(providerSelect.querySelector('optgroup[label="ACP Registry (install on use)"]')).toBeTruthy();
+    expect(providerSelect.querySelector('optgroup[label="CLI not installed"]')).toBeTruthy();
+
+    fireEvent.change(providerSelect, { target: { value: 'acp:antigravity-acp' } });
+    await waitFor(() => expect(installFlagSeen).toBe(false));
+    const installBtn = await screen.findByRole('button', { name: 'Install & probe models' });
+    fireEvent.click(installBtn);
+
+    await waitFor(() => expect(installFlagSeen).toBe(true));
+    const modelSelect = screen.getByLabelText('Model') as HTMLSelectElement;
+    await waitFor(() => expect(modelSelect.value).toBe('gemini-3-pro'));
+    expect(within(modelSelect).getByRole('option', { name: 'Gemini 3 Pro (gemini-3-pro)' })).toBeTruthy();
+    expect(within(modelSelect).getByRole('option', { name: 'Gemini 3 Flash (gemini-3-flash)' })).toBeTruthy();
+  });
+
 });

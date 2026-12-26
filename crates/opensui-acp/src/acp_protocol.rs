@@ -21,17 +21,25 @@ use opensui_sandbox::{
 };
 use opensui_vault::{CommandRiskClassifier, RedactionRegistry};
 use opensui_worktree::SharedToolchainCachePool;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
-use crate::adapter::{ProviderError, ProviderTurnRequest, ProviderTurnResponse, TokenUsage};
+use crate::adapter::{
+    ProviderError, ProviderModelInfo, ProviderTurnRequest, ProviderTurnResponse, TokenUsage,
+};
 
 use crate::providers::{provider_home_env, EphemeralSandboxHome};
 
 const DEFAULT_PROTOCOL_TIMEOUT_SECS: u64 = 600;
+const MODEL_PROBE_TIMEOUT_SECS: u64 = 15;
+const MAX_MODEL_ID_CHARS: usize = 128;
+const MAX_MODEL_NAME_CHARS: usize = 160;
+const MAX_MODEL_DESC_CHARS: usize = 400;
+const MAX_DISCOVERED_MODELS: usize = 256;
 const MAX_STDERR_CHARS: usize = 64 * 1024;
 const MAX_FILE_WRITE_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(unix)]
@@ -66,6 +74,197 @@ impl AcpCommandSpec {
             env: BTreeMap::new(),
             install_dir: None,
         }
+    }
+}
+
+/// Parsed model catalog advertised by an ACP agent during `session/new`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpModelCatalog {
+    pub models: Vec<ProviderModelInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_config_option_id: Option<String>,
+}
+
+pub(crate) fn sanitize_model_id(raw: &str, redaction: &RedactionRegistry) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_MODEL_ID_CHARS
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    if redaction.redact_text(trimmed) != trimmed {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn sanitize_model_text(
+    raw: Option<&str>,
+    max_chars: usize,
+    redaction: &RedactionRegistry,
+) -> Option<String> {
+    let text = raw?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let cleaned: String = text.chars().filter(|ch| !ch.is_control()).collect();
+    let redacted = redaction.redact_text(cleaned.trim());
+    let truncated: String = redacted.chars().take(max_chars).collect();
+    let final_text = truncated.trim();
+    (!final_text.is_empty()).then(|| final_text.to_string())
+}
+
+fn push_model_entry(
+    out: &mut Vec<ProviderModelInfo>,
+    seen: &mut std::collections::HashSet<String>,
+    raw_id: Option<&str>,
+    raw_name: Option<&str>,
+    raw_desc: Option<&str>,
+    redaction: &RedactionRegistry,
+) {
+    if out.len() >= MAX_DISCOVERED_MODELS {
+        return;
+    }
+    let Some(id) = raw_id.and_then(|value| sanitize_model_id(value, redaction)) else {
+        return;
+    };
+    if !seen.insert(id.clone()) {
+        return;
+    }
+    let name = sanitize_model_text(raw_name, MAX_MODEL_NAME_CHARS, redaction);
+    let description = sanitize_model_text(raw_desc, MAX_MODEL_DESC_CHARS, redaction);
+    out.push(ProviderModelInfo {
+        id,
+        name,
+        description,
+    });
+}
+
+/// Parse both standard ACP model advertisement shapes from a `session/new` (or `session/load`)
+/// JSON-RPC result:
+/// 1. `models.availableModels` / `models.available_models` and `models.currentModelId`
+/// 2. `configOptions` / `config_options` entries where `category == "model"` or `id == "model"`
+///    (supporting both flat and grouped `options` arrays).
+pub fn parse_acp_model_catalog(result: &Value, redaction: &RedactionRegistry) -> AcpModelCatalog {
+    let mut models = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut current_model_id = None;
+    let mut model_config_option_id = None;
+
+    if let Some(models_obj) = result.get("models").and_then(Value::as_object) {
+        if let Some(current) = models_obj
+            .get("currentModelId")
+            .or_else(|| models_obj.get("current_model_id"))
+            .and_then(Value::as_str)
+            .and_then(|value| sanitize_model_id(value, redaction))
+        {
+            current_model_id = Some(current);
+        }
+        if let Some(items) = models_obj
+            .get("availableModels")
+            .or_else(|| models_obj.get("available_models"))
+            .and_then(Value::as_array)
+        {
+            for item in items {
+                let raw_id = item
+                    .get("modelId")
+                    .or_else(|| item.get("model_id"))
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str);
+                let raw_name = item
+                    .get("name")
+                    .or_else(|| item.get("label"))
+                    .and_then(Value::as_str);
+                let raw_desc = item.get("description").and_then(Value::as_str);
+                push_model_entry(
+                    &mut models,
+                    &mut seen,
+                    raw_id,
+                    raw_name,
+                    raw_desc,
+                    redaction,
+                );
+            }
+        }
+    }
+
+    if let Some(config_options) = result
+        .get("configOptions")
+        .or_else(|| result.get("config_options"))
+        .and_then(Value::as_array)
+    {
+        for opt in config_options {
+            let category = opt
+                .get("category")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let id = opt.get("id").and_then(Value::as_str).unwrap_or_default();
+            if category != "model" && id != "model" {
+                continue;
+            }
+            if model_config_option_id.is_none() && !id.trim().is_empty() {
+                model_config_option_id = sanitize_model_id(id, redaction);
+            }
+            if current_model_id.is_none() {
+                current_model_id = opt
+                    .get("currentValue")
+                    .or_else(|| opt.get("current_value"))
+                    .and_then(Value::as_str)
+                    .and_then(|value| sanitize_model_id(value, redaction));
+            }
+            if let Some(items) = opt.get("options").and_then(Value::as_array) {
+                for item in items {
+                    if let Some(grouped) = item.get("options").and_then(Value::as_array) {
+                        for sub in grouped {
+                            let raw_id = sub
+                                .get("value")
+                                .or_else(|| sub.get("id"))
+                                .and_then(Value::as_str);
+                            let raw_name = sub
+                                .get("name")
+                                .or_else(|| sub.get("label"))
+                                .and_then(Value::as_str);
+                            let raw_desc = sub.get("description").and_then(Value::as_str);
+                            push_model_entry(
+                                &mut models,
+                                &mut seen,
+                                raw_id,
+                                raw_name,
+                                raw_desc,
+                                redaction,
+                            );
+                        }
+                    } else {
+                        let raw_id = item
+                            .get("value")
+                            .or_else(|| item.get("id"))
+                            .and_then(Value::as_str);
+                        let raw_name = item
+                            .get("name")
+                            .or_else(|| item.get("label"))
+                            .and_then(Value::as_str);
+                        let raw_desc = item.get("description").and_then(Value::as_str);
+                        push_model_entry(
+                            &mut models,
+                            &mut seen,
+                            raw_id,
+                            raw_name,
+                            raw_desc,
+                            redaction,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    AcpModelCatalog {
+        models,
+        current_model_id,
+        model_config_option_id,
     }
 }
 
@@ -104,6 +303,146 @@ impl AcpProtocolClient {
     pub fn with_setup_timeout(mut self, setup_timeout: Duration) -> Self {
         self.setup_timeout = setup_timeout;
         self
+    }
+
+    /// Spawn an ACP agent briefly with a bounded 15s timeout, perform `initialize` and
+    /// `session/new`, parse advertised models from either `models.availableModels` or
+    /// `configOptions`, and always terminate the child cleanly before returning.
+    pub async fn probe_models(
+        &self,
+        command: &AcpCommandSpec,
+        cwd: &Path,
+        redaction: &RedactionRegistry,
+    ) -> Result<AcpModelCatalog, ProviderError> {
+        let workspace =
+            canonical_workspace(cwd).map_err(|message| provider_error("acp", message))?;
+        let scoped_redaction = redaction.fork_ephemeral();
+        let command = command.clone();
+        for (key, value) in &command.env {
+            let upper = key.to_ascii_uppercase();
+            if (upper.contains("TOKEN")
+                || upper.contains("SECRET")
+                || upper.contains("KEY")
+                || upper.contains("PASSWORD")
+                || upper.contains("AUTH")
+                || upper.contains("CREDENTIAL"))
+                && value.len() >= 8
+            {
+                scoped_redaction.register_secret(value);
+            }
+        }
+        let context = SandboxExecutionContext {
+            workspace_root: workspace.clone(),
+            workspace_read_only: true,
+            execution_cwd: None,
+            sandbox_tier: SandboxTier::Tier0LocalTrusted,
+            container_image: None,
+            managed_credential_root: None,
+        };
+        let spawned = spawn_sandboxed_command(&command, &context, &scoped_redaction)
+            .await
+            .map_err(|message| provider_error("acp", scoped_redaction.redact_text(&message)))?;
+        let child = spawned.child;
+        #[cfg(windows)]
+        let windows_job = spawned.windows_job;
+        let handler = Arc::new(ClientRequestHandler::new(
+            workspace.clone(),
+            AccessPolicy::WorkspaceOnly,
+            SandboxTier::Tier0LocalTrusted,
+            None,
+            scoped_redaction.clone(),
+        ));
+        let mut connection = AcpConnection::spawn(
+            child,
+            #[cfg(windows)]
+            windows_job,
+            Arc::clone(&handler),
+            spawned.env_file,
+            spawned.container_cleanup,
+        );
+        let probe_timeout = self
+            .setup_timeout
+            .min(Duration::from_secs(MODEL_PROBE_TIMEOUT_SECS));
+        let probe_result = tokio::time::timeout(probe_timeout, async {
+            let mut events = TurnEventProcessor::new(None, scoped_redaction.clone());
+            let initialize = rpc_with_events(
+                &connection,
+                "initialize",
+                json!({
+                    "protocolVersion": 1,
+                    "clientCapabilities": {
+                        "auth": {"terminal": false},
+                        "fs": {
+                            "readTextFile": false,
+                            "writeTextFile": false
+                        },
+                        "terminal": false
+                    },
+                    "clientInfo": {
+                        "name": "opensui",
+                        "title": "OpenSUI",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }),
+                &mut events,
+                probe_timeout,
+                None,
+            )
+            .await
+            .map_err(|err| {
+                provider_error(
+                    "acp",
+                    scoped_redaction.redact_text(&format!("ACP initialize failed: {err}")),
+                )
+            })?;
+
+            let negotiated = initialize
+                .get("protocolVersion")
+                .and_then(Value::as_u64)
+                .unwrap_or_default();
+            if negotiated != 1 {
+                return Err(provider_error(
+                    "acp",
+                    format!(
+                        "unsupported ACP protocol version {negotiated}; OpenSUI supports version 1"
+                    ),
+                ));
+            }
+
+            let created = rpc_with_events(
+                &connection,
+                "session/new",
+                json!({
+                    "cwd": workspace.to_string_lossy(),
+                    "mcpServers": []
+                }),
+                &mut events,
+                probe_timeout,
+                None,
+            )
+            .await
+            .map_err(|err| {
+                provider_error(
+                    "acp",
+                    scoped_redaction.redact_text(&format!("ACP session/new failed: {err}")),
+                )
+            })?;
+
+            Ok(parse_acp_model_catalog(&created, &scoped_redaction))
+        })
+        .await;
+        connection.shutdown().await;
+
+        match probe_result {
+            Ok(inner) => inner,
+            Err(_) => Err(provider_error(
+                "acp",
+                format!(
+                    "ACP model discovery timed out after {} seconds",
+                    probe_timeout.as_secs()
+                ),
+            )),
+        }
     }
 
     pub async fn execute_turn(
@@ -300,7 +639,7 @@ impl AcpProtocolClient {
             });
         }
         let use_native_load = req.resume_session_id.is_some() && load_session;
-        let (session_id, resumed_existing_session) = if use_native_load {
+        let (session_id, resumed_existing_session, discovered_catalog) = if use_native_load {
             let resume_id = req.resume_session_id.clone().expect("checked above");
             let resume_id = validate_acp_session_id(&resume_id, redaction)
                 .map_err(|message| provider_error(provider, message))?;
@@ -322,7 +661,7 @@ impl AcpProtocolClient {
             )
             .await
             {
-                Ok(_) => (resume_id, true),
+                Ok(loaded) => (resume_id, true, parse_acp_model_catalog(&loaded, redaction)),
                 Err(RpcFailure::Remote { code: -32002, .. }) => {
                     return Err(ProviderError::SessionExpired {
                         provider: provider.into(),
@@ -372,8 +711,54 @@ impl AcpProtocolClient {
                 .to_string();
             let session_id = validate_acp_session_id(&session_id, redaction)
                 .map_err(|message| provider_error(provider, message))?;
-            (session_id, false)
+            (
+                session_id,
+                false,
+                parse_acp_model_catalog(&created, redaction),
+            )
         };
+
+        let requested_model = req.model.trim();
+        if !requested_model.is_empty() && requested_model != "default" {
+            let select_timeout = setup_timeout.min(Duration::from_secs(5));
+            let select_result =
+                if let Some(config_id) = discovered_catalog.model_config_option_id.as_deref() {
+                    rpc_with_events(
+                        connection,
+                        "session/set_config_option",
+                        json!({
+                            "sessionId": session_id,
+                            "configId": config_id,
+                            "value": requested_model,
+                        }),
+                        &mut events,
+                        select_timeout,
+                        None,
+                    )
+                    .await
+                } else {
+                    rpc_with_events(
+                        connection,
+                        "session/set_model",
+                        json!({
+                            "sessionId": session_id,
+                            "modelId": requested_model,
+                        }),
+                        &mut events,
+                        select_timeout,
+                        None,
+                    )
+                    .await
+                };
+            if let Err(err) = select_result {
+                tracing::debug!(
+                    provider,
+                    model = %requested_model,
+                    error = %redaction.redact_text(&err.to_string()),
+                    "ACP agent did not accept requested model selection; continuing turn"
+                );
+            }
+        }
 
         events.prompt_active = true;
         let prompt_text = compose_acp_prompt(req, supports_system_prompt, resumed_existing_session);
@@ -424,21 +809,33 @@ impl AcpProtocolClient {
         let assistant_text = events.assistant_text.clone();
         let stderr_tail = connection.stderr_tail();
         let permission_decisions = handler.permission_decisions();
-        let metadata = redaction.redact_json(&json!({
-            "protocol": "zed-acp-jsonrpc-2.0",
-            "protocolVersion": negotiated,
-            "stopReason": stop_reason,
-            "agentInfo": initialize.get("agentInfo").cloned().unwrap_or(Value::Null),
-            "agentCapabilities": capabilities,
-            "nativeLoadSession": load_session,
-            "resumedUsingSessionLoad": resumed_existing_session,
-            "systemPromptDeliveredNatively": supports_system_prompt,
-            "mcpServersInjected": 1,
-            "toolEvents": events.tool_events,
-            "usageUpdate": events.latest_usage,
-            "permissionDecisions": permission_decisions,
-            "stderrTail": stderr_tail,
-        }));
+        let mut metadata_map = serde_json::Map::new();
+        metadata_map.insert("protocol".into(), json!("zed-acp-jsonrpc-2.0"));
+        metadata_map.insert("protocolVersion".into(), json!(negotiated));
+        metadata_map.insert("stopReason".into(), json!(stop_reason));
+        metadata_map.insert(
+            "agentInfo".into(),
+            initialize.get("agentInfo").cloned().unwrap_or(Value::Null),
+        );
+        metadata_map.insert("agentCapabilities".into(), capabilities);
+        metadata_map.insert("nativeLoadSession".into(), json!(load_session));
+        metadata_map.insert(
+            "resumedUsingSessionLoad".into(),
+            json!(resumed_existing_session),
+        );
+        metadata_map.insert(
+            "systemPromptDeliveredNatively".into(),
+            json!(supports_system_prompt),
+        );
+        metadata_map.insert("mcpServersInjected".into(), json!(1));
+        metadata_map.insert("toolEvents".into(), json!(events.tool_events));
+        metadata_map.insert("usageUpdate".into(), events.latest_usage);
+        metadata_map.insert("permissionDecisions".into(), json!(permission_decisions));
+        metadata_map.insert("stderrTail".into(), json!(stderr_tail));
+        if !discovered_catalog.models.is_empty() {
+            metadata_map.insert("discovered_models".into(), json!(discovered_catalog.models));
+        }
+        let metadata = redaction.redact_json(&Value::Object(metadata_map));
 
         Ok(ProviderTurnResponse {
             provider_session_id: session_id,
@@ -1746,6 +2143,9 @@ fn safe_inherited_env() -> BTreeMap<String, String> {
         if let Ok(value) = std::env::var(key) {
             env.insert((*key).to_string(), value);
         }
+    }
+    if let Some(augmented) = crate::providers::augmented_path_env() {
+        env.insert("PATH".into(), augmented.to_string_lossy().into_owned());
     }
     #[cfg(unix)]
     if !env.contains_key("PATH") {

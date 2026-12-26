@@ -442,17 +442,28 @@ async fn install_systemd_service(
         "enable opensui.service",
     )
     .await?;
-    if start {
+    let restarted = if start {
+        let already_active = systemctl(config.system, &["is-active", "--quiet", SYSTEMD_UNIT_FILE])
+            .await
+            .map(|output| output.status.success())
+            .unwrap_or(false);
+        let action = if already_active { "restart" } else { "start" };
         systemctl_checked(
             config.system,
-            &["start", SYSTEMD_UNIT_FILE],
-            "start opensui.service",
+            &[action, SYSTEMD_UNIT_FILE],
+            &format!("{action} opensui.service"),
         )
         .await?;
-    }
+        already_active
+    } else {
+        false
+    };
     Ok(vec![
         format!("Installed systemd service: {}", unit_path.display()),
-        if start {
+        if start && restarted {
+            "OpenSUI service restarted with updated configuration. Check: opensui service status"
+                .to_string()
+        } else if start {
             "OpenSUI service is running. Check: opensui service status".to_string()
         } else {
             "Start it with: opensui service start".to_string()

@@ -1,0 +1,531 @@
+#![cfg(unix)]
+
+#[path = "../src/test_support.rs"]
+mod test_support;
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{Duration as ChronoDuration, Utc};
+use opensui_acp::acp_registry::REGISTRY_INSTALLED_FILE;
+use opensui_acp::{
+    augmented_path_env, augmented_tool_search_dirs, parse_acp_model_catalog, AcpAgentLaunch,
+    AcpAgentOverride, AcpBinaryTarget, AcpCommandSpec, AcpDistribution, AcpDistributionKind,
+    AcpModelCatalog, AcpProtocolClient, AcpRegistryAdapter, AcpRegistryAgent, AcpRegistryDocument,
+    AcpRegistryManager, AcpRegistryOverrides, InstalledAcpAgent, MockProviderAdapter,
+    ProviderAdapter, ProviderCapabilities, ProviderModelInfo, ProviderRegistry,
+    ProviderTurnRequest, MODELS_CACHE_TTL_SECS, REGISTRY_MODELS_CACHE_FILE,
+};
+use opensui_protocol::{AccessPolicy, RuntimeInstructionsProfile, SandboxTier};
+use opensui_vault::RedactionRegistry;
+use serde_json::json;
+
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct EnvGuard {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl EnvGuard {
+    fn capture(keys: &[&'static str]) -> Self {
+        let saved = keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
+        Self { saved }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (key, value) in self.saved.drain(..) {
+            if let Some(v) = value {
+                std::env::set_var(key, v);
+            } else {
+                std::env::remove_var(key);
+            }
+        }
+    }
+}
+
+fn write_exec(path: &std::path::Path, body: &str) {
+    test_support::write_executable_file(path, body, 0o755).unwrap();
+}
+
+#[tokio::test]
+async fn augmented_path_discovers_user_tools_preserves_precedence_and_honors_strict_mode() {
+    let _lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::capture(&["PATH", "HOME", "OPENSUI_STRICT_PATH"]);
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let custom_bin = tmp.path().join("custom-bin");
+    let local_bin = home.join(".local/bin");
+    let opencode_bin = home.join(".opencode/bin");
+    let nvm_v20 = home.join(".nvm/versions/node/v20.19.0/bin");
+    let nvm_v24 = home.join(".nvm/versions/node/v24.1.0/bin");
+    for dir in [&custom_bin, &local_bin, &opencode_bin, &nvm_v20, &nvm_v24] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    write_exec(&custom_bin.join("shared-cli"), "#!/bin/sh\nexit 0\n");
+    write_exec(&local_bin.join("shared-cli"), "#!/bin/sh\nexit 0\n");
+    write_exec(&local_bin.join("claude"), "#!/bin/sh\nexit 0\n");
+    write_exec(&opencode_bin.join("opencode"), "#!/bin/sh\nexit 0\n");
+    write_exec(&nvm_v20.join("node"), "#!/bin/sh\nexit 0\n");
+    write_exec(&nvm_v24.join("node"), "#!/bin/sh\nexit 0\n");
+
+    std::env::set_var("HOME", &home);
+    std::env::set_var("PATH", &custom_bin);
+    std::env::remove_var("OPENSUI_STRICT_PATH");
+
+    let dirs = augmented_tool_search_dirs();
+    assert_eq!(dirs[0], custom_bin, "existing PATH entry must come first");
+    let idx_v24 = dirs.iter().position(|d| d == &nvm_v24).expect("nvm v24");
+    let idx_v20 = dirs.iter().position(|d| d == &nvm_v20).expect("nvm v20");
+    assert!(idx_v24 < idx_v20, "newest nvm Node must precede older Node");
+    assert!(dirs.contains(&local_bin));
+    assert!(dirs.contains(&opencode_bin));
+
+    let joined = augmented_path_env().expect("augmented PATH");
+    let joined_dirs: Vec<PathBuf> = std::env::split_paths(&joined).collect();
+    assert_eq!(joined_dirs, dirs);
+
+    // Check adapter capability discovery picks up claude/opencode in user dirs.
+    let claude = opensui_acp::ClaudeCliAdapter;
+    let opencode = opensui_acp::OpenCodeAcpAdapter;
+    assert!(claude.capabilities().binary_available);
+    assert!(opencode.capabilities().binary_available);
+
+    // OPENSUI_STRICT_PATH=1 suppresses appended user tool directories.
+    std::env::set_var("OPENSUI_STRICT_PATH", "1");
+    assert_eq!(augmented_tool_search_dirs(), vec![custom_bin.clone()]);
+    assert!(!claude.capabilities().binary_available);
+    assert!(!opencode.capabilities().binary_available);
+}
+
+#[test]
+fn provider_capabilities_deserialize_installed_defaulting_to_binary_available() {
+    let raw_true = json!({
+        "provider_id": "claude-code",
+        "display_name": "Claude Code",
+        "models": ["claude-opus-5-5"],
+        "supports_resume": true,
+        "supports_native_compact": true,
+        "supports_mcp": true,
+        "binary_available": true
+    });
+    let caps: ProviderCapabilities = serde_json::from_value(raw_true).unwrap();
+    assert!(caps.installed);
+    assert!(caps.model_details.is_empty());
+    assert_eq!(caps.models_source, None);
+
+    let raw_false = json!({
+        "provider_id": "codex",
+        "display_name": "Codex",
+        "models": ["gpt-6.2-sol"],
+        "supports_resume": true,
+        "supports_native_compact": true,
+        "supports_mcp": true,
+        "binary_available": false
+    });
+    let caps_false: ProviderCapabilities = serde_json::from_value(raw_false).unwrap();
+    assert!(!caps_false.installed);
+}
+
+#[test]
+fn parse_acp_model_catalog_handles_available_models_config_options_and_rejects_bad_ids() {
+    let redaction = RedactionRegistry::new();
+    redaction.register_secret("super-secret-model-token");
+
+    let available = json!({
+        "models": {
+            "currentModelId": "gemini-3-pro",
+            "availableModels": [
+                { "modelId": " gemini-3-pro ", "name": "Gemini 3 Pro", "description": "Flagship" },
+                { "modelId": "gemini-3-pro", "name": "Duplicate" },
+                { "model_id": "bad\nmodel", "name": "Control char" },
+                { "id": "   ", "name": "Blank" },
+                { "id": "x".repeat(129), "name": "Too long" },
+                { "id": "super-secret-model-token", "name": "Leaked" },
+                { "id": "gemini-3-flash", "label": "Gemini 3 Flash", "description": "Fast super-secret-model-token" }
+            ]
+        }
+    });
+    let parsed = parse_acp_model_catalog(&available, &redaction);
+    assert_eq!(parsed.current_model_id.as_deref(), Some("gemini-3-pro"));
+    assert_eq!(parsed.models.len(), 2);
+    assert_eq!(parsed.models[0].id, "gemini-3-pro");
+    assert_eq!(parsed.models[0].name.as_deref(), Some("Gemini 3 Pro"));
+    assert_eq!(parsed.models[1].id, "gemini-3-flash");
+    assert!(
+        !parsed.models[1]
+            .description
+            .as_deref()
+            .unwrap_or_default()
+            .contains("super-secret-model-token"),
+        "secret in description must be redacted"
+    );
+
+    let config_opts = json!({
+        "configOptions": [
+            {
+                "id": "mode",
+                "category": "mode",
+                "options": [{ "value": "plan", "name": "Plan" }]
+            },
+            {
+                "id": "llm_model",
+                "category": "model",
+                "currentValue": "claude-sonnet-5",
+                "options": [
+                    { "value": "claude-sonnet-5", "name": "Claude Sonnet 5" },
+                    {
+                        "group": "OpenAI",
+                        "options": [
+                            { "value": "gpt-6.2-sol", "name": "GPT 6.2 Sol", "description": "Reasoning" },
+                            { "value": "claude-sonnet-5", "name": "Dup across group" }
+                        ]
+                    }
+                ]
+            }
+        ]
+    });
+    let parsed_cfg = parse_acp_model_catalog(&config_opts, &redaction);
+    assert_eq!(
+        parsed_cfg.model_config_option_id.as_deref(),
+        Some("llm_model")
+    );
+    assert_eq!(
+        parsed_cfg.current_model_id.as_deref(),
+        Some("claude-sonnet-5")
+    );
+    assert_eq!(parsed_cfg.models.len(), 2);
+    assert_eq!(parsed_cfg.models[0].id, "claude-sonnet-5");
+    assert_eq!(parsed_cfg.models[1].id, "gpt-6.2-sol");
+}
+
+#[tokio::test]
+async fn acp_probe_models_discovers_both_shapes_redacts_errors_and_turn_sets_model() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let log_path = tmp.path().join("rpc.jsonl");
+
+    let script_path = tmp.path().join("mock-acp.py");
+    let script = r#"#!/usr/bin/env python3
+import json, os, sys
+mode = os.environ.get("MOCK_MODE", "available")
+log_path = os.environ.get("RPC_LOG", "")
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+def record(obj):
+    if log_path:
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(obj) + "\n")
+for line in sys.stdin:
+    try:
+        msg = json.loads(line)
+    except Exception:
+        continue
+    method = msg.get("method")
+    mid = msg.get("id")
+    params = msg.get("params") or {}
+    record({"method": method, "params": params})
+    if method == "initialize":
+        send({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"mock-acp"}}})
+    elif method == "session/new":
+        if mode == "error":
+            send({"jsonrpc":"2.0","id":mid,"error":{"code":-32000,"message":"auth failed with token sk-secret-1234567890abcdef"}})
+        elif mode == "config":
+            send({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"s-cfg","configOptions":[{"id":"model","category":"model","currentValue":"m-one","options":[{"value":"m-one","name":"Model One"},{"group":"Pro","options":[{"value":"m-two","name":"Model Two"}]}]}]}})
+        else:
+            send({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"s-av","models":{"currentModelId":"alpha-1","availableModels":[{"modelId":"alpha-1","name":"Alpha One"},{"modelId":"beta-2","name":"Beta Two"},{"modelId":"bad\tctrl","name":"Bad"}]}}})
+    elif method == "session/set_model":
+        if mode == "no_set_model":
+            send({"jsonrpc":"2.0","id":mid,"error":{"code":-32601,"message":"method not found"}})
+        else:
+            send({"jsonrpc":"2.0","id":mid,"result":{}})
+    elif method == "session/set_config_option":
+        send({"jsonrpc":"2.0","id":mid,"result":{}})
+    elif method == "session/prompt":
+        send({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn","usage":{"inputTokens":3,"outputTokens":4}}})
+"#;
+    write_exec(&script_path, script);
+
+    let redaction = RedactionRegistry::new();
+    redaction.register_secret("sk-secret-1234567890abcdef");
+    let client = AcpProtocolClient::with_timeout(Duration::from_secs(10));
+
+    // 1) availableModels shape
+    let spec_available = AcpCommandSpec {
+        program: script_path.to_string_lossy().into_owned(),
+        args: vec![],
+        env: [("MOCK_MODE".into(), "available".into())]
+            .into_iter()
+            .collect(),
+        install_dir: None,
+    };
+    let catalog = client
+        .probe_models(&spec_available, &ws, &redaction)
+        .await
+        .unwrap();
+    assert_eq!(catalog.current_model_id.as_deref(), Some("alpha-1"));
+    assert_eq!(
+        catalog
+            .models
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["alpha-1", "beta-2"]
+    );
+
+    // 2) configOptions shape (flat + grouped)
+    let spec_config = AcpCommandSpec {
+        program: script_path.to_string_lossy().into_owned(),
+        args: vec![],
+        env: [("MOCK_MODE".into(), "config".into())]
+            .into_iter()
+            .collect(),
+        install_dir: None,
+    };
+    let cfg_catalog = client
+        .probe_models(&spec_config, &ws, &redaction)
+        .await
+        .unwrap();
+    assert_eq!(cfg_catalog.model_config_option_id.as_deref(), Some("model"));
+    assert_eq!(
+        cfg_catalog
+            .models
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["m-one", "m-two"]
+    );
+
+    // 3) error message redaction
+    let spec_err = AcpCommandSpec {
+        program: script_path.to_string_lossy().into_owned(),
+        args: vec![],
+        env: [("MOCK_MODE".into(), "error".into())].into_iter().collect(),
+        install_dir: None,
+    };
+    let err = client
+        .probe_models(&spec_err, &ws, &redaction)
+        .await
+        .unwrap_err();
+    assert!(
+        !err.to_string().contains("sk-secret-1234567890abcdef"),
+        "probe error leaked secret: {err}"
+    );
+
+    // 4) execute_turn sends session/set_model and surfaces discovered_models
+    let spec_turn = AcpCommandSpec {
+        program: script_path.to_string_lossy().into_owned(),
+        args: vec![],
+        env: [
+            ("MOCK_MODE".into(), "no_set_model".into()),
+            ("RPC_LOG".into(), log_path.to_string_lossy().into_owned()),
+        ]
+        .into_iter()
+        .collect(),
+        install_dir: None,
+    };
+    let req = ProviderTurnRequest {
+        thread_id: "thr".into(),
+        agent_id: "agt".into(),
+        provider: "acp:mock".into(),
+        model: "beta-2".into(),
+        reasoning_effort: "high".into(),
+        endpoint_url: None,
+        working_dir: ws.clone(),
+        system_instructions: String::new(),
+        profile: RuntimeInstructionsProfile::Worker,
+        resume_session_id: None,
+        portable_handoff: None,
+        turn_context_deltas: Vec::new(),
+        prompt: "hi".into(),
+        mcp_endpoint_url: None,
+        mcp_session_token: None,
+        permission_ceiling: AccessPolicy::WorkspaceOnly,
+        sandbox_tier: SandboxTier::Tier0LocalTrusted,
+        redaction: redaction.clone(),
+        secret_env: BTreeMap::new(),
+        allow_host_auth_files: true,
+        managed_credential_root: None,
+        on_delta: None,
+    };
+    let resp = client.execute_turn(&spec_turn, req).await.unwrap();
+    assert!(resp.metadata.get("discovered_models").is_some());
+    let log_lines = std::fs::read_to_string(&log_path).unwrap();
+    assert!(log_lines.contains("\"method\": \"session/set_model\""));
+    assert!(log_lines.contains("\"modelId\": \"beta-2\""));
+}
+
+#[tokio::test]
+async fn model_cache_roundtrip_ttl_and_provider_registry_ordering() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let manager = AcpRegistryManager::new(&data_dir);
+    std::fs::create_dir_all(manager.registry_dir()).unwrap();
+
+    // Seed registry document with two agents (one installed override, one uninstalled npx).
+    let agent_installed = AcpRegistryAgent {
+        id: "alpha-installed".into(),
+        name: "Alpha Installed".into(),
+        version: "1.0.0".into(),
+        description: "Installed agent".into(),
+        repository: None,
+        website: None,
+        authors: vec![],
+        license: None,
+        license_url: None,
+        icon: None,
+        distribution: AcpDistribution {
+            binary: Some(
+                [(
+                    opensui_acp::acp_registry::host_target_key().to_string(),
+                    AcpBinaryTarget {
+                        archive: "https://example.com/a.tar.gz".into(),
+                        sha256: None,
+                        cmd: "alpha".into(),
+                        args: vec![],
+                        env: BTreeMap::new(),
+                    },
+                )]
+                .into_iter()
+                .collect(),
+            ),
+            npx: None,
+            uvx: None,
+        },
+        preview: None,
+    };
+    let agent_uninstalled = AcpRegistryAgent {
+        id: "aaa-uninstalled".into(),
+        name: "AAA Uninstalled".into(),
+        version: "1.0.0".into(),
+        description: "Not installed".into(),
+        repository: None,
+        website: None,
+        authors: vec![],
+        license: None,
+        license_url: None,
+        icon: None,
+        distribution: AcpDistribution {
+            binary: None,
+            npx: Some(opensui_acp::AcpNpxDistribution {
+                package: "aaa-acp".into(),
+                args: vec![],
+                env: BTreeMap::new(),
+            }),
+            uvx: None,
+        },
+        preview: None,
+    };
+    let doc = AcpRegistryDocument {
+        version: "1".into(),
+        agents: vec![agent_uninstalled.clone(), agent_installed.clone()],
+        extensions: vec![],
+    };
+    std::fs::write(
+        manager.registry_dir().join("registry.json"),
+        serde_json::to_vec(&doc).unwrap(),
+    )
+    .unwrap();
+    let installed_record: std::collections::HashMap<String, InstalledAcpAgent> = [(
+        "alpha-installed".into(),
+        InstalledAcpAgent {
+            agent_id: "alpha-installed".into(),
+            active: AcpAgentLaunch {
+                version: "1.0.0".into(),
+                distribution_kind: AcpDistributionKind::Override,
+                program: "/bin/true".into(),
+                args: vec![],
+                env: BTreeMap::new(),
+                install_dir: None,
+                checksum_verified: false,
+                observed_sha256: None,
+            },
+            previous: None,
+            updated_at: Utc::now(),
+        },
+    )]
+    .into_iter()
+    .collect();
+    std::fs::write(
+        manager.registry_dir().join(REGISTRY_INSTALLED_FILE),
+        serde_json::to_vec(&installed_record).unwrap(),
+    )
+    .unwrap();
+    let overrides = AcpRegistryOverrides {
+        agents: [(
+            "alpha-installed".into(),
+            AcpAgentOverride {
+                command: Some("/bin/true".into()),
+                ..Default::default()
+            },
+        )]
+        .into_iter()
+        .collect(),
+    };
+    std::fs::write(
+        manager.registry_dir().join("overrides.json"),
+        serde_json::to_vec(&overrides).unwrap(),
+    )
+    .unwrap();
+
+    // Persist discovered models and confirm fresh reload from a brand new manager instance.
+    let catalog = AcpModelCatalog {
+        models: vec![ProviderModelInfo {
+            id: "antigravity-pro".into(),
+            name: Some("Antigravity Pro".into()),
+            description: None,
+        }],
+        current_model_id: Some("antigravity-pro".into()),
+        model_config_option_id: None,
+    };
+    let stored = manager
+        .store_cached_models("alpha-installed", &catalog)
+        .unwrap();
+    assert!(stored.is_fresh(Utc::now()));
+    assert!(!stored.is_fresh(Utc::now() + ChronoDuration::seconds(MODELS_CACHE_TTL_SECS + 5)));
+    assert!(manager
+        .registry_dir()
+        .join(REGISTRY_MODELS_CACHE_FILE)
+        .is_file());
+
+    let reloaded = AcpRegistryManager::new(&data_dir);
+    let adapter = AcpRegistryAdapter::new(reloaded.clone(), agent_installed);
+    let caps = adapter.capabilities();
+    assert!(caps.installed);
+    assert!(caps.binary_available);
+    assert_eq!(caps.models, vec!["antigravity-pro"]);
+    assert_eq!(caps.models_source.as_deref(), Some("acp_cached"));
+    assert_eq!(
+        caps.model_details[0].name.as_deref(),
+        Some("Antigravity Pro")
+    );
+
+    let uninstalled_adapter = AcpRegistryAdapter::new(reloaded.clone(), agent_uninstalled);
+    let uninstalled_caps = uninstalled_adapter.capabilities();
+    assert!(!uninstalled_caps.installed);
+    assert!(uninstalled_caps.binary_available);
+    assert_eq!(uninstalled_caps.models, vec!["default"]);
+
+    // Verify deterministic ordering: ready native CLI -> installed ACP -> uninstalled ACP -> unavailable.
+    let registry = ProviderRegistry::new();
+    registry.register(Arc::new(MockProviderAdapter::echo("zzz-native")));
+    registry.register_acp_registry_agents(&reloaded);
+    let ordered: Vec<String> = registry
+        .list_capabilities()
+        .into_iter()
+        .map(|c| c.provider_id)
+        .collect();
+    assert_eq!(
+        ordered,
+        vec![
+            "zzz-native".to_string(),
+            "acp:alpha-installed".to_string(),
+            "acp:aaa-uninstalled".to_string(),
+        ]
+    );
+}

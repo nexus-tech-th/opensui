@@ -1,14 +1,18 @@
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::{Arc, OnceLock, RwLock};
 
 use async_trait::async_trait;
+use chrono::Utc;
 use opensui_protocol::ModelTarget;
+use opensui_vault::RedactionRegistry;
 
-use crate::acp_protocol::AcpProtocolClient;
+use crate::acp_protocol::{AcpModelCatalog, AcpProtocolClient};
 use crate::acp_registry::{host_target_key, AcpRegistryAgent, AcpRegistryManager};
 
 use crate::adapter::{
-    ProviderAdapter, ProviderCapabilities, ProviderError, ProviderTurnRequest, ProviderTurnResponse,
+    ProviderAdapter, ProviderCapabilities, ProviderError, ProviderModelInfo,
+    ProviderModelProbeResult, ProviderTurnRequest, ProviderTurnResponse,
 };
 use crate::providers::{
     ClaudeCliAdapter, CodexCliAdapter, DevinCliAdapter, GeminiCliAdapter, LocalOpenAiAdapter,
@@ -124,15 +128,187 @@ impl ProviderAdapter for AcpRegistryAdapter {
     }
 
     fn capabilities(&self) -> ProviderCapabilities {
+        let installed = self.manager.installed_launch(&self.agent_id).is_ok();
+        let binary_available = self.distribution_available || installed;
+        let cached = self.manager.cached_models(&self.agent_id);
+        let (models, model_details, models_source) = match cached {
+            Some(entry) if !entry.models.is_empty() => (
+                entry.models.iter().map(|m| m.id.clone()).collect(),
+                entry.models,
+                Some("acp_cached".to_string()),
+            ),
+            _ => (
+                vec!["default".to_string()],
+                Vec::new(),
+                Some("static".to_string()),
+            ),
+        };
         ProviderCapabilities {
             provider_id: self.provider_id.to_string(),
             display_name: self.display_name.clone(),
-            models: vec!["default".to_string()],
+            models,
             supports_resume: true,
             supports_native_compact: false,
             supports_mcp: true,
-            binary_available: self.distribution_available
-                || self.manager.installed_launch(&self.agent_id).is_ok(),
+            binary_available,
+            installed,
+            model_details,
+            models_source,
+        }
+    }
+
+    async fn probe_models(
+        &self,
+        cwd: &Path,
+        refresh: bool,
+        install_if_missing: bool,
+        redaction: &RedactionRegistry,
+    ) -> Result<ProviderModelProbeResult, ProviderError> {
+        let now = Utc::now();
+        let cached = self.manager.cached_models(&self.agent_id);
+        let existing_launch = self.manager.installed_launch(&self.agent_id);
+        let installed = existing_launch.is_ok();
+        let binary_available = self.distribution_available || installed;
+
+        if !refresh {
+            if let Some(entry) = cached.as_ref() {
+                if !entry.models.is_empty() && entry.is_fresh(now) {
+                    return Ok(ProviderModelProbeResult {
+                        provider_id: self.provider_id.to_string(),
+                        models: entry.models.iter().map(|m| m.id.clone()).collect(),
+                        model_details: entry.models.clone(),
+                        source: "acp_cached".into(),
+                        cached_at: Some(entry.cached_at),
+                        binary_available,
+                        installed,
+                        warning: None,
+                    });
+                }
+            }
+        }
+
+        let fallback = |installed_flag: bool, warning: String| -> ProviderModelProbeResult {
+            if let Some(entry) = cached.as_ref().filter(|e| !e.models.is_empty()) {
+                ProviderModelProbeResult {
+                    provider_id: self.provider_id.to_string(),
+                    models: entry.models.iter().map(|m| m.id.clone()).collect(),
+                    model_details: entry.models.clone(),
+                    source: "acp_cached".into(),
+                    cached_at: Some(entry.cached_at),
+                    binary_available: self.distribution_available || installed_flag,
+                    installed: installed_flag,
+                    warning: Some(redaction.redact_text(&warning)),
+                }
+            } else {
+                ProviderModelProbeResult {
+                    provider_id: self.provider_id.to_string(),
+                    models: vec!["default".to_string()],
+                    model_details: Vec::new(),
+                    source: "static".into(),
+                    cached_at: None,
+                    binary_available: self.distribution_available || installed_flag,
+                    installed: installed_flag,
+                    warning: Some(redaction.redact_text(&warning)),
+                }
+            }
+        };
+
+        let launch = match existing_launch {
+            Ok(existing) => {
+                if let Err(reason) = crate::acp_registry::verify_launch_integrity(&existing) {
+                    return Ok(fallback(
+                        true,
+                        format!(
+                            "ACP registry binary failed integrity validation and will not execute: {reason}"
+                        ),
+                    ));
+                }
+                existing
+            }
+            Err(crate::acp_registry::AcpRegistryError::NotInstalled(_)) => {
+                if !install_if_missing {
+                    return Ok(fallback(
+                        false,
+                        format!(
+                            "ACP agent '{}' is not installed yet. Install it to discover live models.",
+                            self.display_name
+                        ),
+                    ));
+                }
+                if !self.manager.auto_install_on_use() {
+                    return Ok(fallback(
+                        false,
+                        format!(
+                            "ACP agent '{}' is not installed yet and auto_install_on_use is disabled. Install it from the ACP Registry picker or enable OPENSUI_ACP_AUTO_INSTALL_ON_USE=true.",
+                            self.display_name
+                        ),
+                    ));
+                }
+                let installed_launch =
+                    match self.manager.install_or_update_agent(&self.agent_id).await {
+                        Ok(launch) => launch,
+                        Err(err) => {
+                            return Ok(fallback(
+                                false,
+                                format!("Failed to install '{}': {err}", self.display_name),
+                            ));
+                        }
+                    };
+                if let Err(reason) = crate::acp_registry::verify_launch_integrity(&installed_launch)
+                {
+                    return Ok(fallback(
+                        false,
+                        format!(
+                            "Installed ACP binary failed integrity validation and will not execute: {reason}"
+                        ),
+                    ));
+                }
+                installed_launch
+            }
+            Err(err) => {
+                return Ok(fallback(
+                    false,
+                    format!("Failed to read installed ACP registry agent: {err}"),
+                ));
+            }
+        };
+
+        let spec = launch.command_spec();
+        match AcpProtocolClient::new()
+            .probe_models(&spec, cwd, redaction)
+            .await
+        {
+            Ok(catalog) if !catalog.models.is_empty() => {
+                let cached_at = match self.manager.store_cached_models(&self.agent_id, &catalog) {
+                    Ok(entry) => Some(entry.cached_at),
+                    Err(err) => {
+                        tracing::debug!(
+                            agent_id = %self.agent_id,
+                            error = %err,
+                            "failed to persist ACP model cache"
+                        );
+                        Some(Utc::now())
+                    }
+                };
+                Ok(ProviderModelProbeResult {
+                    provider_id: self.provider_id.to_string(),
+                    models: catalog.models.iter().map(|m| m.id.clone()).collect(),
+                    model_details: catalog.models,
+                    source: "acp_live".into(),
+                    cached_at,
+                    binary_available: true,
+                    installed: true,
+                    warning: None,
+                })
+            }
+            Ok(_) => Ok(fallback(
+                true,
+                format!(
+                    "ACP session for '{}' did not advertise any models.",
+                    self.display_name
+                ),
+            )),
+            Err(err) => Ok(fallback(true, err.to_string())),
         }
     }
 
@@ -194,7 +370,7 @@ impl ProviderAdapter for AcpRegistryAdapter {
             }
         };
         let spec = launch.command_spec();
-        AcpProtocolClient::new()
+        let resp = AcpProtocolClient::new()
             .execute_turn(&spec, req)
             .await
             .map_err(|err| match err {
@@ -203,7 +379,27 @@ impl ProviderAdapter for AcpRegistryAdapter {
                     message,
                 },
                 other => other,
-            })
+            })?;
+        if let Some(discovered) = resp
+            .metadata
+            .get("discovered_models")
+            .and_then(|value| serde_json::from_value::<Vec<ProviderModelInfo>>(value.clone()).ok())
+            .filter(|models| !models.is_empty())
+        {
+            let catalog = AcpModelCatalog {
+                models: discovered,
+                current_model_id: None,
+                model_config_option_id: None,
+            };
+            if let Err(err) = self.manager.store_cached_models(&self.agent_id, &catalog) {
+                tracing::debug!(
+                    agent_id = %self.agent_id,
+                    error = %err,
+                    "failed to refresh ACP model cache from execute_turn"
+                );
+            }
+        }
+        Ok(resp)
     }
 }
 
@@ -329,8 +525,32 @@ impl ProviderRegistry {
         let guard = self.adapters.read().expect("provider registry lock");
         let mut caps: Vec<ProviderCapabilities> =
             guard.values().map(|a| a.capabilities()).collect();
-        caps.sort_by(|a, b| a.provider_id.cmp(&b.provider_id));
+        caps.sort_by(|a, b| {
+            capability_sort_tier(a)
+                .cmp(&capability_sort_tier(b))
+                .then_with(|| {
+                    a.display_name
+                        .to_ascii_lowercase()
+                        .cmp(&b.display_name.to_ascii_lowercase())
+                })
+                .then_with(|| a.provider_id.cmp(&b.provider_id))
+        });
         caps
+    }
+
+    /// Probe live or cached model choices for a registered provider outside any lock.
+    pub async fn probe_provider_models(
+        &self,
+        provider_id: &str,
+        cwd: &Path,
+        refresh: bool,
+        install_if_missing: bool,
+        redaction: &RedactionRegistry,
+    ) -> Result<ProviderModelProbeResult, ProviderError> {
+        let adapter = self.get(provider_id)?;
+        adapter
+            .probe_models(cwd, refresh, install_if_missing, redaction)
+            .await
     }
 
     /// Execute a turn with automatic resume-expired fallback (using `handoff_builder`)
@@ -402,5 +622,18 @@ impl ProviderRegistry {
             }
             Err(other) => Err(other),
         }
+    }
+}
+
+fn capability_sort_tier(cap: &ProviderCapabilities) -> u8 {
+    let is_acp = cap.provider_id.starts_with("acp:");
+    if !is_acp && cap.binary_available && cap.installed {
+        0
+    } else if is_acp && cap.installed {
+        1
+    } else if is_acp && cap.binary_available && !cap.installed {
+        2
+    } else {
+        3
     }
 }

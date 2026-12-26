@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { Archive, ArrowDown, ArrowUp, Copy, FolderKanban, FolderOpen, Loader2, Plus, RotateCcw, Save, ShieldCheck, Trash2, X } from 'lucide-react';
+import { Archive, ArrowDown, ArrowUp, Copy, FolderKanban, FolderOpen, Loader2, Plus, RefreshCw, RotateCcw, Save, ShieldCheck, Trash2, X } from 'lucide-react';
 import { DropletView } from '../../components/sui-droplet-3d';
 import { CssDroplet } from '../../components/sui-droplet-3d/CssDroplet';
 import { PanelError } from '../../components/ui/PanelError';
@@ -38,6 +38,8 @@ import {
   type DropletShape,
   type ExecutionRole,
   type ModelTarget,
+  type ProbeProviderModelsResponse,
+  type ProjectCandidate,
   type RestingExpression,
   type ProviderCapability,
   type SuiDropletConfig,
@@ -47,6 +49,7 @@ import { AcpRegistryPicker } from './AcpRegistryPicker';
 import { useProjectsList } from '../projects/useProjectsList';
 import { FolderPicker, type PickedFolder } from '../projects/FolderPicker';
 import { demoBrowseDir } from '../projects/demo-fs';
+import { useFsOperations } from '../projects/fs-operations';
 import { useProviderInstances } from '../providers/useProviderInstances';
 
 const shapes: Array<{ key: DropletShape; label: string; hint: string }> = [
@@ -122,6 +125,11 @@ function sameModelTargets(a: ModelTarget[], b: ModelTarget[]): boolean {
 
 function errorMessage(error: unknown, fallback: string): string {
   return error instanceof Error && error.message ? error.message : fallback;
+}
+
+function normalizeRepoPath(path: string): string {
+  const trimmed = path.trim().replace(/[\\/]+$/, '');
+  return trimmed || path.trim();
 }
 
 function label(value: string): string {
@@ -371,17 +379,150 @@ function StudioDialog() {
   const keepEditingRef = useRef<HTMLButtonElement>(null);
   const pressStartedOnBackdrop = useRef(false);
   const projects = useProjectsList(true);
+  const fs = useFsOperations();
   const providerInstances = useProviderInstances(state.connectionMode === 'live');
+  const live = state.connectionMode === 'live';
+
+  const [discoveredRepos, setDiscoveredRepos] = useState<ProjectCandidate[]>([]);
+  const [discoveredHost, setDiscoveredHost] = useState<string>('');
+  const [discoverLoading, setDiscoverLoading] = useState(false);
+  const discoverGenerationRef = useRef(0);
+
+  const [probedByProvider, setProbedByProvider] = useState<Record<string, ProbeProviderModelsResponse>>({});
+  const [probingProvider, setProbingProvider] = useState<string | null>(null);
+  const probeGenerationRef = useRef(0);
+  const autoProbedRef = useRef<Set<string>>(new Set());
+  const manualModelRef = useRef(Boolean(editing?.primary_model));
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      discoverGenerationRef.current += 1;
+      probeGenerationRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!live) {
+      setDiscoveredRepos([]);
+      setDiscoveredHost('');
+      setDiscoverLoading(false);
+      return;
+    }
+    const generation = ++discoverGenerationRef.current;
+    setDiscoverLoading(true);
+    void fs
+      .discoverProjects()
+      .then((result) => {
+        if (!mountedRef.current || generation !== discoverGenerationRef.current) return;
+        setDiscoveredRepos(result.candidates);
+        setDiscoveredHost(result.host_label);
+      })
+      .catch(() => {
+        if (!mountedRef.current || generation !== discoverGenerationRef.current) return;
+        setDiscoveredRepos([]);
+        setDiscoveredHost('');
+      })
+      .finally(() => {
+        if (mountedRef.current && generation === discoverGenerationRef.current) {
+          setDiscoverLoading(false);
+        }
+      });
+  }, [fs, live]);
+
+  const savedPaths = new Set(projects.projects.map((project) => normalizeRepoPath(project.repo_path)));
+  const detectedRepos = discoveredRepos.filter((repo) => !savedPaths.has(normalizeRepoPath(repo.path)));
+  const matchingDetectedRepo = !selectedProjectId && workspacePath.trim()
+    ? detectedRepos.find((repo) => normalizeRepoPath(repo.path) === normalizeRepoPath(workspacePath))
+    : undefined;
+  const quickFillValue = selectedProjectId || (matchingDetectedRepo ? `discovered:${matchingDetectedRepo.path}` : '');
 
   const provider = chosenProvider ?? preferred?.provider_id ?? '';
   const capability = state.providers.find((item) => item.provider_id === provider);
-  const models = capability?.models ?? [];
-  const model = chosenModel ?? models[0] ?? '';
+  const activeProbe = provider ? (probedByProvider[provider] ?? null) : null;
+  const modelDetails = activeProbe && activeProbe.model_details.length > 0
+    ? activeProbe.model_details
+    : (capability?.model_details ?? []);
+  const models = activeProbe && activeProbe.models.length > 0
+    ? activeProbe.models
+    : (capability?.models ?? []);
+  const preferredProbedModel = activeProbe && activeProbe.models.length > 0
+    ? (activeProbe.models.find((item) => item !== 'default') ?? activeProbe.models[0] ?? null)
+    : null;
+  const model = chosenModel ?? preferredProbedModel ?? models[0] ?? '';
   const typingModel = customModel || models.length === 0;
   const knownPaths = Array.from(new Set(state.agents.map((agent) => agent.workspace_path).filter(Boolean)));
   const pathError = workspacePath.trim() && !isAbsoluteWorkspacePath(workspacePath) ? 'Use an absolute path, like /home/you/projects/app.' : null;
-  const live = state.connectionMode === 'live';
   const busy = Boolean(state.busy.summon) || Boolean(editing && state.busy[`agent:${editing.id}`]);
+
+  const formatModelLabel = (modelId: string): string => {
+    const detail = modelDetails.find((item) => item.id === modelId);
+    const friendly = detail?.name?.trim();
+    if (!friendly || friendly === modelId) return modelId;
+    return friendly.includes(modelId) ? friendly : `${friendly} (${modelId})`;
+  };
+
+  const probeModels = async (
+    targetProvider: string,
+    options: { refresh?: boolean; installIfMissing?: boolean } = {},
+  ) => {
+    if (!live || !targetProvider || targetProvider === 'mock') return;
+    const generation = ++probeGenerationRef.current;
+    setProbingProvider(targetProvider);
+    try {
+      const cwd = isAbsoluteWorkspacePath(workspacePath) ? workspacePath.trim() : undefined;
+      const result = await api.probeProviderModels(targetProvider, {
+        refresh: options.refresh ?? false,
+        cwd,
+        install_if_missing: options.installIfMissing ?? false,
+      });
+      if (!mountedRef.current || generation !== probeGenerationRef.current) return;
+      setProbedByProvider((current) => ({ ...current, [targetProvider]: result }));
+      if (result.models.length > 0 && !manualModelRef.current) {
+        setCustomModel(false);
+        setChosenModel((current) => (current === 'default' ? null : current));
+      }
+    } catch (error) {
+      if (!mountedRef.current || generation !== probeGenerationRef.current) return;
+      setProbedByProvider((current) => ({
+        ...current,
+        [targetProvider]: {
+          provider_id: targetProvider,
+          models: capability?.models ?? ['default'],
+          model_details: capability?.model_details ?? [],
+          source: 'static',
+          cached_at: null,
+          binary_available: capability?.binary_available ?? false,
+          installed: capability?.installed ?? false,
+          warning: errorMessage(error, 'Could not discover models from this provider.'),
+        },
+      }));
+    } finally {
+      if (mountedRef.current && generation === probeGenerationRef.current) {
+        setProbingProvider(null);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (!live || !provider || provider === 'mock') return;
+    const cap = state.providers.find((item) => item.provider_id === provider);
+    if (!cap) return;
+    const needsProbe = cap.models.length === 0 || (cap.models.length === 1 && cap.models[0] === 'default');
+    if (!needsProbe || autoProbedRef.current.has(provider)) return;
+    autoProbedRef.current.add(provider);
+    void probeModels(provider, { refresh: false, installIfMissing: false });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [live, provider, state.providers]);
+
+  const selectableProviders = state.providers.filter((item) => item.provider_id !== 'mock' || item.provider_id === provider);
+  const readyProviders = selectableProviders.filter((item) => item.binary_available && item.installed !== false);
+  const installableAcpProviders = selectableProviders.filter((item) => item.provider_id.startsWith('acp:') && item.binary_available && item.installed === false);
+  const unavailableProviders = selectableProviders.filter((item) => !item.binary_available);
+  const probingActiveProvider = probingProvider === provider && Boolean(provider);
+  const providerIsAcp = provider.startsWith('acp:') || provider === 'opencode';
 
   useEffect(() => {
     setValidation(null);
@@ -469,6 +610,7 @@ function StudioDialog() {
     setChosenProvider(providerId);
     setChosenModel('default');
     setCustomModel(false);
+    manualModelRef.current = false;
     setProviderInstanceId(null);
     selectStudioTab('core');
   };
@@ -748,22 +890,56 @@ function StudioDialog() {
                     <label className="field-label">
                       <span>Project quick-fill <span className={optional}>optional</span></span>
                       <select
-                        value={selectedProjectId}
+                        value={quickFillValue}
                         onChange={(event) => {
-                          setSelectedProjectId(event.target.value);
-                          const project = projects.projects.find((item) => item.id === event.target.value);
-                          if (project) setWorkspacePath(project.repo_path);
+                          const value = event.target.value;
+                          if (value.startsWith('discovered:')) {
+                            const repoPath = value.slice('discovered:'.length);
+                            setSelectedProjectId('');
+                            setWorkspacePath(repoPath);
+                            void validateWorkspacePath(repoPath);
+                            return;
+                          }
+                          setSelectedProjectId(value);
+                          const project = projects.projects.find((item) => item.id === value);
+                          if (project) {
+                            setWorkspacePath(project.repo_path);
+                            void validateWorkspacePath(project.repo_path);
+                          }
                         }}
                         aria-label="Project quick-fill"
                         className="field min-h-11"
                       >
                         <option value="">Choose a project repository…</option>
-                        {projects.projects.map((project) => <option key={project.id} value={project.id}>{project.name} · {project.repo_path}</option>)}
+                        {projects.projects.length > 0 && (
+                          <optgroup label="Saved projects">
+                            {projects.projects.map((project) => <option key={project.id} value={project.id}>{project.name} · {project.repo_path}</option>)}
+                          </optgroup>
+                        )}
+                        {detectedRepos.length > 0 && (
+                          <optgroup label={`Detected Git repos on ${discoveredHost || 'host'}`}>
+                            {detectedRepos.map((repo) => (
+                              <option key={repo.path} value={`discovered:${repo.path}`}>
+                                {repo.name} · {repo.display_path}{repo.git_branch ? ` (${repo.git_branch})` : ''}
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
                       </select>
                     </label>
                     <div className="hint flex items-center gap-1 pb-1 sm:pb-2">
                       <FolderKanban className="size-3.5 shrink-0 text-accent" />
-                      {projects.loading ? 'Loading projects…' : projects.unsupported ? 'Project quick-fill needs a newer daemon.' : projects.projects.length === 0 ? 'No projects yet — enter the path below.' : 'Fills the workspace path.'}
+                      {projects.loading || discoverLoading
+                        ? 'Loading projects…'
+                        : projects.unsupported && detectedRepos.length === 0
+                          ? 'Project quick-fill needs a newer daemon.'
+                          : projects.projects.length === 0 && detectedRepos.length > 0
+                            ? `${detectedRepos.length} Git repo${detectedRepos.length === 1 ? '' : 's'} detected on ${discoveredHost || 'host'}.`
+                            : projects.projects.length === 0
+                              ? 'No projects yet — enter the path below.'
+                              : detectedRepos.length > 0
+                                ? `Fills the path (${detectedRepos.length} more detected).`
+                                : 'Fills the workspace path.'}
                     </div>
                   </div>
                   {selectedProjectId && (
@@ -812,6 +988,7 @@ function StudioDialog() {
                           setChosenProvider(event.target.value);
                           setChosenModel(null);
                           setCustomModel(false);
+                          manualModelRef.current = false;
                           setProviderInstanceId(null);
                         }}
                         required
@@ -820,36 +997,109 @@ function StudioDialog() {
                       >
                         {!provider && <option value="">No installed provider</option>}
                         {provider && !capability && <option value={provider}>{provider} (current)</option>}
-                        {state.providers.filter((item) => item.provider_id !== 'mock' || item.provider_id === provider).map((item) => (
-                          <option key={item.provider_id} value={item.provider_id} disabled={!item.binary_available && item.provider_id !== provider}>
-                            {item.display_name}{item.binary_available ? '' : ' — CLI not found'}
-                          </option>
-                        ))}
+                        {readyProviders.length > 0 && (
+                          <optgroup label="Ready on this machine">
+                            {readyProviders.map((item) => (
+                              <option key={item.provider_id} value={item.provider_id}>
+                                {item.display_name}
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                        {installableAcpProviders.length > 0 && (
+                          <optgroup label="ACP Registry (install on use)">
+                            {installableAcpProviders.map((item) => (
+                              <option key={item.provider_id} value={item.provider_id}>
+                                {item.display_name}
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                        {unavailableProviders.length > 0 && (
+                          <optgroup label="CLI not installed">
+                            {unavailableProviders.map((item) => (
+                              <option key={item.provider_id} value={item.provider_id} disabled={item.provider_id !== provider}>
+                                {item.display_name} — CLI not found
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
                       </select>
                     </label>
-                    <label className="field-label">
+                    <div className="field-label">
                       <span className="flex items-center gap-1.5">Model <RequiredTag /></span>
-                      {!typingModel ? (
-                        <select
-                          value={model}
-                          onChange={(event) => {
-                            if (event.target.value === CUSTOM_MODEL) {
-                              setCustomModel(true);
-                              setChosenModel('');
-                            } else setChosenModel(event.target.value);
-                          }}
-                          required
-                          aria-label="Model"
-                          className="field min-h-11"
-                        >
-                          {model && !models.includes(model) && <option value={model}>{model} (current)</option>}
-                          {models.map((item) => <option key={item} value={item}>{item}</option>)}
-                          <option value={CUSTOM_MODEL}>Type a model id…</option>
-                        </select>
-                      ) : (
-                        <input value={model} onChange={(event) => setChosenModel(event.target.value)} placeholder="model id" spellCheck={false} required aria-label="Model" className="field min-h-11" />
+                      <div className="flex items-center gap-1.5">
+                        {!typingModel ? (
+                          <select
+                            value={model}
+                            onChange={(event) => {
+                              if (event.target.value === CUSTOM_MODEL) {
+                                manualModelRef.current = true;
+                                setCustomModel(true);
+                                setChosenModel('');
+                              } else {
+                                manualModelRef.current = event.target.value !== 'default';
+                                setChosenModel(event.target.value);
+                              }
+                            }}
+                            required
+                            aria-label="Model"
+                            className="field min-h-11 min-w-0 flex-1"
+                          >
+                            {model && !models.includes(model) && <option value={model}>{model} (current)</option>}
+                            {models.map((item) => (
+                              <option key={item} value={item}>{formatModelLabel(item)}</option>
+                            ))}
+                            <option value={CUSTOM_MODEL}>Type a model id…</option>
+                          </select>
+                        ) : (
+                          <input
+                            value={model}
+                            onChange={(event) => {
+                              manualModelRef.current = true;
+                              setChosenModel(event.target.value);
+                            }}
+                            placeholder="model id"
+                            spellCheck={false}
+                            required
+                            aria-label="Model"
+                            className="field min-h-11 min-w-0 flex-1"
+                          />
+                        )}
+                        {live && provider && provider !== 'mock' && (
+                          <button
+                            type="button"
+                            onClick={() => void probeModels(provider, { refresh: true, installIfMissing: false })}
+                            disabled={probingActiveProvider}
+                            aria-label="Refresh models"
+                            title="Refresh models"
+                            className="outline-button grid min-h-11 min-w-11 shrink-0 place-items-center p-0"
+                          >
+                            <RefreshCw className={cx('size-4', probingActiveProvider && 'animate-spin')} />
+                          </button>
+                        )}
+                      </div>
+                      {probingActiveProvider && (
+                        <p role="status" className="mt-1 flex items-center gap-1.5 text-xs text-ink-3">
+                          <Loader2 className="size-3.5 animate-spin text-accent" />
+                          {providerIsAcp ? 'Discovering models from ACP…' : 'Discovering models…'}
+                        </p>
                       )}
-                    </label>
+                      {!probingActiveProvider && activeProbe?.warning && (
+                        <div role="status" className="mt-1.5 flex flex-wrap items-center gap-2 rounded-lg bg-warn-soft px-2.5 py-2 text-xs text-warn">
+                          <span className="min-w-0 flex-1">{activeProbe.warning}</span>
+                          {!activeProbe.installed && provider.startsWith('acp:') && (
+                            <button
+                              type="button"
+                              onClick={() => void probeModels(provider, { refresh: true, installIfMissing: true })}
+                              className="outline-button h-8 shrink-0 px-2.5 text-xs max-md:min-h-11"
+                            >
+                              Install &amp; probe models
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
                   </div>
                   {live && !preferred && !state.panelErrors.providers && (
                     <p role="alert" className="mt-2 rounded-lg bg-warn-soft px-3 py-2 text-xs text-warn">

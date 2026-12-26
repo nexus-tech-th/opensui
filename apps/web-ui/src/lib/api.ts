@@ -98,6 +98,8 @@ import type {
   ProjectResponse,
   ProjectSummary,
   PostChannelMessageRequest,
+  ProbeProviderModelsRequest,
+  ProbeProviderModelsResponse,
   ProviderAuthSessionPublic,
   ProviderCapability,
   ProviderCatalogEntry,
@@ -1235,6 +1237,8 @@ configureOfflineExecutor(executeOfflineAction);
 export const api = {
   health: () => request<{ status: string; service: string; version: string; auth_required?: boolean }>('/health'),
   listProviders: () => request<ProviderCapability[]>('/api/providers'),
+  probeProviderModels: (providerId: string, body: ProbeProviderModelsRequest = {}) =>
+    post<ProbeProviderModelsResponse>(`/api/providers/${encodeId(providerId)}/probe-models`, body),
 
   bootstrapAuthSession,
   reportDaemonBootId,

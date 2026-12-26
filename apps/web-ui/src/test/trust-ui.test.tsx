@@ -327,8 +327,10 @@ describe('droplet studio', () => {
     expect(field('Provider').value).toBe('gemini');
     expect(field('Model').value).toBe('gemini-2.5-pro');
     const options = Array.from(screen.getByLabelText('Provider').querySelectorAll('option'));
-    expect(options.map((option) => option.value)).toEqual(['codex', 'gemini', 'claude-code']);
-    expect(options[0].disabled).toBe(true);
+    expect(options.map((option) => option.value)).toEqual(['gemini', 'claude-code', 'codex']);
+    expect(options[0].disabled).toBe(false);
+    expect(options[1].disabled).toBe(false);
+    expect(options[2].disabled).toBe(true);
     expect(document.body.textContent).not.toContain('Demo Droplet');
     expect((screen.getByRole('radio', { name: /Specialist/ }) as HTMLInputElement).checked).toBe(true);
     expect((screen.getByRole('radio', { name: /Orchestrator/ }) as HTMLInputElement).checked).toBe(false);

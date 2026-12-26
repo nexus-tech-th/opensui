@@ -2357,3 +2357,149 @@ async fn instance_usage_links_only_provider_verified_quota_account_identity() {
     .unwrap();
     assert_eq!(verified_account.as_deref(), Some(account.id.as_str()));
 }
+
+#[tokio::test]
+async fn probe_provider_models_validates_cwd_redacts_warnings_and_orders_providers() {
+    struct ProbingTestAdapter {
+        id: &'static str,
+        installed: bool,
+        binary_available: bool,
+        warning: Option<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProviderAdapter for ProbingTestAdapter {
+        fn provider_id(&self) -> &'static str {
+            self.id
+        }
+        fn capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities {
+                provider_id: self.id.into(),
+                display_name: self.id.into(),
+                models: vec!["default".into()],
+                supports_resume: true,
+                supports_native_compact: false,
+                supports_mcp: true,
+                binary_available: self.binary_available,
+                installed: self.installed,
+                model_details: Vec::new(),
+                models_source: Some("static".into()),
+            }
+        }
+        async fn execute_turn(
+            &self,
+            req: ProviderTurnRequest,
+        ) -> Result<ProviderTurnResponse, ProviderError> {
+            MockProviderAdapter::echo(self.id).execute_turn(req).await
+        }
+        async fn probe_models(
+            &self,
+            _cwd: &std::path::Path,
+            _refresh: bool,
+            _install_if_missing: bool,
+            redaction: &opensui_vault::RedactionRegistry,
+        ) -> Result<opensui_acp::ProviderModelProbeResult, ProviderError> {
+            Ok(opensui_acp::ProviderModelProbeResult {
+                provider_id: self.id.into(),
+                models: vec!["live-model-1".into()],
+                model_details: vec![opensui_acp::ProviderModelInfo {
+                    id: "live-model-1".into(),
+                    name: Some("Live Model 1".into()),
+                    description: Some("Discovered live".into()),
+                }],
+                source: "acp_live".into(),
+                cached_at: Some(chrono::Utc::now()),
+                binary_available: self.binary_available,
+                installed: self.installed,
+                warning: self.warning.as_deref().map(|w| redaction.redact_text(w)),
+            })
+        }
+    }
+
+    let fixture = fixture().await;
+    fixture
+        .engine
+        .redaction()
+        .register_secret("vault-secret-value-9999");
+    fixture
+        .engine
+        .providers()
+        .register(Arc::new(ProbingTestAdapter {
+            id: "acp:aaa-uninstalled",
+            installed: false,
+            binary_available: true,
+            warning: None,
+        }));
+    fixture
+        .engine
+        .providers()
+        .register(Arc::new(ProbingTestAdapter {
+            id: "acp:bbb-installed",
+            installed: true,
+            binary_available: true,
+            warning: Some("note with vault-secret-value-9999 inside".into()),
+        }));
+
+    // Unknown provider -> 404
+    let (missing_status, _, _) = request(
+        &fixture.router,
+        Method::POST,
+        "/api/providers/no-such-provider/probe-models",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(missing_status, StatusCode::NOT_FOUND);
+
+    // Invalid cwd traversal -> 400
+    let (bad_cwd_status, _, _) = request(
+        &fixture.router,
+        Method::POST,
+        "/api/providers/acp:bbb-installed/probe-models",
+        Some(json!({"cwd": "/tmp/../etc"})),
+    )
+    .await;
+    assert_eq!(bad_cwd_status, StatusCode::BAD_REQUEST);
+
+    // Valid probe -> 200 with redacted warning and model_details
+    let ok = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/providers/acp:bbb-installed/probe-models",
+        Some(json!({"refresh": true, "cwd": fixture.tmp.path()})),
+        StatusCode::OK
+    );
+    assert_eq!(ok["provider_id"], "acp:bbb-installed");
+    assert_eq!(ok["models"], json!(["live-model-1"]));
+    assert_eq!(ok["model_details"][0]["name"], "Live Model 1");
+    assert_eq!(ok["source"], "acp_live");
+    assert_eq!(ok["installed"], true);
+    let warning = ok["warning"].as_str().unwrap();
+    assert!(
+        !warning.contains("vault-secret-value-9999"),
+        "warning leaked secret: {warning}"
+    );
+
+    // Provider ordering places installed ACP ahead of uninstalled ACP.
+    let providers = api!(
+        &fixture.router,
+        Method::GET,
+        "/api/providers",
+        Option::<Value>::None,
+        StatusCode::OK
+    );
+    let ids: Vec<&str> = providers
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["provider_id"].as_str())
+        .collect();
+    let installed_idx = ids
+        .iter()
+        .position(|id| *id == "acp:bbb-installed")
+        .unwrap();
+    let uninstalled_idx = ids
+        .iter()
+        .position(|id| *id == "acp:aaa-uninstalled")
+        .unwrap();
+    assert!(installed_idx < uninstalled_idx, "bad order: {ids:?}");
+}

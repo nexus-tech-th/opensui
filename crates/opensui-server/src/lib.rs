@@ -895,6 +895,10 @@ pub fn build_router_with_access(
         .route("/api/remote-access", get(get_remote_access))
         .route("/api/providers", get(list_providers))
         .route(
+            "/api/providers/{provider_id}/probe-models",
+            post(probe_provider_models),
+        )
+        .route(
             "/api/provider-instances",
             get(list_provider_instances).post(create_provider_instance),
         )
@@ -2171,6 +2175,102 @@ async fn health() -> impl IntoResponse {
 
 async fn list_providers(State(state): State<AppState>) -> impl IntoResponse {
     Json(state.engine.providers().list_capabilities())
+}
+
+#[derive(Default, Deserialize)]
+struct ProbeProviderModelsBody {
+    #[serde(default)]
+    refresh: bool,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    install_if_missing: bool,
+}
+
+fn resolve_probe_cwd(raw: Option<&str>) -> Result<PathBuf, (StatusCode, String)> {
+    let trimmed = raw.map(str::trim).filter(|value| !value.is_empty());
+    let candidate = match trimmed {
+        Some(value) => {
+            if value.contains('\0') {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "cwd must not contain NUL bytes".to_string(),
+                ));
+            }
+            let path = std::path::Path::new(value);
+            if !path.is_absolute() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "cwd must be an absolute directory path".to_string(),
+                ));
+            }
+            if path
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "cwd must not contain '..' path segments".to_string(),
+                ));
+            }
+            path.to_path_buf()
+        }
+        None => std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute() && path.is_dir())
+            .or_else(|| std::env::current_dir().ok())
+            .ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "could not determine default working directory for model probe".to_string(),
+                )
+            })?,
+    };
+    let canonical = candidate.canonicalize().map_err(|err| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("invalid cwd directory: {err}"),
+        )
+    })?;
+    if !canonical.is_dir() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "cwd must point to an existing directory".to_string(),
+        ));
+    }
+    Ok(canonical)
+}
+
+async fn probe_provider_models(
+    State(state): State<AppState>,
+    Path(provider_id): Path<String>,
+    body: Result<Option<Json<ProbeProviderModelsBody>>, JsonRejection>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let body = body
+        .map_err(|err| (StatusCode::BAD_REQUEST, err.body_text()))?
+        .map(|Json(b)| b)
+        .unwrap_or_default();
+    let cwd = resolve_probe_cwd(body.cwd.as_deref())?;
+    let redaction = state.engine.redaction();
+    let adapter = state.engine.providers().get(&provider_id).map_err(|err| {
+        (
+            StatusCode::NOT_FOUND,
+            redaction.redact_text(&err.to_string()),
+        )
+    })?;
+    let mut result = adapter
+        .probe_models(&cwd, body.refresh, body.install_if_missing, redaction)
+        .await
+        .map_err(|err| api_err(&state, err))?;
+    if let Some(warning) = result.warning.take() {
+        result.warning = Some(redaction.redact_text(&warning));
+    }
+    for detail in &mut result.model_details {
+        detail.id = redaction.redact_text(&detail.id);
+        detail.name = detail.name.take().map(|s| redaction.redact_text(&s));
+        detail.description = detail.description.take().map(|s| redaction.redact_text(&s));
+    }
+    Ok(Json(result))
 }
 
 #[derive(Default, Deserialize)]

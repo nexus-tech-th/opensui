@@ -2096,6 +2096,9 @@ async fn dropped_turn_future_revokes_mcp_token_and_recovers_thread_state() {
                 supports_native_compact: false,
                 supports_mcp: true,
                 binary_available: true,
+                installed: true,
+                model_details: Vec::new(),
+                models_source: Some("static".into()),
             }
         }
         async fn execute_turn(
@@ -2387,6 +2390,9 @@ async fn aborted_turn_guard_does_not_corrupt_replacement_turn_state() {
                 supports_native_compact: false,
                 supports_mcp: false,
                 binary_available: true,
+                installed: true,
+                model_details: Vec::new(),
+                models_source: Some("static".into()),
             }
         }
         async fn execute_turn(

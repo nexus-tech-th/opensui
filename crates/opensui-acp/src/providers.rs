@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsString;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -17,8 +18,8 @@ use opensui_worktree::SharedToolchainCachePool;
 use uuid::Uuid;
 
 use crate::adapter::{
-    ProviderAdapter, ProviderCapabilities, ProviderError, ProviderTurnRequest,
-    ProviderTurnResponse, TokenUsage,
+    ProviderAdapter, ProviderCapabilities, ProviderError, ProviderModelInfo,
+    ProviderModelProbeResult, ProviderTurnRequest, ProviderTurnResponse, TokenUsage,
 };
 
 pub type MockTurnHandler =
@@ -94,6 +95,9 @@ impl ProviderAdapter for MockProviderAdapter {
             supports_native_compact: true,
             supports_mcp: true,
             binary_available: true,
+            installed: true,
+            model_details: Vec::new(),
+            models_source: Some("static".into()),
         }
     }
 
@@ -123,13 +127,147 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+fn strict_path_enabled() -> bool {
+    std::env::var("OPENSUI_STRICT_PATH").ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+#[cfg(unix)]
+fn parse_version_segments(raw: &str) -> Vec<u64> {
+    let trimmed = raw
+        .trim_start_matches(['-', '_', '.'])
+        .trim_start_matches(['v', 'V']);
+    let mut parts = Vec::new();
+    for segment in trimmed.split(['.', '-', '_']) {
+        let digits: String = segment
+            .chars()
+            .take_while(|ch| ch.is_ascii_digit())
+            .collect();
+        if digits.is_empty() {
+            break;
+        }
+        if let Ok(value) = digits.parse::<u64>() {
+            parts.push(value);
+        }
+    }
+    parts
+}
+
+#[cfg(unix)]
+fn versioned_bin_dirs(parent: &Path, name_prefix: &str) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut matches: Vec<(Vec<u64>, String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let file_name = entry.file_name();
+            let name = file_name.to_str()?;
+            if !name_prefix.is_empty() && !name.starts_with(name_prefix) {
+                return None;
+            }
+            let bin = entry.path().join("bin");
+            if !bin.is_dir() {
+                return None;
+            }
+            let version_tail = if name_prefix.is_empty() {
+                name
+            } else {
+                name.strip_prefix(name_prefix).unwrap_or(name)
+            };
+            Some((parse_version_segments(version_tail), name.to_string(), bin))
+        })
+        .collect();
+    // Sort descending so newest Node version takes precedence.
+    matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    matches.into_iter().map(|(_, _, path)| path).collect()
+}
+
+/// Ordered, deduplicated directories searched for user-installed CLIs and runtimes.
+/// Existing `PATH` entries always come first so caller overrides and tests win.
+/// Set `OPENSUI_STRICT_PATH=1` to disable appending standard user tool locations.
+pub fn augmented_tool_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_unique = |dir: PathBuf, require_exists: bool| {
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        if require_exists && !dir.is_dir() {
+            return;
+        }
+        if seen.insert(dir.clone()) {
+            dirs.push(dir);
+        }
+    };
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            push_unique(dir, false);
+        }
+    }
+
+    if strict_path_enabled() {
+        return dirs;
+    }
+
+    #[cfg(unix)]
+    {
+        if let Some(home) = host_home_dir() {
+            for rel in [
+                ".local/bin",
+                ".opencode/bin",
+                ".cargo/bin",
+                ".bun/bin",
+                ".volta/bin",
+                ".fnm/current/bin",
+                ".npm-global/bin",
+                ".pnpm",
+                "go/bin",
+            ] {
+                push_unique(home.join(rel), true);
+            }
+        }
+        for system_dir in [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/home/linuxbrew/.linuxbrew/bin",
+        ] {
+            push_unique(PathBuf::from(system_dir), true);
+        }
+        for node_bin in versioned_bin_dirs(Path::new("/opt"), "node") {
+            push_unique(node_bin, true);
+        }
+        if let Some(home) = host_home_dir() {
+            for nvm_bin in versioned_bin_dirs(&home.join(".nvm/versions/node"), "") {
+                push_unique(nvm_bin, true);
+            }
+        }
+    }
+
+    dirs
+}
+
+/// Build an augmented `PATH` value preserving existing `PATH` precedence while
+/// appending existing standard user tool directories (unless `OPENSUI_STRICT_PATH=1`).
+pub fn augmented_path_env() -> Option<OsString> {
+    let dirs = augmented_tool_search_dirs();
+    if dirs.is_empty() {
+        return None;
+    }
+    std::env::join_paths(dirs).ok()
+}
+
 pub(crate) fn resolve_executable_on_path(program: &str) -> Option<PathBuf> {
     let direct = Path::new(program);
     if direct.components().count() > 1 {
         return is_executable_file(direct).then(|| exact_disk_path_casing(direct));
     }
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
+    for dir in augmented_tool_search_dirs() {
         let candidate = dir.join(program);
         let exact_candidate_is_executable_name =
             !cfg!(windows) || Path::new(program).extension().is_some();
@@ -177,9 +315,14 @@ fn exact_disk_path_casing(path: &Path) -> PathBuf {
 pub(crate) fn binary_exists(bin: &str) -> bool {
     static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    // Keying by PATH as well as the binary name prevents a host probe from poisoning
-    // tests that install temporary fake provider CLIs in a PATH override.
-    let key = format!("{bin}\0{}", std::env::var("PATH").unwrap_or_default());
+    // Keying by PATH, HOME, and OPENSUI_STRICT_PATH prevents a host probe from
+    // poisoning tests that install temporary fake provider CLIs or toggle strict PATH.
+    let key = format!(
+        "{bin}\0{}\0{}\0{}",
+        std::env::var("PATH").unwrap_or_default(),
+        std::env::var("HOME").unwrap_or_default(),
+        std::env::var("OPENSUI_STRICT_PATH").unwrap_or_default(),
+    );
     if let Some(hit) = cache.lock().expect("provider probe cache").get(&key) {
         return *hit;
     }
@@ -1228,6 +1371,9 @@ where
     // Inject the selected credential HOME + thread-scoped vault secrets into the scrubbed child
     // environment, then overlay control-plane variables (MCP, config paths) last.
     let mut merged_env = sandbox_home_env;
+    if let Some(path) = augmented_path_env() {
+        merged_env.insert("PATH".into(), path.to_string_lossy().into_owned());
+    }
     merged_env.extend(req.secret_env.clone());
     merged_env.extend(extra_env);
     exec.env = merged_env;
@@ -1746,6 +1892,7 @@ impl ProviderAdapter for ClaudeCliAdapter {
     }
 
     fn capabilities(&self) -> ProviderCapabilities {
+        let available = binary_exists("claude");
         ProviderCapabilities {
             provider_id: "claude-code".into(),
             display_name: "Claude Code".into(),
@@ -1757,7 +1904,10 @@ impl ProviderAdapter for ClaudeCliAdapter {
             supports_resume: true,
             supports_native_compact: true,
             supports_mcp: true,
-            binary_available: binary_exists("claude"),
+            binary_available: available,
+            installed: available,
+            model_details: Vec::new(),
+            models_source: Some("static".into()),
         }
     }
 
@@ -1935,6 +2085,7 @@ impl ProviderAdapter for CodexCliAdapter {
     }
 
     fn capabilities(&self) -> ProviderCapabilities {
+        let available = binary_exists("codex");
         ProviderCapabilities {
             provider_id: "codex".into(),
             display_name: "Codex".into(),
@@ -1946,7 +2097,10 @@ impl ProviderAdapter for CodexCliAdapter {
             supports_resume: true,
             supports_native_compact: true,
             supports_mcp: true,
-            binary_available: binary_exists("codex"),
+            binary_available: available,
+            installed: available,
+            model_details: Vec::new(),
+            models_source: Some("static".into()),
         }
     }
 
@@ -2055,6 +2209,7 @@ impl ProviderAdapter for OpenCodeAcpAdapter {
     }
 
     fn capabilities(&self) -> ProviderCapabilities {
+        let available = binary_exists("opencode");
         ProviderCapabilities {
             provider_id: "opencode".into(),
             display_name: "OpenCode (ACP)".into(),
@@ -2062,7 +2217,72 @@ impl ProviderAdapter for OpenCodeAcpAdapter {
             supports_resume: true,
             supports_native_compact: false,
             supports_mcp: true,
-            binary_available: binary_exists("opencode"),
+            binary_available: available,
+            installed: available,
+            model_details: Vec::new(),
+            models_source: Some("static".into()),
+        }
+    }
+
+    async fn probe_models(
+        &self,
+        cwd: &Path,
+        _refresh: bool,
+        _install_if_missing: bool,
+        redaction: &RedactionRegistry,
+    ) -> Result<ProviderModelProbeResult, ProviderError> {
+        let Some(program) = resolve_executable_on_path("opencode") else {
+            return Ok(ProviderModelProbeResult {
+                provider_id: "opencode".into(),
+                models: vec!["default".into()],
+                model_details: Vec::new(),
+                source: "static".into(),
+                cached_at: None,
+                binary_available: false,
+                installed: false,
+                warning: Some("OpenCode CLI was not found on PATH.".into()),
+            });
+        };
+        let spec = crate::acp_protocol::AcpCommandSpec {
+            program: program.to_string_lossy().into_owned(),
+            args: vec!["acp".into()],
+            env: BTreeMap::new(),
+            install_dir: None,
+        };
+        match crate::acp_protocol::AcpProtocolClient::new()
+            .probe_models(&spec, cwd, redaction)
+            .await
+        {
+            Ok(catalog) if !catalog.models.is_empty() => Ok(ProviderModelProbeResult {
+                provider_id: "opencode".into(),
+                models: catalog.models.iter().map(|m| m.id.clone()).collect(),
+                model_details: catalog.models,
+                source: "acp_live".into(),
+                cached_at: Some(chrono::Utc::now()),
+                binary_available: true,
+                installed: true,
+                warning: None,
+            }),
+            Ok(_) => Ok(ProviderModelProbeResult {
+                provider_id: "opencode".into(),
+                models: vec!["default".into()],
+                model_details: Vec::new(),
+                source: "static".into(),
+                cached_at: None,
+                binary_available: true,
+                installed: true,
+                warning: Some("OpenCode ACP session did not advertise any models.".into()),
+            }),
+            Err(err) => Ok(ProviderModelProbeResult {
+                provider_id: "opencode".into(),
+                models: vec!["default".into()],
+                model_details: Vec::new(),
+                source: "static".into(),
+                cached_at: None,
+                binary_available: true,
+                installed: true,
+                warning: Some(redaction.redact_text(&err.to_string())),
+            }),
         }
     }
 
@@ -2545,6 +2765,7 @@ impl ProviderAdapter for GeminiCliAdapter {
     }
 
     fn capabilities(&self) -> ProviderCapabilities {
+        let available = binary_exists("gemini");
         ProviderCapabilities {
             provider_id: "gemini".into(),
             display_name: "Gemini CLI".into(),
@@ -2552,7 +2773,10 @@ impl ProviderAdapter for GeminiCliAdapter {
             supports_resume: true,
             supports_native_compact: false,
             supports_mcp: true,
-            binary_available: binary_exists("gemini"),
+            binary_available: available,
+            installed: available,
+            model_details: Vec::new(),
+            models_source: Some("static".into()),
         }
     }
 
@@ -2851,6 +3075,7 @@ impl ProviderAdapter for DevinCliAdapter {
     }
 
     fn capabilities(&self) -> ProviderCapabilities {
+        let available = binary_exists("devin");
         ProviderCapabilities {
             provider_id: "devin".into(),
             display_name: "Devin CLI".into(),
@@ -2860,7 +3085,10 @@ impl ProviderAdapter for DevinCliAdapter {
             // OpenSUI's scoped MCP bridge injection is not implemented for Devin yet;
             // reporting false is more honest than silently dropping the scoped server.
             supports_mcp: false,
-            binary_available: binary_exists("devin"),
+            binary_available: available,
+            installed: available,
+            model_details: Vec::new(),
+            models_source: Some("static".into()),
         }
     }
 
@@ -3226,6 +3454,8 @@ impl ProviderAdapter for LocalOpenAiAdapter {
     }
 
     fn capabilities(&self) -> ProviderCapabilities {
+        let available =
+            binary_exists("ollama") || std::env::var("OPENSUI_LOCAL_OPENAI_URL").is_ok();
         ProviderCapabilities {
             provider_id: "local".into(),
             display_name: "Local LLM (Ollama / vLLM)".into(),
@@ -3233,9 +3463,179 @@ impl ProviderAdapter for LocalOpenAiAdapter {
             supports_resume: false,
             supports_native_compact: false,
             supports_mcp: false,
-            binary_available: binary_exists("ollama")
-                || std::env::var("OPENSUI_LOCAL_OPENAI_URL").is_ok(),
+            binary_available: available,
+            installed: available,
+            model_details: Vec::new(),
+            models_source: Some("static".into()),
         }
+    }
+
+    async fn probe_models(
+        &self,
+        _cwd: &Path,
+        _refresh: bool,
+        _install_if_missing: bool,
+        redaction: &RedactionRegistry,
+    ) -> Result<ProviderModelProbeResult, ProviderError> {
+        let caps = self.capabilities();
+        let endpoint = match validate_endpoint_destination(&self.base_url).await {
+            Ok(ep) => ep,
+            Err(err) => {
+                return Ok(ProviderModelProbeResult {
+                    provider_id: "local".into(),
+                    models: caps.models,
+                    model_details: Vec::new(),
+                    source: "static".into(),
+                    cached_at: None,
+                    binary_available: caps.binary_available,
+                    installed: caps.installed,
+                    warning: Some(redaction.redact_text(&err)),
+                });
+            }
+        };
+        let client = match pinned_endpoint_client(&endpoint, Duration::from_secs(3)) {
+            Ok(client) => client,
+            Err(err) => {
+                return Ok(ProviderModelProbeResult {
+                    provider_id: "local".into(),
+                    models: caps.models,
+                    model_details: Vec::new(),
+                    source: "static".into(),
+                    cached_at: None,
+                    binary_available: caps.binary_available,
+                    installed: caps.installed,
+                    warning: Some(redaction.redact_text(&err)),
+                });
+            }
+        };
+
+        let mut details = Vec::new();
+        let mut seen = HashSet::new();
+        let mut last_warning: Option<String> = None;
+
+        // 1) Try OpenAI-compatible `{base_url}/models`
+        match client
+            .get(format!("{}/models", endpoint.normalized_url))
+            .send()
+            .await
+        {
+            Ok(response) if response.status().is_success() => {
+                if let Ok(body) =
+                    read_response_text_capped(response, MAX_MODELS_RESPONSE_BYTES).await
+                {
+                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&body) {
+                        if let Some(items) = parsed.get("data").and_then(|v| v.as_array()) {
+                            for item in items {
+                                let Some(raw_id) = item.get("id").and_then(|v| v.as_str()) else {
+                                    continue;
+                                };
+                                if let Some(id) =
+                                    crate::acp_protocol::sanitize_model_id(raw_id, redaction)
+                                {
+                                    if seen.insert(id.clone()) {
+                                        details.push(ProviderModelInfo {
+                                            id,
+                                            name: item
+                                                .get("name")
+                                                .and_then(|v| v.as_str())
+                                                .map(|s| redaction.redact_text(s.trim()))
+                                                .filter(|s| !s.is_empty()),
+                                            description: None,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(response) => {
+                last_warning = Some(format!(
+                    "local /models endpoint returned HTTP {}",
+                    response.status()
+                ));
+            }
+            Err(err) => {
+                last_warning = Some(redaction.redact_text(&err.to_string()));
+            }
+        }
+
+        // 2) Fallback to Ollama native `{origin}/api/tags`
+        if details.is_empty() {
+            if let Ok(mut tags_url) = reqwest::Url::parse(&endpoint.normalized_url) {
+                tags_url.set_path("/api/tags");
+                tags_url.set_query(None);
+                match client.get(tags_url).send().await {
+                    Ok(response) if response.status().is_success() => {
+                        if let Ok(body) =
+                            read_response_text_capped(response, MAX_MODELS_RESPONSE_BYTES).await
+                        {
+                            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&body) {
+                                if let Some(items) = parsed.get("models").and_then(|v| v.as_array())
+                                {
+                                    for item in items {
+                                        let Some(raw_id) = item
+                                            .get("name")
+                                            .or_else(|| item.get("model"))
+                                            .and_then(|v| v.as_str())
+                                        else {
+                                            continue;
+                                        };
+                                        if let Some(id) = crate::acp_protocol::sanitize_model_id(
+                                            raw_id, redaction,
+                                        ) {
+                                            if seen.insert(id.clone()) {
+                                                details.push(ProviderModelInfo {
+                                                    id,
+                                                    name: None,
+                                                    description: None,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(response) if last_warning.is_none() => {
+                        last_warning = Some(format!(
+                            "local /api/tags endpoint returned HTTP {}",
+                            response.status()
+                        ));
+                    }
+                    Err(err) if last_warning.is_none() => {
+                        last_warning = Some(redaction.redact_text(&err.to_string()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if !details.is_empty() {
+            let models = details.iter().map(|m| m.id.clone()).collect();
+            return Ok(ProviderModelProbeResult {
+                provider_id: "local".into(),
+                models,
+                model_details: details,
+                source: "local_api".into(),
+                cached_at: Some(chrono::Utc::now()),
+                binary_available: true,
+                installed: true,
+                warning: None,
+            });
+        }
+
+        Ok(ProviderModelProbeResult {
+            provider_id: "local".into(),
+            models: caps.models,
+            model_details: Vec::new(),
+            source: "static".into(),
+            cached_at: None,
+            binary_available: caps.binary_available,
+            installed: caps.installed,
+            warning: last_warning
+                .or_else(|| Some("Local model endpoint returned no models.".into())),
+        })
     }
 
     async fn execute_turn(

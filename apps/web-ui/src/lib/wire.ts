@@ -156,7 +156,22 @@ export function normalizeProviders(raw: unknown): ProviderCapability[] {
         provider_id: providerId,
         display_name: text(item.display_name) ?? providerId,
         binary_available: item.binary_available === true,
+        installed: typeof item.installed === 'boolean' ? item.installed : item.binary_available === true,
         models: Array.isArray(item.models) ? item.models.filter((model): model is string => typeof model === 'string') : [],
+        model_details: Array.isArray(item.model_details)
+          ? item.model_details.flatMap((detail) => {
+              if (!detail || typeof detail !== 'object') return [];
+              const rec = detail as Record<string, unknown>;
+              const id = text(rec.id);
+              if (!id) return [];
+              return [{
+                id,
+                name: text(rec.name) ?? null,
+                description: text(rec.description) ?? null,
+              }];
+            })
+          : [],
+        models_source: text(item.models_source) ?? null,
         supports_mcp: item.supports_mcp === true,
         supports_resume: item.supports_resume === true,
         supports_native_compact: item.supports_native_compact === true,
@@ -165,9 +180,13 @@ export function normalizeProviders(raw: unknown): ProviderCapability[] {
   });
 }
 
-/** First provider whose CLI is actually installed on the daemon host. */
+/** First provider that is locally ready/installed on the daemon host (falling back to installable ACP entries). */
 export function firstAvailableProvider(providers: ProviderCapability[]): ProviderCapability | null {
-  return providers.find((provider) => provider.binary_available) ?? null;
+  return (
+    providers.find((provider) => provider.binary_available && provider.installed !== false)
+    ?? providers.find((provider) => provider.binary_available)
+    ?? null
+  );
 }
 
 const PROVIDER_COLORS: Array<[RegExp, string]> = [
