@@ -1097,6 +1097,10 @@ pub fn build_router_with_access(
             "/api/environments/inbound/tasks/{task_id}",
             get(get_inbound_remote_task),
         )
+        .route(
+            "/api/environments/inbound/tasks/{task_id}/cancel",
+            post(cancel_inbound_remote_task),
+        )
         .route("/api/environments", get(list_linked_environments))
         .route(
             "/api/environments/{env_id}",
@@ -2959,7 +2963,20 @@ async fn inbound_probe_provider_models(
     if let Err(err) = opensui_engine::environments::validate_provider_id(&provider_id) {
         return Err(environment_api_err(&state, err).into_response());
     }
-    match probe_provider_models(State(state), Path(provider_id), body).await {
+    // P1 #1: Inbound link probes may NEVER install binaries or execute inside caller-chosen cwd.
+    let mut parsed = body
+        .map_err(|err| (StatusCode::BAD_REQUEST, err.body_text()).into_response())?
+        .map(|Json(b)| b)
+        .unwrap_or_default();
+    if parsed.install_if_missing {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "inbound link probes are not permitted to install provider binaries".to_string(),
+        )
+            .into_response());
+    }
+    parsed.cwd = None;
+    match probe_provider_models(State(state), Path(provider_id), Ok(Some(Json(parsed)))).await {
         Ok(ok) => Ok(ok.into_response()),
         Err(err) => Err(err.into_response()),
     }
@@ -2970,12 +2987,28 @@ async fn inbound_list_attention(
     headers: axum::http::HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     let _incoming = require_incoming_link(&state, &headers).await?;
-    let items = state
+    let redaction = state.engine.redaction();
+    let items: Vec<opensui_protocol::AttentionItem> = state
         .engine
         .db()
         .list_open_attention_items()
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .into_iter()
+        // P2 #9: Never leak local-only device pairing SAS codes across linked machines.
+        .filter(|item| item.kind != opensui_protocol::AttentionKind::DevicePairing)
+        .map(|mut item| {
+            item.title = redaction.redact_text(&item.title);
+            item.summary = redaction.redact_text(&item.summary);
+            item.options = item
+                .options
+                .into_iter()
+                .map(|o| redaction.redact_text(&o))
+                .collect();
+            item.context = item.context.map(|ctx| redaction.redact_json(&ctx));
+            item
+        })
+        .collect();
     Ok(Json(items))
 }
 
@@ -2993,6 +3026,30 @@ async fn inbound_remote_delegate(
         .await
         .map_err(|e| environment_api_err(&state, e))?;
     Ok((StatusCode::ACCEPTED, Json(res)))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct InboundCancelBody {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn cancel_inbound_remote_task(
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    headers: axum::http::HeaderMap,
+    body: Result<Option<Json<InboundCancelBody>>, JsonRejection>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let incoming = require_incoming_link(&state, &headers).await?;
+    let reason = body
+        .map_err(|err| (StatusCode::BAD_REQUEST, err.body_text()))?
+        .and_then(|Json(b)| b.reason);
+    let res = state
+        .engine
+        .cancel_inbound_remote_task(&task_id, &incoming, reason.as_deref())
+        .await
+        .map_err(|e| environment_api_err(&state, e))?;
+    Ok(Json(res))
 }
 
 async fn get_inbound_remote_task(

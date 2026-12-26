@@ -434,7 +434,11 @@ async fn multi_machine_link_proxy_delegate_non_chaining_ssrf_and_revoke() {
             primary_model: "mock-mock-a-model".into(),
             reasoning_effort: "high".into(),
             backup_models: vec![],
-            delegation_policy: Default::default(),
+            delegation_policy: opensui_protocol::DelegationPolicy {
+                allowed_providers: vec!["mock-b".into()],
+                permission_ceiling: AccessPolicy::WorkspaceOnly,
+                ..Default::default()
+            },
             access_policy: AccessPolicy::WorkspaceOnly,
             busy_message_mode: BusyMessageMode::Queue,
             handoff_token_cap: 16_000,
@@ -628,7 +632,314 @@ async fn multi_machine_link_proxy_delegate_non_chaining_ssrf_and_revoke() {
     );
     assert!(chain_err.to_ascii_lowercase().contains("chain"));
 
-    // Unified attention succeeds even with multiple linked machines
+    // P1 #1: Inbound probe-models MUST reject install_if_missing: true with 403.
+    let install_resp = client()
+        .post(format!(
+            "{}/api/environments/inbound/providers/mock-b/probe-models",
+            daemon_b.base_url
+        ))
+        .bearer_auth(&c_tok)
+        .json(&json!({ "refresh": false, "install_if_missing": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        install_resp.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "expected 403 for inbound install_if_missing=true"
+    );
+
+    // P1 #2: Read-only incoming link cannot cancel a remote task (403).
+    let ro_cancel_resp = client()
+        .post(format!(
+            "{}/api/environments/inbound/tasks/{remote_task_id}/cancel",
+            daemon_b.base_url
+        ))
+        .bearer_auth(&c_tok)
+        .json(&json!({ "reason": "nope" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ro_cancel_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // P1 #2: Cancelling a working remote-tracked task on A propagates cancellation to B!
+    let b_anchor_id = format!("thr_in_{b_incoming_id}");
+    let b_cancel_child = daemon_b
+        .engine
+        .db()
+        .create_thread(
+            &format!("agt_in_{b_incoming_id}"),
+            Some(&b_anchor_id),
+            opensui_protocol::RelationshipToParent::Subagent,
+            "Cancel Target Child",
+            opensui_protocol::RuntimeInstructionsProfile::Worker,
+            AccessPolicy::WorkspaceOnly,
+            "mock-b",
+            "mock-mock-b-model",
+            "high",
+            Some(&daemon_b.repo_path),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let b_origin_link = format!(
+        "link:{}:{}",
+        daemon_a.engine.environment_id(),
+        daemon_b.engine.environment_id()
+    );
+    let mut b_tx = daemon_b
+        .engine
+        .db()
+        .pool()
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .unwrap();
+    let b_cancel_task = daemon_b
+        .engine
+        .db()
+        .create_delegated_task_in_transaction(
+            &mut b_tx,
+            Some("cancel-propagation-b-1"),
+            &b_anchor_id,
+            &b_cancel_child.id,
+            opensui_protocol::DelegationRole::General,
+            "Working task on B",
+            "Wait for cancel",
+            opensui_protocol::IsolationMode::Shared,
+            &[],
+            None,
+            0,
+            None,
+            "mock-b",
+            "mock-mock-b-model",
+        )
+        .await
+        .unwrap();
+    daemon_b
+        .engine
+        .db()
+        .set_delegated_task_origin_in_transaction(
+            &mut b_tx,
+            &b_cancel_task.id,
+            daemon_a.engine.environment_id(),
+            &b_origin_link,
+        )
+        .await
+        .unwrap();
+    b_tx.commit().await.unwrap();
+
+    let a_proxy_child = daemon_a
+        .engine
+        .db()
+        .create_thread(
+            &agent_a.id,
+            Some(&thread_a.id),
+            opensui_protocol::RelationshipToParent::Subagent,
+            "Remote Cancel Tracker",
+            opensui_protocol::RuntimeInstructionsProfile::Worker,
+            AccessPolicy::WorkspaceOnly,
+            "mock-b",
+            "mock-mock-b-model",
+            "high",
+            Some(&daemon_a.repo_path),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let mut a_tx = daemon_a
+        .engine
+        .db()
+        .pool()
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .unwrap();
+    let a_tracker = daemon_a
+        .engine
+        .db()
+        .create_remote_delegated_task_in_transaction(
+            &mut a_tx,
+            Some("cancel-propagation-a-1"),
+            &thread_a.id,
+            &a_proxy_child.id,
+            opensui_protocol::DelegationRole::General,
+            "Working task on B",
+            "Wait for cancel",
+            opensui_protocol::IsolationMode::Shared,
+            &[],
+            None,
+            0,
+            None,
+            "mock-b",
+            "mock-mock-b-model",
+            &link_ab_id,
+            &b_cancel_task.id,
+            &b_cancel_child.id,
+        )
+        .await
+        .unwrap();
+    a_tx.commit().await.unwrap();
+
+    daemon_a
+        .engine
+        .cancel_delegated_task_cascade(&a_tracker.id, Some("user aborted"))
+        .await
+        .unwrap();
+    let b_after_cancel = daemon_b
+        .engine
+        .db()
+        .get_delegated_task(&b_cancel_task.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        b_after_cancel.work_state,
+        opensui_protocol::WorkState::Cancelled,
+        "expected cancellation on A to propagate to B"
+    );
+
+    // P1 #3: Request 1 with default WorkspaceOnly on task-delegate link must NOT latch the anchor
+    // ceiling or pin Request 2's repo_path when Request 2 asks for AskFirst on a second repo!
+    let repo_b2 = daemon_b._tmp.path().join("second-repo");
+    init_repo(&repo_b2);
+    let repo_b2_path = repo_b2.to_string_lossy().to_string();
+    let agent_a_ask = daemon_a
+        .engine
+        .create_agent(CreateAgentRequest {
+            name: "Lead A AskFirst".into(),
+            role_title: "Orchestrator".into(),
+            execution_role: ExecutionRole::Orchestrator,
+            workspace_path: daemon_a.repo_path.clone(),
+            standing_instructions: String::new(),
+            droplet_config: SuiDropletConfig::default(),
+            primary_provider: "mock-a".into(),
+            primary_provider_instance_id: None,
+            target_environment_id: Some(link_ab_id.clone()),
+            primary_model: "mock-mock-a-model".into(),
+            reasoning_effort: "high".into(),
+            backup_models: vec![],
+            delegation_policy: opensui_protocol::DelegationPolicy {
+                allowed_providers: vec!["mock-b".into()],
+                permission_ceiling: AccessPolicy::AskFirst,
+                max_concurrent_children: 4,
+                ..Default::default()
+            },
+            access_policy: AccessPolicy::AskFirst,
+            busy_message_mode: BusyMessageMode::Queue,
+            handoff_token_cap: 16_000,
+            auto_compact_threshold_pct: 75,
+        })
+        .await
+        .unwrap();
+    let thread_a_ask = daemon_a
+        .engine
+        .create_root_thread(&agent_a_ask.id, "AskFirst Root", Some(&daemon_a.repo_path))
+        .await
+        .unwrap();
+    let (status, ask_body) = api_call(
+        &daemon_a,
+        reqwest::Method::POST,
+        &format!("/api/environments/{link_ab_id}/delegate"),
+        Some(json!({
+            "parent_thread_id": thread_a_ask.id,
+            "client_request_id": "cross-machine-askfirst-repo2",
+            "title": "Run on repo2 with AskFirst",
+            "task": "Verify repo2 and AskFirst ceiling",
+            "remote_repo_path": repo_b2_path,
+            "role": "general",
+            "target": {
+                "provider": "mock-b",
+                "model": "mock-mock-b-model",
+                "reasoning_effort": "high"
+            },
+            "isolation": "shared",
+            "target_paths": [],
+            "max_retries": 0,
+            "requested_access_policy": "ASK_FIRST",
+            "mode": "async"
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::ACCEPTED,
+        "AskFirst second-repo delegate failed: {ask_body}"
+    );
+    let ask_val: Value = serde_json::from_str(&ask_body).unwrap();
+    let ask_thread_b = daemon_b
+        .engine
+        .db()
+        .get_thread(ask_val["remote_thread_id"].as_str().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(ask_thread_b.permission_ceiling, AccessPolicy::AskFirst);
+    assert_eq!(
+        ask_thread_b.repo_path.as_deref(),
+        Some(std::fs::canonicalize(&repo_b2).unwrap().to_str().unwrap())
+    );
+
+    // P1 #4: Direct HTTP delegate enforces allowed_providers policy (403 on disallowed provider).
+    let (status, denied_prov_body) = api_call(
+        &daemon_a,
+        reqwest::Method::POST,
+        &format!("/api/environments/{link_ab_id}/delegate"),
+        Some(json!({
+            "parent_thread_id": thread_a_ask.id,
+            "client_request_id": "disallowed-provider-direct-http",
+            "title": "Disallowed provider",
+            "task": "Should be rejected by allowed_providers",
+            "remote_repo_path": daemon_b.repo_path,
+            "role": "general",
+            "target": {
+                "provider": "mock-c",
+                "model": "mock-mock-c-model",
+                "reasoning_effort": "high"
+            },
+            "isolation": "shared",
+            "target_paths": [],
+            "max_retries": 0,
+            "mode": "async"
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::FORBIDDEN,
+        "expected 403 for disallowed provider on direct HTTP delegate, got {status}: {denied_prov_body}"
+    );
+
+    // P2 #9: Inbound attention filters out local-only DevicePairing and redacts secrets.
+    let att_secret = "inbound_attention_secret_leak_987654";
+    daemon_b.engine.redaction().register_secret(att_secret);
+    let b_agent_id = format!("agt_in_{b_incoming_id}");
+    daemon_b
+        .engine
+        .db()
+        .create_attention_item(
+            &b_agent_id,
+            Some(&b_anchor_id),
+            None,
+            opensui_protocol::AttentionKind::DevicePairing,
+            "Local SAS Pairing",
+            "SAS 123-456",
+            &["Approve".into()],
+        )
+        .await
+        .unwrap();
+    daemon_b
+        .engine
+        .db()
+        .create_attention_item(
+            &b_agent_id,
+            Some(&b_anchor_id),
+            None,
+            opensui_protocol::AttentionKind::BuildBlocker,
+            "Build failed",
+            &format!("token was {att_secret}"),
+            &["Inspect".into()],
+        )
+        .await
+        .unwrap();
     let (status, att_body) = api_call(
         &daemon_a,
         reqwest::Method::GET,
@@ -641,9 +952,21 @@ async fn multi_machine_link_proxy_delegate_non_chaining_ssrf_and_revoke() {
         reqwest::StatusCode::OK,
         "unified attention failed: {att_body}"
     );
+    assert!(
+        !att_body.contains("Local SAS Pairing"),
+        "DevicePairing attention leaked across linked machine!"
+    );
+    assert!(
+        !att_body.contains(att_secret),
+        "raw secret leaked in inbound attention!"
+    );
     let att_val: Value = serde_json::from_str(&att_body).unwrap();
     assert!(att_val["local"].is_array());
-    assert!(att_val["remote"].is_array());
+    assert!(att_val["remote"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["title"] == "Build failed"));
     assert!(att_val["warnings"].is_array());
 
     // 6. Target-side incoming revocation: revoking A's incoming link on Daemon B

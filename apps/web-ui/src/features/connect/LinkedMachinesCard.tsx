@@ -60,8 +60,10 @@ export function LinkedMachinesCard() {
   const [probingId, setProbingId] = useState<string | null>(null);
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
+  const refreshGenRef = useRef(0);
 
   const refresh = useCallback(async () => {
+    const gen = ++refreshGenRef.current;
     if (!live) {
       setSelfEnv(null);
       setEnvs([]);
@@ -76,14 +78,18 @@ export function LinkedMachinesCard() {
         api.getSelfEnvironment(),
         api.listEnvironments(),
       ]);
+      if (gen !== refreshGenRef.current) return;
       setSelfEnv(selfInfo);
       setEnvs(linked);
     } catch (error) {
+      if (gen !== refreshGenRef.current) return;
       setLoadError(errorMessage(error, 'Could not load linked dev machines.'));
     } finally {
-      setLoading(false);
+      if (gen === refreshGenRef.current) setLoading(false);
     }
   }, [live]);
+
+  useEffect(() => () => { refreshGenRef.current += 1; }, []);
 
   useEffect(() => {
     void refresh();

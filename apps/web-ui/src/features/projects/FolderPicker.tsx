@@ -171,6 +171,8 @@ export function FolderPicker({
     setCurrent(null);
     setSelectedPath(null);
     setFocusIndex(-1);
+    setTypedPath(initialPath ?? '');
+    setShowHidden(false);
     setDetectedRepos([]);
     setDetectedHost('');
     setMkdirOpen(false);

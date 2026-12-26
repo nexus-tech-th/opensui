@@ -1376,6 +1376,17 @@ impl OrchestratorEngine {
         if goal.status != RsiGoalStatus::Active || !goal.autopilot_enabled {
             return Ok(Vec::new());
         }
+        if goal
+            .target_environment_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            tracing::warn!(
+                goal_id = %goal.id,
+                "RSI auto-pilot skipping legacy goal with target_environment_id (remote RSI is not supported)"
+            );
+            return Ok(Vec::new());
+        }
         if self.providers().list_capabilities().is_empty() {
             return Ok(Vec::new());
         }

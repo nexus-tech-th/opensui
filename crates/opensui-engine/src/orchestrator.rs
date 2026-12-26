@@ -6679,6 +6679,31 @@ impl OrchestratorEngine {
         worktree_branch: Option<&str>,
         claim_fence: Option<(&str, u32)>,
     ) -> EngineResult<DelegationSpawnTxOutcome> {
+        self.spawn_delegated_task_writes_in_tx_with_repo(
+            tx,
+            parent_thread_id,
+            child_thread_id,
+            req,
+            None,
+            worktree_path,
+            worktree_branch,
+            claim_fence,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn spawn_delegated_task_writes_in_tx_with_repo(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        parent_thread_id: &str,
+        child_thread_id: &str,
+        req: &DelegateTaskRequest,
+        child_repo_path_override: Option<&str>,
+        worktree_path: Option<&str>,
+        worktree_branch: Option<&str>,
+        claim_fence: Option<(&str, u32)>,
+    ) -> EngineResult<DelegationSpawnTxOutcome> {
         // Exact outbox-claim fence first: a superseded playbook delivery aborts here
         // without any writes.
         if let Some((effect_id, attempts)) = claim_fence {
@@ -6804,7 +6829,7 @@ impl OrchestratorEngine {
                 &target.provider,
                 &target.model,
                 &target.reasoning_effort,
-                parent.repo_path.as_deref(),
+                child_repo_path_override.or(parent.repo_path.as_deref()),
                 worktree_path.or(parent.worktree_path.as_deref()),
                 worktree_branch.or(parent.worktree_branch.as_deref()),
             )
@@ -7065,7 +7090,12 @@ impl OrchestratorEngine {
                 }
             }
             let dispatched = self
-                .delegate_to_remote_environment(Some(parent_thread_id), &target_env, req)
+                .delegate_to_remote_environment_with_fence(
+                    Some(parent_thread_id),
+                    &target_env,
+                    req,
+                    claim_fence,
+                )
                 .await?;
             drop(key_guard);
             return dispatched.local_task.ok_or_else(|| {
@@ -8190,6 +8220,15 @@ Reasons: {}",
                     error = %self.vault.redaction().redact_text(&err.to_string()),
                     "mission reconciliation failed during cascade cancellation"
                 );
+            }
+            // P1 #2: Propagate cancellation to Daemon B outside any SQLite lock when this task
+            // is a local tracker for a remote delegated task.
+            if let (Some(env_id), Some(remote_tid)) = (
+                updated.target_environment_id.as_deref(),
+                updated.remote_task_id.as_deref(),
+            ) {
+                self.cancel_remote_delegation_best_effort(env_id, remote_tid, reason)
+                    .await;
             }
             self.emit_ws(WsServerEvent::DelegationUpdated { task: updated });
             cancelled_ids.push(task.id);

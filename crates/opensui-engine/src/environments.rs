@@ -8,10 +8,9 @@ use chrono::{DateTime, Utc};
 use opensui_acp::ProviderCapabilities;
 pub use opensui_connect::LinkedEnvironmentRecord;
 use opensui_protocol::{
-    AccessPolicy, BrowseDirRequest, BrowseDirResponse, CreateAgentRequest, DelegateTaskRequest,
-    DelegatedTask, DelegationMode, DelegationRole, DiscoverProjectsResponse, ExecutionRole,
-    IsolationMode, ModelTarget, RelationshipToParent, RuntimeInstructionsProfile, SuiDropletConfig,
-    WorkState,
+    AccessPolicy, BrowseDirRequest, BrowseDirResponse, DelegateTaskRequest, DelegatedTask,
+    DelegationMode, DelegationRole, DiscoverProjectsResponse, ExecutionRole, IsolationMode,
+    ModelTarget, RelationshipToParent, RuntimeInstructionsProfile, SuiDropletConfig, WorkState,
 };
 use opensui_vault::SecretScope;
 use rand::RngCore;
@@ -597,6 +596,14 @@ fn validate_inbound_repo_path(raw: &str) -> EngineResult<String> {
         .ok_or_else(|| EngineError::InvalidState("remote repo_path is not valid UTF-8".into()))
 }
 
+fn anchor_ceiling_for_link(access_level: &str) -> AccessPolicy {
+    match access_level {
+        "full-access" => AccessPolicy::FullAutoMerge,
+        "task-delegate" => AccessPolicy::AskFirst,
+        _ => AccessPolicy::WorkspaceOnly,
+    }
+}
+
 fn clamp_inbound_permission_ceiling(
     access_level: &str,
     requested: Option<AccessPolicy>,
@@ -1091,10 +1098,50 @@ impl OrchestratorEngine {
         let ttl = chrono::Duration::days(i64::from(expires_days));
         let expires_at = Utc::now() + ttl;
 
-        // Validate URL once and reuse a single pinned client for enrollment + provider probe.
+        // Validate URL once and reuse a single pinned client for preflight, enrollment, and probe.
         let endpoint = validate_remote_environment_url(&req.base_url).await?;
         let client = build_pinned_client(&endpoint, PROBE_TIMEOUT)?;
         let self_info = self.get_self_environment_info();
+
+        // P2 #5: Preflight /api/environments/self BEFORE mutating B via /incoming/register so
+        // self-links or active key-pinning mismatches never overwrite B's active inbound_token_hash.
+        let pre_self_val = self
+            .remote_http_json_pinned(
+                &endpoint,
+                &client,
+                &setup_token,
+                reqwest::Method::GET,
+                "/api/environments/self",
+                None,
+            )
+            .await?;
+        let pre_self: SelfEnvironmentInfo =
+            serde_json::from_value(pre_self_val).map_err(|err| {
+                EngineError::InvalidState(sanitize_error_for_caller(
+                    self.redaction(),
+                    &format!("invalid /api/environments/self payload: {err}"),
+                ))
+            })?;
+        if pre_self.environment_id.trim().is_empty() {
+            return Err(EngineError::InvalidState(
+                "remote environment reported an empty environment_id".into(),
+            ));
+        }
+        if pre_self.environment_id == self.environment_id() {
+            return Err(EngineError::InvalidState(
+                "cannot link this environment to itself".into(),
+            ));
+        }
+        let existing = self
+            .connect_repo
+            .get_linked_environment_by_remote_id(
+                "outgoing",
+                self.environment_id(),
+                &pre_self.environment_id,
+            )
+            .await?;
+        ensure_key_pinning(existing.as_ref(), &pre_self.key_fingerprint, "outgoing")?;
+        let old_secret_ref = existing.as_ref().and_then(|r| r.auth_secret_ref.clone());
 
         // Use the setup token ONLY for target-side enrollment, then discard it.
         let enroll_payload = json!(RegisterIncomingLinkRequest {
@@ -1126,32 +1173,13 @@ impl OrchestratorEngine {
         // Immediately register the returned scoped link token in RedactionRegistry.
         self.redaction().register_secret(&enrolled.link_token);
 
-        if enrolled.remote_self.environment_id.trim().is_empty() {
-            return Err(EngineError::InvalidState(
-                "remote environment reported an empty environment_id".into(),
+        if enrolled.remote_self.environment_id != pre_self.environment_id
+            || enrolled.remote_self.key_fingerprint != pre_self.key_fingerprint
+        {
+            return Err(EngineError::Conflict(
+                "remote environment identity changed between preflight and enrollment".into(),
             ));
         }
-        if enrolled.remote_self.environment_id == self.environment_id() {
-            return Err(EngineError::InvalidState(
-                "cannot link this environment to itself".into(),
-            ));
-        }
-
-        // Key fingerprint pinning: reject silent host key swap on an active link.
-        let existing = self
-            .connect_repo
-            .get_linked_environment_by_remote_id(
-                "outgoing",
-                self.environment_id(),
-                &enrolled.remote_self.environment_id,
-            )
-            .await?;
-        ensure_key_pinning(
-            existing.as_ref(),
-            &enrolled.remote_self.key_fingerprint,
-            "outgoing",
-        )?;
-        let old_secret_ref = existing.as_ref().and_then(|r| r.auth_secret_ref.clone());
 
         // Probe providers using the freshly issued SCOPED link token (same pinned client).
         let providers_val = self
@@ -1243,6 +1271,24 @@ impl OrchestratorEngine {
             .await
         {
             Ok((info, providers, normalized_url)) => {
+                // P2 #6: Enforce key fingerprint pinning during health probes too.
+                if let Err(pin_err) =
+                    ensure_key_pinning(Some(&record), &info.key_fingerprint, "outgoing")
+                {
+                    let safe_err =
+                        sanitize_error_for_caller(self.redaction(), &pin_err.to_string());
+                    let _ = self
+                        .connect_repo
+                        .update_linked_environment_health(
+                            &record.id,
+                            false,
+                            Some(&safe_err),
+                            None,
+                            None,
+                        )
+                        .await;
+                    return Err(pin_err);
+                }
                 let caps_json = capabilities_value_from_probe(&info, &providers);
                 let routes = vec![normalized_url];
                 self.connect_repo
@@ -1521,6 +1567,40 @@ impl OrchestratorEngine {
         Ok(())
     }
 
+    /// Best-effort cancellation propagation from Daemon A to Daemon B. Must be called outside
+    /// any SQLite lock so network I/O never blocks database transactions.
+    pub async fn cancel_remote_delegation_best_effort(
+        &self,
+        env_id: &str,
+        remote_task_id: &str,
+        reason: Option<&str>,
+    ) {
+        let Ok(safe_remote_id) = validate_remote_task_id(remote_task_id) else {
+            return;
+        };
+        let Ok(record) = self.resolve_active_linked_env(env_id).await else {
+            return;
+        };
+        let Some(base_url) = record.routes.first() else {
+            return;
+        };
+        let Ok(token) = self.resolve_link_token(&record) else {
+            return;
+        };
+        let path = format!("/api/environments/inbound/tasks/{safe_remote_id}/cancel");
+        let payload = json!({ "reason": reason.unwrap_or("cancelled by caller environment") });
+        let _ = self
+            .remote_http_json(
+                base_url,
+                &token,
+                reqwest::Method::POST,
+                &path,
+                Some(&payload),
+                Duration::from_secs(5),
+            )
+            .await;
+    }
+
     /// Dispatch a delegated task from this daemon (A) to a linked remote environment (B).
     /// Sends ONLY the scoped per-link bearer token; Daemon B derives origin identity and
     /// access level strictly from its own incoming link DB row.
@@ -1529,6 +1609,17 @@ impl OrchestratorEngine {
         parent_thread_id: Option<&str>,
         env_id: &str,
         req: DelegateTaskRequest,
+    ) -> EngineResult<RemoteDelegationDispatchResult> {
+        self.delegate_to_remote_environment_with_fence(parent_thread_id, env_id, req, None)
+            .await
+    }
+
+    pub async fn delegate_to_remote_environment_with_fence(
+        self: &Arc<Self>,
+        parent_thread_id: Option<&str>,
+        env_id: &str,
+        req: DelegateTaskRequest,
+        claim_fence: Option<(&str, u32)>,
     ) -> EngineResult<RemoteDelegationDispatchResult> {
         let mut parent_ceiling = AccessPolicy::WorkspaceOnly;
         let mut parent_thread_opt = None;
@@ -1557,9 +1648,55 @@ impl OrchestratorEngine {
             }
             let parent = self.db().get_thread(tid).await?;
             let agent = self.db().get_agent(&parent.agent_id).await?;
+            // P1 #4: Enforce delegation policy and concurrency consistently on direct HTTP
+            // POST /api/environments/{env_id}/delegate as well as spawn_delegated_task.
+            if let Some(target_req) = &req.target {
+                if !agent.delegation_policy.allowed_providers.is_empty()
+                    && !agent
+                        .delegation_policy
+                        .allowed_providers
+                        .iter()
+                        .any(|p| p == &target_req.provider)
+                {
+                    return Err(EngineError::PermissionDenied(format!(
+                        "provider {} is outside delegation policy allowed_providers",
+                        target_req.provider
+                    )));
+                }
+            }
+            if agent.delegation_policy.enforce_cross_provider_review
+                && req.role == DelegationRole::Review
+            {
+                if let Some(target_req) = &req.target {
+                    if target_req.provider == parent.provider {
+                        return Err(EngineError::PermissionDenied(
+                            "cross-provider review policy forbids same-provider reviewer".into(),
+                        ));
+                    }
+                }
+            }
+            let active = self.db().count_active_child_delegations(&parent.id).await?;
+            if active >= agent.delegation_policy.max_concurrent_children {
+                return Err(EngineError::ConcurrencyLimit(format!(
+                    "parent {} already has {} active children (limit {})",
+                    parent.id, active, agent.delegation_policy.max_concurrent_children
+                )));
+            }
             parent_ceiling = effective_thread_access_policy(&agent, &parent);
             parent_thread_opt = Some(parent);
             parent_agent_opt = Some(agent);
+        }
+        if let Some((effect_id, attempts)) = claim_fence {
+            let held: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM outbox_effects WHERE id=? AND status='RUNNING' AND attempts=?)",
+            )
+            .bind(effect_id)
+            .bind(attempts as i64)
+            .fetch_one(self.db().pool())
+            .await?;
+            if !held {
+                return Err(EngineError::DriverLeaseLost);
+            }
         }
 
         let record = self.resolve_active_linked_env(env_id).await?;
@@ -1660,8 +1797,22 @@ impl OrchestratorEngine {
             let chosen_model = model.unwrap_or_else(|| parent.model.clone());
             let proxy_child_id = format!("thr_{}", Uuid::new_v4().simple());
 
-            // Atomic single transaction: replay check + proxy child thread + tracking row.
+            // Atomic single transaction: claim fence + replay check + concurrency check +
+            // proxy child thread + tracking row.
             let mut tx = self.db().pool().begin_with("BEGIN IMMEDIATE").await?;
+            if let Some((effect_id, attempts)) = claim_fence {
+                let held: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM outbox_effects WHERE id=? AND status='RUNNING' AND attempts=?)",
+                )
+                .bind(effect_id)
+                .bind(attempts as i64)
+                .fetch_one(&mut *tx)
+                .await?;
+                if !held {
+                    let _ = tx.rollback().await;
+                    return Err(EngineError::DriverLeaseLost);
+                }
+            }
             let existing = if let Some(cid) = req.client_request_id.as_deref() {
                 sqlx::query("SELECT id FROM delegated_tasks WHERE parent_thread_id = ? AND client_request_id = ?")
                     .bind(&parent.id)
@@ -1679,6 +1830,17 @@ impl OrchestratorEngine {
                     .await?;
                 (task, false)
             } else {
+                let active_in_tx = self
+                    .db()
+                    .count_active_child_delegations_in_transaction(&mut tx, &parent.id)
+                    .await?;
+                if active_in_tx >= agent.delegation_policy.max_concurrent_children {
+                    let _ = tx.rollback().await;
+                    return Err(EngineError::ConcurrencyLimit(format!(
+                        "parent {} already has {} active children (limit {})",
+                        parent.id, active_in_tx, agent.delegation_policy.max_concurrent_children
+                    )));
+                }
                 self.db()
                     .create_thread_in_transaction(
                         &mut tx,
@@ -2051,57 +2213,69 @@ impl OrchestratorEngine {
         }
     }
 
-    /// Reuses one least-privilege anchor agent (`ExecutionRole::Specialist`) and one
-    /// deterministic anchor parent thread keyed by the full `incoming.id` so concurrent
-    /// requests share SQLite's `(parent_thread_id, client_request_id)` unique idempotency key.
+    /// Reuses one least-privilege anchor agent (`agt_in_{incoming.id}`, `ExecutionRole::Specialist`)
+    /// and one deterministic anchor parent thread (`thr_in_{incoming.id}`), both created idempotently
+    /// inside `BEGIN IMMEDIATE` and sized to `incoming.access_level` (never Request 1's ceiling).
     async fn ensure_remote_inbound_anchor_thread(
         &self,
         incoming: &LinkedEnvironmentRecord,
         repo_path: &str,
         provider: &str,
         model: &str,
-        ceiling: AccessPolicy,
     ) -> EngineResult<opensui_protocol::Thread> {
-        let agent_name = format!("Remote Link {}", incoming.id);
-        let agents = self.db().list_agents_filtered(true).await?;
-        let agent = match agents
-            .into_iter()
-            .find(|a| a.name == agent_name && a.hidden_at.is_none())
-        {
-            Some(existing) => existing,
-            None => {
-                self.db()
-                    .create_agent(CreateAgentRequest {
-                        name: agent_name,
-                        role_title: "Remote delegated worker".into(),
-                        execution_role: ExecutionRole::Specialist,
-                        workspace_path: repo_path.to_string(),
-                        standing_instructions: "Executes bounded delegated tasks received from a linked OpenSUI environment. Never chains delegations to other linked environments.".into(),
-                        droplet_config: SuiDropletConfig::default(),
-                        primary_provider: provider.to_string(),
-                        primary_provider_instance_id: None,
-                        target_environment_id: None,
-                        primary_model: model.to_string(),
-                        reasoning_effort: "high".into(),
-                        backup_models: vec![],
-                        delegation_policy: opensui_protocol::DelegationPolicy {
-                            allowed_providers: vec![],
-                            permission_ceiling: ceiling,
-                            ..Default::default()
-                        },
-                        access_policy: ceiling,
-                        busy_message_mode: opensui_protocol::BusyMessageMode::Queue,
-                        handoff_token_cap: 16_000,
-                        auto_compact_threshold_pct: 75,
-                    })
-                    .await?
-            }
+        let anchor_ceiling = anchor_ceiling_for_link(&incoming.access_level);
+        let anchor_policy = opensui_protocol::DelegationPolicy {
+            allowed_providers: vec![],
+            permission_ceiling: anchor_ceiling,
+            ..Default::default()
         };
+        let agent_id = format!("agt_in_{}", incoming.id);
+        let agent_name = format!("Remote Link {}", incoming.id);
         let deterministic_thread_id = format!("thr_in_{}", incoming.id);
-        if let Ok(existing) = self.db().get_thread(&deterministic_thread_id).await {
-            return Ok(existing);
-        }
+        let now_s = Utc::now().to_rfc3339();
+        let droplet_json = serde_json::to_string(&SuiDropletConfig::default())?;
+        let policy_json = serde_json::to_string(&anchor_policy)?;
+
         let mut tx = self.db().pool().begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(
+            r#"
+            INSERT OR IGNORE INTO agents (
+                id, name, role_title, execution_role, workspace_path, standing_instructions,
+                status, droplet_config_json, primary_provider, primary_provider_instance_id,
+                target_environment_id,
+                primary_model, reasoning_effort, backup_models_json, delegation_policy_json,
+                access_policy, busy_message_mode, handoff_token_cap, auto_compact_threshold_pct,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'IDLE', ?, ?, NULL, NULL, ?, 'high', '[]', ?, ?, 'QUEUE', 16000, 75, ?, ?)
+            "#,
+        )
+        .bind(&agent_id)
+        .bind(&agent_name)
+        .bind("Remote delegated worker")
+        .bind(ExecutionRole::Specialist.as_str())
+        .bind(repo_path)
+        .bind("Executes bounded delegated tasks received from a linked OpenSUI environment. Never chains delegations to other linked environments.")
+        .bind(&droplet_json)
+        .bind(provider)
+        .bind(model)
+        .bind(&policy_json)
+        .bind(anchor_ceiling.as_str())
+        .bind(&now_s)
+        .bind(&now_s)
+        .execute(&mut *tx)
+        .await?;
+
+        // Sync anchor agent ceiling if incoming.access_level changed on re-link.
+        sqlx::query(
+            "UPDATE agents SET access_policy = ?, delegation_policy_json = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(anchor_ceiling.as_str())
+        .bind(&policy_json)
+        .bind(&now_s)
+        .bind(&agent_id)
+        .execute(&mut *tx)
+        .await?;
+
         let exists: Option<(String,)> =
             sqlx::query_as("SELECT id FROM threads WHERE id = ? LIMIT 1")
                 .bind(&deterministic_thread_id)
@@ -2112,12 +2286,12 @@ impl OrchestratorEngine {
                 .create_thread_in_transaction(
                     &mut tx,
                     &deterministic_thread_id,
-                    &agent.id,
+                    &agent_id,
                     None,
                     RelationshipToParent::Root,
                     &format!("Inbound {}", incoming.id),
                     RuntimeInstructionsProfile::Worker,
-                    ceiling,
+                    anchor_ceiling,
                     provider,
                     model,
                     "high",
@@ -2125,6 +2299,14 @@ impl OrchestratorEngine {
                     None,
                     None,
                 )
+                .await?;
+        } else {
+            // Sync anchor thread ceiling if incoming.access_level changed on re-link.
+            sqlx::query("UPDATE threads SET permission_ceiling = ?, updated_at = ? WHERE id = ?")
+                .bind(anchor_ceiling.as_str())
+                .bind(&now_s)
+                .bind(&deterministic_thread_id)
+                .execute(&mut *tx)
                 .await?;
         }
         tx.commit().await?;
@@ -2198,7 +2380,6 @@ impl OrchestratorEngine {
                 &repo_path,
                 &chosen_provider,
                 &chosen_model,
-                ceiling,
             )
             .await?;
 
@@ -2279,11 +2460,12 @@ impl OrchestratorEngine {
         let mut tx = self.db().pool().begin_with("BEGIN IMMEDIATE").await?;
         let tx_res = async {
             let outcome = self
-                .spawn_delegated_task_writes_in_tx(
+                .spawn_delegated_task_writes_in_tx_with_repo(
                     &mut tx,
                     &parent_thread.id,
                     &child_thread_id,
                     &delegate_req,
+                    Some(&repo_path),
                     worktree_path.as_deref(),
                     worktree_branch.as_deref(),
                     None,
@@ -2382,6 +2564,41 @@ impl OrchestratorEngine {
                 .summary
                 .map(|s| sanitize_and_bound_child_summary(&s, 1600, self.redaction())),
             output_json: task.output_json.map(|v| self.redaction().redact_json(&v)),
+        })
+    }
+
+    /// Cancel an inbound delegated task on Daemon B strictly scoped to the authenticated
+    /// non-read-only `incoming` link row.
+    pub async fn cancel_inbound_remote_task(
+        self: &Arc<Self>,
+        task_id: &str,
+        incoming: &LinkedEnvironmentRecord,
+        reason: Option<&str>,
+    ) -> EngineResult<InboundRemoteTaskResponse> {
+        if incoming.access_level == "read-only" {
+            return Err(EngineError::PermissionDenied(
+                "read-only incoming link cannot cancel delegated tasks".into(),
+            ));
+        }
+        let safe_id = validate_remote_task_id(task_id)?;
+        let task = self.db().get_delegated_task(safe_id).await?;
+        if task.origin_link_id.as_deref() != Some(incoming.link_origin.as_str()) {
+            return Err(EngineError::PermissionDenied(
+                "task does not belong to the authenticated incoming link".into(),
+            ));
+        }
+        let _ = self.cancel_delegated_task_cascade(safe_id, reason).await?;
+        let updated = self.db().get_delegated_task(safe_id).await?;
+        Ok(InboundRemoteTaskResponse {
+            task_id: updated.id,
+            thread_id: updated.child_thread_id,
+            work_state: updated.work_state,
+            summary: updated
+                .summary
+                .map(|s| sanitize_and_bound_child_summary(&s, 1600, self.redaction())),
+            output_json: updated
+                .output_json
+                .map(|v| self.redaction().redact_json(&v)),
         })
     }
 }
