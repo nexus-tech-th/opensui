@@ -898,9 +898,13 @@ pub fn register_auth_file_secrets(bytes: &[u8], redaction: &RedactionRegistry) {
         let mut registered = false;
         let eq_pos = trimmed.find('=');
         let colon_pos = trimmed.find(':');
+        let eq_key_valid = eq_pos.is_some_and(|e| {
+            let lhs = trimmed[..e].trim();
+            !lhs.is_empty() && !lhs.chars().any(char::is_whitespace)
+        });
         let use_eq = match (eq_pos, colon_pos) {
-            (Some(e), Some(c)) => e < c && !trimmed[..e].chars().any(char::is_whitespace),
-            (Some(e), None) => !trimmed[..e].chars().any(char::is_whitespace),
+            (Some(e), Some(c)) => e < c && eq_key_valid,
+            (Some(_), None) => eq_key_valid,
             _ => false,
         };
         if use_eq {

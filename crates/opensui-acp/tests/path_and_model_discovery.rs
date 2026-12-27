@@ -816,7 +816,11 @@ fn acp_provider_cli_auth_files_and_antigravity_secret_redaction() {
         &reg,
     );
     opensui_acp::providers::register_auth_file_secrets(
-        b"oauth_token: \"ya29.pbtxt_comma_token_123\",\nauth { access_token: \"ya29.pbtxt_brace_token_456\" }\n",
+        b"oauth_token: \"ya29.pbtxt_comma_token_123\",\nauth { access_token: \"ya29.pbtxt_brace_token_456\" }\noauth_token: \"ya29.pbtxt_eq_token=789==\"\n",
+        &reg,
+    );
+    opensui_acp::providers::register_auth_file_secrets(
+        b"access_token = \"toml_spaced_secret_123\"\nrefresh_token = \"toml_colon:secret_456\"\n",
         &reg,
     );
     opensui_acp::providers::register_auth_file_secrets(b"/home/user/.gemini/token", &reg);
@@ -831,6 +835,9 @@ fn acp_provider_cli_auth_files_and_antigravity_secret_redaction() {
         "/AbCdEfGhIj/KlMnOpQrStUvWxYz0123456",
         "ya29.pbtxt_comma_token_123",
         "ya29.pbtxt_brace_token_456",
+        "ya29.pbtxt_eq_token=789==",
+        "toml_spaced_secret_123",
+        "toml_colon:secret_456",
     ] {
         assert!(!reg.redact_text(secret).contains(secret), "{secret} leaked");
     }
