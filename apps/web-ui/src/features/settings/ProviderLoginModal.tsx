@@ -59,7 +59,7 @@ function formatProviderOutputLines(
     .slice(-12)
     .map((line) => {
       if (trimmedAuthUrl && line.includes(trimmedAuthUrl)) {
-        return line.replace(trimmedAuthUrl, placeholder);
+        return line.replaceAll(trimmedAuthUrl, placeholder);
       }
       return line;
     })
@@ -324,7 +324,7 @@ export function ProviderLoginModal({
             </h2>
             <p className="hint mt-0.5">Browser sign-in, device code, or a write-only vault key — never a terminal scavenger hunt.</p>
           </div>
-          <button ref={closeRef} type="button" onClick={requestClose} className="ghost-button size-9 shrink-0" aria-label="Close provider sign-in">
+          <button ref={closeRef} type="button" onClick={requestClose} disabled={submitting} className="ghost-button size-9 shrink-0" aria-label="Close provider sign-in">
             <X className="size-4" />
           </button>
         </div>

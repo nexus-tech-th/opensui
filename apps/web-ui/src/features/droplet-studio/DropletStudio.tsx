@@ -761,7 +761,9 @@ function StudioDialog() {
         studioCreatedInstanceIdRef.current = newlyCreatedId;
         await providerInstances.reload();
         if (!mountedRef.current || generation !== actionGenerationRef.current) {
-          studioCreatedInstanceIdRef.current = null;
+          if (studioCreatedInstanceIdRef.current === newlyCreatedId) {
+            studioCreatedInstanceIdRef.current = null;
+          }
           void api.deleteProviderInstance(newlyCreatedId).catch(() => undefined);
           newlyCreatedId = null;
           return;
