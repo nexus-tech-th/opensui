@@ -789,4 +789,36 @@ describe('Droplet Studio execution upgrades', () => {
     });
   });
 
+  it('shows Host ready when host CLI already discovered models and cleans up an abandoned studio-created instance on modal close', async () => {
+    daemon.data.providers = [
+      {
+        provider_id: 'acp:antigravity-acp',
+        display_name: 'Google Antigravity',
+        binary_available: true,
+        installed: true,
+        models: ['gemini-4-neon-high', 'gemini-helium-high'],
+        supports_mcp: true,
+        supports_resume: true,
+        supports_native_compact: false,
+      },
+    ];
+    daemon.data.providerInstances = [];
+
+    await openStudio(null);
+    const hostReadyBtn = await screen.findByRole('button', { name: /Host ready/ });
+    fireEvent.click(hostReadyBtn);
+
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/provider-instances')).toHaveLength(1));
+    const createdId = daemon.data.providerInstances[0].id;
+    const dialog = within(await screen.findByRole('dialog', { name: /Sign in to Google Antigravity/ }));
+    await dialog.findByLabelText(/Paste callback URL or manual code/);
+
+    // Closing before sign-in completes must delete the temporary empty instance so host auth stays intact.
+    fireEvent.click(dialog.getByRole('button', { name: 'Cancel sign-in' }));
+    await waitFor(() => {
+      const deletes = daemon.callsTo('DELETE', `/api/provider-instances/${createdId}`);
+      expect(deletes.length).toBeGreaterThanOrEqual(1);
+    });
+  });
+
 });

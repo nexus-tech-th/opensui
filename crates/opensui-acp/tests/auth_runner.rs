@@ -439,3 +439,62 @@ async fn antigravity_probe_marks_expired_and_redacts_auth_file_tokens_from_stder
     assert!(!err.contains(token_val), "stderr leaked auth token: {err}");
     assert!(err.contains("[REDACTED_SECRET]"), "{err}");
 }
+
+#[tokio::test]
+async fn failed_login_surfaces_redacted_cli_error_without_double_status_phrase() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("managed-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let script = write_executable(
+        tmp.path(),
+        "antigravity",
+        r#"#!/bin/sh
+printf 'Open this URL in a browser to sign in with Google:\n'
+printf '  https://accounts.google.com/o/oauth2/auth?client_id=abc&response_type=code\n'
+printf 'Paste the authorization code (or full callback URL) and press Enter: '
+IFS= read -r code
+printf 'W1227 composite_token_storage.go:905] Failed to load stored token from keyring, falling back to file\n' >&2
+printf 'Error: token exchange failed: oauth2: "invalid_grant" for %s\n' "$code" >&2
+exit 1
+"#,
+    );
+    let manager = ProviderAuthManager::new();
+    let session = manager
+        .start_login_session_with_home_and_program(
+            "pinst_fail",
+            "acp:antigravity-acp",
+            ProviderAuthMethod::CliHosted,
+            None,
+            Some(&home),
+            Some(Path::new(&script)),
+        )
+        .await
+        .unwrap();
+    let _awaiting = wait_for_session(&manager, &session.session_id, Duration::from_secs(3), |s| {
+        s.status == ProviderAuthSessionStatus::AwaitingUser && s.authorization_url.is_some()
+    })
+    .await;
+
+    let pasted_code = "4/0A_super_secret_invalid_code_998877";
+    manager
+        .submit_stdin_secret(&session.session_id, &format!("  {pasted_code}  "))
+        .await
+        .unwrap();
+    let failed = wait_for_session(&manager, &session.session_id, Duration::from_secs(3), |s| {
+        s.status == ProviderAuthSessionStatus::Failed
+    })
+    .await;
+    let err = failed.error.expect("failed login must include error");
+    assert!(
+        err.contains("token exchange failed") && err.contains("(exit code 1)"),
+        "expected redacted CLI error + clean exit code, got: {err}"
+    );
+    assert!(
+        !err.contains("status exit status"),
+        "must not duplicate status wording: {err}"
+    );
+    assert!(
+        !err.contains(pasted_code),
+        "error leaked pasted code: {err}"
+    );
+}

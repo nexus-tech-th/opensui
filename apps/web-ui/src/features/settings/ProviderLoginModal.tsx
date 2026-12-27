@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { CheckCircle2, Clipboard, Copy, ExternalLink, KeyRound, Loader2, LogIn, ShieldCheck, X, XCircle } from 'lucide-react';
+import { CheckCircle2, Clipboard, Copy, ExternalLink, KeyRound, Loader2, LogIn, RotateCcw, ShieldCheck, X, XCircle } from 'lucide-react';
 import { useDialogFocus } from '../../hooks/useDialogFocus';
 import { api } from '../../lib/api';
 import { copyText } from '../../lib/clipboard';
@@ -18,6 +18,47 @@ function errorMessage(error: unknown, fallback: string): string {
 
 function statusLabel(status: ProviderAuthSessionPublic['status']): string {
   return status.replaceAll('_', ' ');
+}
+
+function normalizeSubmittedProof(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    trimmed.length >= 2
+    && ((trimmed.startsWith('"') && trimmed.endsWith('"'))
+      || (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function normalizeCallbackUrlIfSchemeMissing(value: string): string {
+  if (/^https?:\/\//i.test(value)) return value;
+  if (/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?\//i.test(value)) {
+    return `http://${value}`;
+  }
+  if (/^[a-z0-9.-]+\.[a-z]{2,}\/[^\s]*[?&](?:code|state)=/i.test(value)) {
+    return `https://${value}`;
+  }
+  return value;
+}
+
+function looksLikeAuthorizationStartUrl(value: string, authUrl: string | null | undefined): boolean {
+  if (authUrl && value === authUrl.trim()) return true;
+  return /^https?:\/\/accounts\.google\.com\/o\/oauth2\/auth\b/i.test(value);
+}
+
+function formatProviderOutputLines(lines: string[], authUrl: string | null | undefined): string {
+  const trimmedAuthUrl = authUrl?.trim() || null;
+  return lines
+    .slice(-12)
+    .map((line) => {
+      if (trimmedAuthUrl && line.includes(trimmedAuthUrl)) {
+        return line.replace(trimmedAuthUrl, '[sign-in link shown above]');
+      }
+      return line;
+    })
+    .join('\n');
 }
 
 export interface ProviderLoginModalProps {
@@ -44,6 +85,7 @@ export function ProviderLoginModal({
   const [error, setError] = useState<string | null>(null);
   const secretInputRef = useRef<HTMLInputElement>(null);
   const callbackInputRef = useRef<HTMLInputElement>(null);
+  const outputRef = useRef<HTMLPreElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   const sessionRef = useRef<ProviderAuthSessionPublic | null>(null);
@@ -65,6 +107,14 @@ export function ProviderLoginModal({
 
   const active = session ? ACTIVE_STATUSES.has(session.status) : false;
   const terminal = session ? TERMINAL_STATUSES.has(session.status) : false;
+  const canRetry = Boolean(
+    session && (session.status === 'failed' || session.status === 'expired' || session.status === 'cancelled'),
+  );
+
+  useEffect(() => {
+    const pre = outputRef.current;
+    if (pre) pre.scrollTop = pre.scrollHeight;
+  }, [session?.output_tail]);
 
   const cancelActiveSession = useCallback(async () => {
     const current = sessionRef.current;
@@ -192,9 +242,14 @@ export function ProviderLoginModal({
     event.preventDefault();
     const input = callbackInputRef.current;
     if (!input || !session) return;
-    const value = input.value.trim();
+    const rawValue = normalizeSubmittedProof(input.value);
+    if (!rawValue) return;
+    if (looksLikeAuthorizationStartUrl(rawValue, session.authorization_url)) {
+      setError('That is the sign-in link itself — open it in your browser, finish signing in, then paste the authorization code or callback URL you receive back.');
+      return;
+    }
+    const value = normalizeCallbackUrlIfSchemeMissing(rawValue);
     input.value = '';
-    if (!value) return;
     setSubmitting(true);
     setError(null);
     try {
@@ -222,6 +277,7 @@ export function ProviderLoginModal({
     try {
       const reply = await api.updateProviderInstance(instance.id, { api_key: value, auth_method: 'api_key' });
       onInstance(reply.instance);
+      onSignedInRef.current?.(reply.instance);
       notify(`${reply.instance.display_name} API key stored in the daemon vault.`, 'success');
       requestClose();
     } catch (keyError) {
@@ -280,9 +336,9 @@ export function ProviderLoginModal({
                     {session.status === 'completed' && <span className="chip whitespace-normal [overflow-wrap:anywhere]" data-tone="good">Signed in as {signedInLabel ?? 'provider account'}</span>}
                   </div>
 
-                  {session.instructions && <p className="rounded-xl bg-accent-soft px-3 py-2 text-[13px] leading-relaxed text-ink-2">{session.instructions}</p>}
+                  {active && session.instructions && <p className="rounded-xl bg-accent-soft px-3 py-2 text-[13px] leading-relaxed text-ink-2">{session.instructions}</p>}
 
-                  {session.device_code && (
+                  {active && session.device_code && (
                     <div className="inset flex flex-wrap items-center gap-2 p-3">
                       <span className="eyebrow">Device code</span>
                       <code className="min-w-0 flex-1 rounded-lg bg-surface px-3 py-2 text-center font-mono text-lg font-semibold tracking-[0.16em] text-ink">{session.device_code}</code>
@@ -293,7 +349,7 @@ export function ProviderLoginModal({
                     </div>
                   )}
 
-                  {session.authorization_url && (
+                  {active && session.authorization_url && (
                     <div className="flex flex-wrap gap-2">
                       <button type="button" onClick={() => void openExternalUrl(session.authorization_url ?? '').catch(() => notify('This sign-in link is not a secure HTTPS or loopback URL.', 'error'))} className="cute-button min-h-11 px-4">
                         <ExternalLink className="size-4" /> Open in browser
@@ -305,7 +361,7 @@ export function ProviderLoginModal({
                     </div>
                   )}
 
-                  {(session.callback_port || session.oauth_tunnel_session_id) && (
+                  {active && (session.callback_port || session.oauth_tunnel_session_id) && (
                     <div className="inset flex items-start gap-2 p-3 text-[13px] text-ink-2">
                       <ShieldCheck className={cx('mt-0.5 size-4 shrink-0', session.oauth_tunnel_session_id ? 'text-good' : 'text-warn')} />
                       <span className="min-w-0 break-words">
@@ -333,14 +389,24 @@ export function ProviderLoginModal({
                     </form>
                   )}
 
-                  {session.output_tail.length > 0 && (
-                    <div>
-                      <div className="eyebrow mb-1">Redacted provider output</div>
-                      <pre className="max-h-32 overflow-auto whitespace-pre-wrap rounded-xl bg-sunken p-3 font-mono text-[11.5px] leading-relaxed text-ink-2 [overflow-wrap:anywhere]">{session.output_tail.slice(-8).join('\n')}</pre>
+                  {session.error && <div role="alert" className="rounded-xl bg-bad-soft px-3 py-2 text-[13px] leading-relaxed text-bad [overflow-wrap:anywhere]">{session.error}</div>}
+
+                  {canRetry && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button type="button" onClick={() => void startInteractive()} disabled={starting} className="cute-button min-h-11 px-4">
+                        {starting ? <Loader2 className="size-4 animate-spin" /> : <RotateCcw className="size-4" />}
+                        {starting ? 'Starting…' : 'Try again'}
+                      </button>
+                      <span className="hint">Starts a fresh sign-in link and code prompt.</span>
                     </div>
                   )}
 
-                  {session.error && <div role="alert" className="rounded-xl bg-bad-soft px-3 py-2 text-[13px] text-bad">{session.error}</div>}
+                  {session.output_tail.length > 0 && (
+                    <div>
+                      <div className="eyebrow mb-1">Redacted provider output</div>
+                      <pre ref={outputRef} className="max-h-36 overflow-auto whitespace-pre-wrap rounded-xl bg-sunken p-3 font-mono text-[11.5px] leading-relaxed text-ink-2 [overflow-wrap:anywhere]">{formatProviderOutputLines(session.output_tail, session.authorization_url)}</pre>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
