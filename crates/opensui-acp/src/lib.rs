@@ -19,12 +19,12 @@ pub use acp_protocol::{
     parse_acp_model_catalog, AcpCommandSpec, AcpModelCatalog, AcpProtocolClient,
 };
 pub use acp_registry::{
-    auto_update_mode_from_env, AcpAgentLaunch, AcpAgentOverride, AcpAutoUpdateMode,
-    AcpBinaryTarget, AcpDistribution, AcpDistributionKind, AcpNpxDistribution, AcpRegistryAgent,
-    AcpRegistryCatalogAgent, AcpRegistryCatalogSnapshot, AcpRegistryDocument, AcpRegistryError,
-    AcpRegistryManager, AcpRegistryOverrides, AcpRegistrySource, AcpRegistryState,
-    AcpRegistrySyncResult, AcpSyncFailure, AcpSyncReport, AcpUvxDistribution, CachedAgentModels,
-    InstalledAcpAgent, MODELS_CACHE_TTL_SECS, REGISTRY_MODELS_CACHE_FILE,
+    auto_update_mode_from_env, verify_launch_integrity, AcpAgentLaunch, AcpAgentOverride,
+    AcpAutoUpdateMode, AcpBinaryTarget, AcpDistribution, AcpDistributionKind, AcpNpxDistribution,
+    AcpRegistryAgent, AcpRegistryCatalogAgent, AcpRegistryCatalogSnapshot, AcpRegistryDocument,
+    AcpRegistryError, AcpRegistryManager, AcpRegistryOverrides, AcpRegistrySource,
+    AcpRegistryState, AcpRegistrySyncResult, AcpSyncFailure, AcpSyncReport, AcpUvxDistribution,
+    CachedAgentModels, InstalledAcpAgent, MODELS_CACHE_TTL_SECS, REGISTRY_MODELS_CACHE_FILE,
 };
 pub use adapter::{
     ProviderAdapter, ProviderCapabilities, ProviderError, ProviderModelInfo,

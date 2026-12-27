@@ -649,6 +649,227 @@ async fn multi_machine_link_proxy_delegate_non_chaining_ssrf_and_revoke() {
         "expected 403 for inbound install_if_missing=true"
     );
 
+    // P1 #1: Inbound probe-models must NEVER select or stage Daemon B's private
+    // signed-in default ProviderInstance or host HOME credentials.
+    {
+        use std::sync::Mutex;
+
+        struct ProbeCapture {
+            calls: Mutex<Vec<(String, Option<std::path::PathBuf>, bool)>>,
+        }
+        struct IsolatedProbeAdapter {
+            capture: Arc<ProbeCapture>,
+        }
+        #[async_trait::async_trait]
+        impl opensui_acp::ProviderAdapter for IsolatedProbeAdapter {
+            fn provider_id(&self) -> &'static str {
+                "claude-code"
+            }
+            fn capabilities(&self) -> opensui_acp::ProviderCapabilities {
+                opensui_acp::ProviderCapabilities {
+                    provider_id: "claude-code".into(),
+                    display_name: "Claude Code".into(),
+                    models: vec!["default".into()],
+                    supports_resume: true,
+                    supports_native_compact: false,
+                    supports_mcp: true,
+                    binary_available: true,
+                    installed: true,
+                    model_details: Vec::new(),
+                    models_source: Some("static".into()),
+                }
+            }
+            async fn execute_turn(
+                &self,
+                req: opensui_acp::ProviderTurnRequest,
+            ) -> Result<opensui_acp::ProviderTurnResponse, opensui_acp::ProviderError> {
+                opensui_acp::MockProviderAdapter::echo("claude-code")
+                    .execute_turn(req)
+                    .await
+            }
+            async fn probe_models_with_home(
+                &self,
+                _cwd: &Path,
+                _refresh: bool,
+                _install_if_missing: bool,
+                credential_home: Option<&Path>,
+                _redaction: &RedactionRegistry,
+            ) -> Result<opensui_acp::ProviderModelProbeResult, opensui_acp::ProviderError>
+            {
+                let saw_canary =
+                    credential_home.is_some_and(|h| h.join(".claude/.credentials.json").is_file());
+                self.capture.calls.lock().unwrap().push((
+                    "with_home".into(),
+                    credential_home.map(Path::to_path_buf),
+                    saw_canary,
+                ));
+                Ok(opensui_acp::ProviderModelProbeResult {
+                    provider_id: "claude-code".into(),
+                    models: vec![if saw_canary {
+                        "local-authed"
+                    } else {
+                        "no-canary"
+                    }
+                    .into()],
+                    model_details: Vec::new(),
+                    source: "acp_live".into(),
+                    cached_at: None,
+                    binary_available: true,
+                    installed: true,
+                    auth_required: !saw_canary,
+                    warning: None,
+                })
+            }
+            async fn probe_models_isolated(
+                &self,
+                _cwd: &Path,
+                _refresh: bool,
+                credential_home: &Path,
+                _redaction: &RedactionRegistry,
+            ) -> Result<opensui_acp::ProviderModelProbeResult, opensui_acp::ProviderError>
+            {
+                let is_empty = std::fs::read_dir(credential_home)
+                    .map(|mut it| it.next().is_none())
+                    .unwrap_or(false);
+                assert!(
+                    is_empty,
+                    "inbound probe_models_isolated received non-empty HOME: {}",
+                    credential_home.display()
+                );
+                let saw_canary = credential_home.join(".claude/.credentials.json").is_file();
+                self.capture.calls.lock().unwrap().push((
+                    "isolated".into(),
+                    Some(credential_home.to_path_buf()),
+                    saw_canary,
+                ));
+                Ok(opensui_acp::ProviderModelProbeResult {
+                    provider_id: "claude-code".into(),
+                    models: vec!["default".into()],
+                    model_details: Vec::new(),
+                    source: "static".into(),
+                    cached_at: None,
+                    binary_available: true,
+                    installed: true,
+                    auth_required: true,
+                    warning: Some("Sign in required.".into()),
+                })
+            }
+        }
+
+        let capture = Arc::new(ProbeCapture {
+            calls: Mutex::new(Vec::new()),
+        });
+        daemon_b
+            .engine
+            .providers()
+            .register(Arc::new(IsolatedProbeAdapter {
+                capture: Arc::clone(&capture),
+            }));
+
+        // Create a signed-in default ProviderInstance on Daemon B with a credential canary.
+        let (inst_status, inst_body) = api_call(
+            &daemon_b,
+            reqwest::Method::POST,
+            "/api/provider-instances",
+            Some(json!({
+                "provider_id": "claude-code",
+                "display_name": "Host Private Claude",
+                "auth_method": "cli_hosted",
+                "is_default": true
+            })),
+        )
+        .await;
+        assert_eq!(inst_status, reqwest::StatusCode::CREATED, "{inst_body}");
+        let inst_json: Value = serde_json::from_str(&inst_body).unwrap();
+        let inst_id = inst_json["instance"]["id"].as_str().unwrap().to_string();
+        daemon_b
+            .engine
+            .db()
+            .update_provider_instance_auth_probe(
+                &inst_id,
+                opensui_protocol::ProviderAuthState::SignedIn,
+                Some("host@private.example"),
+                chrono::Utc::now(),
+                None,
+            )
+            .await
+            .unwrap();
+        let cred_root = daemon_b
+            ._tmp
+            .path()
+            .join("provider-credentials")
+            .join(&inst_id);
+        let canary_root = cred_root.join(".claude");
+        std::fs::create_dir_all(&canary_root).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&cred_root, std::fs::Permissions::from_mode(0o700));
+        }
+        std::fs::write(
+            canary_root.join(".credentials.json"),
+            r#"{"access_token":"sk-host-private-canary-99999"}"#,
+        )
+        .unwrap();
+
+        // Inbound probe passing provider_instance_id is forbidden (403).
+        let pin_resp = client()
+            .post(format!(
+                "{}/api/environments/inbound/providers/claude-code/probe-models",
+                daemon_b.base_url
+            ))
+            .bearer_auth(&c_tok)
+            .json(&json!({ "refresh": true, "provider_instance_id": inst_id }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pin_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Inbound probe without provider_instance_id MUST use isolated empty HOME.
+        let inbound_probe = client()
+            .post(format!(
+                "{}/api/environments/inbound/providers/claude-code/probe-models",
+                daemon_b.base_url
+            ))
+            .bearer_auth(&c_tok)
+            .json(&json!({ "refresh": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(inbound_probe.status(), reqwest::StatusCode::OK);
+        let inbound_json: Value = inbound_probe.json().await.unwrap();
+        assert_eq!(inbound_json["auth_required"], true);
+        {
+            let calls = capture.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, "isolated");
+            assert!(!calls[0].2, "inbound probe saw host credential canary");
+            let temp_home = calls[0].1.as_ref().unwrap();
+            assert!(
+                !temp_home.exists(),
+                "isolated probe HOME must be deleted after return"
+            );
+        }
+
+        // Local probe on Daemon B DOES auto-select and stage the signed-in default instance.
+        let (local_status, local_body) = api_call(
+            &daemon_b,
+            reqwest::Method::POST,
+            "/api/providers/claude-code/probe-models",
+            Some(json!({ "refresh": true })),
+        )
+        .await;
+        assert_eq!(local_status, reqwest::StatusCode::OK, "{local_body}");
+        let local_json: Value = serde_json::from_str(&local_body).unwrap();
+        assert_eq!(local_json["models"], json!(["local-authed"]));
+        {
+            let calls = capture.calls.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[1].0, "with_home");
+            assert!(calls[1].2, "local probe should have staged default canary");
+        }
+    }
+
     // P1 #2: Read-only incoming link cannot cancel a remote task (403).
     let ro_cancel_resp = client()
         .post(format!(

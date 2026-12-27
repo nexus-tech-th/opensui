@@ -1562,7 +1562,7 @@ fn is_executable(path: &Path) -> bool {
     }
 }
 
-pub(crate) fn verify_launch_integrity(launch: &AcpAgentLaunch) -> Result<(), String> {
+pub fn verify_launch_integrity(launch: &AcpAgentLaunch) -> Result<(), String> {
     if launch.distribution_kind != AcpDistributionKind::Binary {
         return Ok(());
     }

@@ -2423,6 +2423,7 @@ async fn probe_provider_models_validates_cwd_redacts_warnings_and_orders_provide
                 cached_at: Some(chrono::Utc::now()),
                 binary_available: self.binary_available,
                 installed: self.installed,
+                auth_required: false,
                 warning: self.warning.as_deref().map(|w| redaction.redact_text(w)),
             })
         }
@@ -2561,4 +2562,292 @@ async fn probe_provider_models_validates_cwd_redacts_warnings_and_orders_provide
         .position(|id| *id == "acp:aaa-uninstalled")
         .unwrap();
     assert!(installed_idx < uninstalled_idx, "bad order: {ids:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remote_callback_url_login_and_probe_models_with_instance_credentials() {
+    use sha2::{Digest, Sha256};
+
+    let fixture = fixture().await;
+    let registry_dir = fixture.tmp.path().join("acp-registry");
+    let install_dir = registry_dir.join("installed").join("antigravity-acp");
+    std::fs::create_dir_all(&install_dir).unwrap();
+
+    // Fake `antigravity` executable that supports both:
+    // - `login --no-browser` / `login --status`
+    // - ACP stdio (`--acp` or default when called by AcpProtocolClient)
+    let bin_path = install_dir.join("antigravity");
+    let script = r#"#!/usr/bin/env python3
+import json, os, sys
+
+args = sys.argv[1:]
+home = os.environ.get("HOME", "")
+token_path = os.path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+
+if args == ["login", "--no-browser"]:
+    sys.stdout.write("Open this URL in a browser to sign in with Google:\n\n")
+    sys.stdout.write("  https://accounts.google.com/o/oauth2/auth?client_id=abc&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code\n\n")
+    sys.stdout.write("Paste the authorization code (or full callback URL) and press Enter: ")
+    sys.stdout.flush()
+    raw = sys.stdin.readline().strip()
+    if "code=" in raw:
+        code = raw.split("code=", 1)[1].split("&", 1)[0]
+    else:
+        code = raw
+    sys.stdout.write(f"\nReceived code={code}\n")
+    sys.stdout.flush()
+    if not code:
+        sys.exit(1)
+    os.makedirs(os.path.dirname(token_path), exist_ok=True)
+    with open(token_path, "w", encoding="utf-8") as f:
+        json.dump({"access_token": f"ya29.fake_access_{code}"}, f)
+    sys.exit(0)
+
+if args == ["login", "--status"]:
+    if os.path.isfile(token_path):
+        sys.stdout.write("Signed in as remote@antigravity.example\n")
+        sys.exit(0)
+    sys.stdout.write("Not signed in\n")
+    sys.exit(1)
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    try:
+        msg = json.loads(line)
+    except Exception:
+        continue
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentCapabilities":{},"authMethods":[{"id":"oauth","name":"Google OAuth"}],"agentInfo":{"name":"antigravity"}}})
+    elif method == "session/new":
+        if not os.path.isfile(token_path):
+            send({"jsonrpc":"2.0","id":mid,"error":{"code":-32000,"message":"Authentication required"}})
+        else:
+            send({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"s-ag","models":{"availableModels":[{"modelId":"gemini-3-pro","name":"Gemini 3 Pro"}]}}})
+"#;
+    std::fs::write(&bin_path, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let sha_hex = format!("{:x}", Sha256::digest(std::fs::read(&bin_path).unwrap()));
+
+    let registry_doc = json!({
+        "version": "1.0.0",
+        "agents": [{
+            "id": "antigravity-acp",
+            "name": "Google Antigravity",
+            "version": "1.0.0",
+            "description": "Remote callback test agent",
+            "authors": ["OpenSUI Test"],
+            "license": "MIT",
+            "license_url": "https://example.invalid/license",
+            "distribution": {
+                "binary": {
+                    opensui_acp::acp_registry::host_target_key(): {
+                        "archive": "https://example.invalid/ag.tar.gz",
+                        "sha256": sha_hex,
+                        "cmd": "antigravity",
+                        "args": []
+                    }
+                }
+            }
+        }],
+        "extensions": []
+    });
+    std::fs::write(
+        registry_dir.join("registry.json"),
+        serde_json::to_vec_pretty(&registry_doc).unwrap(),
+    )
+    .unwrap();
+    let installed = json!({
+        "antigravity-acp": {
+            "agent_id": "antigravity-acp",
+            "active": {
+                "version": "1.0.0",
+                "distribution_kind": "binary",
+                "program": bin_path,
+                "args": [],
+                "env": {},
+                "install_dir": install_dir,
+                "checksum_verified": true,
+                "observed_sha256": sha_hex
+            },
+            "previous": null,
+            "updated_at": chrono::Utc::now()
+        }
+    });
+    std::fs::write(
+        registry_dir.join("installed.json"),
+        serde_json::to_vec_pretty(&installed).unwrap(),
+    )
+    .unwrap();
+    fixture.engine.acp_refresh_providers();
+
+    // 1) Catalog lists acp:antigravity-acp with CliHosted + OAuthBrowser.
+    let listed = api!(
+        &fixture.router,
+        Method::GET,
+        "/api/provider-instances",
+        Option::<Value>::None,
+        StatusCode::OK
+    );
+    let ag_entry = listed["catalog"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["provider_id"] == "acp:antigravity-acp")
+        .expect("acp:antigravity-acp in catalog");
+    assert_eq!(
+        ag_entry["supported_auth_methods"],
+        json!(["cli_hosted", "o_auth_browser"])
+    );
+
+    // 2) Create instance for acp:antigravity-acp and claude-code (for mismatch test).
+    let created = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/provider-instances",
+        Some(json!({
+            "provider_id": "acp:antigravity-acp",
+            "display_name": "Google Antigravity",
+            "auth_method": "cli_hosted",
+            "is_default": true
+        })),
+        StatusCode::CREATED
+    );
+    let ag_id = created["instance"]["id"].as_str().unwrap().to_string();
+    let claude = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/provider-instances",
+        Some(json!({
+            "provider_id": "claude-code",
+            "display_name": "Claude Code",
+            "auth_method": "cli_hosted"
+        })),
+        StatusCode::CREATED
+    );
+    let claude_id = claude["instance"]["id"].as_str().unwrap().to_string();
+
+    // 3) Before login, probe-models returns auth_required: true.
+    let pre_probe = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/providers/acp:antigravity-acp/probe-models",
+        Some(json!({ "refresh": true, "provider_instance_id": ag_id })),
+        StatusCode::OK
+    );
+    assert_eq!(pre_probe["auth_required"], true);
+    assert!(pre_probe["warning"]
+        .as_str()
+        .unwrap()
+        .contains("Sign in to Google Antigravity"));
+
+    // 4) Mismatched provider_instance_id -> 400 Bad Request.
+    let (mismatch_status, _, _) = request(
+        &fixture.router,
+        Method::POST,
+        "/api/providers/acp:antigravity-acp/probe-models",
+        Some(json!({ "refresh": true, "provider_instance_id": claude_id })),
+    )
+    .await;
+    assert_eq!(mismatch_status, StatusCode::BAD_REQUEST);
+
+    // 4b) Disabled explicit provider_instance_id -> 400 Bad Request.
+    let disabled = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/provider-instances",
+        Some(json!({
+            "provider_id": "acp:antigravity-acp",
+            "display_name": "Disabled Antigravity",
+            "auth_method": "cli_hosted",
+            "enabled": false
+        })),
+        StatusCode::CREATED
+    );
+    let disabled_id = disabled["instance"]["id"].as_str().unwrap();
+    let (disabled_status, _, _) = request(
+        &fixture.router,
+        Method::POST,
+        "/api/providers/acp:antigravity-acp/probe-models",
+        Some(json!({ "refresh": true, "provider_instance_id": disabled_id })),
+    )
+    .await;
+    assert_eq!(disabled_status, StatusCode::BAD_REQUEST);
+
+    // 5) Start login: extracts Google OAuth URL with NO loopback tunnel.
+    let started = api!(
+        &fixture.router,
+        Method::POST,
+        &format!("/api/provider-instances/{ag_id}/login/start"),
+        Some(json!({})),
+        StatusCode::OK
+    );
+    let session_id = started["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(started["session"]["oauth_tunnel_session_id"].is_null());
+    assert!(started["session"]["authorization_url"]
+        .as_str()
+        .unwrap()
+        .starts_with("https://accounts.google.com/o/oauth2/auth"));
+
+    // 6) Invalid callback_url is rejected with 400 without echoing its secret query.
+    let (bad_cb_status, _, bad_cb_body) = request(
+        &fixture.router,
+        Method::POST,
+        &format!("/api/provider-instances/{ag_id}/login/{session_id}/submit"),
+        Some(json!({ "callback_url": "ftp://evil.example/cb?code=LEAK_BAD_777" })),
+    )
+    .await;
+    assert_eq!(bad_cb_status, StatusCode::BAD_REQUEST);
+    assert!(!bad_cb_body.to_string().contains("LEAK_BAD_777"));
+
+    // 7) Valid remote callback_url pipes directly to stdin, completes login, and scrubs secret.
+    let submitted = api!(
+        &fixture.router,
+        Method::POST,
+        &format!("/api/provider-instances/{ag_id}/login/{session_id}/submit"),
+        Some(json!({
+            "callback_url": "https://antigravity.google/oauth-callback?code=REMOTE_SECRET_999&state=csrf_state_123"
+        })),
+        StatusCode::OK
+    );
+    assert_eq!(submitted["session"]["status"], "completed");
+    assert_eq!(submitted["instance"]["auth_state"], "signed_in");
+    let raw_submitted = submitted.to_string();
+    assert!(!raw_submitted.contains("REMOTE_SECRET_999"));
+    assert!(!raw_submitted.contains("csrf_state_123"));
+
+    // 8) probe-models with provider_instance_id stages credentials and returns live models!
+    let post_probe = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/providers/acp:antigravity-acp/probe-models",
+        Some(json!({ "refresh": true, "provider_instance_id": ag_id })),
+        StatusCode::OK
+    );
+    assert_eq!(post_probe["auth_required"], false);
+    assert_eq!(post_probe["source"], "acp_live");
+    assert_eq!(post_probe["models"], json!(["gemini-3-pro"]));
+
+    // 9) probe-models without provider_instance_id auto-picks the signed-in default instance.
+    let auto_probe = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/providers/acp:antigravity-acp/probe-models",
+        Some(json!({ "refresh": true })),
+        StatusCode::OK
+    );
+    assert_eq!(auto_probe["auth_required"], false);
+    assert_eq!(auto_probe["models"], json!(["gemini-3-pro"]));
 }

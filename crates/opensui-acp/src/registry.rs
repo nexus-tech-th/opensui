@@ -164,12 +164,68 @@ impl ProviderAdapter for AcpRegistryAdapter {
         install_if_missing: bool,
         redaction: &RedactionRegistry,
     ) -> Result<ProviderModelProbeResult, ProviderError> {
+        self.probe_models_with_home(cwd, refresh, install_if_missing, None, redaction)
+            .await
+    }
+
+    async fn probe_models_with_home(
+        &self,
+        cwd: &Path,
+        refresh: bool,
+        install_if_missing: bool,
+        credential_home: Option<&Path>,
+        redaction: &RedactionRegistry,
+    ) -> Result<ProviderModelProbeResult, ProviderError> {
+        self.probe_models_inner(
+            cwd,
+            refresh,
+            install_if_missing,
+            credential_home,
+            true,
+            redaction,
+        )
+        .await
+    }
+
+    async fn probe_models_isolated(
+        &self,
+        cwd: &Path,
+        refresh: bool,
+        credential_home: &Path,
+        redaction: &RedactionRegistry,
+    ) -> Result<ProviderModelProbeResult, ProviderError> {
+        self.probe_models_inner(cwd, refresh, false, Some(credential_home), false, redaction)
+            .await
+    }
+
+    async fn execute_turn(
+        &self,
+        req: ProviderTurnRequest,
+    ) -> Result<ProviderTurnResponse, ProviderError> {
+        self.execute_turn_inner(req).await
+    }
+}
+
+impl AcpRegistryAdapter {
+    async fn probe_models_inner(
+        &self,
+        cwd: &Path,
+        refresh: bool,
+        install_if_missing: bool,
+        credential_home: Option<&Path>,
+        use_global_cache: bool,
+        redaction: &RedactionRegistry,
+    ) -> Result<ProviderModelProbeResult, ProviderError> {
         let now = Utc::now();
         let manager = self.manager.clone();
         let agent_id = self.agent_id.clone();
         let (cached, existing_launch) = tokio::task::spawn_blocking(move || {
             (
-                manager.cached_models(&agent_id),
+                if use_global_cache {
+                    manager.cached_models(&agent_id)
+                } else {
+                    None
+                },
                 manager.installed_launch(&agent_id),
             )
         })
@@ -181,7 +237,7 @@ impl ProviderAdapter for AcpRegistryAdapter {
         let installed = existing_launch.is_ok();
         let binary_available = self.distribution_available || installed;
 
-        if !refresh {
+        if use_global_cache && !refresh {
             if let Some(entry) = cached.as_ref() {
                 if !entry.models.is_empty() && entry.is_fresh(now) {
                     return Ok(ProviderModelProbeResult {
@@ -192,13 +248,17 @@ impl ProviderAdapter for AcpRegistryAdapter {
                         cached_at: Some(entry.cached_at),
                         binary_available,
                         installed,
+                        auth_required: false,
                         warning: None,
                     });
                 }
             }
         }
 
-        let fallback = |installed_flag: bool, warning: String| -> ProviderModelProbeResult {
+        let fallback = |installed_flag: bool,
+                        auth_required: bool,
+                        warning: String|
+         -> ProviderModelProbeResult {
             if let Some(entry) = cached.as_ref().filter(|e| !e.models.is_empty()) {
                 ProviderModelProbeResult {
                     provider_id: self.provider_id.to_string(),
@@ -208,6 +268,7 @@ impl ProviderAdapter for AcpRegistryAdapter {
                     cached_at: Some(entry.cached_at),
                     binary_available: self.distribution_available || installed_flag,
                     installed: installed_flag,
+                    auth_required,
                     warning: Some(redaction.redact_text(&warning)),
                 }
             } else {
@@ -219,6 +280,7 @@ impl ProviderAdapter for AcpRegistryAdapter {
                     cached_at: None,
                     binary_available: self.distribution_available || installed_flag,
                     installed: installed_flag,
+                    auth_required,
                     warning: Some(redaction.redact_text(&warning)),
                 }
             }
@@ -238,6 +300,7 @@ impl ProviderAdapter for AcpRegistryAdapter {
                 if let Err(reason) = verified {
                     return Ok(fallback(
                         true,
+                        false,
                         format!(
                             "ACP registry binary failed integrity validation and will not execute: {reason}"
                         ),
@@ -249,6 +312,7 @@ impl ProviderAdapter for AcpRegistryAdapter {
                 if !install_if_missing {
                     return Ok(fallback(
                         false,
+                        false,
                         format!(
                             "ACP agent '{}' is not installed yet. Install it to discover live models.",
                             self.display_name
@@ -257,6 +321,7 @@ impl ProviderAdapter for AcpRegistryAdapter {
                 }
                 if !self.manager.auto_install_on_use() {
                     return Ok(fallback(
+                        false,
                         false,
                         format!(
                             "ACP agent '{}' is not installed yet and auto_install_on_use is disabled. Install it from the ACP Registry picker or enable OPENSUI_ACP_AUTO_INSTALL_ON_USE=true.",
@@ -269,6 +334,7 @@ impl ProviderAdapter for AcpRegistryAdapter {
                         Ok(launch) => launch,
                         Err(err) => {
                             return Ok(fallback(
+                                false,
                                 false,
                                 format!("Failed to install '{}': {err}", self.display_name),
                             ));
@@ -286,6 +352,7 @@ impl ProviderAdapter for AcpRegistryAdapter {
                 if let Err(reason) = verified {
                     return Ok(fallback(
                         false,
+                        false,
                         format!(
                             "Installed ACP binary failed integrity validation and will not execute: {reason}"
                         ),
@@ -296,6 +363,7 @@ impl ProviderAdapter for AcpRegistryAdapter {
             Err(err) => {
                 return Ok(fallback(
                     false,
+                    false,
                     format!("Failed to read installed ACP registry agent: {err}"),
                 ));
             }
@@ -303,35 +371,39 @@ impl ProviderAdapter for AcpRegistryAdapter {
 
         let spec = launch.command_spec();
         match AcpProtocolClient::new()
-            .probe_models(&spec, cwd, redaction)
+            .probe_models_with_home(&spec, cwd, credential_home, redaction)
             .await
         {
             Ok(catalog) if !catalog.models.is_empty() => {
-                let manager = self.manager.clone();
-                let agent_id = self.agent_id.clone();
-                let catalog_to_store = catalog.clone();
-                let cached_at = match tokio::task::spawn_blocking(move || {
-                    manager.store_cached_models(&agent_id, &catalog_to_store)
-                })
-                .await
-                {
-                    Ok(Ok(entry)) => Some(entry.cached_at),
-                    Ok(Err(err)) => {
-                        tracing::debug!(
-                            agent_id = %self.agent_id,
-                            error = %err,
-                            "failed to persist ACP model cache"
-                        );
-                        Some(Utc::now())
+                let cached_at = if use_global_cache {
+                    let manager = self.manager.clone();
+                    let agent_id = self.agent_id.clone();
+                    let catalog_to_store = catalog.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        manager.store_cached_models(&agent_id, &catalog_to_store)
+                    })
+                    .await
+                    {
+                        Ok(Ok(entry)) => Some(entry.cached_at),
+                        Ok(Err(err)) => {
+                            tracing::debug!(
+                                agent_id = %self.agent_id,
+                                error = %err,
+                                "failed to persist ACP model cache"
+                            );
+                            Some(Utc::now())
+                        }
+                        Err(err) => {
+                            tracing::debug!(
+                                agent_id = %self.agent_id,
+                                error = %err,
+                                "ACP model cache task failed"
+                            );
+                            Some(Utc::now())
+                        }
                     }
-                    Err(err) => {
-                        tracing::debug!(
-                            agent_id = %self.agent_id,
-                            error = %err,
-                            "ACP model cache task failed"
-                        );
-                        Some(Utc::now())
-                    }
+                } else {
+                    None
                 };
                 Ok(ProviderModelProbeResult {
                     provider_id: self.provider_id.to_string(),
@@ -341,21 +413,28 @@ impl ProviderAdapter for AcpRegistryAdapter {
                     cached_at,
                     binary_available: true,
                     installed: true,
+                    auth_required: false,
                     warning: None,
                 })
             }
             Ok(_) => Ok(fallback(
                 true,
+                false,
                 format!(
                     "ACP session for '{}' did not advertise any models.",
                     self.display_name
                 ),
             )),
-            Err(err) => Ok(fallback(true, err.to_string())),
+            Err(ProviderError::AuthRequired { .. }) => Ok(fallback(
+                true,
+                true,
+                format!("Sign in to {} to discover live models.", self.display_name),
+            )),
+            Err(err) => Ok(fallback(true, false, err.to_string())),
         }
     }
 
-    async fn execute_turn(
+    async fn execute_turn_inner(
         &self,
         req: ProviderTurnRequest,
     ) -> Result<ProviderTurnResponse, ProviderError> {
@@ -649,9 +728,30 @@ impl ProviderRegistry {
         install_if_missing: bool,
         redaction: &RedactionRegistry,
     ) -> Result<ProviderModelProbeResult, ProviderError> {
+        self.probe_provider_models_with_home(
+            provider_id,
+            cwd,
+            refresh,
+            install_if_missing,
+            None,
+            redaction,
+        )
+        .await
+    }
+
+    /// Probe live or cached model choices using an optional caller-owned credential HOME.
+    pub async fn probe_provider_models_with_home(
+        &self,
+        provider_id: &str,
+        cwd: &Path,
+        refresh: bool,
+        install_if_missing: bool,
+        credential_home: Option<&Path>,
+        redaction: &RedactionRegistry,
+    ) -> Result<ProviderModelProbeResult, ProviderError> {
         let adapter = self.get(provider_id)?;
         adapter
-            .probe_models(cwd, refresh, install_if_missing, redaction)
+            .probe_models_with_home(cwd, refresh, install_if_missing, credential_home, redaction)
             .await
     }
 

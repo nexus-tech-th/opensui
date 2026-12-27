@@ -327,7 +327,7 @@ describe('Droplet Studio execution upgrades', () => {
     expect(await screen.findByText(/Git repo \(main\)/)).toBeTruthy();
   });
 
-  it('groups providers, defaults to a locally installed provider, and auto-probes ACP models', async () => {
+  it('groups providers, defaults to a locally installed provider, and installs uninstalled ACP directly without auto_install_on_use', async () => {
     daemon.data.providers = [
       {
         provider_id: 'acp:antigravity-acp',
@@ -360,12 +360,25 @@ describe('Droplet Studio execution upgrades', () => {
         supports_native_compact: true,
       },
     ];
-    let installFlagSeen: boolean | undefined;
+    let installedOnServer = false;
+    daemon.on('POST /api/acp/registry/antigravity-acp/install', () => {
+      installedOnServer = true;
+      daemon.data.providers = daemon.data.providers.map((item) => (
+        item.provider_id === 'acp:antigravity-acp'
+          ? { ...item, installed: true, binary_available: true }
+          : item
+      ));
+      return json({
+        id: 'antigravity-acp',
+        provider_id: 'acp:antigravity-acp',
+        installed: true,
+        version: '1.0.0',
+        distribution_kind: 'binary',
+        checksum_verified: true,
+      });
+    });
     daemon.on('POST /api/providers/acp%3Aantigravity-acp/probe-models', () => {
-      const last = daemon.calls.at(-1);
-      const body = (last?.body ?? {}) as { install_if_missing?: boolean };
-      installFlagSeen = body.install_if_missing;
-      if (!body.install_if_missing) {
+      if (!installedOnServer) {
         return json({
           provider_id: 'acp:antigravity-acp',
           models: ['default'],
@@ -374,7 +387,8 @@ describe('Droplet Studio execution upgrades', () => {
           cached_at: null,
           binary_available: true,
           installed: false,
-          warning: 'ACP agent is not installed yet.',
+          auth_required: false,
+          warning: 'ACP agent is not installed yet and auto_install_on_use is disabled.',
         });
       }
       return json({
@@ -388,6 +402,7 @@ describe('Droplet Studio execution upgrades', () => {
         cached_at: '2026-12-26T00:00:00.000Z',
         binary_available: true,
         installed: true,
+        auth_required: false,
         warning: null,
       });
     });
@@ -400,18 +415,177 @@ describe('Droplet Studio execution upgrades', () => {
     expect(providerSelect.querySelector('optgroup[label="CLI not installed"]')).toBeTruthy();
 
     fireEvent.change(providerSelect, { target: { value: 'acp:antigravity-acp' } });
-    await waitFor(() => expect(installFlagSeen).toBe(false));
-    const installBtn = await screen.findByRole('button', { name: 'Install & probe models' });
+    // Even when auto_install_on_use is disabled, the explicit 1-tap Install button stays visible.
+    const installBtn = await screen.findByRole('button', { name: 'Install Google Antigravity' });
     fireEvent.click(installBtn);
 
-    await waitFor(() => expect(installFlagSeen).toBe(true));
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/acp/registry/antigravity-acp/install')).toHaveLength(1));
+    expect(daemon.callsTo('POST', '/api/acp/registry/antigravity-acp/install')[0].body).toEqual({});
+    // Never sends install_if_missing: true to probe-models.
+    for (const call of daemon.callsTo('POST', '/api/providers/acp%3Aantigravity-acp/probe-models')) {
+      expect((call.body as { install_if_missing?: boolean })?.install_if_missing).not.toBe(true);
+    }
     const modelSelect = screen.getByLabelText('Model') as HTMLSelectElement;
     await waitFor(() => expect(modelSelect.value).toBe('gemini-3-pro'));
     expect(within(modelSelect).getByRole('option', { name: 'Gemini 3 Pro (gemini-3-pro)' })).toBeTruthy();
     expect(within(modelSelect).getByRole('option', { name: 'Gemini 3 Flash (gemini-3-flash)' })).toBeTruthy();
   });
 
-  it('allows clearing Project quick-fill, hides Install button when auto-install disabled, and drops stale probes', async () => {
+  it('asks for confirmation before retrying a hashless ACP install from Droplet Studio', async () => {
+    daemon.data.providers = [
+      {
+        provider_id: 'claude-code',
+        display_name: 'Claude Code',
+        binary_available: true,
+        installed: true,
+        models: ['claude-opus-5-5'],
+        supports_mcp: true,
+        supports_resume: true,
+        supports_native_compact: true,
+      },
+      {
+        provider_id: 'acp:codex-acp',
+        display_name: 'Codex ACP',
+        binary_available: true,
+        installed: false,
+        models: ['default'],
+        supports_mcp: true,
+        supports_resume: true,
+        supports_native_compact: false,
+      },
+    ];
+    let attempt = 0;
+    daemon.on('POST /api/acp/registry/codex-acp/install', () => {
+      attempt += 1;
+      if (attempt === 1) {
+        return json({ error: 'binary artifact does not declare sha256; allow_unverified_hashless required' }, 400);
+      }
+      daemon.data.providers = daemon.data.providers.map((item) => (
+        item.provider_id === 'acp:codex-acp'
+          ? { ...item, installed: true, binary_available: true }
+          : item
+      ));
+      return json({
+        id: 'codex-acp',
+        provider_id: 'acp:codex-acp',
+        installed: true,
+        version: '1.0.0',
+        distribution_kind: 'npx',
+        checksum_verified: false,
+      });
+    });
+    daemon.on('POST /api/providers/acp%3Acodex-acp/probe-models', () => json({
+      provider_id: 'acp:codex-acp',
+      models: attempt >= 2 ? ['gpt-6.2-sol'] : ['default'],
+      model_details: attempt >= 2 ? [{ id: 'gpt-6.2-sol', name: 'GPT 6.2 Sol' }] : [],
+      source: attempt >= 2 ? 'acp_live' : 'static',
+      cached_at: attempt >= 2 ? '2026-12-26T00:00:00.000Z' : null,
+      binary_available: true,
+      installed: attempt >= 2,
+      auth_required: false,
+      warning: attempt >= 2 ? null : 'ACP agent is not installed yet.',
+    }));
+
+    await openStudio(null);
+    fireEvent.change(screen.getByLabelText('Provider'), { target: { value: 'acp:codex-acp' } });
+    fireEvent.click(await screen.findByRole('button', { name: 'Install Codex ACP' }));
+    const confirmBtn = await screen.findByRole('button', { name: 'Confirm unverified install' });
+    fireEvent.click(confirmBtn);
+
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/acp/registry/codex-acp/install')).toHaveLength(2));
+    expect(daemon.callsTo('POST', '/api/acp/registry/codex-acp/install')[1].body).toEqual({
+      allow_unverified_hashless: true,
+    });
+    await waitFor(() => expect((screen.getByLabelText('Model') as HTMLSelectElement).value).toBe('gpt-6.2-sol'));
+  });
+
+  it('signs in to an auth-required ACP provider with autoStart remote paste modal and re-probes live models', async () => {
+    daemon.data.providers = [
+      {
+        provider_id: 'claude-code',
+        display_name: 'Claude Code',
+        binary_available: true,
+        installed: true,
+        models: ['claude-opus-5-5'],
+        supports_mcp: true,
+        supports_resume: true,
+        supports_native_compact: true,
+      },
+      {
+        provider_id: 'acp:antigravity-acp',
+        display_name: 'Google Antigravity',
+        binary_available: true,
+        installed: true,
+        models: ['default'],
+        supports_mcp: true,
+        supports_resume: true,
+        supports_native_compact: false,
+      },
+    ];
+    daemon.data.providerInstances = [];
+    daemon.on('POST /api/providers/acp%3Aantigravity-acp/probe-models', () => {
+      const last = daemon.calls.at(-1);
+      const body = (last?.body ?? {}) as { provider_instance_id?: string };
+      if (body.provider_instance_id) {
+        return json({
+          provider_id: 'acp:antigravity-acp',
+          models: ['gemini-3-pro', 'gemini-3-flash'],
+          model_details: [
+            { id: 'gemini-3-pro', name: 'Gemini 3 Pro' },
+            { id: 'gemini-3-flash', name: 'Gemini 3 Flash' },
+          ],
+          source: 'acp_live',
+          cached_at: '2026-12-26T00:00:00.000Z',
+          binary_available: true,
+          installed: true,
+          auth_required: false,
+          warning: null,
+        });
+      }
+      return json({
+        provider_id: 'acp:antigravity-acp',
+        models: ['default'],
+        model_details: [],
+        source: 'static',
+        cached_at: null,
+        binary_available: true,
+        installed: true,
+        auth_required: true,
+        warning: 'Sign in to Google Antigravity to discover live models.',
+      });
+    });
+
+    await openStudio(null);
+    fireEvent.change(screen.getByLabelText('Provider'), { target: { value: 'acp:antigravity-acp' } });
+    const signInBtn = await screen.findByRole('button', { name: 'Sign in to Google Antigravity' });
+    fireEvent.click(signInBtn);
+
+    // Creates a cli_hosted provider instance and auto-starts login immediately.
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/provider-instances')).toHaveLength(1));
+    expect(daemon.callsTo('POST', '/api/provider-instances')[0].body).toMatchObject({
+      provider_id: 'acp:antigravity-acp',
+      display_name: 'Google Antigravity',
+      auth_method: 'cli_hosted',
+      is_default: true,
+    });
+    const createdId = daemon.data.providerInstances[0].id;
+    const loginDialog = within(await screen.findByRole('dialog', { name: /Sign in to Google Antigravity/ }));
+    await waitFor(() => expect(daemon.callsTo('POST', `/api/provider-instances/${createdId}/login/start`)).toHaveLength(1));
+    expect(await loginDialog.findByRole('button', { name: /Open in browser/ })).toBeTruthy();
+    expect(loginDialog.getByText(/Open the link on your phone or another computer/)).toBeTruthy();
+
+    // Paste remote callback URL and submit -> closes modal and re-probes with provider_instance_id.
+    const input = loginDialog.getByLabelText(/Paste callback URL or manual code/) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: 'https://antigravity.google/oauth-callback?code=ag-remote-123' } });
+    fireEvent.click(loginDialog.getByRole('button', { name: 'Submit sign-in proof' }));
+
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: /Sign in to Google Antigravity/ })).toBeNull());
+    await waitFor(() => expect((screen.getByLabelText('Model') as HTMLSelectElement).value).toBe('gemini-3-pro'));
+    const probes = daemon.callsTo('POST', '/api/providers/acp%3Aantigravity-acp/probe-models');
+    expect((probes.at(-1)?.body as { provider_instance_id?: string })?.provider_instance_id).toBe(createdId);
+  });
+
+  it('allows clearing Project quick-fill, keeps Install button visible when auto-install disabled, and drops stale probes', async () => {
     daemon.data.projects = [];
     daemon.on('POST /api/fs/discover-projects', () => json({
       host_label: 'workstation',
@@ -485,7 +659,7 @@ describe('Droplet Studio execution upgrades', () => {
     await waitFor(() => expect((screen.getByLabelText('Model') as HTMLSelectElement).value).toBe('claude-opus-5-5'));
     expect(screen.queryByRole('button', { name: 'Install & probe models' })).toBeNull();
 
-    // Returning to disabled ACP shows warning without Install & probe models button.
+    // Returning to disabled ACP shows warning WITH the explicit Install button (never a dead-end).
     daemon.on('POST /api/providers/acp%3Adisabled-install/probe-models', () => json({
       provider_id: 'acp:disabled-install',
       models: ['default'],
@@ -494,12 +668,13 @@ describe('Droplet Studio execution upgrades', () => {
       cached_at: null,
       binary_available: true,
       installed: false,
+      auth_required: false,
       warning: 'ACP agent is not installed yet and auto_install_on_use is disabled.',
     }));
     fireEvent.change(providerSelect, { target: { value: 'acp:disabled-install' } });
     fireEvent.click(screen.getByRole('button', { name: 'Refresh models' }));
     expect(await screen.findByText(/auto_install_on_use is disabled/)).toBeTruthy();
-    expect(screen.queryByRole('button', { name: 'Install & probe models' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Install Disabled ACP' })).toBeTruthy();
   });
 
   it('switches target machine to load remote repos, providers, live model probe, and remote FolderPicker', async () => {

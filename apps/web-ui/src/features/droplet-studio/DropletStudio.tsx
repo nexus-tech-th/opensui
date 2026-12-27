@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { Archive, ArrowDown, ArrowUp, Copy, FolderKanban, FolderOpen, Loader2, Plus, RefreshCw, RotateCcw, Save, ShieldCheck, Trash2, X } from 'lucide-react';
+import { Archive, ArrowDown, ArrowUp, CheckCircle2, Copy, Download, FolderKanban, FolderOpen, Loader2, LogIn, Plus, RefreshCw, RotateCcw, Save, ShieldCheck, Trash2, X } from 'lucide-react';
 import { DropletView } from '../../components/sui-droplet-3d';
 import { CssDroplet } from '../../components/sui-droplet-3d/CssDroplet';
 import { PanelError } from '../../components/ui/PanelError';
@@ -43,6 +43,7 @@ import {
   type ProjectCandidate,
   type RestingExpression,
   type ProviderCapability,
+  type ProviderInstance,
   type SuiDropletConfig,
   type UpdateAgentRequest,
 } from '../../types/protocol';
@@ -52,6 +53,7 @@ import { FolderPicker, type PickedFolder } from '../projects/FolderPicker';
 import { demoBrowseDir } from '../projects/demo-fs';
 import { useFsOperations } from '../projects/fs-operations';
 import { useProviderInstances } from '../providers/useProviderInstances';
+import { ProviderLoginModal } from '../settings/ProviderLoginModal';
 
 const shapes: Array<{ key: DropletShape; label: string; hint: string }> = [
   { key: 'classic_tear', label: 'Classic tear', hint: 'Soft timeless droplet' },
@@ -119,6 +121,27 @@ const ROLES: Array<{ key: ExecutionRole; label: string; hint: string }> = [
 
 const CUSTOM_MODEL = '__custom__';
 const REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+const INTERACTIVE_AUTH_PROVIDERS = new Set([
+  'acp:antigravity-acp',
+  'acp:claude-acp',
+  'acp:codex-acp',
+  'acp:opencode',
+  'acp:gemini',
+  'claude-code',
+  'codex',
+  'opencode',
+]);
+
+function isHashlessInstallError(error: unknown): boolean {
+  return /does not declare sha256|hashless|allow_unverified_hashless/i.test(errorMessage(error, ''));
+}
+
+function isAuthRequiredWarning(warning: string | null | undefined): boolean {
+  return Boolean(
+    warning
+      && /not signed in|sign in to|not authenticated|unauthenticated|authentication required|login required/i.test(warning),
+  );
+}
 
 function sameModelTargets(a: ModelTarget[], b: ModelTarget[]): boolean {
   return a.length === b.length && a.every((item, index) => item.provider === b[index]?.provider && item.model === b[index]?.model && item.reasoning_effort === b[index]?.reasoning_effort);
@@ -406,6 +429,18 @@ function StudioDialog() {
 
   const [probedByProvider, setProbedByProvider] = useState<Record<string, ProbeProviderModelsResponse>>({});
   const [probingProvider, setProbingProvider] = useState<string | null>(null);
+  const [installingProvider, setInstallingProvider] = useState<string | null>(null);
+  const [installError, setInstallError] = useState<{ providerId: string; message: string } | null>(null);
+  const [hashlessInstallPrompt, setHashlessInstallPrompt] = useState<{
+    providerId: string;
+    agentId: string;
+    displayName: string;
+    message: string;
+  } | null>(null);
+  const [startingSignIn, setStartingSignIn] = useState(false);
+  const [signInError, setSignInError] = useState<string | null>(null);
+  const [loginInstance, setLoginInstance] = useState<ProviderInstance | null>(null);
+  const actionGenerationRef = useRef(0);
   const probeGenerationRef = useRef(0);
   const validateGenerationRef = useRef(0);
   const activeValidationPathRef = useRef<string | null>(null);
@@ -419,6 +454,7 @@ function StudioDialog() {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      actionGenerationRef.current += 1;
       discoverGenerationRef.current += 1;
       probeGenerationRef.current += 1;
       validateGenerationRef.current += 1;
@@ -536,7 +572,7 @@ function StudioDialog() {
 
   const probeModels = async (
     targetProvider: string,
-    options: { refresh?: boolean; installIfMissing?: boolean } = {},
+    options: { refresh?: boolean; installIfMissing?: boolean; providerInstanceId?: string } = {},
   ) => {
     if (!live || !targetProvider || targetProvider === 'mock') return;
     const generation = ++probeGenerationRef.current;
@@ -544,6 +580,13 @@ function StudioDialog() {
     try {
       // Omit cwd so the daemon runs model discovery inside an isolated ephemeral temp dir
       // rather than failing with 400 while the user is still typing a workspace path.
+      const boundInstanceId = !targetEnvironmentId
+        ? (options.providerInstanceId
+          ?? (targetProvider === provider && providerInstanceId
+            && providerInstances.instances.some((item) => item.id === providerInstanceId && item.provider_id === targetProvider)
+            ? providerInstanceId
+            : undefined))
+        : undefined;
       const result = targetEnvironmentId
         ? await api.probeRemoteProviderModels(targetEnvironmentId, targetProvider, {
             refresh: options.refresh ?? false,
@@ -552,6 +595,7 @@ function StudioDialog() {
         : await api.probeProviderModels(targetProvider, {
             refresh: options.refresh ?? false,
             install_if_missing: options.installIfMissing ?? false,
+            ...(boundInstanceId ? { provider_instance_id: boundInstanceId } : {}),
           });
       if (!mountedRef.current || generation !== probeGenerationRef.current) return;
       setProbedByProvider((current) => ({ ...current, [targetProvider]: result }));
@@ -572,12 +616,112 @@ function StudioDialog() {
           cached_at: null,
           binary_available: latestCap?.binary_available ?? false,
           installed: latestCap?.installed ?? false,
+          auth_required: false,
           warning: errorMessage(error, 'Could not discover models from this provider.'),
         },
       }));
     } finally {
       if (mountedRef.current && generation === probeGenerationRef.current) {
         setProbingProvider(null);
+      }
+    }
+  };
+
+  const resetProviderActionState = () => {
+    actionGenerationRef.current += 1;
+    setInstallingProvider(null);
+    setStartingSignIn(false);
+    setInstallError(null);
+    setHashlessInstallPrompt(null);
+    setSignInError(null);
+    setLoginInstance(null);
+  };
+
+  const installAcpProvider = async (targetProvider: string, allowUnverified = false) => {
+    if (!live || targetEnvironmentId || !targetProvider.startsWith('acp:')) return;
+    const generation = ++actionGenerationRef.current;
+    const agentId = targetProvider.slice('acp:'.length);
+    const displayName = providersRef.current.find((item) => item.provider_id === targetProvider)?.display_name ?? agentId;
+    setInstallingProvider(targetProvider);
+    setInstallError(null);
+    try {
+      await api.installAcpAgent(agentId, allowUnverified ? { allow_unverified_hashless: true } : {});
+      if (!mountedRef.current || generation !== actionGenerationRef.current) return;
+      setHashlessInstallPrompt(null);
+      setProbedByProvider((current) => {
+        const next = { ...current };
+        delete next[targetProvider];
+        return next;
+      });
+      await refreshWorkspace();
+      if (!mountedRef.current || generation !== actionGenerationRef.current) return;
+      notify(`${displayName} installed.`, 'success');
+      await probeModels(targetProvider, { refresh: true, installIfMissing: false });
+    } catch (error) {
+      if (!mountedRef.current || generation !== actionGenerationRef.current) return;
+      const message = errorMessage(error, `Unable to install ${displayName}.`);
+      if (!allowUnverified && isHashlessInstallError(error)) {
+        setHashlessInstallPrompt({ providerId: targetProvider, agentId, displayName, message });
+      } else {
+        setInstallError({ providerId: targetProvider, message });
+      }
+    } finally {
+      if (mountedRef.current && generation === actionGenerationRef.current) {
+        setInstallingProvider(null);
+      }
+    }
+  };
+
+  const matchingProviderInstances = providerInstances.instances.filter(
+    (item) => item.provider_id === provider && item.enabled,
+  );
+  const hasSignedInInstance = matchingProviderInstances.some(
+    (item) => item.auth_state === 'signed_in' || item.has_api_key,
+  );
+  const supportsInteractiveSignIn = !targetEnvironmentId && INTERACTIVE_AUTH_PROVIDERS.has(provider);
+  const isUninstalledAcp = !targetEnvironmentId
+    && provider.startsWith('acp:')
+    && (activeProbe ? !activeProbe.installed : capability?.installed === false);
+  const probeNeedsAuth = Boolean(activeProbe?.auth_required) || isAuthRequiredWarning(activeProbe?.warning);
+  const activeDisplayName = capability?.display_name ?? (provider.startsWith('acp:') ? provider.slice('acp:'.length) : provider);
+
+  const startInlineSignIn = async () => {
+    if (!live || !supportsInteractiveSignIn || startingSignIn) return;
+    const generation = ++actionGenerationRef.current;
+    setStartingSignIn(true);
+    setSignInError(null);
+    try {
+      const interactiveInstances = matchingProviderInstances.filter((item) => item.auth_method !== 'api_key');
+      const existing = (providerInstanceId
+        ? interactiveInstances.find((item) => item.id === providerInstanceId)
+        : null)
+        ?? interactiveInstances.find((item) => item.auth_state === 'signed_in' && item.is_default)
+        ?? interactiveInstances.find((item) => item.auth_state === 'signed_in')
+        ?? interactiveInstances.find((item) => item.is_default)
+        ?? interactiveInstances[0]
+        ?? null;
+      let targetInstance = existing;
+      if (!targetInstance) {
+        const created = await api.createProviderInstance({
+          provider_id: provider,
+          display_name: activeDisplayName,
+          auth_method: 'cli_hosted',
+          is_default: matchingProviderInstances.length === 0,
+        });
+        if (!mountedRef.current || generation !== actionGenerationRef.current) return;
+        targetInstance = created.instance;
+        await providerInstances.reload();
+      }
+      if (!mountedRef.current || generation !== actionGenerationRef.current) return;
+      setProviderInstanceId(targetInstance.id);
+      setLoginInstance(targetInstance);
+    } catch (error) {
+      if (mountedRef.current && generation === actionGenerationRef.current) {
+        setSignInError(errorMessage(error, `Could not start sign-in for ${activeDisplayName}.`));
+      }
+    } finally {
+      if (mountedRef.current && generation === actionGenerationRef.current) {
+        setStartingSignIn(false);
       }
     }
   };
@@ -696,6 +840,7 @@ function StudioDialog() {
   const useAcpProvider = (providerId: string) => {
     probeGenerationRef.current += 1;
     setProbingProvider(null);
+    resetProviderActionState();
     setChosenProvider(providerId);
     setChosenModel('default');
     setCustomModel(false);
@@ -989,6 +1134,7 @@ function StudioDialog() {
                             activeValidationPathRef.current = null;
                             setValidatingPath(false);
                             setProbingProvider(null);
+                            resetProviderActionState();
                             setTargetEnvironmentId(nextEnv);
                             setDiscoveredRepos([]);
                             setDiscoveredHost('');
@@ -1155,6 +1301,7 @@ function StudioDialog() {
                         onChange={(event) => {
                           probeGenerationRef.current += 1;
                           setProbingProvider(null);
+                          resetProviderActionState();
                           setChosenProvider(event.target.value);
                           setChosenModel(null);
                           setCustomModel(false);
@@ -1248,6 +1395,23 @@ function StudioDialog() {
                             <RefreshCw className={cx('size-4', probingActiveProvider && 'animate-spin')} />
                           </button>
                         )}
+                        {live && supportsInteractiveSignIn && !isUninstalledAcp && !probeNeedsAuth && (
+                          hasSignedInInstance ? (
+                            <span className="chip h-11 shrink-0 px-2.5 text-xs" data-tone="good">
+                              <CheckCircle2 className="size-3.5" /> Signed in
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => void startInlineSignIn()}
+                              disabled={startingSignIn}
+                              className="outline-button min-h-11 shrink-0 px-3 text-xs"
+                            >
+                              {startingSignIn ? <Loader2 className="size-3.5 animate-spin" /> : <LogIn className="size-3.5" />}
+                              Sign in
+                            </button>
+                          )
+                        )}
                       </div>
                       {probingActiveProvider && (
                         <p role="status" className="mt-1 flex items-center gap-1.5 text-xs text-ink-3">
@@ -1255,21 +1419,69 @@ function StudioDialog() {
                           {providerIsAcp ? 'Discovering models from ACP…' : 'Discovering models…'}
                         </p>
                       )}
-                      {!probingActiveProvider && activeProbe?.warning && (
-                        <div role="status" className="mt-1.5 flex flex-wrap items-center gap-2 rounded-lg bg-warn-soft px-2.5 py-2 text-xs text-warn">
-                          <span className="min-w-0 flex-1">{activeProbe.warning}</span>
-                          {!activeProbe.installed
-                            && provider.startsWith('acp:')
-                            && !/auto_install_on_use is disabled/i.test(activeProbe.warning) && (
+                      {live && isUninstalledAcp && (
+                        <div role="status" className="mt-1.5 flex flex-wrap items-center gap-2 rounded-lg bg-accent-soft px-2.5 py-2 text-xs text-ink-2">
+                          <span className="min-w-0 flex-1">
+                            {activeProbe?.warning || `${activeDisplayName} is not installed yet.`}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void installAcpProvider(provider)}
+                            disabled={installingProvider !== null}
+                            className="cute-button h-8 shrink-0 px-3 text-xs max-md:min-h-11"
+                          >
+                            {installingProvider === provider ? <Loader2 className="size-3.5 animate-spin" /> : <Download className="size-3.5" />}
+                            {installingProvider === provider ? `Installing ${activeDisplayName}…` : `Install ${activeDisplayName}`}
+                          </button>
+                        </div>
+                      )}
+                      {live && hashlessInstallPrompt && hashlessInstallPrompt.providerId === provider && (
+                        <div role="alert" className="mt-1.5 rounded-lg border border-warn bg-warn-soft px-2.5 py-2 text-xs text-ink-2">
+                          <p className="font-semibold text-warn">Unverified package confirmation required</p>
+                          <p className="mt-0.5 leading-snug">{hashlessInstallPrompt.message}</p>
+                          <div className="mt-2 flex flex-wrap gap-2">
                             <button
                               type="button"
-                              onClick={() => void probeModels(provider, { refresh: true, installIfMissing: true })}
-                              className="outline-button h-8 shrink-0 px-2.5 text-xs max-md:min-h-11"
+                              onClick={() => void installAcpProvider(provider, true)}
+                              disabled={installingProvider !== null}
+                              className="outline-button h-8 px-3 text-xs max-md:min-h-11"
+                              data-tone="warn"
                             >
-                              Install &amp; probe models
+                              {installingProvider === provider ? <Loader2 className="size-3.5 animate-spin" /> : <ShieldCheck className="size-3.5" />}
+                              Confirm unverified install
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setHashlessInstallPrompt(null)}
+                              disabled={installingProvider !== null}
+                              className="ghost-button h-8 px-2.5 text-xs max-md:min-h-11"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                      {installError && installError.providerId === provider && isUninstalledAcp && (
+                        <p role="alert" className="mt-1.5 rounded-lg bg-bad-soft px-2.5 py-1.5 text-xs text-bad">{installError.message}</p>
+                      )}
+                      {!probingActiveProvider && !isUninstalledAcp && activeProbe?.warning && (
+                        <div role="status" className="mt-1.5 flex flex-wrap items-center gap-2 rounded-lg bg-warn-soft px-2.5 py-2 text-xs text-warn">
+                          <span className="min-w-0 flex-1">{activeProbe.warning}</span>
+                          {live && supportsInteractiveSignIn && probeNeedsAuth && (
+                            <button
+                              type="button"
+                              onClick={() => void startInlineSignIn()}
+                              disabled={startingSignIn}
+                              className="cute-button h-8 shrink-0 px-3 text-xs max-md:min-h-11"
+                            >
+                              {startingSignIn ? <Loader2 className="size-3.5 animate-spin" /> : <LogIn className="size-3.5" />}
+                              Sign in to {activeDisplayName}
                             </button>
                           )}
                         </div>
+                      )}
+                      {signInError && (
+                        <p role="alert" className="mt-1.5 rounded-lg bg-bad-soft px-2.5 py-1.5 text-xs text-bad">{signInError}</p>
                       )}
                     </div>
                   </div>
@@ -1605,6 +1817,26 @@ function StudioDialog() {
             setWorkspacePath(picked.path);
             setBrowseOpen(false);
             void validateWorkspacePath(picked.path);
+          }}
+        />
+      )}
+      {loginInstance && (
+        <ProviderLoginModal
+          instance={loginInstance}
+          autoStart
+          onClose={() => setLoginInstance(null)}
+          onInstance={(updated) => {
+            setLoginInstance((current) => (current?.id === updated.id ? updated : current));
+          }}
+          onSignedIn={(signedIn) => {
+            setProviderInstanceId(signedIn.id);
+            setLoginInstance(null);
+            void providerInstances.reload();
+            void probeModels(signedIn.provider_id, {
+              refresh: true,
+              installIfMissing: false,
+              providerInstanceId: signedIn.id,
+            });
           }}
         />
       )}
