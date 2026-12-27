@@ -438,7 +438,7 @@ impl ProviderAuthManager {
         let state = Arc::new(AsyncMutex::new(AuthSessionState {
             public: public.clone(),
             stdin: Some(Arc::new(AsyncMutex::new(stdin))),
-            redaction: RedactionRegistry::new(),
+            redaction: build_auth_file_redaction(provider_id, credential_home),
             stdin_secrets: Vec::new(),
             created_at: now,
             terminal_at: None,
@@ -505,7 +505,13 @@ impl ProviderAuthManager {
         input: &str,
     ) -> Result<(), ProviderAuthError> {
         self.sweep_expired_sessions().await;
-        if input.is_empty() || input.contains(['\r', '\n']) {
+        if input.contains(['\r', '\n']) {
+            return Err(ProviderAuthError::InvalidInput(
+                "stdin secret must be a single non-empty line".into(),
+            ));
+        }
+        let trimmed = input.trim_matches([' ', '\t']);
+        if trimmed.is_empty() {
             return Err(ProviderAuthError::InvalidInput(
                 "stdin secret must be a single non-empty line".into(),
             ));
@@ -520,9 +526,9 @@ impl ProviderAuthManager {
                     "cannot submit stdin to a terminal auth session".into(),
                 ));
             }
-            state.redaction.register_secret(input);
-            state.stdin_secrets.push(input.to_string());
-            for secret_param in extract_callback_url_secrets(input) {
+            state.redaction.register_secret(trimmed);
+            state.stdin_secrets.push(trimmed.to_string());
+            for secret_param in extract_callback_url_secrets(trimmed) {
                 state.redaction.register_secret(&secret_param);
                 state.stdin_secrets.push(secret_param);
             }
@@ -531,7 +537,7 @@ impl ProviderAuthManager {
             })?
         };
         let mut guard = stdin.lock().await;
-        guard.write_all(input.as_bytes()).await?;
+        guard.write_all(trimmed.as_bytes()).await?;
         guard.write_all(b"\n").await?;
         guard.flush().await?;
         Ok(())
@@ -952,7 +958,13 @@ impl ProviderAuthManager {
             ".gemini/antigravity-cli/antigravity-oauth-token",
         ) || home_file_exists_in(
             credential_home,
+            ".gemini/antigravity-cli/antigravity-oauth-token-unified",
+        ) || home_file_exists_in(
+            credential_home,
             ".gemini/antigravity/antigravity-oauth-token",
+        ) || home_file_exists_in(
+            credential_home,
+            ".gemini/antigravity/antigravity-oauth-token-unified",
         );
         let program = if let Some(explicit) = program_override {
             explicit.to_string_lossy().into_owned()
@@ -1654,10 +1666,20 @@ async fn monitor_login_child(
             });
     }
     if guard.public.status == ProviderAuthSessionStatus::Failed && guard.public.error.is_none() {
+        let detail = extract_failure_detail(&guard.public.output_tail);
         guard.public.error = match exit_result {
-            Some(Ok(status)) => Some(format!("login command exited with status {status}")),
+            Some(Ok(status)) => {
+                let exit_desc = status
+                    .code()
+                    .map(|code| format!("exit code {code}"))
+                    .unwrap_or_else(|| status.to_string());
+                Some(match detail {
+                    Some(msg) => format!("{msg} ({exit_desc})"),
+                    None => format!("login command failed ({exit_desc})"),
+                })
+            }
             Some(Err(err)) => Some(format!("login command wait failed: {err}")),
-            None => Some("login command did not exit cleanly".into()),
+            None => Some(detail.unwrap_or_else(|| "login command did not exit cleanly".into())),
         };
     }
     if guard.public.status == ProviderAuthSessionStatus::Expired {
@@ -1685,6 +1707,55 @@ fn kill_process_group(pid: u32) {
 
 #[cfg(all(not(unix), not(windows)))]
 fn kill_process_group(_pid: u32) {}
+
+fn extract_failure_detail(output_tail: &[String]) -> Option<String> {
+    let is_ignorable = |line: &str| -> bool {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        trimmed.is_empty()
+            || lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.contains("falling back to file")
+            || lower.starts_with("open this url")
+            || lower.starts_with("paste the ")
+    };
+    let error_line = output_tail
+        .iter()
+        .rev()
+        .find(|line| {
+            let trimmed = line.trim();
+            if is_ignorable(trimmed) {
+                return false;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            lower.starts_with("error:")
+                || lower.starts_with("fatal:")
+                || lower.contains("token exchange failed")
+                || lower.contains("invalid_grant")
+                || lower.contains("state mismatch")
+                || lower.contains("unauthorized")
+                || lower.contains("failed:")
+                || lower.contains("login cancelled")
+                || lower.contains("access denied")
+        })
+        .or_else(|| {
+            output_tail.iter().rev().find(|line| {
+                let trimmed = line.trim();
+                !is_ignorable(trimmed) && !trimmed.ends_with(':')
+            })
+        })?;
+    let trimmed = error_line.trim();
+    let mut truncated = truncate_utf8_bytes(trimmed, 300);
+    if truncated.len() < trimmed.len() {
+        if let Some(open_bracket) = truncated.rfind("[REDACTED") {
+            if !truncated[open_bracket..].contains(']') {
+                truncated.truncate(open_bracket);
+                truncated.push_str("[REDACTED_SECRET]");
+            }
+        }
+    }
+    Some(truncated)
+}
 
 fn canonical_provider_key(provider_id: &str) -> &str {
     if provider_id == "acp:devin" {

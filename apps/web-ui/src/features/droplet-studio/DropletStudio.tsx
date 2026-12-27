@@ -447,6 +447,39 @@ function StudioDialog() {
   const providersRef = useRef(effectiveProviders);
   providersRef.current = effectiveProviders;
   const autoProbedRef = useRef<Set<string>>(new Set());
+  const studioCreatedInstanceIdRef = useRef<string | null>(null);
+  const loginInstanceRef = useRef<ProviderInstance | null>(null);
+  loginInstanceRef.current = loginInstance;
+
+  const cleanupAbandonedStudioInstance = (candidate?: ProviderInstance | null) => {
+    const createdId = studioCreatedInstanceIdRef.current;
+    if (!createdId) return;
+    if (candidate && candidate.id === createdId && (candidate.auth_state === 'signed_in' || candidate.has_api_key)) {
+      studioCreatedInstanceIdRef.current = null;
+      return;
+    }
+    studioCreatedInstanceIdRef.current = null;
+    if (mountedRef.current) {
+      setProviderInstanceId((current) => (current === createdId ? null : current));
+    }
+    void api.deleteProviderInstance(createdId)
+      .catch(() => undefined)
+      .finally(() => {
+        if (mountedRef.current) void providerInstances.reload();
+      });
+  };
+
+  useEffect(() => () => {
+    const createdId = studioCreatedInstanceIdRef.current;
+    if (!createdId) return;
+    const latest = loginInstanceRef.current;
+    if (latest && latest.id === createdId && (latest.auth_state === 'signed_in' || latest.has_api_key)) {
+      studioCreatedInstanceIdRef.current = null;
+      return;
+    }
+    studioCreatedInstanceIdRef.current = null;
+    void api.deleteProviderInstance(createdId).catch(() => undefined);
+  }, []);
   const manualModelRef = useRef(Boolean(editing?.primary_model));
   const mountedRef = useRef(true);
 
@@ -629,6 +662,7 @@ function StudioDialog() {
 
   const resetProviderActionState = () => {
     actionGenerationRef.current += 1;
+    cleanupAbandonedStudioInstance(loginInstanceRef.current);
     setInstallingProvider(null);
     setStartingSignIn(false);
     setInstallError(null);
@@ -683,6 +717,14 @@ function StudioDialog() {
     && provider.startsWith('acp:')
     && (activeProbe ? !activeProbe.installed : capability?.installed === false);
   const probeNeedsAuth = Boolean(activeProbe?.auth_required) || isAuthRequiredWarning(activeProbe?.warning);
+  const hasLiveHostModels = activeProbe
+    ? activeProbe.source !== 'static'
+    : Boolean(capability?.models_source && capability.models_source !== 'static');
+  const hostCliReady = !hasSignedInInstance
+    && !isUninstalledAcp
+    && !probeNeedsAuth
+    && hasLiveHostModels
+    && (models.length > 1 || (models.length === 1 && models[0] !== 'default'));
   const activeDisplayName = capability?.display_name ?? (provider.startsWith('acp:') ? provider.slice('acp:'.length) : provider);
 
   const startInlineSignIn = async () => {
@@ -690,6 +732,7 @@ function StudioDialog() {
     const generation = ++actionGenerationRef.current;
     setStartingSignIn(true);
     setSignInError(null);
+    let newlyCreatedId: string | null = null;
     try {
       const interactiveInstances = matchingProviderInstances.filter((item) => item.auth_method !== 'api_key');
       const existing = (providerInstanceId
@@ -708,14 +751,36 @@ function StudioDialog() {
           auth_method: 'cli_hosted',
           is_default: matchingProviderInstances.length === 0,
         });
-        if (!mountedRef.current || generation !== actionGenerationRef.current) return;
+        newlyCreatedId = created.instance.id;
+        if (!mountedRef.current || generation !== actionGenerationRef.current) {
+          void api.deleteProviderInstance(newlyCreatedId).catch(() => undefined);
+          newlyCreatedId = null;
+          return;
+        }
         targetInstance = created.instance;
+        studioCreatedInstanceIdRef.current = newlyCreatedId;
         await providerInstances.reload();
+        if (!mountedRef.current || generation !== actionGenerationRef.current) {
+          if (studioCreatedInstanceIdRef.current === newlyCreatedId) {
+            studioCreatedInstanceIdRef.current = null;
+          }
+          void api.deleteProviderInstance(newlyCreatedId).catch(() => undefined);
+          newlyCreatedId = null;
+          return;
+        }
+      } else {
+        studioCreatedInstanceIdRef.current = null;
       }
-      if (!mountedRef.current || generation !== actionGenerationRef.current) return;
+      newlyCreatedId = null;
       setProviderInstanceId(targetInstance.id);
       setLoginInstance(targetInstance);
     } catch (error) {
+      if (newlyCreatedId) {
+        if (studioCreatedInstanceIdRef.current === newlyCreatedId) {
+          studioCreatedInstanceIdRef.current = null;
+        }
+        void api.deleteProviderInstance(newlyCreatedId).catch(() => undefined);
+      }
       if (mountedRef.current && generation === actionGenerationRef.current) {
         setSignInError(errorMessage(error, `Could not start sign-in for ${activeDisplayName}.`));
       }
@@ -1400,6 +1465,17 @@ function StudioDialog() {
                             <span className="chip h-11 shrink-0 px-2.5 text-xs" data-tone="good">
                               <CheckCircle2 className="size-3.5" /> Signed in
                             </span>
+                          ) : hostCliReady ? (
+                            <button
+                              type="button"
+                              onClick={() => void startInlineSignIn()}
+                              disabled={startingSignIn}
+                              title="Already signed in on the daemon host — click to add a separate managed account"
+                              className="outline-button min-h-11 shrink-0 px-2.5 text-xs"
+                            >
+                              {startingSignIn ? <Loader2 className="size-3.5 animate-spin" /> : <CheckCircle2 className="size-3.5 text-good" />}
+                              Host ready
+                            </button>
                           ) : (
                             <button
                               type="button"
@@ -1824,11 +1900,20 @@ function StudioDialog() {
         <ProviderLoginModal
           instance={loginInstance}
           autoStart
-          onClose={() => setLoginInstance(null)}
+          onClose={() => {
+            const closing = loginInstanceRef.current;
+            setLoginInstance((current) => (current?.id === closing?.id ? null : current));
+            if (closing && studioCreatedInstanceIdRef.current === closing.id) {
+              cleanupAbandonedStudioInstance(closing);
+            }
+          }}
           onInstance={(updated) => {
             setLoginInstance((current) => (current?.id === updated.id ? updated : current));
           }}
           onSignedIn={(signedIn) => {
+            if (studioCreatedInstanceIdRef.current === signedIn.id) {
+              studioCreatedInstanceIdRef.current = null;
+            }
             setProviderInstanceId(signedIn.id);
             setLoginInstance(null);
             void providerInstances.reload();

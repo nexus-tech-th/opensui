@@ -305,4 +305,90 @@ describe('ProvidersHubCard and ProviderLoginModal', () => {
       expect(submits[0].body).toEqual({ cancel: true });
     });
   });
+
+  it('guards against pasting the sign-in URL, normalizes scheme-less callbacks, and supports Try again after failure', async () => {
+    daemon.establishSession();
+    const instance = providerInstance({
+      id: 'pi_retry',
+      provider_id: 'acp:antigravity-acp',
+      display_name: 'Google Antigravity',
+      auth_method: 'cli_hosted',
+    });
+    daemon.data.providerInstances = [instance];
+
+    let startCount = 0;
+    const authUrl = 'https://accounts.google.com/o/oauth2/auth?client_id=test&state=abc123';
+    daemon.on('POST /api/provider-instances/pi_retry/login/start', () => {
+      startCount += 1;
+      return json({
+        session: {
+          session_id: `sess_${startCount}`,
+          instance_id: 'pi_retry',
+          provider_id: 'acp:antigravity-acp',
+          method: 'cli_hosted',
+          status: 'awaiting_user',
+          authorization_url: authUrl,
+          device_code: null,
+          callback_port: null,
+          oauth_tunnel_session_id: null,
+          instructions: 'Open the Google sign-in link, then paste the code.',
+          output_tail: ['Open this URL in a browser to sign in with Google:', `  ${authUrl}`, 'Paste the authorization code:'],
+          account_label: null,
+          expires_at: new Date(Date.now() + 60_000).toISOString(),
+          error: null,
+        },
+      });
+    });
+    daemon.on('POST /api/provider-instances/pi_retry/login/sess_1/submit', () => json({
+      session: {
+        session_id: 'sess_1',
+        instance_id: 'pi_retry',
+        provider_id: 'acp:antigravity-acp',
+        method: 'cli_hosted',
+        status: 'failed',
+        authorization_url: authUrl,
+        device_code: null,
+        callback_port: null,
+        oauth_tunnel_session_id: null,
+        instructions: 'Open the Google sign-in link, then paste the code.',
+        output_tail: ['Open this URL in a browser to sign in with Google:', `  ${authUrl}`, 'Error: token exchange failed: invalid_grant'],
+        account_label: null,
+        expires_at: new Date(Date.now() + 60_000).toISOString(),
+        error: 'Error: token exchange failed: invalid_grant (exit code 1)',
+      },
+      instance,
+    }));
+
+    const harness = renderWithWorkspace(
+      <ProviderLoginModal instance={instance} autoStart onClose={vi.fn()} onInstance={vi.fn()} />,
+    );
+    await harness.ready('live');
+
+    const dialog = within(await screen.findByRole('dialog', { name: /Sign in to Google Antigravity/ }));
+    const input = await dialog.findByLabelText(/Paste callback URL or manual code/) as HTMLInputElement;
+
+    // Pasting the authorization start link itself (with or without scheme, including v2/auth) warns locally without killing the session.
+    fireEvent.change(input, { target: { value: 'accounts.google.com/o/oauth2/v2/auth?client_id=test&state=abc123' } });
+    fireEvent.click(dialog.getByRole('button', { name: 'Submit sign-in proof' }));
+    expect(await dialog.findByText(/That is the sign-in link itself/)).toBeTruthy();
+    expect(daemon.callsTo('POST', '/api/provider-instances/pi_retry/login/sess_1/submit')).toHaveLength(0);
+
+    // Pasting a scheme-less callback URL normalizes to https:// and triggers failure UI with Try again.
+    fireEvent.change(input, { target: { value: 'antigravity.google/oauth-callback?code=abc123&state=xyz' } });
+    fireEvent.click(dialog.getByRole('button', { name: 'Submit sign-in proof' }));
+
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/provider-instances/pi_retry/login/sess_1/submit')).toHaveLength(1));
+    expect(daemon.callsTo('POST', '/api/provider-instances/pi_retry/login/sess_1/submit')[0].body).toEqual({
+      callback_url: 'https://antigravity.google/oauth-callback?code=abc123&state=xyz',
+    });
+
+    // Dead Open in browser button disappears on failure; redacted error and Try again appear.
+    expect(await dialog.findByText(/token exchange failed: invalid_grant \(exit code 1\)/)).toBeTruthy();
+    expect(dialog.queryByRole('button', { name: /Open in browser/ })).toBeNull();
+    expect(dialog.getByText(/\[sign-in link redacted\]/)).toBeTruthy();
+
+    fireEvent.click(dialog.getByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/provider-instances/pi_retry/login/start')).toHaveLength(2));
+    expect(await dialog.findByRole('button', { name: /Open in browser/ })).toBeTruthy();
+  });
 });

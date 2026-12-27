@@ -959,9 +959,11 @@ pub fn provider_cli_auth_files(provider_id: &str) -> &'static [&'static str] {
         "gemini" => &[".gemini/oauth_creds.json", ".gemini/google_accounts.json"],
         "antigravity" | "antigravity-acp" => &[
             ".gemini/antigravity-cli/antigravity-oauth-token",
+            ".gemini/antigravity-cli/antigravity-oauth-token-unified",
             ".gemini/antigravity-cli/installation_id",
             ".gemini/antigravity-cli/jetski_state.pbtxt",
             ".gemini/antigravity/antigravity-oauth-token",
+            ".gemini/antigravity/antigravity-oauth-token-unified",
         ],
         "devin" => &[
             ".local/share/devin/credentials.toml",

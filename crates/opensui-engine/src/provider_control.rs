@@ -19,7 +19,7 @@ use crate::orchestrator::OrchestratorEngine;
 
 const PROVIDER_KEY_TTL_DAYS: i64 = 365;
 const LOGIN_START_WAIT: Duration = Duration::from_millis(800);
-const LOGIN_SUBMIT_WAIT: Duration = Duration::from_millis(600);
+const LOGIN_SUBMIT_WAIT: Duration = Duration::from_millis(1500);
 const LOGIN_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 fn default_true() -> bool {
