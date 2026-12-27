@@ -27,6 +27,8 @@ pub enum ProviderError {
     },
     #[error("provider execution failed on '{provider}': {message}")]
     ExecutionFailed { provider: String, message: String },
+    #[error("provider '{provider}' requires authentication: {message}")]
+    AuthRequired { provider: String, message: String },
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -53,6 +55,8 @@ pub struct ProviderModelProbeResult {
     pub cached_at: Option<DateTime<Utc>>,
     pub binary_available: bool,
     pub installed: bool,
+    #[serde(default)]
+    pub auth_required: bool,
     #[serde(default)]
     pub warning: Option<String>,
 }
@@ -253,7 +257,22 @@ pub trait ProviderAdapter: Send + Sync {
             cached_at: None,
             binary_available: caps.binary_available,
             installed: caps.installed,
+            auth_required: false,
             warning: None,
         })
+    }
+
+    /// Probe live or cached models using an optional isolated credential HOME.
+    /// Providers that do not run an auth-aware subprocess inherit the default probe.
+    async fn probe_models_with_home(
+        &self,
+        cwd: &Path,
+        refresh: bool,
+        install_if_missing: bool,
+        _credential_home: Option<&Path>,
+        redaction: &RedactionRegistry,
+    ) -> Result<ProviderModelProbeResult, ProviderError> {
+        self.probe_models(cwd, refresh, install_if_missing, redaction)
+            .await
     }
 }

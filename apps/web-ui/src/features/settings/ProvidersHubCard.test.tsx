@@ -1,7 +1,9 @@
-import { fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { installFakeDaemon, json, providerInstance, renderWithWorkspace, type FakeDaemon } from '../../test/fake-daemon';
+import { useState } from 'react';
 import { ProvidersHubCard } from './ProvidersHubCard';
+import { ProviderLoginModal } from './ProviderLoginModal';
 
 let daemon: FakeDaemon;
 
@@ -221,5 +223,47 @@ describe('ProvidersHubCard and ProviderLoginModal', () => {
     expect(daemon.callsTo('PATCH', '/api/acp/registry/claude-code/config').at(-1)?.body).toMatchObject({ disabled: true });
     fireEvent.click(within(claudeCard).getByRole('button', { name: /Pin v1.0.0/ }));
     await waitFor(() => expect(daemon.callsTo('PATCH', '/api/acp/registry/claude-code/config').at(-1)?.body).toMatchObject({ pinned_version: '1.0.0' }));
+  });
+
+  it('auto-starts interactive login once and invokes onSignedIn when completed', async () => {
+    daemon.establishSession();
+    const onSignedIn = vi.fn();
+    const onClose = vi.fn();
+    const onInstance = vi.fn();
+    const instance = providerInstance({
+      id: 'pi_ag',
+      provider_id: 'acp:antigravity-acp',
+      display_name: 'Google Antigravity',
+      auth_method: 'cli_hosted',
+    });
+    daemon.data.providerInstances = [instance];
+
+    let setOpenModal!: (open: boolean) => void;
+    function Gate() {
+      const [open, setOpen] = useState(false);
+      setOpenModal = setOpen;
+      return (
+        <ProviderLoginModal
+          instance={open ? instance : null}
+          autoStart
+          onClose={onClose}
+          onInstance={onInstance}
+          onSignedIn={onSignedIn}
+        />
+      );
+    }
+
+    const harness = renderWithWorkspace(<Gate />);
+    await harness.ready('live');
+    act(() => setOpenModal(true));
+
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/provider-instances/pi_ag/login/start')).toHaveLength(1));
+    const dialog = within(await screen.findByRole('dialog', { name: /Sign in to Google Antigravity/ }));
+    const input = await dialog.findByLabelText(/Paste callback URL or manual code/) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: 'raw-auth-code-xyz' } });
+    fireEvent.click(dialog.getByRole('button', { name: 'Submit sign-in proof' }));
+
+    await waitFor(() => expect(onSignedIn).toHaveBeenCalledTimes(1));
+    expect(onSignedIn).toHaveBeenCalledWith(expect.objectContaining({ id: 'pi_ag', auth_state: 'signed_in' }));
   });
 });

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { CheckCircle2, Clipboard, Copy, ExternalLink, KeyRound, Loader2, LogIn, ShieldCheck, X, XCircle } from 'lucide-react';
 import { useDialogFocus } from '../../hooks/useDialogFocus';
 import { api } from '../../lib/api';
@@ -23,9 +24,17 @@ export interface ProviderLoginModalProps {
   instance: ProviderInstance | null;
   onClose: () => void;
   onInstance: (instance: ProviderInstance) => void;
+  autoStart?: boolean;
+  onSignedIn?: (instance: ProviderInstance) => void;
 }
 
-export function ProviderLoginModal({ instance, onClose, onInstance }: ProviderLoginModalProps) {
+export function ProviderLoginModal({
+  instance,
+  onClose,
+  onInstance,
+  autoStart = false,
+  onSignedIn,
+}: ProviderLoginModalProps) {
   const { notify } = useWorkspace();
   const [mode, setMode] = useState<'interactive' | 'api_key'>('interactive');
   const [session, setSession] = useState<ProviderAuthSessionPublic | null>(null);
@@ -41,7 +50,18 @@ export function ProviderLoginModal({ instance, onClose, onInstance }: ProviderLo
   const cancelInFlightRef = useRef(false);
   const startInFlightRef = useRef(false);
   const closeDuringStartRef = useRef(false);
+  const autoStartedInstanceRef = useRef<string | null>(null);
+  const signedInNotifiedSessionRef = useRef<string | null>(null);
+  const onSignedInRef = useRef(onSignedIn);
+  onSignedInRef.current = onSignedIn;
   sessionRef.current = session;
+
+  const notifySignedIn = useCallback((nextSession: ProviderAuthSessionPublic, nextInstance: ProviderInstance) => {
+    if (nextSession.status !== 'completed') return;
+    if (signedInNotifiedSessionRef.current === nextSession.session_id) return;
+    signedInNotifiedSessionRef.current = nextSession.session_id;
+    onSignedInRef.current?.(nextInstance);
+  }, []);
 
   const active = session ? ACTIVE_STATUSES.has(session.status) : false;
   const terminal = session ? TERMINAL_STATUSES.has(session.status) : false;
@@ -73,36 +93,17 @@ export function ProviderLoginModal({ instance, onClose, onInstance }: ProviderLo
     setSubmitting(false);
     setCopied(null);
     setMode(instance?.auth_method === 'api_key' ? 'api_key' : 'interactive');
+    if (!instance) {
+      autoStartedInstanceRef.current = null;
+      signedInNotifiedSessionRef.current = null;
+    } else if (autoStartedInstanceRef.current && autoStartedInstanceRef.current !== instance.id) {
+      autoStartedInstanceRef.current = null;
+      signedInNotifiedSessionRef.current = null;
+    }
   }, [instance?.id, instance?.auth_method]);
 
-  useEffect(() => {
-    if (!instance || !session || TERMINAL_STATUSES.has(session.status)) return;
-    let cancelled = false;
-    let timer: number | undefined;
-    const poll = async () => {
-      try {
-        const reply = await api.pollProviderLogin(instance.id, session.session_id);
-        if (cancelled) return;
-        setSession(reply.session);
-        onInstance(reply.instance);
-        if (!TERMINAL_STATUSES.has(reply.session.status)) timer = window.setTimeout(() => void poll(), 1500);
-      } catch (pollError) {
-        if (!cancelled) {
-          setError(errorMessage(pollError, 'Login status could not be refreshed.'));
-          timer = window.setTimeout(() => void poll(), 1500);
-        }
-      }
-    };
-    timer = window.setTimeout(() => void poll(), 1500);
-    return () => {
-      cancelled = true;
-      if (timer) window.clearTimeout(timer);
-    };
-  }, [instance, onInstance, session]);
-
-  if (!instance) return null;
-
-  const startInteractive = async () => {
+  const startInteractive = useCallback(async () => {
+    if (!instance || startInFlightRef.current) return;
     startInFlightRef.current = true;
     closeDuringStartRef.current = false;
     setStarting(true);
@@ -125,7 +126,42 @@ export function ProviderLoginModal({ instance, onClose, onInstance }: ProviderLo
       startInFlightRef.current = false;
       setStarting(false);
     }
-  };
+  }, [instance]);
+
+  useEffect(() => {
+    if (!autoStart || !instance || mode !== 'interactive' || session || starting || startInFlightRef.current) return;
+    if (autoStartedInstanceRef.current === instance.id) return;
+    autoStartedInstanceRef.current = instance.id;
+    void startInteractive();
+  }, [autoStart, instance, mode, session, startInteractive, starting]);
+
+  useEffect(() => {
+    if (!instance || !session || TERMINAL_STATUSES.has(session.status)) return;
+    let cancelled = false;
+    let timer: number | undefined;
+    const poll = async () => {
+      try {
+        const reply = await api.pollProviderLogin(instance.id, session.session_id);
+        if (cancelled) return;
+        setSession(reply.session);
+        onInstance(reply.instance);
+        notifySignedIn(reply.session, reply.instance);
+        if (!TERMINAL_STATUSES.has(reply.session.status)) timer = window.setTimeout(() => void poll(), 1500);
+      } catch (pollError) {
+        if (!cancelled) {
+          setError(errorMessage(pollError, 'Login status could not be refreshed.'));
+          timer = window.setTimeout(() => void poll(), 1500);
+        }
+      }
+    };
+    timer = window.setTimeout(() => void poll(), 1500);
+    return () => {
+      cancelled = true;
+      if (timer) window.clearTimeout(timer);
+    };
+  }, [instance, notifySignedIn, onInstance, session]);
+
+  if (!instance) return null;
 
   const copyValue = async (kind: 'device' | 'link', value: string) => {
     if (await copyText(value)) {
@@ -150,6 +186,7 @@ export function ProviderLoginModal({ instance, onClose, onInstance }: ProviderLo
       const reply = await api.submitProviderLogin(instance.id, session.session_id, body);
       setSession(reply.session);
       onInstance(reply.instance);
+      notifySignedIn(reply.session, reply.instance);
     } catch (submitError) {
       setError(errorMessage(submitError, 'The sign-in proof could not be submitted.'));
     } finally {
@@ -180,8 +217,8 @@ export function ProviderLoginModal({ instance, onClose, onInstance }: ProviderLo
 
   const signedInLabel = session?.account_label ?? instance.account_label;
 
-  return (
-    <div className="fixed inset-0 z-[75] flex items-center justify-center bg-slate-950/45 p-3 backdrop-blur-[3px]" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && requestClose()}>
+  return createPortal(
+    <div className="fixed inset-0 z-[96] flex items-center justify-center bg-slate-950/45 p-3 backdrop-blur-[3px]" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && requestClose()}>
       <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="provider-login-title" tabIndex={-1} className="card flex max-h-[92vh] w-full max-w-lg flex-col overflow-hidden p-0 shadow-pop">
         <div className="flex items-start justify-between gap-3 border-b border-line px-4 py-3">
           <div className="min-w-0">
@@ -265,8 +302,11 @@ export function ProviderLoginModal({ instance, onClose, onInstance }: ProviderLo
 
                   {active && (
                     <form onSubmit={(event) => void submitCallback(event)} className="rounded-xl border border-line bg-surface p-3">
+                      <p className="mb-2 text-[12.5px] leading-relaxed text-ink-2">
+                        Open the link on your phone or another computer, sign in, then paste the code or callback URL here.
+                      </p>
                       <label className="field-label">Paste callback URL or manual code
-                        <input ref={callbackInputRef} autoComplete="off" spellCheck={false} placeholder="https://127.0.0.1:…/callback?code=… or paste the code" className="field font-mono text-[12.5px] pointer-coarse:h-11" />
+                        <input ref={callbackInputRef} autoComplete="off" spellCheck={false} placeholder="Paste authorization code or https://…/oauth-callback?code=…" className="field font-mono text-[12.5px] pointer-coarse:h-11" />
                       </label>
                       <div className="mt-2 flex flex-wrap items-center gap-2">
                         <button type="submit" disabled={submitting} className="cute-button h-9 px-3">
@@ -309,6 +349,7 @@ export function ProviderLoginModal({ instance, onClose, onInstance }: ProviderLo
           </button>
         </footer>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

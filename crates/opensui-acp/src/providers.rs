@@ -389,11 +389,11 @@ pub(crate) fn binary_exists(bin: &str) -> bool {
 /// in the vault. The value itself is never persisted in provider instance metadata.
 pub fn canonical_api_key_env_var(provider_id: &str) -> Option<&'static str> {
     match provider_id {
-        "claude-code" => Some("ANTHROPIC_API_KEY"),
-        "codex" => Some("OPENAI_API_KEY"),
-        "gemini" => Some("GEMINI_API_KEY"),
+        "claude-code" | "acp:claude-acp" => Some("ANTHROPIC_API_KEY"),
+        "codex" | "acp:codex-acp" => Some("OPENAI_API_KEY"),
+        "gemini" | "acp:gemini" => Some("GEMINI_API_KEY"),
         "devin" | "acp:devin" => Some("DEVIN_API_KEY"),
-        "opencode" => Some("OPENCODE_API_KEY"),
+        "opencode" | "acp:opencode" => Some("OPENCODE_API_KEY"),
         "local" => Some("OPENAI_API_KEY"),
         _ => None,
     }
@@ -827,17 +827,40 @@ pub fn register_auth_file_secrets(bytes: &[u8], redaction: &RedactionRegistry) {
         register_json_auth_secrets(&parsed, None, false, redaction);
         return;
     }
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
+    let non_empty_lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    let single_raw_line = non_empty_lines.len() == 1;
+    for trimmed in non_empty_lines {
         if let Some((_, rhs)) = trimmed.split_once('=') {
             let val = rhs.trim().trim_matches(['"', '\'']);
             if has_minimum_secret_entropy(val) && !is_trivial_auth_keyword(val) {
                 redaction.register_secret(val);
             }
-        } else if looks_like_high_entropy_token(trimmed) {
+        } else if let Some((lhs, rhs)) = trimmed.split_once(':') {
+            let key_lower = lhs.trim().to_ascii_lowercase();
+            let val = rhs.trim().trim_matches(['"', '\'']);
+            if is_sensitive_auth_key(&key_lower)
+                && has_minimum_secret_entropy(val)
+                && !is_trivial_auth_keyword(val)
+            {
+                redaction.register_secret(val);
+            }
+        } else if looks_like_high_entropy_token(trimmed)
+            || (single_raw_line
+                && trimmed.len() >= 16
+                && !trimmed.chars().any(char::is_whitespace)
+                && !trimmed.starts_with("http://")
+                && !trimmed.starts_with("https://")
+                && !trimmed.starts_with('/')
+                && !trimmed.contains('@')
+                && !looks_like_iso_timestamp(trimmed)
+                && Uuid::parse_str(trimmed).is_err()
+                && has_minimum_secret_entropy(trimmed)
+                && !is_trivial_auth_keyword(trimmed))
+        {
             redaction.register_secret(trimmed);
         }
     }
@@ -846,14 +869,20 @@ pub fn register_auth_file_secrets(bytes: &[u8], redaction: &RedactionRegistry) {
 /// Credential paths relative to the CLI home for managed and host-auth execution.
 pub fn provider_cli_auth_files(provider_id: &str) -> &'static [&'static str] {
     match provider_id.strip_prefix("acp:").unwrap_or(provider_id) {
-        "claude-code" => &[
+        "claude-code" | "claude-acp" => &[
             ".claude/.credentials.json",
             ".claude/.claude.json",
             ".claude.json",
         ],
-        "codex" => &[".codex/auth.json"],
+        "codex" | "codex-acp" => &[".codex/auth.json"],
         "opencode" => &[".local/share/opencode/auth.json"],
         "gemini" => &[".gemini/oauth_creds.json", ".gemini/google_accounts.json"],
+        "antigravity" | "antigravity-acp" => &[
+            ".gemini/antigravity-cli/antigravity-oauth-token",
+            ".gemini/antigravity-cli/installation_id",
+            ".gemini/antigravity-cli/jetski_state.pbtxt",
+            ".gemini/antigravity/antigravity-oauth-token",
+        ],
         "devin" => &[
             ".local/share/devin/credentials.toml",
             ".devin/auth.json",
@@ -2278,8 +2307,20 @@ impl ProviderAdapter for OpenCodeAcpAdapter {
     async fn probe_models(
         &self,
         cwd: &Path,
+        refresh: bool,
+        install_if_missing: bool,
+        redaction: &RedactionRegistry,
+    ) -> Result<ProviderModelProbeResult, ProviderError> {
+        self.probe_models_with_home(cwd, refresh, install_if_missing, None, redaction)
+            .await
+    }
+
+    async fn probe_models_with_home(
+        &self,
+        cwd: &Path,
         _refresh: bool,
         _install_if_missing: bool,
+        credential_home: Option<&Path>,
         redaction: &RedactionRegistry,
     ) -> Result<ProviderModelProbeResult, ProviderError> {
         let Some(program) = resolve_executable_on_path("opencode") else {
@@ -2291,6 +2332,7 @@ impl ProviderAdapter for OpenCodeAcpAdapter {
                 cached_at: None,
                 binary_available: false,
                 installed: false,
+                auth_required: false,
                 warning: Some("OpenCode CLI was not found on PATH.".into()),
             });
         };
@@ -2301,7 +2343,7 @@ impl ProviderAdapter for OpenCodeAcpAdapter {
             install_dir: None,
         };
         match crate::acp_protocol::AcpProtocolClient::new()
-            .probe_models(&spec, cwd, redaction)
+            .probe_models_with_home(&spec, cwd, credential_home, redaction)
             .await
         {
             Ok(catalog) if !catalog.models.is_empty() => Ok(ProviderModelProbeResult {
@@ -2312,6 +2354,7 @@ impl ProviderAdapter for OpenCodeAcpAdapter {
                 cached_at: Some(chrono::Utc::now()),
                 binary_available: true,
                 installed: true,
+                auth_required: false,
                 warning: None,
             }),
             Ok(_) => Ok(ProviderModelProbeResult {
@@ -2322,7 +2365,19 @@ impl ProviderAdapter for OpenCodeAcpAdapter {
                 cached_at: None,
                 binary_available: true,
                 installed: true,
+                auth_required: false,
                 warning: Some("OpenCode ACP session did not advertise any models.".into()),
+            }),
+            Err(ProviderError::AuthRequired { .. }) => Ok(ProviderModelProbeResult {
+                provider_id: "opencode".into(),
+                models: vec!["default".into()],
+                model_details: Vec::new(),
+                source: "static".into(),
+                cached_at: None,
+                binary_available: true,
+                installed: true,
+                auth_required: true,
+                warning: Some("Sign in to OpenCode to discover live models.".into()),
             }),
             Err(err) => Ok(ProviderModelProbeResult {
                 provider_id: "opencode".into(),
@@ -2332,6 +2387,7 @@ impl ProviderAdapter for OpenCodeAcpAdapter {
                 cached_at: None,
                 binary_available: true,
                 installed: true,
+                auth_required: false,
                 warning: Some(redaction.redact_text(&err.to_string())),
             }),
         }
@@ -3545,6 +3601,7 @@ impl ProviderAdapter for LocalOpenAiAdapter {
                     cached_at: None,
                     binary_available: caps.binary_available,
                     installed: caps.installed,
+                    auth_required: false,
                     warning: Some(redaction.redact_text(&err)),
                 });
             }
@@ -3557,6 +3614,7 @@ impl ProviderAdapter for LocalOpenAiAdapter {
                     cached_at: None,
                     binary_available: caps.binary_available,
                     installed: caps.installed,
+                    auth_required: false,
                     warning: Some("local endpoint validation timed out".into()),
                 });
             }
@@ -3572,6 +3630,7 @@ impl ProviderAdapter for LocalOpenAiAdapter {
                     cached_at: None,
                     binary_available: caps.binary_available,
                     installed: caps.installed,
+                    auth_required: false,
                     warning: Some(redaction.redact_text(&err)),
                 });
             }
@@ -3693,6 +3752,7 @@ impl ProviderAdapter for LocalOpenAiAdapter {
                 cached_at: Some(chrono::Utc::now()),
                 binary_available: true,
                 installed: true,
+                auth_required: false,
                 warning: None,
             });
         }
@@ -3705,6 +3765,7 @@ impl ProviderAdapter for LocalOpenAiAdapter {
             cached_at: None,
             binary_available: caps.binary_available,
             installed: caps.installed,
+            auth_required: false,
             warning: last_warning
                 .or_else(|| Some("Local model endpoint returned no models.".into())),
         })

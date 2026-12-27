@@ -580,6 +580,18 @@ fn invalid(message: impl Into<String>) -> EngineError {
     EngineError::InvalidState(message.into())
 }
 
+fn validate_remote_callback_url(raw: &str) -> EngineResult<()> {
+    let err = || invalid("invalid callback_url: expected a single-line http:// or https:// URL");
+    if raw.is_empty() || raw.chars().any(char::is_control) {
+        return Err(err());
+    }
+    let parsed = reqwest::Url::parse(raw).map_err(|_| err())?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(err());
+    }
+    Ok(())
+}
+
 impl OrchestratorEngine {
     pub fn provider_auth_manager(&self) -> ProviderAuthManager {
         self.provider_auth.clone()
@@ -741,13 +753,47 @@ impl OrchestratorEngine {
             let caps = capabilities.get(&metadata.provider_id);
             let canonical_env =
                 canonical_api_key_env_var(&metadata.provider_id).map(str::to_string);
+            let (supported_auth_methods, default_auth_method) = match metadata.provider_id.as_str()
+            {
+                "acp:antigravity-acp" => (
+                    vec![
+                        ProviderAuthMethod::CliHosted,
+                        ProviderAuthMethod::OAuthBrowser,
+                    ],
+                    ProviderAuthMethod::CliHosted,
+                ),
+                "acp:claude-acp" | "acp:opencode" | "acp:gemini" => (
+                    vec![
+                        ProviderAuthMethod::CliHosted,
+                        ProviderAuthMethod::OAuthBrowser,
+                        ProviderAuthMethod::ApiKey,
+                    ],
+                    ProviderAuthMethod::CliHosted,
+                ),
+                "acp:codex-acp" => (
+                    vec![
+                        ProviderAuthMethod::CliHosted,
+                        ProviderAuthMethod::OAuthBrowser,
+                        ProviderAuthMethod::DeviceCode,
+                        ProviderAuthMethod::ApiKey,
+                    ],
+                    ProviderAuthMethod::CliHosted,
+                ),
+                _ => {
+                    let mut methods = vec![ProviderAuthMethod::CliHosted];
+                    if canonical_env.is_some() {
+                        methods.push(ProviderAuthMethod::ApiKey);
+                    }
+                    (methods, ProviderAuthMethod::CliHosted)
+                }
+            };
             entries.push(ProviderCatalogEntry {
                 provider_id: metadata.provider_id.clone(),
                 display_name: metadata.display_name.clone(),
                 description: metadata.description.clone(),
                 category: "acp_registry".to_string(),
-                supported_auth_methods: vec![ProviderAuthMethod::CliHosted],
-                default_auth_method: ProviderAuthMethod::CliHosted,
+                supported_auth_methods,
+                default_auth_method,
                 api_key_env_var: canonical_env,
                 supports_base_url: false,
                 default_base_url: None,
@@ -1592,6 +1638,193 @@ impl OrchestratorEngine {
             .deleted)
     }
 
+    async fn resolve_installed_acp_auth_program(
+        &self,
+        provider_id: &str,
+        fail_if_missing: bool,
+    ) -> EngineResult<Option<PathBuf>> {
+        let agent_id = match provider_id {
+            "acp:antigravity-acp" => "antigravity-acp",
+            "acp:opencode" => "opencode",
+            _ => return Ok(None),
+        };
+        let Some(manager) = self.acp_registry() else {
+            return Ok(None);
+        };
+        let display_name = self
+            .catalog_entry(provider_id)
+            .map(|entry| entry.display_name)
+            .unwrap_or_else(|| agent_id.to_string());
+        let agent_id_owned = agent_id.to_string();
+        let launch_result = tokio::task::spawn_blocking(move || {
+            let launch = manager.installed_launch(&agent_id_owned)?;
+            if matches!(
+                launch.distribution_kind,
+                opensui_acp::AcpDistributionKind::Binary
+                    | opensui_acp::AcpDistributionKind::Override
+            ) {
+                if let Err(reason) = opensui_acp::verify_launch_integrity(&launch) {
+                    return Ok(Err(reason));
+                }
+                Ok(Ok(Some(PathBuf::from(launch.program))))
+            } else {
+                Ok(Ok(None))
+            }
+        })
+        .await
+        .map_err(|err| invalid(format!("ACP binary lookup task failed: {err}")))?;
+        match launch_result {
+            Ok(Ok(program)) => Ok(program),
+            Ok(Err(reason)) => Err(invalid(format!(
+                "Installed ACP binary for '{display_name}' failed integrity validation: {reason}"
+            ))),
+            Err(opensui_acp::AcpRegistryError::NotInstalled(_)) => {
+                if fail_if_missing && provider_id == "acp:antigravity-acp" {
+                    Err(invalid(format!(
+                        "Install {display_name} first before signing in"
+                    )))
+                } else {
+                    Ok(None)
+                }
+            }
+            Err(err) => Err(invalid(format!(
+                "Installed ACP binary for '{display_name}' failed integrity validation: {err}"
+            ))),
+        }
+    }
+
+    pub async fn probe_provider_models_with_credentials(
+        &self,
+        provider_id: &str,
+        provider_instance_id: Option<&str>,
+        cwd: &Path,
+        refresh: bool,
+        install_if_missing: bool,
+    ) -> EngineResult<opensui_acp::ProviderModelProbeResult> {
+        let adapter = self
+            .providers()
+            .get(provider_id)
+            .map_err(EngineError::Provider)?;
+        let requested_instance_id = provider_instance_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let target_instance = if let Some(instance_id) = requested_instance_id {
+            let instance = self.db().get_provider_instance(instance_id).await?;
+            if instance.provider_id != provider_id {
+                return Err(invalid(format!(
+                    "invalid provider_instance_id '{instance_id}': belongs to provider '{}', expected '{provider_id}'",
+                    instance.provider_id
+                )));
+            }
+            Some(instance)
+        } else {
+            let default = self
+                .db()
+                .find_default_provider_instance(provider_id)
+                .await?
+                .filter(|instance| {
+                    instance.enabled && instance.auth_state == ProviderAuthState::SignedIn
+                });
+            if default.is_some() {
+                default
+            } else {
+                self.db()
+                    .list_provider_instances()
+                    .await?
+                    .into_iter()
+                    .find(|instance| {
+                        instance.provider_id == provider_id
+                            && instance.enabled
+                            && instance.auth_state == ProviderAuthState::SignedIn
+                    })
+            }
+        };
+
+        let ephemeral_redaction = self.redaction().fork_ephemeral();
+        let snapshot = if let Some(instance) = target_instance.as_ref() {
+            if Self::managed_hosted_auth_method(instance.auth_method) {
+                let _guard = self.lock_provider_credentials(&instance.id).await;
+                match self
+                    .stage_managed_credential_snapshot_locked(instance, &ephemeral_redaction)
+                    .await
+                {
+                    Ok(snap) => snap,
+                    Err(EngineError::Conflict(_)) if requested_instance_id.is_none() => None,
+                    Err(err) => return Err(err),
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut result = adapter
+            .probe_models_with_home(
+                cwd,
+                refresh,
+                install_if_missing,
+                snapshot.as_ref().map(|snap| snap.root()),
+                &ephemeral_redaction,
+            )
+            .await
+            .map_err(EngineError::Provider)?;
+        drop(snapshot);
+
+        if let Some(warning) = result.warning.take() {
+            result.warning = Some(ephemeral_redaction.redact_text(&warning));
+        }
+        let mut seen_models = std::collections::HashSet::new();
+        result.models = result
+            .models
+            .into_iter()
+            .filter_map(|id| {
+                let trimmed = id.trim();
+                if trimmed.is_empty()
+                    || trimmed.chars().count() > 128
+                    || trimmed.chars().any(char::is_control)
+                    || ephemeral_redaction.redact_text(trimmed) != trimmed
+                {
+                    return None;
+                }
+                let safe = trimmed.to_string();
+                seen_models.insert(safe.clone()).then_some(safe)
+            })
+            .collect();
+        let mut seen_details = std::collections::HashSet::new();
+        result.model_details = result
+            .model_details
+            .into_iter()
+            .filter_map(|mut detail| {
+                let trimmed = detail.id.trim();
+                if trimmed.is_empty()
+                    || trimmed.chars().count() > 128
+                    || trimmed.chars().any(char::is_control)
+                    || ephemeral_redaction.redact_text(trimmed) != trimmed
+                {
+                    return None;
+                }
+                let safe_id = trimmed.to_string();
+                if !seen_details.insert(safe_id.clone()) {
+                    return None;
+                }
+                detail.id = safe_id;
+                detail.name = detail
+                    .name
+                    .take()
+                    .map(|s| ephemeral_redaction.redact_text(&s))
+                    .filter(|s| !s.trim().is_empty());
+                detail.description = detail
+                    .description
+                    .take()
+                    .map(|s| ephemeral_redaction.redact_text(&s))
+                    .filter(|s| !s.trim().is_empty());
+                Some(detail)
+            })
+            .collect();
+        Ok(result)
+    }
+
     pub async fn probe_provider_instance(
         &self,
         instance_id: &str,
@@ -1623,14 +1856,18 @@ impl OrchestratorEngine {
         } else {
             None
         };
+        let program_override = self
+            .resolve_installed_acp_auth_program(&instance.provider_id, false)
+            .await?;
         let mut outcome = self
             .provider_auth
-            .probe_provider_with_api_key_and_home(
+            .probe_provider_with_home_and_program(
                 &instance.provider_id,
                 vault_key_usable,
                 instance.base_url.as_deref(),
                 api_key.as_deref(),
                 credential_home.as_deref(),
+                program_override.as_deref(),
             )
             .await;
         if instance.auth_method == ProviderAuthMethod::ApiKey {
@@ -1764,14 +2001,18 @@ impl OrchestratorEngine {
             ));
         }
         let credential_home = self.ensure_managed_credential_home(instance_id)?;
+        let program_override = self
+            .resolve_installed_acp_auth_program(&instance.provider_id, true)
+            .await?;
         let initial = self
             .provider_auth
-            .start_login_session_with_home(
+            .start_login_session_with_home_and_program(
                 instance_id,
                 &instance.provider_id,
                 method,
                 None,
                 Some(credential_home.as_path()),
+                program_override.as_deref(),
             )
             .await?;
         self.track_provider_auth_session(instance_id, &initial.session_id);
@@ -1926,17 +2167,26 @@ impl OrchestratorEngine {
         }
         if let Some(callback_url) = input.callback_url.as_deref() {
             session = self.ensure_oauth_tunnel_for_session(session).await?;
-            let tunnel_id = session.oauth_tunnel_session_id.clone().ok_or_else(|| {
-                invalid("provider login session has no loopback OAuth tunnel registration")
-            })?;
-            self.oauth_tunnels
-                .submit_callback(&tunnel_id, callback_url)?;
-            let replay = self.oauth_tunnels.replay_callback(&tunnel_id).await?;
-            if !replay.success {
-                return Err(invalid(format!(
-                    "loopback OAuth callback replay returned HTTP {}",
-                    replay.status
-                )));
+            if let Some(tunnel_id) = session.oauth_tunnel_session_id.clone() {
+                self.oauth_tunnels
+                    .submit_callback(&tunnel_id, callback_url)?;
+                let replay = self.oauth_tunnels.replay_callback(&tunnel_id).await?;
+                if !replay.success {
+                    return Err(invalid(format!(
+                        "loopback OAuth callback replay returned HTTP {}",
+                        replay.status
+                    )));
+                }
+            } else {
+                // Remote redirect URI flow (e.g. `antigravity login --no-browser` with
+                // `https://antigravity.google/oauth-callback`): validate single-line
+                // http(s) URL without echoing secret query params, then pipe to stdin
+                // where ProviderAuthManager registers and scrubs it immediately.
+                let trimmed = callback_url.trim();
+                validate_remote_callback_url(trimmed)?;
+                self.provider_auth
+                    .submit_stdin_secret(session_id, trimmed)
+                    .await?;
             }
         } else if let Some(code) = input.code.as_deref() {
             self.provider_auth

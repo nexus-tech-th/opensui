@@ -358,6 +358,7 @@ export interface ProbeProviderModelsRequest {
   refresh?: boolean;
   cwd?: string;
   install_if_missing?: boolean;
+  provider_instance_id?: string;
 }
 
 export interface ProbeProviderModelsResponse {
@@ -368,6 +369,7 @@ export interface ProbeProviderModelsResponse {
   cached_at?: string | null;
   binary_available: boolean;
   installed: boolean;
+  auth_required?: boolean;
   warning?: string | null;
 }
 

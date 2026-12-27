@@ -314,10 +314,24 @@ impl AcpProtocolClient {
         cwd: &Path,
         redaction: &RedactionRegistry,
     ) -> Result<AcpModelCatalog, ProviderError> {
+        self.probe_models_with_home(command, cwd, None, redaction)
+            .await
+    }
+
+    /// Spawn an ACP agent briefly using an optional caller-owned credential HOME snapshot
+    /// (for example a staged `ManagedCredentialSnapshot`), keeping filesystem reads disabled
+    /// and cleaning up the child process before returning.
+    pub async fn probe_models_with_home(
+        &self,
+        command: &AcpCommandSpec,
+        cwd: &Path,
+        credential_home: Option<&Path>,
+        redaction: &RedactionRegistry,
+    ) -> Result<AcpModelCatalog, ProviderError> {
         let workspace =
             canonical_workspace(cwd).map_err(|message| provider_error("acp", message))?;
         let scoped_redaction = redaction.fork_ephemeral();
-        let command = command.clone();
+        let mut command = command.clone();
         for (key, value) in &command.env {
             if crate::providers::is_sensitive_auth_key(&key.to_ascii_lowercase())
                 && opensui_vault::has_minimum_secret_entropy(value)
@@ -325,13 +339,21 @@ impl AcpProtocolClient {
                 scoped_redaction.register_secret(value);
             }
         }
+        let managed_credential_root = match credential_home {
+            Some(home) => {
+                let prepared = crate::providers::prepare_managed_credential_home(home)?;
+                command.env.extend(provider_home_env(&prepared));
+                Some(prepared)
+            }
+            None => None,
+        };
         let context = SandboxExecutionContext {
             workspace_root: workspace.clone(),
             workspace_read_only: true,
             execution_cwd: None,
             sandbox_tier: SandboxTier::Tier0LocalTrusted,
             container_image: None,
-            managed_credential_root: None,
+            managed_credential_root,
         };
         let spawned = spawn_sandboxed_command(&command, &context, &scoped_redaction)
             .await
@@ -386,10 +408,16 @@ impl AcpProtocolClient {
             )
             .await
             .map_err(|err| {
-                provider_error(
-                    "acp",
-                    scoped_redaction.redact_text(&format!("ACP initialize failed: {err}")),
-                )
+                let message =
+                    scoped_redaction.redact_text(&format!("ACP initialize failed: {err}"));
+                if is_acp_auth_required_error(&err, false) {
+                    ProviderError::AuthRequired {
+                        provider: "acp".into(),
+                        message,
+                    }
+                } else {
+                    provider_error("acp", message)
+                }
             })?;
 
             let negotiated = initialize
@@ -404,6 +432,10 @@ impl AcpProtocolClient {
                     ),
                 ));
             }
+            let auth_methods_non_empty = initialize
+                .get("authMethods")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty());
 
             let created = rpc_with_events(
                 &connection,
@@ -418,10 +450,16 @@ impl AcpProtocolClient {
             )
             .await
             .map_err(|err| {
-                provider_error(
-                    "acp",
-                    scoped_redaction.redact_text(&format!("ACP session/new failed: {err}")),
-                )
+                let message =
+                    scoped_redaction.redact_text(&format!("ACP session/new failed: {err}"));
+                if is_acp_auth_required_error(&err, auth_methods_non_empty) {
+                    ProviderError::AuthRequired {
+                        provider: "acp".into(),
+                        message,
+                    }
+                } else {
+                    provider_error("acp", message)
+                }
             })?;
 
             Ok(parse_acp_model_catalog(&created, &scoped_redaction))
@@ -946,6 +984,32 @@ enum RpcFailure {
     Transport(String),
     Remote { code: i64, message: String },
     Timeout { cancel_confirmed: Option<bool> },
+}
+
+fn is_acp_auth_required_error(err: &RpcFailure, auth_methods_non_empty: bool) -> bool {
+    match err {
+        RpcFailure::Remote { code, message } => {
+            if *code == -32000 && auth_methods_non_empty {
+                return true;
+            }
+            let lower = message.to_ascii_lowercase();
+            [
+                "not signed in",
+                "not authenticated",
+                "unauthenticated",
+                "authentication required",
+                "auth required",
+                "login required",
+                "unauthorized",
+                "please sign in",
+                "please log in",
+                "sign in required",
+            ]
+            .iter()
+            .any(|needle| lower.contains(needle))
+        }
+        _ => false,
+    }
 }
 
 impl std::fmt::Display for RpcFailure {

@@ -2260,6 +2260,8 @@ struct ProbeProviderModelsBody {
     cwd: Option<String>,
     #[serde(default)]
     install_if_missing: bool,
+    #[serde(default)]
+    provider_instance_id: Option<String>,
 }
 
 struct EphemeralProbeDir(PathBuf);
@@ -2375,21 +2377,6 @@ fn resolve_probe_cwd(
     }
 }
 
-fn sanitize_probe_model_id(
-    raw: &str,
-    redaction: &opensui_vault::RedactionRegistry,
-) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > 128 || trimmed.chars().any(char::is_control)
-    {
-        return None;
-    }
-    if redaction.redact_text(trimmed) != trimmed {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
 async fn probe_provider_models(
     State(state): State<AppState>,
     Path(provider_id): Path<String>,
@@ -2401,51 +2388,23 @@ async fn probe_provider_models(
         .unwrap_or_default();
     let (cwd, _ephemeral_dir) = resolve_probe_cwd(body.cwd.as_deref())?;
     let redaction = state.engine.redaction();
-    let adapter = state.engine.providers().get(&provider_id).map_err(|err| {
+    let _ = state.engine.providers().get(&provider_id).map_err(|err| {
         (
             StatusCode::NOT_FOUND,
             redaction.redact_text(&err.to_string()),
         )
     })?;
-    let mut result = adapter
-        .probe_models(&cwd, body.refresh, body.install_if_missing, redaction)
+    let result = state
+        .engine
+        .probe_provider_models_with_credentials(
+            &provider_id,
+            body.provider_instance_id.as_deref(),
+            &cwd,
+            body.refresh,
+            body.install_if_missing,
+        )
         .await
         .map_err(|err| api_err(&state, err))?;
-    if let Some(warning) = result.warning.take() {
-        result.warning = Some(redaction.redact_text(&warning));
-    }
-    let mut seen_models = std::collections::HashSet::new();
-    result.models = result
-        .models
-        .into_iter()
-        .filter_map(|id| {
-            let safe = sanitize_probe_model_id(&id, redaction)?;
-            seen_models.insert(safe.clone()).then_some(safe)
-        })
-        .collect();
-    let mut seen_details = std::collections::HashSet::new();
-    result.model_details = result
-        .model_details
-        .into_iter()
-        .filter_map(|mut detail| {
-            let safe_id = sanitize_probe_model_id(&detail.id, redaction)?;
-            if !seen_details.insert(safe_id.clone()) {
-                return None;
-            }
-            detail.id = safe_id;
-            detail.name = detail
-                .name
-                .take()
-                .map(|s| redaction.redact_text(&s))
-                .filter(|s| !s.trim().is_empty());
-            detail.description = detail
-                .description
-                .take()
-                .map(|s| redaction.redact_text(&s))
-                .filter(|s| !s.trim().is_empty());
-            Some(detail)
-        })
-        .collect();
     Ok(Json(result))
 }
 
@@ -2972,6 +2931,13 @@ async fn inbound_probe_provider_models(
         return Err((
             StatusCode::FORBIDDEN,
             "inbound link probes are not permitted to install provider binaries".to_string(),
+        )
+            .into_response());
+    }
+    if parsed.provider_instance_id.is_some() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "inbound link probes are not permitted to select host provider instances".to_string(),
         )
             .into_response());
     }

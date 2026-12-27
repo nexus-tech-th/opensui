@@ -23,6 +23,7 @@ const MAX_OUTPUT_LINES: usize = 64;
 const MAX_OUTPUT_LINE_BYTES: usize = 2_048;
 const MAX_CAPTURED_LINE_BYTES: usize = 8 * 1024;
 const MAX_COMMAND_STREAM_BYTES: usize = 64 * 1024;
+const PARTIAL_LINE_FLUSH_DELAY: Duration = Duration::from_millis(200);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Error)]
@@ -213,26 +214,56 @@ impl ProviderAuthManager {
         api_key: Option<&str>,
         credential_home: Option<&Path>,
     ) -> ProviderProbeOutcome {
+        self.probe_provider_with_home_and_program(
+            provider_id,
+            has_vault_api_key,
+            base_url,
+            api_key,
+            credential_home,
+            None,
+        )
+        .await
+    }
+
+    /// Probe using an optional managed credential root and an optional explicit executable
+    /// path (for installed ACP registry binaries such as `antigravity` or `opencode`).
+    pub async fn probe_provider_with_home_and_program(
+        &self,
+        provider_id: &str,
+        has_vault_api_key: bool,
+        base_url: Option<&str>,
+        api_key: Option<&str>,
+        credential_home: Option<&Path>,
+        program_override: Option<&Path>,
+    ) -> ProviderProbeOutcome {
+        let host_ctx = CliProbeContext {
+            credential_home,
+            program_override: None,
+        };
+        let acp_ctx = CliProbeContext {
+            credential_home,
+            program_override,
+        };
         match canonical_provider_key(provider_id) {
-            "claude-code" => {
+            "claude-code" | "acp:claude-acp" => {
                 self.probe_cli_json(
                     provider_id,
                     "claude",
                     &["auth", "status", "--json"],
                     has_vault_api_key,
                     parse_claude_probe,
-                    credential_home,
+                    host_ctx,
                 )
                 .await
             }
-            "codex" => {
+            "codex" | "acp:codex-acp" => {
                 self.probe_cli_text(
                     provider_id,
                     "codex",
                     &["login", "status"],
                     has_vault_api_key,
                     home_file_exists_in(credential_home, ".codex/auth.json"),
-                    credential_home,
+                    host_ctx,
                 )
                 .await
             }
@@ -243,24 +274,36 @@ impl ProviderAuthManager {
                     &["auth", "status"],
                     has_vault_api_key,
                     devin_auth_file_exists_in(credential_home),
-                    credential_home,
+                    host_ctx,
                 )
                 .await
             }
-            "opencode" => {
+            "opencode" | "acp:opencode" => {
                 self.probe_cli_text(
                     provider_id,
                     "opencode",
                     &["auth", "list"],
                     has_vault_api_key,
-                    false,
-                    credential_home,
+                    home_file_exists_in(credential_home, ".local/share/opencode/auth.json"),
+                    acp_ctx,
                 )
                 .await
             }
-            "gemini" => self.probe_gemini(has_vault_api_key, credential_home).await,
+            "acp:antigravity-acp" | "antigravity" | "antigravity-acp" => {
+                self.probe_antigravity(
+                    provider_id,
+                    has_vault_api_key,
+                    credential_home,
+                    program_override,
+                )
+                .await
+            }
+            "gemini" | "acp:gemini" => self.probe_gemini(has_vault_api_key, credential_home).await,
             "local" => self.probe_local(base_url, api_key).await,
-            other => self.probe_generic_acp(other, has_vault_api_key).await,
+            other => {
+                self.probe_generic_acp(other, has_vault_api_key, program_override)
+                    .await
+            }
         }
     }
 
@@ -291,6 +334,28 @@ impl ProviderAuthManager {
         oauth_tunnel_session_id: Option<&str>,
         credential_home: Option<&Path>,
     ) -> Result<ProviderAuthSessionPublic, ProviderAuthError> {
+        self.start_login_session_with_home_and_program(
+            instance_id,
+            provider_id,
+            method,
+            oauth_tunnel_session_id,
+            credential_home,
+            None,
+        )
+        .await
+    }
+
+    /// Start login with an optional managed credential HOME and an optional explicit
+    /// executable path (for installed ACP registry binaries without mutating global state).
+    pub async fn start_login_session_with_home_and_program(
+        &self,
+        instance_id: &str,
+        provider_id: &str,
+        method: ProviderAuthMethod,
+        oauth_tunnel_session_id: Option<&str>,
+        credential_home: Option<&Path>,
+        program_override: Option<&Path>,
+    ) -> Result<ProviderAuthSessionPublic, ProviderAuthError> {
         if instance_id.trim().is_empty() {
             return Err(ProviderAuthError::InvalidInput(
                 "instance_id must not be empty".into(),
@@ -304,7 +369,12 @@ impl ProviderAuthManager {
             return Err(ProviderAuthError::TooManySessions);
         }
 
-        let program = self.command_for(provider_id, spec.program);
+        let program = if let Some(explicit) = program_override {
+            explicit.to_string_lossy().into_owned()
+        } else {
+            let candidate = self.command_for(provider_id, spec.program);
+            resolve_command_program(&candidate)
+        };
         let mut command = Command::new(&program);
         command
             .args(&spec.args)
@@ -452,6 +522,10 @@ impl ProviderAuthManager {
             }
             state.redaction.register_secret(input);
             state.stdin_secrets.push(input.to_string());
+            for secret_param in extract_callback_url_secrets(input) {
+                state.redaction.register_secret(&secret_param);
+                state.stdin_secrets.push(secret_param);
+            }
             state.stdin.clone().ok_or_else(|| {
                 ProviderAuthError::InvalidInput("auth session stdin is closed".into())
             })?
@@ -579,10 +653,10 @@ impl ProviderAuthManager {
         credential_home: Option<&Path>,
     ) -> Result<ProviderCliLogoutOutcome, ProviderAuthError> {
         let (binary, args) = match canonical_provider_key(provider_id) {
-            "claude-code" => ("claude", vec!["auth", "logout"]),
-            "codex" => ("codex", vec!["logout"]),
+            "claude-code" | "acp:claude-acp" => ("claude", vec!["auth", "logout"]),
+            "codex" | "acp:codex-acp" => ("codex", vec!["logout"]),
             "devin" => ("devin", vec!["auth", "logout"]),
-            "opencode" => ("opencode", vec!["auth", "logout"]),
+            "opencode" | "acp:opencode" => ("opencode", vec!["auth", "logout"]),
             other => {
                 return Err(ProviderAuthError::UnsupportedLogin {
                     provider: other.to_string(),
@@ -690,25 +764,27 @@ impl ProviderAuthManager {
             method,
         };
         match (canonical_provider_key(provider_id), method) {
-            ("claude-code", ProviderAuthMethod::CliHosted | ProviderAuthMethod::OAuthBrowser) => {
-                Ok(LoginCommandSpec::new(
-                    "claude",
-                    ["auth", "login"],
-                    "Complete the Claude sign-in in your browser. If no browser opens, use the authorization URL shown below.",
-                ))
-            }
-            ("codex", ProviderAuthMethod::DeviceCode) => Ok(LoginCommandSpec::new(
+            (
+                "claude-code" | "acp:claude-acp",
+                ProviderAuthMethod::CliHosted | ProviderAuthMethod::OAuthBrowser,
+            ) => Ok(LoginCommandSpec::new(
+                "claude",
+                ["auth", "login"],
+                "Complete the Claude sign-in in your browser. If no browser opens, use the authorization URL shown below.",
+            )),
+            ("codex" | "acp:codex-acp", ProviderAuthMethod::DeviceCode) => Ok(LoginCommandSpec::new(
                 "codex",
                 ["login", "--device-auth"],
                 "Open the verification URL and enter the device code shown below.",
             )),
-            ("codex", ProviderAuthMethod::CliHosted | ProviderAuthMethod::OAuthBrowser) => {
-                Ok(LoginCommandSpec::new(
-                    "codex",
-                    ["login"],
-                    "Complete the Codex sign-in in your browser. If no browser opens, use the authorization URL shown below.",
-                ))
-            }
+            (
+                "codex" | "acp:codex-acp",
+                ProviderAuthMethod::CliHosted | ProviderAuthMethod::OAuthBrowser,
+            ) => Ok(LoginCommandSpec::new(
+                "codex",
+                ["login"],
+                "Complete the Codex sign-in in your browser. If no browser opens, use the authorization URL shown below.",
+            )),
             ("devin", ProviderAuthMethod::DeviceCode) => Ok(LoginCommandSpec::new(
                 "devin",
                 ["auth", "login", "--force-manual-token-flow"],
@@ -721,13 +797,32 @@ impl ProviderAuthManager {
                     "Complete the Devin sign-in in your browser. If no browser opens, use the authorization URL shown below.",
                 ))
             }
-            ("opencode", ProviderAuthMethod::CliHosted | ProviderAuthMethod::OAuthBrowser) => {
-                Ok(LoginCommandSpec::new(
-                    "opencode",
-                    ["auth", "login"],
-                    "Complete the OpenCode sign-in flow. If no browser opens, use the authorization URL shown below.",
-                ))
-            }
+            (
+                "opencode" | "acp:opencode",
+                ProviderAuthMethod::CliHosted | ProviderAuthMethod::OAuthBrowser,
+            ) => Ok(LoginCommandSpec::new(
+                "opencode",
+                ["auth", "login"],
+                "Complete the OpenCode sign-in flow. If no browser opens, use the authorization URL shown below.",
+            )),
+            (
+                "gemini" | "acp:gemini",
+                ProviderAuthMethod::CliHosted | ProviderAuthMethod::OAuthBrowser,
+            ) => Ok(LoginCommandSpec::new(
+                "gemini",
+                [],
+                "Open the Google sign-in link on any device, sign in, then paste the authorization code or callback URL if prompted.",
+            )),
+            (
+                "acp:antigravity-acp" | "antigravity" | "antigravity-acp",
+                ProviderAuthMethod::CliHosted
+                | ProviderAuthMethod::OAuthBrowser
+                | ProviderAuthMethod::DeviceCode,
+            ) => Ok(LoginCommandSpec::new(
+                "antigravity",
+                ["login", "--no-browser"],
+                "Open the Google sign-in link on any device, sign in, then paste the authorization code or callback URL below.",
+            )),
             _ => Err(unsupported()),
         }
     }
@@ -739,9 +834,13 @@ impl ProviderAuthManager {
         args: &[&str],
         has_vault_api_key: bool,
         parser: impl Fn(&str, &str) -> (bool, Option<String>),
-        credential_home: Option<&Path>,
+        ctx: CliProbeContext<'_>,
     ) -> ProviderProbeOutcome {
-        let program = self.command_for(provider_id, binary);
+        let program = if let Some(explicit) = ctx.program_override {
+            explicit.to_string_lossy().into_owned()
+        } else {
+            self.command_for(provider_id, binary)
+        };
         let binary_available =
             program_contains_path_separator(&program) || crate::providers::binary_exists(&program);
         let mut outcome =
@@ -754,7 +853,9 @@ impl ProviderAuthManager {
             }
             return outcome;
         }
-        match run_bounded_command_with_home(&program, args, PROBE_TIMEOUT, credential_home).await {
+        match run_bounded_command_with_home(&program, args, PROBE_TIMEOUT, ctx.credential_home)
+            .await
+        {
             Ok(output) if output.status.success() => {
                 let (logged_in, label) = parser(&output.stdout, &output.stderr);
                 if logged_in {
@@ -805,7 +906,7 @@ impl ProviderAuthManager {
         args: &[&str],
         has_vault_api_key: bool,
         auth_file_present: bool,
-        credential_home: Option<&Path>,
+        ctx: CliProbeContext<'_>,
     ) -> ProviderProbeOutcome {
         self.probe_cli_json(
             provider_id,
@@ -817,9 +918,113 @@ impl ProviderAuthManager {
                 let logged = cli_text_reports_login(&text, auth_file_present);
                 (logged, extract_account_label(&text))
             },
+            ctx,
+        )
+        .await
+    }
+
+    async fn probe_antigravity(
+        &self,
+        provider_id: &str,
+        has_vault_api_key: bool,
+        credential_home: Option<&Path>,
+        program_override: Option<&Path>,
+    ) -> ProviderProbeOutcome {
+        let auth_file = home_file_exists_in(
+            credential_home,
+            ".gemini/antigravity-cli/antigravity-oauth-token",
+        ) || home_file_exists_in(
+            credential_home,
+            ".gemini/antigravity/antigravity-oauth-token",
+        );
+        let program = if let Some(explicit) = program_override {
+            explicit.to_string_lossy().into_owned()
+        } else {
+            self.command_for(provider_id, "antigravity")
+        };
+        let binary_available =
+            program_contains_path_separator(&program) || crate::providers::binary_exists(&program);
+        let mut outcome =
+            ProviderProbeOutcome::new(binary_available, format!("{provider_id} CLI probe"));
+        if !binary_available {
+            outcome.summary = "antigravity CLI is not installed".into();
+            if auth_file {
+                outcome.auth_state = ProviderAuthState::SignedIn;
+                outcome.account_label = Some("Antigravity credentials".into());
+                outcome.summary = "Antigravity credentials detected".into();
+            } else if has_vault_api_key {
+                outcome.auth_state = ProviderAuthState::SignedIn;
+                outcome.account_label = Some("Vault API Key".into());
+            }
+            return outcome;
+        }
+        match run_bounded_command_with_home(
+            &program,
+            &["login", "--status"],
+            PROBE_TIMEOUT,
             credential_home,
         )
         .await
+        {
+            Ok(output) if output.status.success() => {
+                let text = format!("{}\n{}", output.stdout, output.stderr);
+                if text_reports_signed_out(&text) {
+                    if has_vault_api_key {
+                        outcome.auth_state = ProviderAuthState::SignedIn;
+                        outcome.account_label = Some("Vault API Key".into());
+                    } else {
+                        outcome.auth_state = ProviderAuthState::SignedOut;
+                    }
+                    outcome.summary = "CLI credentials not detected".into();
+                } else {
+                    outcome.auth_state = ProviderAuthState::SignedIn;
+                    outcome.account_label =
+                        extract_account_label(&text).or_else(|| Some("Antigravity account".into()));
+                    outcome.summary = "signed in through CLI".into();
+                }
+            }
+            Ok(output) => {
+                let text = format!("{}\n{}", output.stdout, output.stderr);
+                let lower = text.to_ascii_lowercase();
+                let explicitly_signed_out = text_reports_signed_out(&text);
+                if auth_file && !explicitly_signed_out {
+                    outcome.auth_state = ProviderAuthState::SignedIn;
+                    outcome.account_label = extract_account_label(&text)
+                        .or_else(|| Some("Antigravity credentials".into()));
+                    outcome.summary = "Antigravity credentials detected".into();
+                } else if has_vault_api_key {
+                    outcome.auth_state = ProviderAuthState::SignedIn;
+                    outcome.account_label = Some("Vault API Key".into());
+                    outcome.summary = "CLI probe completed without active credentials".into();
+                } else if lower.contains("expired") || lower.contains("unauthorized") {
+                    outcome.auth_state = ProviderAuthState::Expired;
+                    outcome.summary = "CLI probe completed without active credentials".into();
+                } else {
+                    outcome.auth_state = ProviderAuthState::SignedOut;
+                    outcome.summary = "CLI probe completed without active credentials".into();
+                }
+                if outcome.auth_state != ProviderAuthState::SignedIn {
+                    outcome.error = RedactionRegistry::new()
+                        .redact_text(output.stderr.trim())
+                        .chars()
+                        .take(500)
+                        .collect::<String>()
+                        .into_option();
+                }
+            }
+            Err(err) => {
+                if auth_file {
+                    outcome.auth_state = ProviderAuthState::SignedIn;
+                    outcome.account_label = Some("Antigravity credentials".into());
+                    outcome.summary = "Antigravity credentials detected".into();
+                } else {
+                    outcome.auth_state = ProviderAuthState::Error;
+                    outcome.summary = "CLI probe failed".into();
+                    outcome.error = Some(err);
+                }
+            }
+        }
+        outcome
     }
 
     async fn probe_gemini(
@@ -851,9 +1056,11 @@ impl ProviderAuthManager {
         &self,
         provider_id: &str,
         has_vault_api_key: bool,
+        program_override: Option<&Path>,
     ) -> ProviderProbeOutcome {
         let binary = provider_id.strip_prefix("acp:").unwrap_or(provider_id);
-        let binary_available = crate::providers::binary_exists(binary);
+        let binary_available =
+            program_override.is_some() || crate::providers::binary_exists(binary);
         let mut outcome = ProviderProbeOutcome::new(
             binary_available,
             format!("ACP provider {provider_id} probe"),
@@ -1003,6 +1210,12 @@ impl AuthSessionEntryRef {
     }
 }
 
+#[derive(Clone, Copy)]
+struct CliProbeContext<'a> {
+    credential_home: Option<&'a Path>,
+    program_override: Option<&'a Path>,
+}
+
 struct LoginCommandSpec {
     program: &'static str,
     args: Vec<String>,
@@ -1068,11 +1281,18 @@ async fn finish_capped_reader(
 /// inherited-environment behavior.
 fn managed_auth_command_env(credential_home: &Path) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
-    for key in ["PATH", "USER", "LOGNAME", "LANG", "LC_ALL", "TERM", "SHELL"] {
+    for key in ["USER", "LOGNAME", "LANG", "LC_ALL", "TERM", "SHELL"] {
         if let Ok(value) = std::env::var(key) {
             if !value.is_empty() {
                 env.insert(key.to_string(), value);
             }
+        }
+    }
+    if let Some(augmented) = crate::providers::augmented_path_env() {
+        env.insert("PATH".into(), augmented.to_string_lossy().into_owned());
+    } else if let Ok(path) = std::env::var("PATH") {
+        if !path.is_empty() {
+            env.insert("PATH".into(), path);
         }
     }
     if !env.contains_key("PATH") {
@@ -1087,13 +1307,23 @@ fn managed_auth_command_env(credential_home: &Path) -> BTreeMap<String, String> 
     env
 }
 
+fn resolve_command_program(program: &str) -> String {
+    if program_contains_path_separator(program) {
+        return program.to_string();
+    }
+    crate::providers::resolve_executable_on_path(program)
+        .map(|resolved| resolved.to_string_lossy().into_owned())
+        .unwrap_or_else(|| program.to_string())
+}
+
 async fn run_bounded_command_with_home(
     program: &str,
     args: &[&str],
     timeout: Duration,
     credential_home: Option<&Path>,
 ) -> Result<ProbeCommandOutput, String> {
-    let mut command = Command::new(program);
+    let resolved = resolve_command_program(program);
+    let mut command = Command::new(&resolved);
     command
         .args(args)
         .stdin(std::process::Stdio::null())
@@ -1186,10 +1416,23 @@ where
     let mut line = Vec::with_capacity(1024);
     let mut discarding_oversized_line = false;
     loop {
-        let len = match reader.read(&mut chunk).await {
-            Ok(0) => break,
-            Ok(len) => len,
-            Err(_) => break,
+        let len = if !discarding_oversized_line && !line.is_empty() {
+            match tokio::time::timeout(PARTIAL_LINE_FLUSH_DELAY, reader.read(&mut chunk)).await {
+                Ok(Ok(0)) | Ok(Err(_)) => break,
+                Ok(Ok(len)) => len,
+                Err(_) => {
+                    // Flush interactive prompts that lack a trailing newline (e.g.
+                    // "Paste the authorization code ...: ") so the UI transitions promptly.
+                    emit_captured_output_line(&state, &line).await;
+                    line.clear();
+                    continue;
+                }
+            }
+        } else {
+            match reader.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(len) => len,
+            }
         };
         for byte in chunk[..len].iter().copied() {
             if byte == b'\n' {
@@ -1413,9 +1656,29 @@ fn devin_auth_file_exists_in(credential_home: Option<&Path>) -> bool {
         .any(|rel| home_file_exists_in(credential_home, rel))
 }
 
-fn cli_text_reports_login(text: &str, auth_file_present: bool) -> bool {
+fn extract_callback_url_secrets(input: &str) -> Vec<String> {
+    let Ok(url) = reqwest::Url::parse(input) else {
+        return Vec::new();
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return Vec::new();
+    }
+    url.query_pairs()
+        .filter_map(|(key, value)| {
+            let key_lower = key.to_ascii_lowercase();
+            let sensitive = matches!(
+                key_lower.as_str(),
+                "code" | "token" | "access_token" | "id_token" | "refresh_token" | "state"
+            );
+            let val = value.trim();
+            (sensitive && opensui_vault::has_minimum_secret_entropy(val)).then(|| val.to_string())
+        })
+        .collect()
+}
+
+fn text_reports_signed_out(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    let signed_out = [
+    [
         "not logged in",
         "not signed in",
         "not authenticated",
@@ -1426,8 +1689,12 @@ fn cli_text_reports_login(text: &str, auth_file_present: bool) -> bool {
         "not active",
     ]
     .iter()
-    .any(|phrase| lower.contains(phrase));
-    !signed_out
+    .any(|phrase| lower.contains(phrase))
+}
+
+fn cli_text_reports_login(text: &str, auth_file_present: bool) -> bool {
+    let lower = text.to_ascii_lowercase();
+    !text_reports_signed_out(text)
         && (auth_file_present
             || lower.contains("logged in")
             || lower.contains("signed in")
@@ -1977,5 +2244,46 @@ exit 64
             assert!(text.contains("BROWSER=true"));
             assert!(text.contains("NO_BROWSER=1"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_auth_command_env_includes_augmented_user_tool_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("host-home");
+        let managed = tmp.path().join("managed-home");
+        let local_bin = home.join(".local/bin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        std::fs::create_dir_all(&managed).unwrap();
+        let saved_home = std::env::var_os("HOME");
+        let saved_path = std::env::var_os("PATH");
+        let saved_strict = std::env::var_os("OPENSUI_STRICT_PATH");
+        std::env::set_var("HOME", &home);
+        std::env::set_var("PATH", "/usr/bin:/bin");
+        std::env::remove_var("OPENSUI_STRICT_PATH");
+        let env = managed_auth_command_env(&managed);
+        if let Some(v) = saved_home {
+            std::env::set_var("HOME", v);
+        } else {
+            std::env::remove_var("HOME");
+        }
+        if let Some(v) = saved_path {
+            std::env::set_var("PATH", v);
+        } else {
+            std::env::remove_var("PATH");
+        }
+        if let Some(v) = saved_strict {
+            std::env::set_var("OPENSUI_STRICT_PATH", v);
+        }
+        let path_val = env.get("PATH").expect("PATH present");
+        let dirs: Vec<_> = std::env::split_paths(path_val).collect();
+        assert!(
+            dirs.contains(&local_bin),
+            "expected ~/.local/bin in managed PATH: {dirs:?}"
+        );
+        assert_eq!(
+            env.get("HOME").map(String::as_str),
+            Some(managed.to_str().unwrap())
+        );
     }
 }
