@@ -1340,15 +1340,7 @@ impl AcpRegistryManager {
             self.allow_insecure_loopback_for_tests,
         )
         .await?;
-        if let Some(expected) = &target.sha256 {
-            let actual = sha256_hex(&bytes);
-            if !actual.eq_ignore_ascii_case(expected) {
-                return Err(AcpRegistryError::ChecksumMismatch {
-                    expected: expected.clone(),
-                    actual,
-                });
-            }
-        } else if !self.allow_unverified_hashless_binaries {
+        if target.sha256.is_none() && !self.allow_unverified_hashless_binaries {
             return Err(AcpRegistryError::UnsafeArchive(format!(
                 "binary artifact '{}' does not declare sha256; set allow_unverified_hashless_binaries explicitly to trust it",
                 target.archive
@@ -1367,13 +1359,35 @@ impl AcpRegistryManager {
         let relative_cmd = validate_archive_command(&target.cmd).map_err(|reason| {
             AcpRegistryError::UnsafeArchive(format!("invalid cmd '{}': {reason}", target.cmd))
         })?;
+        struct StagingCleanupGuard<'a> {
+            path: &'a Path,
+            armed: bool,
+        }
+        impl Drop for StagingCleanupGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = std::fs::remove_dir_all(self.path);
+                }
+            }
+        }
         std::fs::create_dir_all(&staging)?;
-        let extract_result = tokio::task::spawn_blocking({
+        let mut staging_guard = StagingCleanupGuard {
+            path: &staging,
+            armed: true,
+        };
+        let executable_sha256 = tokio::task::spawn_blocking({
             let staging = staging.clone();
             let archive = target.archive.clone();
+            let expected_archive_sha256 = target.sha256.clone();
             let relative_cmd = relative_cmd.clone();
             let declared_cmd = target.cmd.clone();
             move || -> AcpRegistryResult<String> {
+                if let Some(expected) = expected_archive_sha256 {
+                    let actual = sha256_hex(&bytes);
+                    if !actual.eq_ignore_ascii_case(&expected) {
+                        return Err(AcpRegistryError::ChecksumMismatch { expected, actual });
+                    }
+                }
                 extract_archive_safely(&archive, &bytes, &staging, &relative_cmd)?;
                 drop(bytes);
                 let command_path = staging.join(&relative_cmd);
@@ -1389,15 +1403,9 @@ impl AcpRegistryManager {
             }
         })
         .await
-        .map_err(|err| AcpRegistryError::InvalidArchive(format!("extractor task failed: {err}")))?;
-
-        let executable_sha256 = match extract_result {
-            Ok(sha256) => sha256,
-            Err(err) => {
-                let _ = std::fs::remove_dir_all(&staging);
-                return Err(err);
-            }
-        };
+        .map_err(|err| {
+            AcpRegistryError::InvalidArchive(format!("extractor task failed: {err}"))
+        })??;
 
         if let Some(parent) = version_dir.parent() {
             std::fs::create_dir_all(parent)?;
@@ -1412,23 +1420,17 @@ impl AcpRegistryManager {
             let existing_sha256 = tokio::task::spawn_blocking(move || sha256_file(&existing))
                 .await
                 .map_err(|err| {
-                    let _ = std::fs::remove_dir_all(&staging);
                     AcpRegistryError::InvalidArchive(format!("hasher task failed: {err}"))
                 })?
-                .map_err(|err| {
-                    let _ = std::fs::remove_dir_all(&staging);
-                    AcpRegistryError::Io(err)
-                })?;
+                .map_err(AcpRegistryError::Io)?;
             if existing_sha256 != executable_sha256 {
-                let _ = std::fs::remove_dir_all(&staging);
                 return Err(AcpRegistryError::UnsafeArchive(format!(
                     "version '{version}' is already installed with different executable content"
                 )));
             }
-            let _ = std::fs::remove_dir_all(&staging);
-        } else if let Err(err) = std::fs::rename(&staging, &version_dir) {
-            let _ = std::fs::remove_dir_all(&staging);
-            return Err(err.into());
+        } else {
+            std::fs::rename(&staging, &version_dir)?;
+            staging_guard.armed = false;
         }
 
         Ok(AcpAgentLaunch {
@@ -1841,19 +1843,37 @@ async fn send_validated_request(
         .try_clone()
         .ok_or_else(|| AcpRegistryError::InvalidRegistry("request body cannot be cloned".into()))?
         .build()?;
+    let deadline = tokio::time::Instant::now() + request_timeout;
     let mut current = original.url().to_string();
     let mut headers = original.headers().clone();
     for _hop in 0..=5 {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(AcpRegistryError::InvalidArchive(
+                "request timed out across redirects".into(),
+            ));
+        }
         let url = validate_url_shape(&current, allow_loopback)?;
-        let resolved = resolve_validated_destination(&url, allow_loopback).await?;
+        let resolved = tokio::time::timeout(
+            remaining,
+            resolve_validated_destination(&url, allow_loopback),
+        )
+        .await
+        .map_err(|_| AcpRegistryError::InvalidArchive("DNS resolution timed out".into()))??;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(AcpRegistryError::InvalidArchive(
+                "request timed out after DNS resolution".into(),
+            ));
+        }
         let host = url
             .host_str()
             .ok_or_else(|| AcpRegistryError::InsecureUrl(url.to_string()))?;
         let client = reqwest::Client::builder()
             .user_agent(concat!("opensui-acp/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(ARCHIVE_CONNECT_TIMEOUT)
-            .read_timeout(ARCHIVE_READ_TIMEOUT)
-            .timeout(request_timeout)
+            .connect_timeout(ARCHIVE_CONNECT_TIMEOUT.min(remaining))
+            .read_timeout(ARCHIVE_READ_TIMEOUT.min(remaining))
+            .timeout(remaining)
             .redirect(reqwest::redirect::Policy::none())
             .resolve_to_addrs(host, &resolved)
             .build()?;
@@ -1918,7 +1938,7 @@ async fn read_response_capped(
 ) -> AcpRegistryResult<Vec<u8>> {
     if response
         .content_length()
-        .map(|len| len as usize > max_bytes)
+        .map(|len| len > max_bytes as u64)
         .unwrap_or(false)
     {
         return Err(AcpRegistryError::ArchiveTooLarge { max_bytes });
@@ -1949,7 +1969,11 @@ fn sha256_file(path: &Path) -> std::io::Result<String> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let read = file.read(&mut buf)?;
+        let read = match file.read(&mut buf) {
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
         if read == 0 {
             break;
         }
@@ -2001,12 +2025,15 @@ fn extract_tar_reader_with_limits<R: Read>(
     max_file_bytes: usize,
     max_total_bytes: usize,
 ) -> AcpRegistryResult<()> {
-    let mut archive = tar::Archive::new(reader);
+    let max_file_u64 = max_file_bytes as u64;
+    let max_total_u64 = max_total_bytes as u64;
+    let stream_cap = max_total_u64.saturating_add((MAX_ARCHIVE_FILES as u64).saturating_mul(4096));
+    let mut archive = tar::Archive::new(reader.take(stream_cap));
     let entries = archive
         .entries()
         .map_err(|err| AcpRegistryError::InvalidArchive(format!("invalid tar archive: {err}")))?;
     let mut file_count = 0usize;
-    let mut total_bytes = 0usize;
+    let mut total_bytes = 0u64;
     for entry in entries {
         let mut entry = entry
             .map_err(|err| AcpRegistryError::InvalidArchive(format!("invalid tar entry: {err}")))?;
@@ -2021,6 +2048,14 @@ fn extract_tar_reader_with_limits<R: Read>(
             return Err(AcpRegistryError::UnsafeArchive(
                 "tar links are rejected fail-closed".into(),
             ));
+        }
+        let size = entry.header().size().map_err(|err| {
+            AcpRegistryError::InvalidArchive(format!("invalid tar entry size: {err}"))
+        })?;
+        if size > max_file_u64 {
+            return Err(AcpRegistryError::UnsafeArchive(format!(
+                "archive file exceeds {max_file_bytes} bytes"
+            )));
         }
         let raw_path = entry
             .path()
@@ -2039,14 +2074,8 @@ fn extract_tar_reader_with_limits<R: Read>(
         if let Some(parent) = output.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let size = entry.header().size().unwrap_or(0) as usize;
-        if size > max_file_bytes {
-            return Err(AcpRegistryError::UnsafeArchive(format!(
-                "archive file exceeds {max_file_bytes} bytes"
-            )));
-        }
         total_bytes = total_bytes.saturating_add(size);
-        if total_bytes > max_total_bytes {
+        if total_bytes > max_total_u64 {
             return Err(AcpRegistryError::UnsafeArchive(format!(
                 "archive expands beyond {max_total_bytes} bytes"
             )));
@@ -2057,7 +2086,7 @@ fn extract_tar_reader_with_limits<R: Read>(
             .open(&output)?;
         let copied = std::io::copy(&mut entry, &mut output_file)?;
         output_file.sync_all()?;
-        if copied as usize != size {
+        if copied != size {
             return Err(AcpRegistryError::InvalidArchive(format!(
                 "tar entry '{}' truncated",
                 raw_path
@@ -2106,7 +2135,9 @@ fn extract_zip_with_limits(
             "archive contains more than {MAX_ARCHIVE_FILES} files"
         )));
     }
-    let mut total_bytes = 0usize;
+    let max_file_u64 = max_file_bytes as u64;
+    let max_total_u64 = max_total_bytes as u64;
+    let mut total_bytes = 0u64;
     for index in 0..archive.len() {
         let file = archive
             .by_index(index)
@@ -2125,19 +2156,19 @@ fn extract_zip_with_limits(
         if let Some(parent) = output.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let declared_size = file.size() as usize;
-        if declared_size > max_file_bytes {
+        let declared_size = file.size();
+        if declared_size > max_file_u64 {
             return Err(AcpRegistryError::UnsafeArchive(format!(
                 "archive file exceeds {max_file_bytes} bytes"
             )));
         }
-        if total_bytes.saturating_add(declared_size) > max_total_bytes {
+        if total_bytes.saturating_add(declared_size) > max_total_u64 {
             return Err(AcpRegistryError::UnsafeArchive(format!(
                 "archive expands beyond {max_total_bytes} bytes"
             )));
         }
-        let remaining_budget = max_total_bytes.saturating_sub(total_bytes);
-        let file_limit = max_file_bytes.min(remaining_budget);
+        let remaining_budget = max_total_u64.saturating_sub(total_bytes);
+        let file_limit = max_file_u64.min(remaining_budget);
         #[cfg(unix)]
         let unix_mode = file.unix_mode();
         let mut output_file = std::fs::OpenOptions::new()
@@ -2145,17 +2176,17 @@ fn extract_zip_with_limits(
             .create_new(true)
             .open(&output)?;
         let copied = std::io::copy(
-            &mut file.take((file_limit as u64).saturating_add(1)),
+            &mut file.take(file_limit.saturating_add(1)),
             &mut output_file,
         )
         .map_err(|err| AcpRegistryError::InvalidArchive(format!("zip extraction failed: {err}")))?;
-        if copied as usize > max_file_bytes {
+        if copied > max_file_u64 {
             return Err(AcpRegistryError::UnsafeArchive(format!(
                 "archive file exceeds {max_file_bytes} bytes"
             )));
         }
-        total_bytes = total_bytes.saturating_add(copied as usize);
-        if total_bytes > max_total_bytes {
+        total_bytes = total_bytes.saturating_add(copied);
+        if total_bytes > max_total_u64 {
             return Err(AcpRegistryError::UnsafeArchive(format!(
                 "archive expands beyond {max_total_bytes} bytes"
             )));
@@ -2182,9 +2213,18 @@ fn extract_raw_binary(
     destination: &Path,
     command_path: &Path,
 ) -> AcpRegistryResult<()> {
-    if bytes.len() > MAX_EXTRACTED_FILE_BYTES {
+    extract_raw_binary_with_limit(bytes, destination, command_path, MAX_EXTRACTED_FILE_BYTES)
+}
+
+fn extract_raw_binary_with_limit(
+    bytes: &[u8],
+    destination: &Path,
+    command_path: &Path,
+    max_file_bytes: usize,
+) -> AcpRegistryResult<()> {
+    if bytes.len() > max_file_bytes {
         return Err(AcpRegistryError::UnsafeArchive(format!(
-            "archive file exceeds {MAX_EXTRACTED_FILE_BYTES} bytes"
+            "archive file exceeds {max_file_bytes} bytes"
         )));
     }
     let output = destination.join(command_path);
@@ -2466,5 +2506,16 @@ mod tests {
         assert!(err
             .to_string()
             .contains("archive expands beyond 1024 bytes"));
+
+        // Raw binary cap fails closed.
+        let raw_dest = tempfile::tempdir().unwrap();
+        let err = extract_raw_binary_with_limit(
+            &vec![b'c'; 2048],
+            raw_dest.path(),
+            Path::new("agent"),
+            1024,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("archive file exceeds 1024 bytes"));
     }
 }
