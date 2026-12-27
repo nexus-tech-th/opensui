@@ -266,4 +266,43 @@ describe('ProvidersHubCard and ProviderLoginModal', () => {
     await waitFor(() => expect(onSignedIn).toHaveBeenCalledTimes(1));
     expect(onSignedIn).toHaveBeenCalledWith(expect.objectContaining({ id: 'pi_ag', auth_state: 'signed_in' }));
   });
+
+  it('cancels an active login session on forced unmount', async () => {
+    daemon.establishSession();
+    const instance = providerInstance({
+      id: 'pi_force_unmount',
+      provider_id: 'acp:antigravity-acp',
+      display_name: 'Google Antigravity',
+      auth_method: 'cli_hosted',
+    });
+    daemon.data.providerInstances = [instance];
+
+    let setOpenModal!: (open: boolean) => void;
+    function Gate() {
+      const [open, setOpen] = useState(false);
+      setOpenModal = setOpen;
+      return (
+        <ProviderLoginModal
+          instance={open ? instance : null}
+          autoStart
+          onClose={vi.fn()}
+          onInstance={vi.fn()}
+        />
+      );
+    }
+
+    const harness = renderWithWorkspace(<Gate />);
+    await harness.ready('live');
+    act(() => setOpenModal(true));
+
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/provider-instances/pi_force_unmount/login/start')).toHaveLength(1));
+    await screen.findByLabelText(/Paste callback URL or manual code/);
+
+    harness.view.unmount();
+    await waitFor(() => {
+      const submits = daemon.callsTo('POST', '/api/provider-instances/pi_force_unmount/login/login_live/submit');
+      expect(submits).toHaveLength(1);
+      expect(submits[0].body).toEqual({ cancel: true });
+    });
+  });
 });

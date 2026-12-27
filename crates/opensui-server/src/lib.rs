@@ -2402,6 +2402,7 @@ async fn probe_provider_models(
             &cwd,
             body.refresh,
             body.install_if_missing,
+            true,
         )
         .await
         .map_err(|err| api_err(&state, err))?;
@@ -2923,7 +2924,7 @@ async fn inbound_probe_provider_models(
         return Err(environment_api_err(&state, err).into_response());
     }
     // P1 #1: Inbound link probes may NEVER install binaries or execute inside caller-chosen cwd.
-    let mut parsed = body
+    let parsed = body
         .map_err(|err| (StatusCode::BAD_REQUEST, err.body_text()).into_response())?
         .map(|Json(b)| b)
         .unwrap_or_default();
@@ -2941,10 +2942,29 @@ async fn inbound_probe_provider_models(
         )
             .into_response());
     }
-    parsed.cwd = None;
-    match probe_provider_models(State(state), Path(provider_id), Ok(Some(Json(parsed)))).await {
-        Ok(ok) => Ok(ok.into_response()),
-        Err(err) => Err(err.into_response()),
+    let (cwd, _ephemeral_dir) = resolve_probe_cwd(None).map_err(|err| err.into_response())?;
+    let redaction = state.engine.redaction();
+    if let Err(err) = state.engine.providers().get(&provider_id) {
+        return Err((
+            StatusCode::NOT_FOUND,
+            redaction.redact_text(&err.to_string()),
+        )
+            .into_response());
+    }
+    match state
+        .engine
+        .probe_provider_models_with_credentials(
+            &provider_id,
+            None,
+            &cwd,
+            parsed.refresh,
+            false,
+            false,
+        )
+        .await
+    {
+        Ok(result) => Ok(Json(result).into_response()),
+        Err(err) => Err(api_err(&state, err).into_response()),
     }
 }
 

@@ -816,6 +816,67 @@ fn register_json_auth_secrets(
     }
 }
 
+fn looks_like_filesystem_path(val: &str) -> bool {
+    if !val.starts_with('/') {
+        return false;
+    }
+    const OS_PREFIXES: &[&str] = &[
+        "/home/",
+        "/usr/",
+        "/etc/",
+        "/var/",
+        "/tmp/",
+        "/opt/",
+        "/bin/",
+        "/sbin/",
+        "/lib/",
+        "/lib64/",
+        "/root/",
+        "/proc/",
+        "/sys/",
+        "/dev/",
+        "/run/",
+        "/mnt/",
+        "/media/",
+        "/Users/",
+        "/private/",
+        "/System/",
+        "/Applications/",
+        "/Library/",
+    ];
+    if OS_PREFIXES.iter().any(|prefix| val.starts_with(prefix)) {
+        return true;
+    }
+    let segs: Vec<&str> = val.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() || val.ends_with('=') {
+        return false;
+    }
+    let is_simple_path_chars = segs.iter().all(|seg| {
+        !seg.contains('+')
+            && seg.len() <= 40
+            && seg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    });
+    let all_lower_or_simple = segs
+        .iter()
+        .all(|seg| !seg.chars().any(|c| c.is_ascii_uppercase()));
+    is_simple_path_chars && ((segs.len() >= 2 && all_lower_or_simple) || segs.len() >= 3)
+}
+
+fn looks_like_single_raw_token(val: &str) -> bool {
+    val.len() >= 16
+        && !val.chars().any(char::is_whitespace)
+        && !val.starts_with("http://")
+        && !val.starts_with("https://")
+        && !looks_like_filesystem_path(val)
+        && !val.contains('@')
+        && !looks_like_iso_timestamp(val)
+        && Uuid::parse_str(val).is_err()
+        && has_minimum_secret_entropy(val)
+        && !is_trivial_auth_keyword(val)
+}
+
 /// Extract credential/token values from copied provider auth files and register them into
 /// the turn-local `fork_ephemeral()` redaction registry so echoed OAuth/refresh tokens can
 /// never persist into transcripts, deltas, or error logs.
@@ -834,32 +895,38 @@ pub fn register_auth_file_secrets(bytes: &[u8], redaction: &RedactionRegistry) {
         .collect();
     let single_raw_line = non_empty_lines.len() == 1;
     for trimmed in non_empty_lines {
+        let mut registered = false;
         if let Some((_, rhs)) = trimmed.split_once('=') {
-            let val = rhs.trim().trim_matches(['"', '\'']);
+            let val = rhs
+                .trim()
+                .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '}'))
+                .trim_matches(['"', '\'']);
             if has_minimum_secret_entropy(val) && !is_trivial_auth_keyword(val) {
                 redaction.register_secret(val);
+                registered = true;
             }
         } else if let Some((lhs, rhs)) = trimmed.split_once(':') {
-            let key_lower = lhs.trim().to_ascii_lowercase();
-            let val = rhs.trim().trim_matches(['"', '\'']);
+            let key_lower = lhs
+                .trim()
+                .rsplit(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+                .find(|s| !s.is_empty())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let val = rhs
+                .trim()
+                .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '}'))
+                .trim_matches(['"', '\'']);
             if is_sensitive_auth_key(&key_lower)
                 && has_minimum_secret_entropy(val)
                 && !is_trivial_auth_keyword(val)
             {
                 redaction.register_secret(val);
+                registered = true;
             }
-        } else if looks_like_high_entropy_token(trimmed)
-            || (single_raw_line
-                && trimmed.len() >= 16
-                && !trimmed.chars().any(char::is_whitespace)
-                && !trimmed.starts_with("http://")
-                && !trimmed.starts_with("https://")
-                && !trimmed.starts_with('/')
-                && !trimmed.contains('@')
-                && !looks_like_iso_timestamp(trimmed)
-                && Uuid::parse_str(trimmed).is_err()
-                && has_minimum_secret_entropy(trimmed)
-                && !is_trivial_auth_keyword(trimmed))
+        }
+        if !registered
+            && (looks_like_high_entropy_token(trimmed)
+                || (single_raw_line && looks_like_single_raw_token(trimmed)))
         {
             redaction.register_secret(trimmed);
         }

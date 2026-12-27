@@ -176,12 +176,56 @@ impl ProviderAdapter for AcpRegistryAdapter {
         credential_home: Option<&Path>,
         redaction: &RedactionRegistry,
     ) -> Result<ProviderModelProbeResult, ProviderError> {
+        self.probe_models_inner(
+            cwd,
+            refresh,
+            install_if_missing,
+            credential_home,
+            true,
+            redaction,
+        )
+        .await
+    }
+
+    async fn probe_models_isolated(
+        &self,
+        cwd: &Path,
+        refresh: bool,
+        credential_home: &Path,
+        redaction: &RedactionRegistry,
+    ) -> Result<ProviderModelProbeResult, ProviderError> {
+        self.probe_models_inner(cwd, refresh, false, Some(credential_home), false, redaction)
+            .await
+    }
+
+    async fn execute_turn(
+        &self,
+        req: ProviderTurnRequest,
+    ) -> Result<ProviderTurnResponse, ProviderError> {
+        self.execute_turn_inner(req).await
+    }
+}
+
+impl AcpRegistryAdapter {
+    async fn probe_models_inner(
+        &self,
+        cwd: &Path,
+        refresh: bool,
+        install_if_missing: bool,
+        credential_home: Option<&Path>,
+        use_global_cache: bool,
+        redaction: &RedactionRegistry,
+    ) -> Result<ProviderModelProbeResult, ProviderError> {
         let now = Utc::now();
         let manager = self.manager.clone();
         let agent_id = self.agent_id.clone();
         let (cached, existing_launch) = tokio::task::spawn_blocking(move || {
             (
-                manager.cached_models(&agent_id),
+                if use_global_cache {
+                    manager.cached_models(&agent_id)
+                } else {
+                    None
+                },
                 manager.installed_launch(&agent_id),
             )
         })
@@ -193,7 +237,7 @@ impl ProviderAdapter for AcpRegistryAdapter {
         let installed = existing_launch.is_ok();
         let binary_available = self.distribution_available || installed;
 
-        if !refresh {
+        if use_global_cache && !refresh {
             if let Some(entry) = cached.as_ref() {
                 if !entry.models.is_empty() && entry.is_fresh(now) {
                     return Ok(ProviderModelProbeResult {
@@ -331,31 +375,35 @@ impl ProviderAdapter for AcpRegistryAdapter {
             .await
         {
             Ok(catalog) if !catalog.models.is_empty() => {
-                let manager = self.manager.clone();
-                let agent_id = self.agent_id.clone();
-                let catalog_to_store = catalog.clone();
-                let cached_at = match tokio::task::spawn_blocking(move || {
-                    manager.store_cached_models(&agent_id, &catalog_to_store)
-                })
-                .await
-                {
-                    Ok(Ok(entry)) => Some(entry.cached_at),
-                    Ok(Err(err)) => {
-                        tracing::debug!(
-                            agent_id = %self.agent_id,
-                            error = %err,
-                            "failed to persist ACP model cache"
-                        );
-                        Some(Utc::now())
+                let cached_at = if use_global_cache {
+                    let manager = self.manager.clone();
+                    let agent_id = self.agent_id.clone();
+                    let catalog_to_store = catalog.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        manager.store_cached_models(&agent_id, &catalog_to_store)
+                    })
+                    .await
+                    {
+                        Ok(Ok(entry)) => Some(entry.cached_at),
+                        Ok(Err(err)) => {
+                            tracing::debug!(
+                                agent_id = %self.agent_id,
+                                error = %err,
+                                "failed to persist ACP model cache"
+                            );
+                            Some(Utc::now())
+                        }
+                        Err(err) => {
+                            tracing::debug!(
+                                agent_id = %self.agent_id,
+                                error = %err,
+                                "ACP model cache task failed"
+                            );
+                            Some(Utc::now())
+                        }
                     }
-                    Err(err) => {
-                        tracing::debug!(
-                            agent_id = %self.agent_id,
-                            error = %err,
-                            "ACP model cache task failed"
-                        );
-                        Some(Utc::now())
-                    }
+                } else {
+                    None
                 };
                 Ok(ProviderModelProbeResult {
                     provider_id: self.provider_id.to_string(),
@@ -386,7 +434,7 @@ impl ProviderAdapter for AcpRegistryAdapter {
         }
     }
 
-    async fn execute_turn(
+    async fn execute_turn_inner(
         &self,
         req: ProviderTurnRequest,
     ) -> Result<ProviderTurnResponse, ProviderError> {

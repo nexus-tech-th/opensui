@@ -79,6 +79,22 @@ export function ProviderLoginModal({
     }
   }, []);
 
+  const cancelActiveSessionRef = useRef(cancelActiveSession);
+  cancelActiveSessionRef.current = cancelActiveSession;
+  const unmountedRef = useRef(false);
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      queueMicrotask(() => {
+        if (!unmountedRef.current) return;
+        if (startInFlightRef.current) closeDuringStartRef.current = true;
+        void cancelActiveSessionRef.current();
+      });
+    };
+  }, []);
+
   const requestClose = useCallback(() => {
     if (startInFlightRef.current) closeDuringStartRef.current = true;
     void cancelActiveSession().finally(onClose);

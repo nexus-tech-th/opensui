@@ -805,15 +805,40 @@ fn acp_provider_cli_auth_files_and_antigravity_secret_redaction() {
         b"oauth_token: \"pbtxt_secret_token_987654\"\nlabel: \"my-desktop\"\n",
         &reg,
     );
+    opensui_acp::providers::register_auth_file_secrets(
+        b"YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo==",
+        &reg,
+    );
+    opensui_acp::providers::register_auth_file_secrets(b"opaque_tok:part2:part3_987654321", &reg);
+    opensui_acp::providers::register_auth_file_secrets(b"/9j/4AAQSkZJRgABAQEASABIAAD==", &reg);
+    opensui_acp::providers::register_auth_file_secrets(
+        b"/AbCdEfGhIj/KlMnOpQrStUvWxYz0123456",
+        &reg,
+    );
+    opensui_acp::providers::register_auth_file_secrets(
+        b"oauth_token: \"ya29.pbtxt_comma_token_123\",\nauth { access_token: \"ya29.pbtxt_brace_token_456\" }\n",
+        &reg,
+    );
+    opensui_acp::providers::register_auth_file_secrets(b"/home/user/.gemini/token", &reg);
     for secret in [
         "ya29.antigravity_json_token_123",
         "1//ag_refresh_456",
         "pureAlphaOpaqueBaseTokenWithoutDigitsOrEquals",
         "pbtxt_secret_token_987654",
+        "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo==",
+        "opaque_tok:part2:part3_987654321",
+        "/9j/4AAQSkZJRgABAQEASABIAAD==",
+        "/AbCdEfGhIj/KlMnOpQrStUvWxYz0123456",
+        "ya29.pbtxt_comma_token_123",
+        "ya29.pbtxt_brace_token_456",
     ] {
         assert!(!reg.redact_text(secret).contains(secret), "{secret} leaked");
     }
     assert_eq!(reg.redact_text("my-desktop"), "my-desktop");
+    assert_eq!(
+        reg.redact_text("/home/user/.gemini/token"),
+        "/home/user/.gemini/token"
+    );
 }
 
 #[tokio::test]

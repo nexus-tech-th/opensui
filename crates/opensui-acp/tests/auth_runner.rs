@@ -297,10 +297,7 @@ exit 64
         .await
         .unwrap();
     let awaiting = wait_for_session(&manager, &session.session_id, Duration::from_secs(3), |s| {
-        s.authorization_url.is_some()
-            && s.output_tail
-                .iter()
-                .any(|line| line.contains("Paste the authorization code"))
+        s.authorization_url.is_some() && s.status == ProviderAuthSessionStatus::AwaitingUser
     })
     .await;
     assert_eq!(awaiting.status, ProviderAuthSessionStatus::AwaitingUser);
@@ -323,6 +320,10 @@ exit 64
     })
     .await;
     let tail = done.output_tail.join("\n");
+    assert!(
+        tail.contains("Paste the authorization code"),
+        "expected prompt line in completed tail: {tail}"
+    );
     assert!(!tail.contains("SECRET_123456"), "code leaked: {tail}");
     assert!(!tail.contains(callback_url), "callback url leaked: {tail}");
     assert!(tail.contains("[REDACTED_SECRET]"), "{tail}");
@@ -343,4 +344,98 @@ exit 64
         after.account_label.as_deref(),
         Some("dev@antigravity.example")
     );
+}
+
+#[tokio::test]
+async fn slow_split_secret_and_oauth_url_are_not_truncated_across_idle_pause() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = write_executable(
+        tmp.path(),
+        "antigravity",
+        r#"#!/bin/sh
+printf 'Open https://auth.example.com/oauth?client_id=abc&redirect_uri=http%%3A%%2F%%2F127.0.0.1%%3A'
+sleep 0.35
+printf '45891%%2Fcallback\n'
+printf 'Paste the authorization code: '
+IFS= read -r secret
+first=$(printf '%s' "$secret" | cut -c1-12)
+rest=$(printf '%s' "$secret" | cut -c13-)
+printf 'echoed %s' "$first"
+sleep 0.35
+printf '%s\n' "$rest"
+exit 0
+"#,
+    );
+    let manager = ProviderAuthManager::new();
+    let session = manager
+        .start_login_session_with_home_and_program(
+            "pinst_split",
+            "acp:antigravity-acp",
+            ProviderAuthMethod::CliHosted,
+            None,
+            None,
+            Some(Path::new(&script)),
+        )
+        .await
+        .unwrap();
+
+    let awaiting = wait_for_session(&manager, &session.session_id, Duration::from_secs(3), |s| {
+        s.authorization_url.is_some() && s.status == ProviderAuthSessionStatus::AwaitingUser
+    })
+    .await;
+    assert_eq!(
+        awaiting.authorization_url.as_deref(),
+        Some("https://auth.example.com/oauth?client_id=abc&redirect_uri=http%3A%2F%2F127.0.0.1%3A45891%2Fcallback")
+    );
+    assert_eq!(awaiting.callback_port, Some(45891));
+
+    let secret = "split_secret_9876543210";
+    manager
+        .submit_stdin_secret(&session.session_id, secret)
+        .await
+        .unwrap();
+    let done = wait_for_session(&manager, &session.session_id, Duration::from_secs(3), |s| {
+        s.status == ProviderAuthSessionStatus::Completed
+    })
+    .await;
+    let tail = done.output_tail.join("\n");
+    assert!(tail.contains("[REDACTED_SECRET]"), "{tail}");
+    assert!(!tail.contains(secret), "full secret leaked: {tail}");
+    assert!(
+        !tail.contains("split_secret"),
+        "secret prefix leaked: {tail}"
+    );
+    assert!(!tail.contains("9876543210"), "secret suffix leaked: {tail}");
+}
+
+#[tokio::test]
+async fn antigravity_probe_marks_expired_and_redacts_auth_file_tokens_from_stderr() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("managed-home");
+    std::fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+    let token_val = "ya29.expired_canary_token_55667788";
+    std::fs::write(
+        home.join(".gemini/antigravity-cli/antigravity-oauth-token"),
+        format!(r#"{{"access_token":"{token_val}"}}"#),
+    )
+    .unwrap();
+    let script = write_executable(
+        tmp.path(),
+        "antigravity",
+        &format!("#!/bin/sh\nprintf 'token expired: {token_val}\\n' >&2\nexit 1\n"),
+    );
+    let outcome = ProviderAuthManager::new()
+        .probe_provider_with_home_and_program(
+            "acp:antigravity-acp",
+            false,
+            None,
+            None,
+            Some(&home),
+            Some(Path::new(&script)),
+        )
+        .await;
+    assert_eq!(outcome.auth_state, ProviderAuthState::Expired);
+    let err = outcome.error.unwrap_or_default();
+    assert!(!err.contains(token_val), "stderr leaked auth token: {err}");
+    assert!(err.contains("[REDACTED_SECRET]"), "{err}");
 }

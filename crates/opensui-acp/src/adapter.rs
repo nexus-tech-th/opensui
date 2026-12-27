@@ -275,4 +275,17 @@ pub trait ProviderAdapter: Send + Sync {
         self.probe_models(cwd, refresh, install_if_missing, redaction)
             .await
     }
+
+    /// Probe models inside a strictly isolated caller-owned credential HOME without
+    /// reading or writing shared global model caches and without installing binaries.
+    async fn probe_models_isolated(
+        &self,
+        cwd: &Path,
+        refresh: bool,
+        credential_home: &Path,
+        redaction: &RedactionRegistry,
+    ) -> Result<ProviderModelProbeResult, ProviderError> {
+        self.probe_models_with_home(cwd, refresh, false, Some(credential_home), redaction)
+            .await
+    }
 }

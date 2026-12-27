@@ -197,6 +197,48 @@ impl Drop for ManagedCredentialSnapshot {
     }
 }
 
+/// Empty `0700` ephemeral HOME used for unauthenticated isolated probes (e.g. inbound
+/// multi-machine model probes) so neither host credentials nor managed instances leak.
+struct IsolatedProbeHome(PathBuf);
+
+impl IsolatedProbeHome {
+    fn create() -> EngineResult<Self> {
+        let base = std::env::temp_dir();
+        for _ in 0..8 {
+            let path = base.join(format!(
+                "opensui-isolated-home-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            #[cfg_attr(not(unix), allow(unused_mut))]
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&path) {
+                Ok(()) => {
+                    let canonical = path.canonicalize().unwrap_or(path);
+                    return Ok(Self(canonical));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(EngineError::Io(err)),
+            }
+        }
+        Err(invalid("failed to allocate isolated probe HOME directory"))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for IsolatedProbeHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ProviderInstanceInjection {
     pub instance: ProviderInstance,
@@ -1568,11 +1610,17 @@ impl OrchestratorEngine {
         // real managed home can be established; local cleanup is attempted unconditionally.
         if let Ok(credential_home) = self.ensure_managed_credential_home(&instance.id) {
             if Self::managed_hosted_auth_method(instance.auth_method) {
+                let program_override = self
+                    .resolve_installed_acp_auth_program(&instance.provider_id, false)
+                    .await
+                    .ok()
+                    .flatten();
                 match self
                     .provider_auth
-                    .logout_provider_cli_with_home(
+                    .logout_provider_cli_with_home_and_program(
                         &instance.provider_id,
                         Some(credential_home.as_path()),
+                        program_override.as_deref(),
                     )
                     .await
                 {
@@ -1700,6 +1748,7 @@ impl OrchestratorEngine {
         cwd: &Path,
         refresh: bool,
         install_if_missing: bool,
+        allow_credential_fallback: bool,
     ) -> EngineResult<opensui_acp::ProviderModelProbeResult> {
         let adapter = self
             .providers()
@@ -1708,68 +1757,91 @@ impl OrchestratorEngine {
         let requested_instance_id = provider_instance_id
             .map(str::trim)
             .filter(|value| !value.is_empty());
-        let target_instance = if let Some(instance_id) = requested_instance_id {
-            let instance = self.db().get_provider_instance(instance_id).await?;
-            if instance.provider_id != provider_id {
-                return Err(invalid(format!(
-                    "invalid provider_instance_id '{instance_id}': belongs to provider '{}', expected '{provider_id}'",
-                    instance.provider_id
-                )));
-            }
-            Some(instance)
-        } else {
-            let default = self
-                .db()
-                .find_default_provider_instance(provider_id)
-                .await?
-                .filter(|instance| {
-                    instance.enabled && instance.auth_state == ProviderAuthState::SignedIn
-                });
-            if default.is_some() {
-                default
-            } else {
-                self.db()
-                    .list_provider_instances()
-                    .await?
-                    .into_iter()
-                    .find(|instance| {
-                        instance.provider_id == provider_id
-                            && instance.enabled
-                            && instance.auth_state == ProviderAuthState::SignedIn
-                    })
-            }
-        };
+        if !allow_credential_fallback && requested_instance_id.is_some() {
+            return Err(invalid(
+                "provider_instance_id is not permitted when credential fallback is disabled",
+            ));
+        }
 
         let ephemeral_redaction = self.redaction().fork_ephemeral();
-        let snapshot = if let Some(instance) = target_instance.as_ref() {
-            if Self::managed_hosted_auth_method(instance.auth_method) {
-                let _guard = self.lock_provider_credentials(&instance.id).await;
-                match self
-                    .stage_managed_credential_snapshot_locked(instance, &ephemeral_redaction)
-                    .await
-                {
-                    Ok(snap) => snap,
-                    Err(EngineError::Conflict(_)) if requested_instance_id.is_none() => None,
-                    Err(err) => return Err(err),
+        let mut result = if !allow_credential_fallback {
+            // Inbound multi-machine probes must never inherit managed instances, host HOME
+            // credentials, global model caches, or trigger binary installation.
+            let isolated_home = IsolatedProbeHome::create()?;
+            adapter
+                .probe_models_isolated(cwd, refresh, isolated_home.path(), &ephemeral_redaction)
+                .await
+                .map_err(EngineError::Provider)?
+        } else {
+            let target_instance = if let Some(instance_id) = requested_instance_id {
+                let instance = self.db().get_provider_instance(instance_id).await?;
+                if instance.provider_id != provider_id {
+                    return Err(invalid(format!(
+                        "invalid provider_instance_id '{instance_id}': belongs to provider '{}', expected '{provider_id}'",
+                        instance.provider_id
+                    )));
+                }
+                if !instance.enabled {
+                    return Err(invalid(format!(
+                        "invalid provider_instance_id '{instance_id}': provider instance '{}' is disabled",
+                        instance.display_name
+                    )));
+                }
+                Some(instance)
+            } else {
+                let default = self
+                    .db()
+                    .find_default_provider_instance(provider_id)
+                    .await?
+                    .filter(|instance| {
+                        instance.enabled && instance.auth_state == ProviderAuthState::SignedIn
+                    });
+                if default.is_some() {
+                    default
+                } else {
+                    self.db()
+                        .list_provider_instances()
+                        .await?
+                        .into_iter()
+                        .find(|instance| {
+                            instance.provider_id == provider_id
+                                && instance.enabled
+                                && instance.auth_state == ProviderAuthState::SignedIn
+                        })
+                }
+            };
+
+            let snapshot = if let Some(instance) = target_instance.as_ref() {
+                if Self::managed_hosted_auth_method(instance.auth_method) {
+                    let _guard = self.lock_provider_credentials(&instance.id).await;
+                    match self
+                        .stage_managed_credential_snapshot_locked(instance, &ephemeral_redaction)
+                        .await
+                    {
+                        Ok(snap) => snap,
+                        Err(EngineError::Conflict(_)) if requested_instance_id.is_none() => None,
+                        Err(err) => return Err(err),
+                    }
+                } else {
+                    None
                 }
             } else {
                 None
-            }
-        } else {
-            None
-        };
+            };
 
-        let mut result = adapter
-            .probe_models_with_home(
-                cwd,
-                refresh,
-                install_if_missing,
-                snapshot.as_ref().map(|snap| snap.root()),
-                &ephemeral_redaction,
-            )
-            .await
-            .map_err(EngineError::Provider)?;
-        drop(snapshot);
+            let out = adapter
+                .probe_models_with_home(
+                    cwd,
+                    refresh,
+                    install_if_missing,
+                    snapshot.as_ref().map(|snap| snap.root()),
+                    &ephemeral_redaction,
+                )
+                .await
+                .map_err(EngineError::Provider)?;
+            drop(snapshot);
+            out
+        };
 
         if let Some(warning) = result.warning.take() {
             result.warning = Some(ephemeral_redaction.redact_text(&warning));

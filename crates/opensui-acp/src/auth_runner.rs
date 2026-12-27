@@ -652,11 +652,24 @@ impl ProviderAuthManager {
         provider_id: &str,
         credential_home: Option<&Path>,
     ) -> Result<ProviderCliLogoutOutcome, ProviderAuthError> {
+        self.logout_provider_cli_with_home_and_program(provider_id, credential_home, None)
+            .await
+    }
+
+    pub async fn logout_provider_cli_with_home_and_program(
+        &self,
+        provider_id: &str,
+        credential_home: Option<&Path>,
+        program_override: Option<&Path>,
+    ) -> Result<ProviderCliLogoutOutcome, ProviderAuthError> {
         let (binary, args) = match canonical_provider_key(provider_id) {
             "claude-code" | "acp:claude-acp" => ("claude", vec!["auth", "logout"]),
             "codex" | "acp:codex-acp" => ("codex", vec!["logout"]),
             "devin" => ("devin", vec!["auth", "logout"]),
             "opencode" | "acp:opencode" => ("opencode", vec!["auth", "logout"]),
+            "acp:antigravity-acp" | "antigravity" | "antigravity-acp" => {
+                ("antigravity", vec!["logout"])
+            }
             other => {
                 return Err(ProviderAuthError::UnsupportedLogin {
                     provider: other.to_string(),
@@ -664,7 +677,11 @@ impl ProviderAuthManager {
                 });
             }
         };
-        let program = self.command_for(provider_id, binary);
+        let program = if let Some(explicit) = program_override {
+            explicit.to_string_lossy().into_owned()
+        } else {
+            self.command_for(provider_id, binary)
+        };
         if !program_contains_path_separator(&program) && !crate::providers::binary_exists(&program)
         {
             return Ok(ProviderCliLogoutOutcome {
@@ -987,7 +1004,9 @@ impl ProviderAuthManager {
                 let text = format!("{}\n{}", output.stdout, output.stderr);
                 let lower = text.to_ascii_lowercase();
                 let explicitly_signed_out = text_reports_signed_out(&text);
-                if auth_file && !explicitly_signed_out {
+                let expired_or_unauthorized =
+                    lower.contains("expired") || lower.contains("unauthorized");
+                if auth_file && !explicitly_signed_out && !expired_or_unauthorized {
                     outcome.auth_state = ProviderAuthState::SignedIn;
                     outcome.account_label = extract_account_label(&text)
                         .or_else(|| Some("Antigravity credentials".into()));
@@ -996,7 +1015,7 @@ impl ProviderAuthManager {
                     outcome.auth_state = ProviderAuthState::SignedIn;
                     outcome.account_label = Some("Vault API Key".into());
                     outcome.summary = "CLI probe completed without active credentials".into();
-                } else if lower.contains("expired") || lower.contains("unauthorized") {
+                } else if expired_or_unauthorized {
                     outcome.auth_state = ProviderAuthState::Expired;
                     outcome.summary = "CLI probe completed without active credentials".into();
                 } else {
@@ -1004,7 +1023,8 @@ impl ProviderAuthManager {
                     outcome.summary = "CLI probe completed without active credentials".into();
                 }
                 if outcome.auth_state != ProviderAuthState::SignedIn {
-                    outcome.error = RedactionRegistry::new()
+                    let redactor = build_auth_file_redaction(provider_id, credential_home);
+                    outcome.error = redactor
                         .redact_text(output.stderr.trim())
                         .chars()
                         .take(500)
@@ -1018,9 +1038,10 @@ impl ProviderAuthManager {
                     outcome.account_label = Some("Antigravity credentials".into());
                     outcome.summary = "Antigravity credentials detected".into();
                 } else {
+                    let redactor = build_auth_file_redaction(provider_id, credential_home);
                     outcome.auth_state = ProviderAuthState::Error;
                     outcome.summary = "CLI probe failed".into();
-                    outcome.error = Some(err);
+                    outcome.error = Some(redactor.redact_text(&err));
                 }
             }
         }
@@ -1408,6 +1429,47 @@ async fn emit_captured_output_line(state: &Arc<AsyncMutex<AuthSessionState>>, li
     append_output_line(state, &line).await;
 }
 
+async fn maybe_mark_awaiting_user_on_prompt(
+    state: &Arc<AsyncMutex<AuthSessionState>>,
+    line: &[u8],
+) {
+    let text = String::from_utf8_lossy(line);
+    let text = text.strip_suffix('\r').unwrap_or(&text);
+    if text.trim().is_empty() {
+        return;
+    }
+    // Never latch or transition while a URL is still being streamed on this logical line.
+    if text.contains("http://") || text.contains("https://") {
+        return;
+    }
+    let has_prompt_terminator =
+        text.ends_with(": ") || text.ends_with(':') || text.ends_with("? ") || text.ends_with("> ");
+    if !has_prompt_terminator {
+        return;
+    }
+    let lower = text.to_ascii_lowercase();
+    let looks_like_prompt = [
+        "paste",
+        "enter",
+        "code",
+        "callback",
+        "token",
+        "authorization",
+        "verification",
+        "press enter",
+        "url",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    if !looks_like_prompt {
+        return;
+    }
+    let mut guard = state.lock().await;
+    if guard.public.status == ProviderAuthSessionStatus::Starting {
+        guard.public.status = ProviderAuthSessionStatus::AwaitingUser;
+    }
+}
+
 async fn read_output_lines<R>(mut reader: R, state: Arc<AsyncMutex<AuthSessionState>>)
 where
     R: AsyncRead + Unpin,
@@ -1421,10 +1483,10 @@ where
                 Ok(Ok(0)) | Ok(Err(_)) => break,
                 Ok(Ok(len)) => len,
                 Err(_) => {
-                    // Flush interactive prompts that lack a trailing newline (e.g.
-                    // "Paste the authorization code ...: ") so the UI transitions promptly.
-                    emit_captured_output_line(&state, &line).await;
-                    line.clear();
+                    // Keep accumulating the complete logical line so slow chunks never split
+                    // secrets, truncate URLs, or tear multi-byte UTF-8 sequences. Only signal
+                    // `AwaitingUser` when the buffered bytes already end at an interactive prompt.
+                    maybe_mark_awaiting_user_on_prompt(&state, &line).await;
                     continue;
                 }
             }
@@ -1656,6 +1718,56 @@ fn devin_auth_file_exists_in(credential_home: Option<&Path>) -> bool {
         .any(|rel| home_file_exists_in(credential_home, rel))
 }
 
+fn is_sensitive_callback_param(key_lower: &str) -> bool {
+    matches!(
+        key_lower,
+        "code"
+            | "auth_code"
+            | "authorization_code"
+            | "token"
+            | "access_token"
+            | "id_token"
+            | "refresh_token"
+            | "session_token"
+            | "state"
+            | "code_verifier"
+    )
+}
+
+fn push_sensitive_kv_secrets(
+    segment: &str,
+    seen: &mut std::collections::HashSet<String>,
+    out: &mut Vec<String>,
+) {
+    // Capture raw undecoded slices first (e.g. `code=a%2Fb%3Dc`).
+    for pair in segment.split('&') {
+        let Some((raw_key, raw_value)) = pair.split_once('=') else {
+            continue;
+        };
+        let key_lower = raw_key.trim().to_ascii_lowercase();
+        let val = raw_value.trim();
+        if is_sensitive_callback_param(&key_lower)
+            && opensui_vault::has_minimum_secret_entropy(val)
+            && seen.insert(val.to_string())
+        {
+            out.push(val.to_string());
+        }
+    }
+    // Capture percent-decoded values via `Url::query_pairs()` parser.
+    if let Ok(parsed) = reqwest::Url::parse(&format!("https://placeholder.invalid/?{segment}")) {
+        for (key, value) in parsed.query_pairs() {
+            let key_lower = key.to_ascii_lowercase();
+            let val = value.trim();
+            if is_sensitive_callback_param(&key_lower)
+                && opensui_vault::has_minimum_secret_entropy(val)
+                && seen.insert(val.to_string())
+            {
+                out.push(val.to_string());
+            }
+        }
+    }
+}
+
 fn extract_callback_url_secrets(input: &str) -> Vec<String> {
     let Ok(url) = reqwest::Url::parse(input) else {
         return Vec::new();
@@ -1663,17 +1775,43 @@ fn extract_callback_url_secrets(input: &str) -> Vec<String> {
     if !matches!(url.scheme(), "http" | "https") {
         return Vec::new();
     }
-    url.query_pairs()
-        .filter_map(|(key, value)| {
-            let key_lower = key.to_ascii_lowercase();
-            let sensitive = matches!(
-                key_lower.as_str(),
-                "code" | "token" | "access_token" | "id_token" | "refresh_token" | "state"
-            );
-            let val = value.trim();
-            (sensitive && opensui_vault::has_minimum_secret_entropy(val)).then(|| val.to_string())
-        })
-        .collect()
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    if let Some(query) = url.query() {
+        push_sensitive_kv_secrets(query, &mut seen, &mut out);
+    }
+    if let Some(fragment) = url.fragment() {
+        let frag_pairs = fragment.split_once('?').map(|(_, q)| q).unwrap_or(fragment);
+        push_sensitive_kv_secrets(frag_pairs, &mut seen, &mut out);
+    }
+    out
+}
+
+fn build_auth_file_redaction(
+    provider_id: &str,
+    credential_home: Option<&Path>,
+) -> RedactionRegistry {
+    const MAX_AUTH_FILE_BYTES: u64 = 256 * 1024;
+    let redactor = RedactionRegistry::new();
+    for rel in crate::providers::provider_cli_auth_files(provider_id) {
+        let path = match credential_home {
+            Some(home) => Some(home.join(rel)),
+            None => crate::providers::host_cli_auth_file(rel),
+        };
+        let Some(path) = path else {
+            continue;
+        };
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() || meta.len() > MAX_AUTH_FILE_BYTES {
+            continue;
+        }
+        if let Ok(bytes) = std::fs::read(&path) {
+            crate::providers::register_auth_file_secrets(&bytes, &redactor);
+        }
+    }
+    redactor
 }
 
 fn text_reports_signed_out(text: &str) -> bool {
@@ -2249,32 +2387,40 @@ exit 64
     #[cfg(unix)]
     #[test]
     fn managed_auth_command_env_includes_augmented_user_tool_dirs() {
+        static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        struct EnvRestoreGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for EnvRestoreGuard {
+            fn drop(&mut self) {
+                for (key, value) in self.0.drain(..) {
+                    if let Some(v) = value {
+                        std::env::set_var(key, v);
+                    } else {
+                        std::env::remove_var(key);
+                    }
+                }
+            }
+        }
+        let _lock = ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _restore = EnvRestoreGuard(vec![
+            ("HOME", std::env::var_os("HOME")),
+            ("PATH", std::env::var_os("PATH")),
+            (
+                "OPENSUI_STRICT_PATH",
+                std::env::var_os("OPENSUI_STRICT_PATH"),
+            ),
+        ]);
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("host-home");
         let managed = tmp.path().join("managed-home");
         let local_bin = home.join(".local/bin");
         std::fs::create_dir_all(&local_bin).unwrap();
         std::fs::create_dir_all(&managed).unwrap();
-        let saved_home = std::env::var_os("HOME");
-        let saved_path = std::env::var_os("PATH");
-        let saved_strict = std::env::var_os("OPENSUI_STRICT_PATH");
         std::env::set_var("HOME", &home);
         std::env::set_var("PATH", "/usr/bin:/bin");
         std::env::remove_var("OPENSUI_STRICT_PATH");
         let env = managed_auth_command_env(&managed);
-        if let Some(v) = saved_home {
-            std::env::set_var("HOME", v);
-        } else {
-            std::env::remove_var("HOME");
-        }
-        if let Some(v) = saved_path {
-            std::env::set_var("PATH", v);
-        } else {
-            std::env::remove_var("PATH");
-        }
-        if let Some(v) = saved_strict {
-            std::env::set_var("OPENSUI_STRICT_PATH", v);
-        }
         let path_val = env.get("PATH").expect("PATH present");
         let dirs: Vec<_> = std::env::split_paths(path_val).collect();
         assert!(
@@ -2285,5 +2431,25 @@ exit 64
             env.get("HOME").map(String::as_str),
             Some(managed.to_str().unwrap())
         );
+    }
+
+    #[test]
+    fn extract_callback_url_secrets_covers_query_fragment_raw_and_pkce_keys() {
+        let url = "https://antigravity.google/oauth-callback?auth_code=raw%2Fcode%3D123456&authorization_code=authz_abcdef1234&code_verifier=pkce_verifier_987654#access_token=frag_access_112233&session_token=frag_session_445566&code=frag_code_778899";
+        let secrets = extract_callback_url_secrets(url);
+        for expected in [
+            "raw%2Fcode%3D123456",
+            "raw/code=123456",
+            "authz_abcdef1234",
+            "pkce_verifier_987654",
+            "frag_access_112233",
+            "frag_session_445566",
+            "frag_code_778899",
+        ] {
+            assert!(
+                secrets.contains(&expected.to_string()),
+                "missing expected secret {expected} in {secrets:?}"
+            );
+        }
     }
 }

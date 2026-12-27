@@ -2760,6 +2760,29 @@ for line in sys.stdin:
     .await;
     assert_eq!(mismatch_status, StatusCode::BAD_REQUEST);
 
+    // 4b) Disabled explicit provider_instance_id -> 400 Bad Request.
+    let disabled = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/provider-instances",
+        Some(json!({
+            "provider_id": "acp:antigravity-acp",
+            "display_name": "Disabled Antigravity",
+            "auth_method": "cli_hosted",
+            "enabled": false
+        })),
+        StatusCode::CREATED
+    );
+    let disabled_id = disabled["instance"]["id"].as_str().unwrap();
+    let (disabled_status, _, _) = request(
+        &fixture.router,
+        Method::POST,
+        "/api/providers/acp:antigravity-acp/probe-models",
+        Some(json!({ "refresh": true, "provider_instance_id": disabled_id })),
+    )
+    .await;
+    assert_eq!(disabled_status, StatusCode::BAD_REQUEST);
+
     // 5) Start login: extracts Google OAuth URL with NO loopback tunnel.
     let started = api!(
         &fixture.router,

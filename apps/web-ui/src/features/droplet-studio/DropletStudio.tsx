@@ -430,7 +430,7 @@ function StudioDialog() {
   const [probedByProvider, setProbedByProvider] = useState<Record<string, ProbeProviderModelsResponse>>({});
   const [probingProvider, setProbingProvider] = useState<string | null>(null);
   const [installingProvider, setInstallingProvider] = useState<string | null>(null);
-  const [installError, setInstallError] = useState<string | null>(null);
+  const [installError, setInstallError] = useState<{ providerId: string; message: string } | null>(null);
   const [hashlessInstallPrompt, setHashlessInstallPrompt] = useState<{
     providerId: string;
     agentId: string;
@@ -440,6 +440,7 @@ function StudioDialog() {
   const [startingSignIn, setStartingSignIn] = useState(false);
   const [signInError, setSignInError] = useState<string | null>(null);
   const [loginInstance, setLoginInstance] = useState<ProviderInstance | null>(null);
+  const actionGenerationRef = useRef(0);
   const probeGenerationRef = useRef(0);
   const validateGenerationRef = useRef(0);
   const activeValidationPathRef = useRef<string | null>(null);
@@ -453,6 +454,7 @@ function StudioDialog() {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      actionGenerationRef.current += 1;
       discoverGenerationRef.current += 1;
       probeGenerationRef.current += 1;
       validateGenerationRef.current += 1;
@@ -626,6 +628,9 @@ function StudioDialog() {
   };
 
   const resetProviderActionState = () => {
+    actionGenerationRef.current += 1;
+    setInstallingProvider(null);
+    setStartingSignIn(false);
     setInstallError(null);
     setHashlessInstallPrompt(null);
     setSignInError(null);
@@ -633,14 +638,15 @@ function StudioDialog() {
   };
 
   const installAcpProvider = async (targetProvider: string, allowUnverified = false) => {
-    if (!live || !targetProvider.startsWith('acp:')) return;
+    if (!live || targetEnvironmentId || !targetProvider.startsWith('acp:')) return;
+    const generation = ++actionGenerationRef.current;
     const agentId = targetProvider.slice('acp:'.length);
     const displayName = providersRef.current.find((item) => item.provider_id === targetProvider)?.display_name ?? agentId;
     setInstallingProvider(targetProvider);
     setInstallError(null);
     try {
       await api.installAcpAgent(agentId, allowUnverified ? { allow_unverified_hashless: true } : {});
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || generation !== actionGenerationRef.current) return;
       setHashlessInstallPrompt(null);
       setProbedByProvider((current) => {
         const next = { ...current };
@@ -648,20 +654,21 @@ function StudioDialog() {
         return next;
       });
       await refreshWorkspace();
+      if (!mountedRef.current || generation !== actionGenerationRef.current) return;
       notify(`${displayName} installed.`, 'success');
-      if (mountedRef.current) {
-        await probeModels(targetProvider, { refresh: true, installIfMissing: false });
-      }
+      await probeModels(targetProvider, { refresh: true, installIfMissing: false });
     } catch (error) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || generation !== actionGenerationRef.current) return;
       const message = errorMessage(error, `Unable to install ${displayName}.`);
       if (!allowUnverified && isHashlessInstallError(error)) {
         setHashlessInstallPrompt({ providerId: targetProvider, agentId, displayName, message });
       } else {
-        setInstallError(message);
+        setInstallError({ providerId: targetProvider, message });
       }
     } finally {
-      if (mountedRef.current) setInstallingProvider(null);
+      if (mountedRef.current && generation === actionGenerationRef.current) {
+        setInstallingProvider(null);
+      }
     }
   };
 
@@ -680,6 +687,7 @@ function StudioDialog() {
 
   const startInlineSignIn = async () => {
     if (!live || !supportsInteractiveSignIn || startingSignIn) return;
+    const generation = ++actionGenerationRef.current;
     setStartingSignIn(true);
     setSignInError(null);
     try {
@@ -700,18 +708,21 @@ function StudioDialog() {
           auth_method: 'cli_hosted',
           is_default: matchingProviderInstances.length === 0,
         });
+        if (!mountedRef.current || generation !== actionGenerationRef.current) return;
         targetInstance = created.instance;
         await providerInstances.reload();
       }
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || generation !== actionGenerationRef.current) return;
       setProviderInstanceId(targetInstance.id);
       setLoginInstance(targetInstance);
     } catch (error) {
-      if (mountedRef.current) {
+      if (mountedRef.current && generation === actionGenerationRef.current) {
         setSignInError(errorMessage(error, `Could not start sign-in for ${activeDisplayName}.`));
       }
     } finally {
-      if (mountedRef.current) setStartingSignIn(false);
+      if (mountedRef.current && generation === actionGenerationRef.current) {
+        setStartingSignIn(false);
+      }
     }
   };
 
@@ -1450,8 +1461,8 @@ function StudioDialog() {
                           </div>
                         </div>
                       )}
-                      {installError && isUninstalledAcp && (
-                        <p role="alert" className="mt-1.5 rounded-lg bg-bad-soft px-2.5 py-1.5 text-xs text-bad">{installError}</p>
+                      {installError && installError.providerId === provider && isUninstalledAcp && (
+                        <p role="alert" className="mt-1.5 rounded-lg bg-bad-soft px-2.5 py-1.5 text-xs text-bad">{installError.message}</p>
                       )}
                       {!probingActiveProvider && !isUninstalledAcp && activeProbe?.warning && (
                         <div role="status" className="mt-1.5 flex flex-wrap items-center gap-2 rounded-lg bg-warn-soft px-2.5 py-2 text-xs text-warn">
