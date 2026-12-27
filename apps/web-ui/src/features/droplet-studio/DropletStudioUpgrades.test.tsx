@@ -789,14 +789,26 @@ describe('Droplet Studio execution upgrades', () => {
     });
   });
 
-  it('shows Host ready when host CLI already discovered models and cleans up an abandoned studio-created instance on modal close', async () => {
+  it('shows Host ready only for non-static live models, keeps Sign in for static catalogs, and cleans up abandoned studio instances', async () => {
     daemon.data.providers = [
+      {
+        provider_id: 'claude-code',
+        display_name: 'Claude Code',
+        binary_available: true,
+        installed: true,
+        models: ['claude-opus-5-5', 'claude-sonnet-5-5'],
+        models_source: 'static',
+        supports_mcp: true,
+        supports_resume: true,
+        supports_native_compact: true,
+      },
       {
         provider_id: 'acp:antigravity-acp',
         display_name: 'Google Antigravity',
         binary_available: true,
         installed: true,
         models: ['gemini-4-neon-high', 'gemini-helium-high'],
+        models_source: 'acp_live',
         supports_mcp: true,
         supports_resume: true,
         supports_native_compact: false,
@@ -805,6 +817,11 @@ describe('Droplet Studio execution upgrades', () => {
     daemon.data.providerInstances = [];
 
     await openStudio(null);
+    // Static fallback catalog on signed-out claude-code must show "Sign in", never "Host ready".
+    expect(await screen.findByRole('button', { name: /^Sign in$/ })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Host ready/ })).toBeNull();
+
+    fireEvent.change(screen.getByLabelText('Provider'), { target: { value: 'acp:antigravity-acp' } });
     const hostReadyBtn = await screen.findByRole('button', { name: /Host ready/ });
     fireEvent.click(hostReadyBtn);
 

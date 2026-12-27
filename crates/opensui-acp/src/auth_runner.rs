@@ -438,7 +438,7 @@ impl ProviderAuthManager {
         let state = Arc::new(AsyncMutex::new(AuthSessionState {
             public: public.clone(),
             stdin: Some(Arc::new(AsyncMutex::new(stdin))),
-            redaction: RedactionRegistry::new(),
+            redaction: build_auth_file_redaction(provider_id, credential_home),
             stdin_secrets: Vec::new(),
             created_at: now,
             terminal_at: None,
@@ -1713,11 +1713,10 @@ fn extract_failure_detail(output_tail: &[String]) -> Option<String> {
         let trimmed = line.trim();
         let lower = trimmed.to_ascii_lowercase();
         trimmed.is_empty()
-            || trimmed.starts_with("http://")
-            || trimmed.starts_with("https://")
+            || lower.starts_with("http://")
+            || lower.starts_with("https://")
             || lower.contains("falling back to file")
             || lower.starts_with("open this url")
-            || lower.starts_with("paste the authorization code")
             || lower.starts_with("paste the ")
     };
     let error_line = output_tail
@@ -1746,7 +1745,16 @@ fn extract_failure_detail(output_tail: &[String]) -> Option<String> {
             })
         })?;
     let trimmed = error_line.trim();
-    Some(truncate_utf8_bytes(trimmed, 300))
+    let mut truncated = truncate_utf8_bytes(trimmed, 300);
+    if truncated.len() < trimmed.len() {
+        if let Some(open_bracket) = truncated.rfind("[REDACTED") {
+            if !truncated[open_bracket..].contains(']') {
+                truncated.truncate(open_bracket);
+                truncated.push_str("[REDACTED_SECRET]");
+            }
+        }
+    }
+    Some(truncated)
 }
 
 fn canonical_provider_key(provider_id: &str) -> &str {

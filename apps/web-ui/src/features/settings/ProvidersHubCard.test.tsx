@@ -367,8 +367,8 @@ describe('ProvidersHubCard and ProviderLoginModal', () => {
     const dialog = within(await screen.findByRole('dialog', { name: /Sign in to Google Antigravity/ }));
     const input = await dialog.findByLabelText(/Paste callback URL or manual code/) as HTMLInputElement;
 
-    // Pasting the authorization start link itself must warn locally without killing the session.
-    fireEvent.change(input, { target: { value: authUrl } });
+    // Pasting the authorization start link itself (with or without scheme, including v2/auth) warns locally without killing the session.
+    fireEvent.change(input, { target: { value: 'accounts.google.com/o/oauth2/v2/auth?client_id=test&state=abc123' } });
     fireEvent.click(dialog.getByRole('button', { name: 'Submit sign-in proof' }));
     expect(await dialog.findByText(/That is the sign-in link itself/)).toBeTruthy();
     expect(daemon.callsTo('POST', '/api/provider-instances/pi_retry/login/sess_1/submit')).toHaveLength(0);
@@ -385,7 +385,7 @@ describe('ProvidersHubCard and ProviderLoginModal', () => {
     // Dead Open in browser button disappears on failure; redacted error and Try again appear.
     expect(await dialog.findByText(/token exchange failed: invalid_grant \(exit code 1\)/)).toBeTruthy();
     expect(dialog.queryByRole('button', { name: /Open in browser/ })).toBeNull();
-    expect(dialog.getByText(/\[sign-in link shown above\]/)).toBeTruthy();
+    expect(dialog.getByText(/\[sign-in link redacted\]/)).toBeTruthy();
 
     fireEvent.click(dialog.getByRole('button', { name: 'Try again' }));
     await waitFor(() => expect(daemon.callsTo('POST', '/api/provider-instances/pi_retry/login/start')).toHaveLength(2));
