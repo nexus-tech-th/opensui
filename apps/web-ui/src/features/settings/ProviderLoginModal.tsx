@@ -127,7 +127,7 @@ export function ProviderLoginModal({
     try {
       // The daemon registers the OAuth callback tunnel itself; the start body carries only the method.
       const reply = await api.startProviderLogin(instance.id);
-      if (closeDuringStartRef.current) {
+      if (closeDuringStartRef.current || unmountedRef.current) {
         closeDuringStartRef.current = false;
         if (ACTIVE_STATUSES.has(reply.session.status)) {
           await api.submitProviderLogin(reply.session.instance_id, reply.session.session_id, { cancel: true }).catch(() => undefined);
@@ -136,7 +136,7 @@ export function ProviderLoginModal({
       }
       setSession(reply.session);
     } catch (startError) {
-      if (!closeDuringStartRef.current) setError(errorMessage(startError, 'The sign-in session could not be started.'));
+      if (!closeDuringStartRef.current && !unmountedRef.current) setError(errorMessage(startError, 'The sign-in session could not be started.'));
       closeDuringStartRef.current = false;
     } finally {
       startInFlightRef.current = false;

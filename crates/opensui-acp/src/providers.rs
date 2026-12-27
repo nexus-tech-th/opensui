@@ -896,14 +896,23 @@ pub fn register_auth_file_secrets(bytes: &[u8], redaction: &RedactionRegistry) {
     let single_raw_line = non_empty_lines.len() == 1;
     for trimmed in non_empty_lines {
         let mut registered = false;
-        if let Some((_, rhs)) = trimmed.split_once('=') {
-            let val = rhs
-                .trim()
-                .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '}'))
-                .trim_matches(['"', '\'']);
-            if has_minimum_secret_entropy(val) && !is_trivial_auth_keyword(val) {
-                redaction.register_secret(val);
-                registered = true;
+        let eq_pos = trimmed.find('=');
+        let colon_pos = trimmed.find(':');
+        let use_eq = match (eq_pos, colon_pos) {
+            (Some(e), Some(c)) => e < c && !trimmed[..e].chars().any(char::is_whitespace),
+            (Some(e), None) => !trimmed[..e].chars().any(char::is_whitespace),
+            _ => false,
+        };
+        if use_eq {
+            if let Some((_, rhs)) = trimmed.split_once('=') {
+                let val = rhs
+                    .trim()
+                    .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '}'))
+                    .trim_matches(['"', '\'']);
+                if has_minimum_secret_entropy(val) && !is_trivial_auth_keyword(val) {
+                    redaction.register_secret(val);
+                    registered = true;
+                }
             }
         } else if let Some((lhs, rhs)) = trimmed.split_once(':') {
             let key_lower = lhs
