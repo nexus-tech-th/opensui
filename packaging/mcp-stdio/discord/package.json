@@ -8,6 +8,6 @@
     "node": ">=22"
   },
   "dependencies": {
-    "@pasympa/discord-mcp": "2.6.2"
+    "@pasympa/discord-mcp": "2.8.0"
   }
 }
